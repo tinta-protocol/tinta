@@ -626,7 +626,8 @@ progress.bar.danger::-moz-progress-bar { background: var(--danger); }
 }
 .pair-dropdown-chevron { width: 14px; height: 14px; opacity: 0.72; flex-shrink: 0; }
 .pair-dropdown-menu {
-  position: absolute; top: calc(100% + 8px); left: 0; min-width: 280px; z-index: 65;
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 65;
+  width: max-content; min-width: 280px; max-width: min(420px, calc(100vw - 24px));
   padding: 6px; border-radius: 12px;
   background: rgba(10, 11, 15, 0.985);
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -634,11 +635,18 @@ progress.bar.danger::-moz-progress-bar { background: var(--danger); }
   display: flex; flex-direction: column; gap: 4px;
 }
 .pair-dropdown-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 9px 10px; border-radius: 8px;
   border: 1px solid transparent; background: transparent;
   color: #f5f5f6; text-align: left; width: 100%; cursor: pointer;
   transition: background 0.14s, border-color 0.14s;
+}
+.pair-dropdown-item > .row:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.pair-dropdown-item > .row:first-child strong {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pair-dropdown-item > .row:last-child {
+  flex: 0 0 auto; flex-wrap: nowrap; gap: 8px; white-space: nowrap;
 }
 .pair-dropdown-item:hover, .pair-dropdown-item:focus-visible {
   background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.14);
