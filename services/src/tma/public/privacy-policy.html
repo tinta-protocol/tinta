@@ -50,17 +50,21 @@
         or backup, the key cannot be recovered.
       </p>
 
-      <h2>3. Public API calls and third-party services</h2>
+      <h2>3. Public API calls, KYT screening, and third-party services</h2>
       <p>
-        To display market data and process user-initiated actions, your browser
-        may make direct requests to public application programming interfaces,
-        including the first-party Tinta indexer API, TonAPI, STON.fi, and
-        DeFiLlama. When you connect a wallet, your wallet provider and TON
-        Connect bridge may process connection data and public blockchain
-        addresses. These third-party services receive standard technical
-        request data such as your IP address, user agent, and requested public
-        address or market parameters. Their handling of data is governed by
-        their own privacy policies.
+        Traffic to the Interface may pass through <strong>Cloudflare</strong>
+        for DNS, TLS, caching, and DDoS protection, which processes standard
+        network metadata such as your IP address. To display market data,
+        perform fail-closed KYT address screening, and process user-initiated
+        actions, your browser may make direct requests to the first-party Tinta
+        indexer API and independent third-party services including
+        <strong>TonAPI</strong>, <strong>STON.fi</strong>, and
+        <strong>DeFiLlama</strong>. When you connect a wallet, your wallet
+        provider and <strong>TON Connect</strong> bridge process connection data
+        and public blockchain addresses. These services receive standard
+        technical request data (such as IP address, user agent, and requested
+        public address or market parameters) and are governed by their own
+        privacy policies.
       </p>
 
       <h2>4. Public blockchain data</h2>

@@ -65,7 +65,7 @@
         components, or that any information displayed is accurate or complete.
       </p>
 
-      <h2>4. Assumption of risk</h2>
+      <h2>4. Assumption of risk and stateful PQ keys</h2>
       <p>
         Blockchain transactions are irreversible and may be subject to network
         congestion, validator behavior, oracle failures, smart contract bugs,
@@ -75,8 +75,51 @@
         requirements. The Interface may perform fail-closed KYT address
         screening and may refuse to build or sign transactions.
       </p>
+      <p>
+        If you use the browser-based stateful post-quantum (WOTS+C) signing
+        key, clearing browser storage or losing your device permanently removes
+        the local encrypted keystore unless you maintain an up-to-date recovery
+        backup. Restoring an outdated backup and reusing a previously spent
+        one-time signature leaf can weaken or compromise that key. Always keep
+        current encrypted backups and never sign with an outdated state.
+      </p>
 
-      <h2>5. No investment, legal, or tax advice</h2>
+      <h2>5. Third-party protocols and services</h2>
+      <p>
+        Certain features of the Interface route or read data through independent
+        third-party protocols, infrastructure, and wallets that are not owned,
+        operated, or controlled by Tinta Protocol contributors, including:
+      </p>
+      <ul>
+        <li>
+          <strong>STON.fi</strong> — decentralized exchange smart contracts,
+          routers, and quote APIs used for token swaps;
+        </li>
+        <li>
+          <strong>Tonstakers</strong> — third-party liquid staking protocol for
+          <code>tsTON</code>;
+        </li>
+        <li>
+          <strong>TON Connect</strong> wallets and bridges (such as Tonkeeper or
+          Telegram Wallet) used to connect accounts and sign transactions;
+        </li>
+        <li>
+          <strong>TonAPI</strong> and <strong>DeFiLlama</strong> — third-party
+          data providers used for balances, historical charts, and price feeds;
+        </li>
+        <li>
+          <strong>Cloudflare</strong> — network delivery, DNS, and security
+          proxy infrastructure.
+        </li>
+      </ul>
+      <p>
+        Your use of any third-party protocol or service is governed by its own
+        terms and risks. Tinta Protocol contributors do not endorse, control, or
+        assume responsibility for third-party contracts, exchange rates, uptime,
+        security, or data accuracy.
+      </p>
+
+      <h2>6. No investment, legal, or tax advice</h2>
       <p>
         Nothing on the Interface constitutes investment, financial, legal, tax,
         or accounting advice. Rates, yields, simulations, health-factor
@@ -84,17 +127,21 @@
         offer or solicitation to buy or sell any asset or financial instrument.
       </p>
 
-      <h2>6. Limitation of liability</h2>
+      <h2>7. Limitation of liability</h2>
       <p>
         To the maximum extent permitted by applicable law, the Tinta Protocol
         contributors, maintainers, and affiliates will not be liable for any
         indirect, incidental, special, consequential, exemplary, or punitive
         damages, or for any loss of funds, profits, data, or goodwill, arising
         out of or relating to your use of or inability to use the Interface,
-        even if advised of the possibility of such damages.
+        even if advised of the possibility of such damages. To the extent direct
+        liability cannot be excluded by law, aggregate liability is capped at
+        the fees actually paid by you directly to Tinta Protocol contributors
+        for use of the Interface in the 12 months preceding the claim (or, if
+        none, USD $100).
       </p>
 
-      <h2>7. Changes and contact</h2>
+      <h2>8. Changes and contact</h2>
       <p>
         These terms may be updated from time to time by publishing a revised
         version on this page. Continued use of the Interface after an update
