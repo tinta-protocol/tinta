@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="513" height="30" viewBox="0 0 513 30" role="img" aria-label="Stack: Tolk v1.5, Rust, Lean 4, WASM, TypeScript">
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">
+    <!-- Tolk v1.5 -->
+    <rect x="0.5" y="0.5" width="106" height="29" rx="14.5" fill="#12151b" stroke="#2c333d"/>
+    <path d="M16 9.5h10.5c1 0 1.6 1.1 1.1 1.9l-5.3 9.2c-.5.8-1.7.8-2.2 0l-5.2-9.2c-.5-.8.1-1.9 1.1-1.9zm5.2 2v6.1l3.5-6.1h-3.5zm-1.4 0h-3.5l3.5 6.1v-6.1z" fill="#e6edf3" fill-rule="evenodd"/>
+    <text x="36" y="19" fill="#e6edf3">Tolk <tspan fill="#8b949e">v1.5</tspan></text>
+
+    <!-- Rust -->
+    <rect x="116.5" y="0.5" width="80" height="29" rx="14.5" fill="#12151b" stroke="#2c333d"/>
+    <circle cx="133" cy="15" r="5.6" fill="none" stroke="#e6edf3" stroke-width="1.4" stroke-dasharray="2.1 1.4"/>
+    <circle cx="133" cy="15" r="2.2" fill="#e6edf3"/>
+    <text x="147" y="19" fill="#e6edf3">Rust</text>
+
+    <!-- Lean 4 -->
+    <rect x="206.5" y="0.5" width="88" height="29" rx="14.5" fill="#12151b" stroke="#2c333d"/>
+    <path d="M219.5 9.5v11M219.5 15h8" stroke="#e6edf3" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="236" y="19" fill="#e6edf3">Lean <tspan fill="#8b949e">4</tspan></text>
+
+    <!-- WASM -->
+    <rect x="304.5" y="0.5" width="86" height="29" rx="14.5" fill="#12151b" stroke="#2c333d"/>
+    <path d="M316.5 10.5l5.5-3 5.5 3v6.5l-5.5 3-5.5-3v-6.5z" fill="none" stroke="#e6edf3" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M316.5 10.5l5.5 3 5.5-3M322 13.5v6.5" fill="none" stroke="#e6edf3" stroke-width="1.2" stroke-linejoin="round"/>
+    <text x="335" y="19" fill="#e6edf3">WASM</text>
+
+    <!-- TypeScript -->
+    <rect x="400.5" y="0.5" width="112" height="29" rx="14.5" fill="#12151b" stroke="#2c333d"/>
+    <rect x="413.5" y="8.5" width="13" height="13" rx="2.5" fill="none" stroke="#e6edf3" stroke-width="1.35"/>
+    <text x="420" y="18.5" fill="#e6edf3" font-size="7.6" font-weight="700" text-anchor="middle">TS</text>
+    <text x="434.5" y="19" fill="#e6edf3">TypeScript</text>
+  </g>
+</svg>

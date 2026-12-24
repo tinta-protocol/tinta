@@ -1,12 +1,41 @@
-# Tinta Protocol
+<p align="center">
+  <img src="./docs/assets/tinta-logo.svg" width="96" height="96" alt="Tinta Protocol" />
+</p>
 
-**Full Post-Quantum, Formally Verified, Isolated Actor DeFi Lending Protocol on TON (Tolk v1.5 + TVM v12).**
+<h1 align="center">Tinta Protocol</h1>
+
+<p align="center">
+  <strong>Post-quantum, formally verified isolated lending protocol on TON.</strong><br />
+  WOTS+C-256 signing · 199 Lean 4 theorems · Tolk v1.5 contracts · pure-Rust backend · live STON.fi swaps.
+</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="./docs/assets/badge-license.svg" alt="license: MIT" /></a>
+  <a href="https://app-tinta.inf-dev.org/"><img src="./docs/assets/badge-status.svg" alt="status: preview · pre-audit" /></a>
+  <a href="./formal/"><img src="./docs/assets/badge-proofs.svg" alt="Lean 4: 199 theorems · 0 sorry" /></a>
+  <a href="#quick-start--verification"><img src="./docs/assets/badge-tests.svg" alt="tests: 529 passing" /></a>
+  <img src="./docs/assets/badge-audit.svg" alt="external audit: none completed" />
+</p>
+
+<p align="center">
+  <img src="./docs/assets/stack-languages.svg" alt="Tolk v1.5 · Rust · Lean 4 · WASM · TypeScript" />
+</p>
+
+<p align="center">
+  <a href="https://tinta.inf-dev.org/">Website</a> ·
+  <a href="https://app-tinta.inf-dev.org/">Launch App</a> ·
+  <a href="./spec/">Specification</a> ·
+  <a href="./formal/">Formal Proofs</a> ·
+  <a href="./docs/README.md">Runbooks</a>
+</p>
+
+---
 
 Tinta Protocol is a lending protocol designed for TON's asynchronous execution model and the transition to post-quantum cryptography. It combines isolated 1:1 lending markets, a strict asynchronous accounting state machine, stateful hash-based signatures, machine-checked Lean 4 proofs, and a standalone Web App with a Pure Rust backend.
 
 ## Architecture Highlights
 
-- **Isolated 1:1 markets** — Immutable `(Collateral, Loan)` actor pairs (`TON/USDT`, `tsTON/USDT`, `tsTON/TON`); Jetton v2 (TON USDT) plus a deterministic 1:1 `wTON`; append-only `ProtocolRegistry` supporting V1→V2 upgrades without `SETCODE`.
+- **Isolated 1:1 markets** — Immutable `(Collateral, Loan)` actor pairs (`GRAM/USDT`, `tsTON/USDT`, `tsTON/GRAM`; native TON coin displayed as `GRAM`), Jetton v2 (TON USDT) plus a deterministic 1:1 `wTON`, and append-only `ProtocolRegistry` supporting V1→V2 upgrades without `SETCODE`.
 - **Async correctness** — Strict 2PC FSM, actor-scoped escrow ledgers, 96-bit bounce headers, TVM v12 rich bounces, quarantine handling, `retry_release`, and pull-refunds.
 - **Risk & math** — Virtual Shares `(10^6, 1)`, direct compounding, bounded `C^1` adaptive IRM with `Pade33_m6`, exact-to-target-HF liquidation, a 2-tier Bad Debt Shield, and `SecurityGuards` with crash-live liquidations.
 - **Post-quantum authentication** — `WOTS+C-256-Fast` (SHA-256/SHA-512), 4 disjoint device slots, an epoch-Merkle oracle, and TEP-911 backup hashes.
