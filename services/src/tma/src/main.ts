@@ -3913,7 +3913,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     footer_privacy: 'Privacy Policy',
     footer_risk: 'Data and simulations are not investment advice.',
     term_title: 'YIELD',
-    term_sub: 'Simple annual yield (APR) at live pool utilization',
+    term_sub: 'Simple annual yield (APR) at post-deposit utilization',
     term_deposit: 'DEPOSIT AMOUNT',
     term_yearly: 'EST. YEARLY',
     term_util: 'Pool utilization',
@@ -5317,13 +5317,15 @@ function updateHeroPreview(): void {
     'heroYearlyUsd',
     liveReady ? `≈ ${formatUsd(yearlyUsd)} ${t('term_per_year')}` : '—'
   );
-  setText('heroUtilPct', `${metrics.utilizationPct.toFixed(1)}%`);
+  const displayedUtilPct =
+    amt > 0 ? projection.postDepositUtilizationPct : metrics.utilizationPct;
+  setText('heroUtilPct', `${displayedUtilPct.toFixed(1)}%`);
   const dilutedNote = document.getElementById('heroDilutedNote');
   if (dilutedNote) dilutedNote.hidden = !projection.diluted;
   const utilBar = document.getElementById('heroUtilBar');
   if (utilBar instanceof HTMLProgressElement) {
     utilBar.max = 100;
-    utilBar.value = Math.max(0, Math.min(100, metrics.utilizationPct));
+    utilBar.value = Math.max(0, Math.min(100, displayedUtilPct));
   }
   const cta = document.getElementById('heroSupplyAssetBtn');
   if (cta instanceof HTMLButtonElement) {
