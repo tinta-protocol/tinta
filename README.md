@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/stack-languages.svg" alt="Tolk v1.5 · Rust · Lean 4 · WASM · TypeScript" />
+  <img src="./docs/assets/stack-badges.svg" alt="Tolk v1.5 · Rust · Lean 4 · WASM · TypeScript" />
 </p>
 
 <p align="center">
