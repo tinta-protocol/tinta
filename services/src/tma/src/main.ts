@@ -6661,22 +6661,20 @@ function buildTerminalBuilderCard(): HTMLElement {
     )
   );
 
-  const guardLabel =
-    state.action === 'borrow'
-      ? t('modal_guard_borrow')
-      : isShareAction(state.action)
-        ? t('modal_guard_share')
-        : t('modal_guard_unused');
-  const guardInput = textInput('guard-input', state.guardInput, '0', 'field-input mono');
-  guardInput.inputMode = 'decimal';
-  guardInput.autocomplete = 'off';
-  guardInput.addEventListener('input', () => {
-    const sanitized = sanitizeAmountInput(guardInput.value);
-    state.guardInput = sanitized;
-    if (guardInput.value !== sanitized) guardInput.value = sanitized;
-    invalidateDraft();
-  });
-  form.append(field(guardLabel, guardInput));
+  if (state.action === 'borrow' || isShareAction(state.action)) {
+    const guardLabel =
+      state.action === 'borrow' ? t('modal_guard_borrow') : t('modal_guard_share');
+    const guardInput = textInput('guard-input', state.guardInput, '0', 'field-input mono');
+    guardInput.inputMode = 'decimal';
+    guardInput.autocomplete = 'off';
+    guardInput.addEventListener('input', () => {
+      const sanitized = sanitizeAmountInput(guardInput.value);
+      state.guardInput = sanitized;
+      if (guardInput.value !== sanitized) guardInput.value = sanitized;
+      invalidateDraft();
+    });
+    form.append(field(guardLabel, guardInput));
+  }
 
   if (state.action === 'emergency_exit') {
     const exitSelect = selectInput(
@@ -6812,8 +6810,8 @@ function buildTerminalBuilderCard(): HTMLElement {
     'userpos-address-input',
     state.userPositionAddressInput,
     defaultPos || ui(
-      'Автоматически из /api/v1/positions/:owner',
-      'Auto-resolved from /api/v1/positions/:owner'
+      'Автоматически из подключённого кошелька',
+      'Auto-resolved from connected wallet'
     ),
     'field-input mono'
   );
@@ -6868,8 +6866,8 @@ function buildTerminalBuilderCard(): HTMLElement {
   });
   advGrid.append(
     field(t('modal_recipient'), recipientInput, t('modal_recipient_hint'), true),
-    field(t('modal_pool'), poolInput, t('modal_pool_hint'), true),
-    field(t('modal_userpos'), posInput, t('modal_userpos_hint'), true),
+    field(t('modal_pool'), poolInput, undefined, true),
+    field(t('modal_userpos'), posInput, undefined, true),
     field(t('modal_userjetton'), userJettonInput, t('modal_userjetton_hint'), true),
     field(t('modal_wton'), wtonMasterInputEl, t('modal_wton_hint'), true),
     field(t('modal_slot'), slotSelect, undefined, true)

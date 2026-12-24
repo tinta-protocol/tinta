@@ -28,8 +28,6 @@ import {
 } from './irmChart';
 
 export const DEFAULT_LOCAL_API_BASE_URL = 'http://127.0.0.1:8080';
-/** Legacy documented Testnet hostname kept as a constant; runtime resolves same-origin. */
-export const DEFAULT_TESTNET_API_BASE_URL = 'https://api-tinta.inf-dev.org';
 export const DEFAULT_API_TIMEOUT_MS = 8_000;
 export const MAX_RESPONSE_TEXT_LENGTH = 2_000_000;
 

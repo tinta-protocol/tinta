@@ -1615,6 +1615,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
     max-width: min(260px, 100%);
   }
   .chart-tf-opt, .chart-toggle-row { min-height: 38px; }
+  .bottom-legal-link { display: none; }
 }
 
 @media (max-width: 380px) {
@@ -1648,7 +1649,6 @@ input[type="range"].aegis-range::-moz-range-thumb {
   .bottom-network-btn { font-size: 10.5px; }
   .bottom-settings-btn { padding: 3px 7px; font-size: 10.5px; }
   .bottom-bar-link { font-size: 10.5px; }
-  .bottom-legal-link { display: none; }
   .settings-tabs .seg-tab { flex: 1 1 42%; }
 }
 
