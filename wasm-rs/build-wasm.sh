@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 TARGET="wasm32-unknown-unknown"
 WASM="target/${TARGET}/release/aegis_pq_wasm.wasm"
 
-cargo build --release --target "${TARGET}"
+REPO_ROOT="$(cd .. && pwd)"
+RUSTFLAGS="--remap-path-prefix=${REPO_ROOT}=/src" cargo build --release --target "${TARGET}"
 
 if ! command -v wasm-opt >/dev/null 2>&1; then
   SIZE=$(wc -c < "${WASM}" | tr -d '[:space:]')

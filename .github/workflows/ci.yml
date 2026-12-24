@@ -10,7 +10,8 @@ permissions:
 # Supply-chain note (AUD2-L10):
 # - All third-party GitHub Actions are pinned to commit SHAs verified with
 #   `git ls-remote` (comments record the upstream tag/branch).
-# - Rust jobs are aligned to 1.85.0 to match infra/Dockerfile.rust-services.
+# - Rust jobs are pinned to 1.99.0 (satisfies Cargo.lock MSRV 1.88 and yields
+#   bit-exact WASM parity with the checked-in artifact).
 # - Container base images in infra/Dockerfiles + Compose are pinned to OCI
 #   index digests verified via the Docker Hub registry API (never invented).
 
@@ -76,7 +77,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run Rust tests (release)
         run: cargo test --release -- --nocapture
 
@@ -93,7 +94,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run CLI tests (release)
         run: cargo test --release -- --nocapture
 
@@ -107,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Add wasm32 target
         working-directory: wasm-rs
         run: rustup target add wasm32-unknown-unknown
@@ -116,6 +117,8 @@ jobs:
         run: cargo test --release
       - name: Build wasm32 release artifact
         working-directory: wasm-rs
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src
         run: cargo build --release --target wasm32-unknown-unknown
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -125,7 +128,7 @@ jobs:
         run: node wasm-rs/js/verify_wasm.mjs
       - name: Verify WASM SHA-256 parity with checked-in TMA artifact
         run: |
-          EXPECTED_SHA256="dc8c13e9a7f2f1f12621358b90b2fae21057dce5cd684735777761ca67c54d29"
+          EXPECTED_SHA256="e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97"
           built_hash=$(shasum -a 256 wasm-rs/target/wasm32-unknown-unknown/release/aegis_pq_wasm.wasm | awk '{print $1}')
           checked_in_hash=$(shasum -a 256 services/src/tma/public/aegis_pq_wasm.wasm | awk '{print $1}')
           echo "built=$built_hash checked_in=$checked_in_hash expected=$EXPECTED_SHA256"
@@ -145,7 +148,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run Rust service tests and build release workspace binaries
         run: cargo test --release -- --nocapture && cargo build --release --workspace
       - name: Verify all four release binaries exist

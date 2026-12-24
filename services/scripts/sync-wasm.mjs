@@ -37,8 +37,8 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 // Pinned release artifact digest (AUD2-L10). Any rebuild that changes the
 // module must deliberately update this digest and the CI parity step together.
 const EXPECTED_WASM_SHA256 =
-  'dc8c13e9a7f2f1f12621358b90b2fae21057dce5cd684735777761ca67c54d29';
-const EXPECTED_WASM_BYTES = 106_608;
+  'e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97';
+const EXPECTED_WASM_BYTES = 106_592;
 
 const artifacts = [
   {
