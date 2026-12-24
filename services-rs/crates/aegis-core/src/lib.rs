@@ -1,0 +1,92 @@
+//! `aegis-core`: exact DeFi math parity with `contracts/contracts/common/math.tolk`,
+//! H-8/C1 liquidation parity, TON TL-B/BOC and RPC clients, Byzantine oracle
+//! aggregation with live HTTPS price adapters, stateful PQ keystore signing,
+//! atomic checkpoints, alert dispatch and shared daemon lifecycle helpers.
+
+pub mod address;
+pub mod alerts;
+pub mod checkpoint;
+pub mod daemon;
+pub mod env;
+pub mod error;
+pub mod http;
+pub mod keystore;
+pub mod kyt;
+pub mod liquidation;
+pub mod math;
+pub mod oracle;
+pub mod signer_hook;
+pub mod ton;
+pub mod u256;
+
+pub use address::{
+    canonicalize_basechain, canonicalize_basechain_owner, canonicalize_owner, TonAddress,
+};
+pub use checkpoint::{write_json_atomic, CheckpointStore};
+pub use error::{CoreError, CoreResult};
+pub use keystore::{
+    create_keystore_from_seeds, decrypt_master_seed, load_keystore, load_keystore_public,
+    load_passphrase_file, reserve_leaf, save_keystore, sign_and_commit, sign_with_message_fields,
+    write_keystore_atomic, Keystore, MessageFields, SecretSeed, SecretVec, SignatureJson,
+    SignedOutput,
+};
+pub use kyt::{
+    is_blocking_category, parse_chainalysis_response, parse_custom_response, parse_trm_response,
+    redact_kyt_secret, KytBlockSeverity, KytConfig, KytFailMode, KytGateway, KytProvider,
+    KytProviderKind, KytRiskLevel, KytScreenResult, KytVerdict, DEFAULT_KYT_CACHE_TTL_SEC,
+    DEFAULT_KYT_TIMEOUT_MS, KYT_DENYLIST_MAX_BYTES, KYT_MAX_CACHE_ENTRIES,
+    KYT_MAX_RESPONSE_BYTES,
+};
+pub use liquidation::{
+    default_markets, market_config, scan_position, simulate_liquidation, FeedSnapshot,
+    LiquidationSimulation, MarketConfig, PoolStateSnapshot, PositionSnapshot, ScannedOpportunity,
+};
+pub use ton::stack::CapState;
+pub use math::{
+    compute_conservative_oracle_band, compute_dynamic_lif_wad, compute_ewma_outflow,
+    compute_exact_to_target_repay, compute_health_factor_wad, compute_irm_accrual,
+    compute_utilization_wad, exp_neg_ray, pade33_m6, to_assets_ceil, to_assets_floor,
+    to_shares_ceil, to_shares_floor, value_in_wad, IrmAccrual, OracleBand, MAX_EXP_INPUT_RAY, RAY,
+    RAY_PER_WAD, SECONDS_PER_YEAR, VIRTUAL_ASSETS, VIRTUAL_SHARES, WAD,
+};
+pub use oracle::bundle::{
+    load_feed_snapshots_from_file, load_feed_snapshots_with_epoch, OracleBundle,
+    MAX_FEED_BUNDLE_BYTES,
+};
+pub use ton::discovery::{
+    DiscoveredPosition, DiscoveryConfig, DiscoveryCursor, DiscoveryPollResult, DiscoveryState,
+    PoolSubscription, PositionDiscovery,
+};
+pub use ton::payloads::{
+    build_claim_refund_body, build_jetton_transfer_body, build_liquidate_forward_payload,
+    build_oracle_update_epoch, build_oracle_update_epoch_body,
+    compute_oracle_epoch_payload_hash, compute_oracle_epoch_payload_hash_with_inline_pools,
+    BuiltOracleEpochUpdate, OracleEpochUpdateParams, QuorumSigEntry, MIN_OP_GAS_LIQ,
+    OP_JETTON_TRANSFER, OP_ORACLE_UPDATE_EPOCH, OP_POOL_CLAIM_REFUND, OP_WTON_WRAP,
+    SUBOP_LIQUIDATE,
+};
+pub use ton::rpc::{
+    AegisTonRpc, TonMessage, TonRpcTransport, TonTransaction, ToncenterApiVersion, ToncenterConfig,
+    ToncenterTransport, MAX_TRANSACTIONS_PAGE_SIZE,
+};
+pub use ton::registry::{
+    build_gov_instant_pause_body, build_gov_instant_pause_proposal,
+    build_gov_instant_pause_unsigned_body, build_gov_pause_preimage_cell,
+    compute_gov_instant_pause_payload_hash, compute_gov_pause_now_payload_hash,
+    compute_gov_pause_payload_hash, decode_jetton_data, decode_latest_market_version,
+    decode_market_version, decode_registry_info, decode_security_guards, InstantPauseProposal,
+    JettonData, LatestMarketVersion, MarketStatus, MarketVersion, ProtocolRegistryClient,
+    RegistryInfo, RegistryPool, RegistrySnapshot, ResolvedMarket, SecurityGuards, DOM_GOV,
+    OP_GOV_CANCEL, OP_GOV_EXECUTE, OP_GOV_INSTANT_PAUSE, OP_GOV_PAUSE_NOW, OP_GOV_QUEUE,
+    OP_GOV_REGISTER_MARKET, OP_GOV_ROTATE_GUARDIAN, OP_GOV_UNPAUSE,
+};
+pub use u256::U256;
+
+// Re-export crypto-rs types used by payload builders and daemons so downstream
+// crates do not need a separate direct `aegis_pq` dependency.
+pub use aegis_pq::{
+    compute_msg_hash, hash_oracle_epoch_payload, hash_oracle_leaf, hash_oracle_node,
+    verify_with_height, OracleMerkleStep, OracleMerkleTree, OraclePriceLeaf, OracleProof,
+    WotsSignature, XmssTree, WOTS_L,
+};
+pub use ton::cell::{Cell, CellBuilder};

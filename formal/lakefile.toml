@@ -1,0 +1,6 @@
+name = "AegisFormal"
+defaultTargets = ["AegisFormal"]
+
+[[lean_lib]]
+name = "AegisFormal"
+roots = ["AegisFormal"]

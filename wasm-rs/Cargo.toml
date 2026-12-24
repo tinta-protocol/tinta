@@ -1,0 +1,24 @@
+[package]
+name = "aegis-pq-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Pure wasm32-unknown-unknown WOTS+C-256-Fast signer, XMSS root, and Oracle Merkle verifier for Aegis TON-PQ"
+license = "MIT"
+
+[lib]
+name = "aegis_pq_wasm"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aegis_pq = { path = "../crypto-rs" }
+
+[dev-dependencies]
+hex = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

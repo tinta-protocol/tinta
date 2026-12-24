@@ -1,0 +1,221 @@
+import AegisFormal
+
+/-!
+# Aegis TON-PQ Formal Verification — Complete Kernel Audit
+
+Prints kernel dependencies for 100% of theorem and lemma declarations across
+all five modules. Every audited declaration must depend only on the standard
+kernel principles (`propext`, `Classical.choice`, `Quot.sound`) or on none.
+-/
+
+-- Module 1: Rounding & Virtual Shares
+#print axioms AegisFormal.Rounding.S0_pos
+#print axioms AegisFormal.Rounding.A0_pos
+#print axioms AegisFormal.Rounding.eff_shares_pos
+#print axioms AegisFormal.Rounding.eff_assets_pos
+#print axioms AegisFormal.Rounding.rateLe_refl
+#print axioms AegisFormal.Rounding.rateLe_trans
+#print axioms AegisFormal.Rounding.mul_div_le_self_left
+#print axioms AegisFormal.Rounding.mul_div_le_self_right
+#print axioms AegisFormal.Rounding.le_mul_ceil_div
+#print axioms AegisFormal.Rounding.le_ceil_div_mul
+#print axioms AegisFormal.Rounding.withdrawAssets_le_assets
+#print axioms AegisFormal.Rounding.supply_rate_monotone
+#print axioms AegisFormal.Rounding.withdraw_by_shares_rate_monotone
+#print axioms AegisFormal.Rounding.withdraw_by_assets_rate_monotone
+#print axioms AegisFormal.Rounding.borrow_rate_antitone
+#print axioms AegisFormal.Rounding.repay_by_assets_rate_antitone
+#print axioms AegisFormal.Rounding.repay_by_shares_rate_antitone
+#print axioms AegisFormal.Rounding.applySupplyOp_preserves_inv
+#print axioms AegisFormal.Rounding.runSupplyTrace_preserves_inv
+#print axioms AegisFormal.Rounding.no_profit_from_rounding_supply
+#print axioms AegisFormal.Rounding.applyBorrowOp_preserves_inv
+#print axioms AegisFormal.Rounding.runBorrowTrace_preserves_inv
+#print axioms AegisFormal.Rounding.no_profit_from_rounding_borrow
+#print axioms AegisFormal.Rounding.first_depositor_inflation_cost
+#print axioms AegisFormal.Rounding.first_depositor_inflation_donation_ge
+#print axioms AegisFormal.Rounding.WAD_pos
+#print axioms AegisFormal.Rounding.mulDivFloor_mul_le
+#print axioms AegisFormal.Rounding.mulDivCeil_covers
+#print axioms AegisFormal.Rounding.mulDivCeil_mul_lt
+#print axioms AegisFormal.Rounding.mulDivFloor_le_mulDivCeil
+#print axioms AegisFormal.Rounding.mulDivCeil_le_floor_add_one
+#print axioms AegisFormal.Rounding.toSharesCeil_covers
+#print axioms AegisFormal.Rounding.toSharesFloor_le_ceil
+#print axioms AegisFormal.Rounding.toSharesCeil_le_floor_add_one
+#print axioms AegisFormal.Rounding.maxDebtPaidByCol_rounding_bounds
+#print axioms AegisFormal.Rounding.seizeCs_rounding_bounds
+#print axioms AegisFormal.Rounding.seizeCs_capped_eq_min
+#print axioms AegisFormal.Rounding.seizeCs_capped_le_colShares
+#print axioms AegisFormal.Rounding.seizeCs_capped_le_seizeCs
+#print axioms AegisFormal.Rounding.seizeCs_capped_eq_left
+#print axioms AegisFormal.Rounding.seizeCs_capped_eq_right
+#print axioms AegisFormal.Rounding.feeCol_le_bonusCol
+#print axioms AegisFormal.Rounding.liquidation_fee_cut_bounded
+#print axioms AegisFormal.Rounding.liquidation_remaining_plus_seized
+#print axioms AegisFormal.Rounding.liquidation_remaining_collateral_nonneg
+#print axioms AegisFormal.Rounding.toAssetsFloor_mono
+#print axioms AegisFormal.Rounding.mulDivFloor_add_le_div
+#print axioms AegisFormal.Rounding.toAssetsFloor_remaining_add_seized_le
+#print axioms AegisFormal.Rounding.liquidation_seized_value_le_collateral
+#print axioms AegisFormal.Rounding.liquidation_remaining_value_conservation
+#print axioms AegisFormal.Rounding.liquidation_bounded_value_conservation
+
+-- Module 2: Async 2PC FSM, Invariants & Mutation Tests
+#print axioms AegisFormal.AsyncFSM.step_preserves_invariant
+#print axioms AegisFormal.AsyncFSM.trace_preserves_invariant
+#print axioms AegisFormal.AsyncFSM.skim_excess_preserves_invariant
+#print axioms AegisFormal.AsyncFSM.borrow_uncommitted_timeout_rollback_preserves_invariant
+#print axioms AegisFormal.AsyncFSM.withdraw_never_touches_debt
+#print axioms AegisFormal.AsyncFSM.bad_debt_cross_market_isolation
+#print axioms AegisFormal.AsyncFSM.evaa_bug_violates_invariant
+#print axioms AegisFormal.AsyncFSM.c1_bug_violates_invariant
+#print axioms AegisFormal.AsyncFSM.c2_premature_excesses_violates_invariant
+#print axioms AegisFormal.AsyncFSM.c3_unchecked_skim_violates_invariant
+#print axioms AegisFormal.AsyncFSM.accrue_irm_preserves_generalized_solvency
+#print axioms AegisFormal.AsyncFSM.accrue_irm_preserves_linear_cash_l_coverage
+#print axioms AegisFormal.AsyncFSM.generalized_invariant_of_global_invariant
+#print axioms AegisFormal.AsyncFSM.linear_cash_l_coverage_of_global_invariant
+#print axioms AegisFormal.AsyncFSM.global_cash_l_coverage_iff_linear
+#print axioms AegisFormal.AsyncFSM.accrue_irm_preserves_generalized_invariant
+#print axioms AegisFormal.AsyncFSM.reserve_accrual_breaks_naive_solvency
+#print axioms AegisFormal.AsyncFSM.h1_bug_violates_actor_isolation
+#print axioms AegisFormal.AsyncFSM.scoped_insert_if_absent_rejects_overwrite
+#print axioms AegisFormal.AsyncFSM.scoped_insert_spec
+#print axioms AegisFormal.AsyncFSM.scoped_insert_preserves_wellformed
+#print axioms AegisFormal.AsyncFSM.scoped_authorized_settle_rejects_mismatch
+#print axioms AegisFormal.AsyncFSM.scoped_authorized_settle_binds_actor
+#print axioms AegisFormal.AsyncFSM.h1_scoped_escrow_preserves_isolation
+#print axioms AegisFormal.AsyncFSM.h4_unchecked_credit_bounce_violates_solvency
+#print axioms AegisFormal.AsyncFSM.h4_quarantine_credit_bounce_preserves_invariant
+#print axioms AegisFormal.AsyncFSM.h4_quarantine_claim_when_lent_out
+
+-- Module 3: Math Bounds, Pade33_m6, Market Configs & HF
+#print axioms AegisFormal.MathBounds.WAD_pos
+#print axioms AegisFormal.MathBounds.RAY_pos
+#print axioms AegisFormal.MathBounds.util_bounded
+#print axioms AegisFormal.MathBounds.irm_bounded
+#print axioms AegisFormal.MathBounds.pade33_m6_ge_one_plus_x
+#print axioms AegisFormal.MathBounds.wad_lt_two_pow_60
+#print axioms AegisFormal.MathBounds.ray_lt_two_pow_90
+#print axioms AegisFormal.MathBounds.div_ray_le_ray
+#print axioms AegisFormal.MathBounds.pade33_m6_intermediate_no_overflow
+#print axioms AegisFormal.MathBounds.pade33_m6_no_int257_denom_underflow
+#print axioms AegisFormal.MathBounds.pade33_direct_compound_headroom
+#print axioms AegisFormal.MathBounds.ray_index_headroom_tighter
+#print axioms AegisFormal.MathBounds.market0_liq_denom_pos
+#print axioms AegisFormal.MathBounds.market1_liq_denom_pos
+#print axioms AegisFormal.MathBounds.market2_liq_denom_pos
+#print axioms AegisFormal.MathBounds.market0_oracle_drag_below_hf_target
+#print axioms AegisFormal.MathBounds.market1_oracle_drag_below_hf_target
+#print axioms AegisFormal.MathBounds.market2_oracle_drag_below_hf_target
+#print axioms AegisFormal.MathBounds.hf_strictly_improves_wad
+#print axioms AegisFormal.MathBounds.hf_strictly_improves
+#print axioms AegisFormal.MathBounds.hf_strictly_improves_from_lltv_bound
+#print axioms AegisFormal.MathBounds.oracle_drag_bounds_param_update
+
+-- Module 4: WOTS+C-256-Fast, Sliding Window & Retired Roots
+#print axioms AegisFormal.WotsPQ.sumNat_add_compl
+#print axioms AegisFormal.WotsPQ.target_sum_chain_work
+#print axioms AegisFormal.WotsPQ.device_slots_disjoint
+#print axioms AegisFormal.WotsPQ.slot_covers_tree
+#print axioms AegisFormal.WotsPQ.shift_and_one_bne_zero_iff_testBit
+#print axioms AegisFormal.WotsPQ.and_shift_one_bne_zero_iff_testBit
+#print axioms AegisFormal.WotsPQ.testBit_mask64
+#print axioms AegisFormal.WotsPQ.accept_rejects_used
+#print axioms AegisFormal.WotsPQ.accept_marks_used
+#print axioms AegisFormal.WotsPQ.accept_monotone_used
+#print axioms AegisFormal.WotsPQ.accept_idempotent_reject
+#print axioms AegisFormal.WotsPQ.acceptList_monotone_used
+#print axioms AegisFormal.WotsPQ.accept_list_no_reuse
+#print axioms AegisFormal.WotsPQ.acceptList_used_not_mem
+#print axioms AegisFormal.WotsPQ.accept_list_nodup
+#print axioms AegisFormal.WotsPQ.pqContains_false_iff_not_mem
+#print axioms AegisFormal.WotsPQ.pq_sign_leaf_rejects_used
+#print axioms AegisFormal.WotsPQ.pq_sign_leaf_rejects_wrong_root
+#print axioms AegisFormal.WotsPQ.pq_rotate_rejects_same_root
+#print axioms AegisFormal.WotsPQ.pq_rotate_rejects_retired_root
+#print axioms AegisFormal.WotsPQ.pq_sign_leaf_marks_used
+#print axioms AegisFormal.WotsPQ.pq_sign_leaf_preserves_invariant
+#print axioms AegisFormal.WotsPQ.pq_rotate_root_preserves_invariant
+#print axioms AegisFormal.WotsPQ.pq_apply_op_preserves_invariant
+#print axioms AegisFormal.WotsPQ.pq_run_preserves_invariant
+#print axioms AegisFormal.WotsPQ.pq_retired_root_cannot_sign
+#print axioms AegisFormal.WotsPQ.h6_retired_root_rotation_safety
+#print axioms AegisFormal.WotsPQ.h6_same_root_reset_violates_no_leaf_reuse
+
+-- Module 5: Upgrade Safety, Registry, wTON, Oracle Guards & Liveness
+#print axioms AegisFormal.UpgradeSafety.guarded_supply_preserves_global_invariant
+#print axioms AegisFormal.UpgradeSafety.guarded_supply_preserves_generalized_invariant
+#print axioms AegisFormal.UpgradeSafety.guarded_col_deposit_preserves_global_invariant
+#print axioms AegisFormal.UpgradeSafety.guarded_col_deposit_preserves_generalized_invariant
+#print axioms AegisFormal.UpgradeSafety.supply_blocked_leaves_totals_unchanged_and_refunds
+#print axioms AegisFormal.UpgradeSafety.col_deposit_blocked_leaves_totals_unchanged_and_refunds
+#print axioms AegisFormal.UpgradeSafety.repay_op_preserves_generalized_solvency_and_debt
+#print axioms AegisFormal.UpgradeSafety.withdraw_supply_op_preserves_generalized_solvency_and_debt
+#print axioms AegisFormal.UpgradeSafety.withdraw_col_op_preserves_generalized_solvency_and_debt
+#print axioms AegisFormal.UpgradeSafety.liquidate_op_preserves_generalized_solvency_and_debt
+#print axioms AegisFormal.UpgradeSafety.emergency_exit_op_preserves_generalized_solvency_and_debt
+#print axioms AegisFormal.UpgradeSafety.sunset_blocks_supply_deposit_and_borrow
+#print axioms AegisFormal.UpgradeSafety.sunset_enabled_ops_remain_enabled_and_safe
+#print axioms AegisFormal.UpgradeSafety.sunset_never_adds_block_on_exit_ops
+#print axioms AegisFormal.UpgradeSafety.sunset_blocks_supply_and_borrow_in_gated_model
+#print axioms AegisFormal.UpgradeSafety.registry_upgrade_rejected_early_timelock
+#print axioms AegisFormal.UpgradeSafety.registry_upgrade_preserves_codehash_and_exits
+#print axioms AegisFormal.UpgradeSafety.setcode_backdoor_violates_conservation
+#print axioms AegisFormal.UpgradeSafety.registerMarketState_invariant
+#print axioms AegisFormal.UpgradeSafety.upgradeMarketState_invariant
+#print axioms AegisFormal.UpgradeSafety.setStatusState_invariant
+#print axioms AegisFormal.UpgradeSafety.applyMultiRegistryOp_preserves_invariant
+#print axioms AegisFormal.UpgradeSafety.emptyMultiRegistry_invariant
+#print axioms AegisFormal.UpgradeSafety.registry_single_active_per_market
+#print axioms AegisFormal.UpgradeSafety.registry_global_unique_pool_addr
+#print axioms AegisFormal.UpgradeSafety.registry_upgrade_requires_prior_sunset_deprecated
+#print axioms AegisFormal.UpgradeSafety.registry_upgrade_rejects_past_deadline
+#print axioms AegisFormal.UpgradeSafety.registry_rejects_replayed_opId
+#print axioms AegisFormal.UpgradeSafety.totalWalletBalances_congr
+#print axioms AegisFormal.UpgradeSafety.totalWalletBalances_update_other
+#print axioms AegisFormal.UpgradeSafety.wton_wrap_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_burn_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_sweep_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_top_up_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_wrap_bounce_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_burn_bounce_preserves_user_balance
+#print axioms AegisFormal.UpgradeSafety.wton_burn_with_fee_reserve_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_wrap_fee_bounded_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_op_preserves_backing
+#print axioms AegisFormal.UpgradeSafety.wton_trace_preserves_full_backing
+#print axioms AegisFormal.UpgradeSafety.price_jump_cb_blocks_crash
+#print axioms AegisFormal.UpgradeSafety.price_jump_cb_blocks_crash_2000x_example
+#print axioms AegisFormal.UpgradeSafety.price_jump_cb_blocks_spike
+#print axioms AegisFormal.UpgradeSafety.per_tx_cap_bounds_drain
+#print axioms AegisFormal.UpgradeSafety.verifySignedDualOracle_eq_some_of_fresh
+#print axioms AegisFormal.UpgradeSafety.applyPriceJumpGuards_rejects_crash
+#print axioms AegisFormal.UpgradeSafety.borrow_blocked_under_price_jump_without_anchor_poison
+#print axioms AegisFormal.UpgradeSafety.liquidate_live_under_price_crash
+#print axioms AegisFormal.UpgradeSafety.liquidate_live_under_price_spike
+#print axioms AegisFormal.UpgradeSafety.emergency_exit_live_under_price_crash
+-- PARITY-2: Exact Tolk ProtocolRegistry transition model
+#print axioms AegisFormal.UpgradeSafety.upgradeMarketStateTolk_invariant
+#print axioms AegisFormal.UpgradeSafety.registerMarketState_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.upgradeMarketState_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.setStatusState_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.emptyMultiRegistry_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.applyMultiRegistryOpTolk_preserves_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.reachableTolk_tolkInvariant
+#print axioms AegisFormal.UpgradeSafety.reachableTolk_registryInvariant
+#print axioms AegisFormal.UpgradeSafety.reachableTolk_priorVersionsDeprecatedExceptSunset
+#print axioms AegisFormal.UpgradeSafety.registryProposeUpgradeTolk_requires_prior_versions_deprecated
+#print axioms AegisFormal.UpgradeSafety.reachableTolk_upgrade_requires_prior_versions_deprecated
+-- PARITY-3: Exact post-AUD1-M4 two-branch wTON burn reserve
+#print axioms AegisFormal.UpgradeSafety.wton_burn_exact_reserve_preserves_backing
+-- PARITY-4: Exact isolated-pool gate and same-epoch oracle accuracy
+#print axioms AegisFormal.UpgradeSafety.verifySignedDualOracleSameEpoch_eq_some_of_fresh
+#print axioms AegisFormal.UpgradeSafety.same_epoch_oracle_multiple_ops_succeed
+#print axioms AegisFormal.UpgradeSafety.isolated_oracle_freshBw_allows_same_epoch
+#print axioms AegisFormal.UpgradeSafety.isolated_pool_sunset_never_blocks_exit_or_liquidation
+#print axioms AegisFormal.UpgradeSafety.liquidate_live_under_ewma_cb_trip
+#print axioms AegisFormal.UpgradeSafety.zero_debt_col_withdraw_skips_oracle_proof
+#print axioms AegisFormal.UpgradeSafety.emergency_exit_supply_skips_oracle_proof
+#print axioms AegisFormal.UpgradeSafety.emergency_exit_supply_blocked_when_halted_insolvent
+#print axioms AegisFormal.UpgradeSafety.persisted_anchors_preserve_verified_in_band_validity

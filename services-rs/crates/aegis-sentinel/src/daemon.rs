@@ -1,0 +1,1786 @@
+//! Read-only 24/7 sentinel daemon: atomic checkpointing, invariant/anomaly
+//! evaluation, cooldown-deduped alerting, fail-safe emergency pause incident
+//! generation and graceful daemon lifecycle.
+//!
+//! SECURITY: the sentinel NEVER holds withdrawal keys, NEVER signs and NEVER
+//! submits fund transfers. It only emits read-only RPC getter/transaction
+//! calls plus local incident artifacts for offline Guardian PQ cosigning.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use aegis_core::address::TonAddress;
+use aegis_core::alerts::{
+    create_alert_dispatcher_from_env, format_alert_text, AlertDispatcher, AlertEvent,
+};
+use aegis_core::checkpoint::{write_json_atomic, CheckpointStore};
+use aegis_core::daemon::{log_info, log_warn, run_daemon_loop};
+use aegis_core::env::EnvMap;
+use aegis_core::error::{CoreError, CoreResult};
+use aegis_core::http::{HttpTransport, UreqHttpTransport};
+use aegis_core::oracle::sources::system_now_sec;
+use aegis_core::ton::registry::{
+    build_gov_instant_pause_proposal, InstantPauseProposal, ProtocolRegistryClient,
+};
+use aegis_core::ton::rpc::{
+    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+};
+use base64::Engine;
+
+use crate::config::{load_sentinel_config, PriceMode, SentinelConfig};
+use crate::evaluate::{
+    evaluate_oracle_staleness, evaluate_pool_accounting, evaluate_price_anomalies,
+    evaluate_wton_backing, monitoring_degraded_finding, update_feed_prev, PoolObservation,
+    SentinelFinding,
+};
+use crate::gov::{fetch_gov_delay_sec, poll_gov_transactions};
+use crate::prices::{
+    default_live_provider, FilePriceProvider, SentinelPriceProvider, StaticPriceProvider,
+};
+use crate::state::{
+    IncidentReason, IncidentRef, PoolPrevState, SentinelCheckpointV1, SentinelIncident,
+    SENTINEL_CHECKPOINT_VERSION, SENTINEL_INCIDENT_FORMAT, SENTINEL_INCIDENT_VERSION,
+};
+
+const INCIDENT_COOLDOWN_SEC: u64 = 3_600;
+static INCIDENT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct SentinelTickReport {
+    pub tick_count: u64,
+    pub last_run_ts: u64,
+    pub findings: Vec<AlertEvent>,
+    pub alerts_sent: usize,
+    pub alerts_suppressed: usize,
+    pub alerts_failed: usize,
+    pub incidents: Vec<IncidentRef>,
+    pub monitored_pools: Vec<(u16, TonAddress)>,
+}
+
+pub struct SentinelDaemon {
+    config: SentinelConfig,
+    transport: Arc<dyn TonRpcTransport>,
+    price_provider: Arc<dyn SentinelPriceProvider>,
+    store: CheckpointStore<SentinelCheckpointV1>,
+    dispatcher: Option<Arc<AlertDispatcher>>,
+    registry_client: Option<ProtocolRegistryClient>,
+    state: Option<SentinelCheckpointV1>,
+}
+
+impl SentinelDaemon {
+    pub fn new(
+        config: SentinelConfig,
+        transport: Arc<dyn TonRpcTransport>,
+        price_provider: Arc<dyn SentinelPriceProvider>,
+        dispatcher: Option<Arc<AlertDispatcher>>,
+    ) -> CoreResult<Self> {
+        config.validate()?;
+        let registry_client = match &config.protocol_registry_address {
+            Some(addr) => Some(ProtocolRegistryClient::new(transport.clone(), *addr)?),
+            None => None,
+        };
+        let store = CheckpointStore::new(config.checkpoint_path.clone());
+        Ok(Self {
+            config,
+            transport,
+            price_provider,
+            store,
+            dispatcher,
+            registry_client,
+            state: None,
+        })
+    }
+
+    pub fn config(&self) -> &SentinelConfig {
+        &self.config
+    }
+
+    pub fn state(&self) -> Option<&SentinelCheckpointV1> {
+        self.state.as_ref()
+    }
+
+    fn ensure_state(&mut self) -> CoreResult<&SentinelCheckpointV1> {
+        if self.state.is_none() {
+            let loaded = self.store.load()?;
+            let cp = match loaded {
+                Some(cp) => {
+                    if cp.version != SENTINEL_CHECKPOINT_VERSION {
+                        return Err(CoreError::invalid(format!(
+                            "unsupported sentinel checkpoint version {}",
+                            cp.version
+                        )));
+                    }
+                    cp
+                }
+                None => SentinelCheckpointV1::default(),
+            };
+            self.state = Some(cp);
+        }
+        self.state
+            .as_ref()
+            .ok_or_else(|| CoreError::invalid("sentinel state not initialized"))
+    }
+
+    async fn observe_pool(&self, market_id: u16, pool: TonAddress) -> CoreResult<PoolObservation> {
+        let rpc = AegisTonRpc::new(self.transport.clone(), pool, None, None)?;
+        let pool_state = rpc.get_pool_state().await?;
+        let oracle_state = rpc.get_oracle_state().await?;
+        let escrow = rpc.get_escrow_counts().await?;
+        let guards = rpc.get_security_guards_optional().await?;
+        let resolved_market = if pool_state.market_id < 3 {
+            pool_state.market_id
+        } else {
+            market_id
+        };
+        Ok(PoolObservation {
+            market_id: resolved_market,
+            pool_address: pool,
+            pool_state,
+            oracle_state,
+            escrow,
+            security_guards: guards.unwrap_or_default(),
+            has_security_guards: guards.is_some(),
+        })
+    }
+
+    async fn resolve_monitored_pools(
+        &self,
+        state: &mut SentinelCheckpointV1,
+    ) -> CoreResult<Vec<(u16, TonAddress)>> {
+        let mut out: Vec<(u16, TonAddress)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(registry) = &self.registry_client {
+            let snapshot = registry.resolve_markets(&[0, 1, 2]).await?;
+            for pool in snapshot.active_pools() {
+                let raw = pool.pool_addr.to_raw_string();
+                if seen.insert(raw) {
+                    out.push((pool.market_id, pool.pool_addr));
+                }
+            }
+            for pool in snapshot.sunset_pools() {
+                let raw = pool.pool_addr.to_raw_string();
+                if state.retired_sunset_pools.iter().any(|p| p == &raw) {
+                    continue;
+                }
+                let rpc = AegisTonRpc::new(self.transport.clone(), pool.pool_addr, None, None)?;
+                // Fail-safe: keep monitoring the sunset pool on RPC error (never
+                // allow bad debt to hide); stop only when B_total == 0.
+                match rpc.get_pool_state().await {
+                    Ok(ps) if ps.b_total == 0 => {
+                        state.retired_sunset_pools.push(raw);
+                        continue;
+                    }
+                    Ok(_) | Err(_) => {
+                        if seen.insert(raw) {
+                            out.push((pool.market_id, pool.pool_addr));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (market_id, pool) in self.config.static_pools() {
+                let raw = pool.to_raw_string();
+                if seen.insert(raw) {
+                    out.push((market_id, pool));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn incident_dir(&self) -> &Path {
+        &self.config.incident_dir
+    }
+
+    fn write_incident_artifacts(
+        &self,
+        finding: &SentinelFinding,
+        market_id: u16,
+        target: &TonAddress,
+        proposal: &InstantPauseProposal,
+        now: u64,
+    ) -> CoreResult<IncidentRef> {
+        let incident_dir = self.incident_dir();
+        ensure_incident_dir(incident_dir)?;
+        let target_raw = target.to_raw_string();
+        let hash_short = hex::encode(&target.hash[..4]);
+        let incident_id = format!("{}-{}-{}", proposal.op_id, market_id, hash_short);
+        let json_path = incident_dir.join(format!("{incident_id}.json"));
+        let boc_path = incident_dir.join(format!("{incident_id}.boc"));
+
+        let payload_hash_hex = hex::encode(proposal.payload_hash);
+        let payload_preimage_hex = hex::encode(proposal.preimage_cell.data());
+        let guardian = self
+            .config
+            .guardian_timelock_address
+            .map(|g| g.to_raw_string());
+        // Never emit a placeholder guardian hash in cli_sign_hint: sign_bundle
+        // binds the real GuardianTimelock contract hash (AUD2-L12).
+        let cli_sign_hint = match self.config.guardian_timelock_address {
+            Some(g) => format!(
+                "aegis-cli sign --keystore <guardian-keystore.json> --slot <0..3> --workchain 0 --contract-addr {} --network-id {} --valid-until <unix_ts> --payload-hash {}",
+                hex::encode(g.hash),
+                self.config.network_id,
+                payload_hash_hex
+            ),
+            None => "refused: GUARDIAN_TIMELOCK_ADDRESS is not configured; incident bundle cannot be signed until the GuardianTimelock contract hash is known".to_string(),
+        };
+        let incident = SentinelIncident {
+            format: SENTINEL_INCIDENT_FORMAT.to_string(),
+            version: SENTINEL_INCIDENT_VERSION,
+            incident_id: incident_id.clone(),
+            created_at: now,
+            severity: finding.alert.severity.as_upper().to_string(),
+            market_id: Some(market_id),
+            target_pool: target_raw.clone(),
+            op: "OP_GOV_INSTANT_PAUSE".to_string(),
+            opcode: proposal.opcode,
+            opcode_hex: format!("0x{:08x}", proposal.opcode),
+            op_id: proposal.op_id,
+            guardian_timelock: guardian,
+            network_id: self.config.network_id,
+            payload_hash_hex: payload_hash_hex.clone(),
+            payload_preimage_hex,
+            preimage_boc_base64: base64::engine::general_purpose::STANDARD
+                .encode(&proposal.preimage_boc),
+            unsigned_boc_base64: base64::engine::general_purpose::STANDARD
+                .encode(&proposal.unsigned_body_boc),
+            unsigned_body_boc_base64: base64::engine::general_purpose::STANDARD
+                .encode(&proposal.unsigned_body_boc),
+            cli_sign_hint,
+            reasons: vec![IncidentReason {
+                key: finding.alert.key.clone(),
+                kind: finding.alert.kind.as_str().to_string(),
+                severity: finding.alert.severity.as_upper().to_string(),
+                message: finding.alert.message.clone(),
+                details: finding.alert.details.clone(),
+            }],
+        };
+        write_json_atomic(&json_path, &incident)?;
+        write_bytes_atomic_secure(&boc_path, &proposal.unsigned_body_boc)?;
+        Ok(IncidentRef {
+            incident_id,
+            json_path: json_path.to_string_lossy().to_string(),
+            boc_path: boc_path.to_string_lossy().to_string(),
+            created_at: now,
+            market_id,
+            target_pool: target_raw,
+            op_id: proposal.op_id,
+            payload_hash_hex,
+            reason_key: finding.alert.key.clone(),
+        })
+    }
+
+    pub async fn run_tick(&mut self, now_ts: Option<u64>) -> CoreResult<SentinelTickReport> {
+        let now = now_ts.unwrap_or_else(system_now_sec);
+        let prev = self.ensure_state()?.clone();
+        let mut next = prev.clone();
+        let mut findings: Vec<SentinelFinding> = Vec::new();
+
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.restore_cooldowns(next.alert_cooldowns.clone());
+        }
+
+        // 1) Resolve & observe all monitored pools (registry active + sunset
+        //    with outstanding borrows, or static pool addresses). Per-pool
+        //    failures are isolated as degraded-monitoring findings (AUD2-L11)
+        //    so healthy pools and governance stay monitored.
+        let pools = match self.resolve_monitored_pools(&mut next).await {
+            Ok(pools) => pools,
+            Err(err) => {
+                let message =
+                    format!("Registry/pool resolution failed: {err} — monitoring degraded");
+                log_warn("aegis-sentinel", &message);
+                findings.push(monitoring_degraded_finding(
+                    "registry-resolution",
+                    message,
+                    now,
+                    None,
+                    None,
+                ));
+                self.config.static_pools()
+            }
+        };
+        let mut observations: Vec<PoolObservation> = Vec::with_capacity(pools.len());
+        for (market_id, pool) in &pools {
+            let pool_raw = pool.to_raw_string();
+            match self.observe_pool(*market_id, *pool).await {
+                Ok(obs) => {
+                    findings.extend(evaluate_pool_accounting(
+                        &obs,
+                        prev.pool_prev.get(&pool_raw),
+                        &self.config,
+                        now,
+                    ));
+                    next.pool_prev.insert(
+                        pool_raw,
+                        PoolPrevState {
+                            s_total: obs.pool_state.s_total,
+                            bad_debt_socialized: obs.pool_state.bad_debt_socialized,
+                            last_epoch_id: obs.oracle_state.epoch_id,
+                            last_epoch_ts: obs.oracle_state.epoch_ts,
+                        },
+                    );
+                    observations.push(obs);
+                }
+                Err(err) => {
+                    let message = format!(
+                        "Pool {} (market {}) observation failed: {} — degraded monitoring; other pools/governance continue",
+                        pool_raw, market_id, err
+                    );
+                    log_warn("aegis-sentinel", &message);
+                    findings.push(monitoring_degraded_finding(
+                        &format!("pool:{pool_raw}"),
+                        message,
+                        now,
+                        Some(*market_id),
+                        Some(*pool),
+                    ));
+                }
+            }
+        }
+        findings.extend(evaluate_oracle_staleness(
+            &observations,
+            &self.config,
+            now,
+        ));
+
+        // 2) Price feed anomalies: LST / stable depeg and epoch-to-epoch jumps.
+        match self.price_provider.feed_snapshots(now).await {
+            Ok(feeds) if !feeds.is_empty() => {
+                let missing: Vec<u16> = [0u16, 1, 2]
+                    .into_iter()
+                    .filter(|id| !feeds.iter().any(|f| f.feed_id == *id))
+                    .collect();
+                if !missing.is_empty() {
+                    let message = format!(
+                        "Price provider returned incomplete feeds; missing canonical feed(s) {:?} — depeg/jump monitoring degraded",
+                        missing
+                    );
+                    log_warn("aegis-sentinel", &message);
+                    findings.push(monitoring_degraded_finding(
+                        "price-feeds-missing",
+                        message,
+                        now,
+                        None,
+                        None,
+                    ));
+                }
+                let current_epoch = observations
+                    .iter()
+                    .map(|o| o.oracle_state.epoch_id)
+                    .max()
+                    .filter(|e| *e > 0)
+                    .or_else(|| {
+                        feeds
+                            .iter()
+                            .map(|f| f.sample_ts as u64)
+                            .max()
+                            .filter(|t| *t > 0)
+                    });
+                findings.extend(evaluate_price_anomalies(
+                    &feeds,
+                    &prev.feed_prev,
+                    current_epoch,
+                    &self.config,
+                    &observations,
+                    now,
+                ));
+                update_feed_prev(&mut next.feed_prev, &feeds, current_epoch, now);
+            }
+            Ok(_) => {
+                let message = "Price feed provider returned no snapshots — depeg/price-jump monitoring degraded".to_string();
+                log_warn("aegis-sentinel", &message);
+                findings.push(monitoring_degraded_finding(
+                    "price-provider-empty",
+                    message,
+                    now,
+                    None,
+                    None,
+                ));
+            }
+            Err(err) => {
+                let message =
+                    format!("Price feed provider unavailable: {err} — depeg/price-jump monitoring degraded");
+                log_warn("aegis-sentinel", &message);
+                findings.push(monitoring_degraded_finding(
+                    "price-provider",
+                    message,
+                    now,
+                    None,
+                    None,
+                ));
+            }
+        }
+
+        // 3) wTON 1:1 backing verification (fail-closed degraded alerts).
+        if let Some(master) = self.config.wton_master_address {
+            match AegisTonRpc::new(self.transport.clone(), master, None, None) {
+                Ok(rpc) => match rpc.get_jetton_data(&master).await {
+                    Ok(data) => match self.transport.get_address_balance(&master).await {
+                        Ok(Some(balance)) => {
+                            if let Some(finding) = evaluate_wton_backing(
+                                &master,
+                                data.total_supply,
+                                balance,
+                                self.config.min_wton_reserve_nano,
+                                now,
+                            ) {
+                                findings.push(finding);
+                            }
+                        }
+                        Ok(None) => {
+                            let message = "wTON backing balance unavailable from RPC transport — 1:1 backing check degraded".to_string();
+                            log_warn("aegis-sentinel", &message);
+                            findings.push(monitoring_degraded_finding(
+                                "wton-balance",
+                                message,
+                                now,
+                                None,
+                                None,
+                            ));
+                        }
+                        Err(err) => {
+                            let message = format!(
+                                "wTON backing balance lookup failed: {err} — 1:1 backing check degraded"
+                            );
+                            log_warn("aegis-sentinel", &message);
+                            findings.push(monitoring_degraded_finding(
+                                "wton-balance",
+                                message,
+                                now,
+                                None,
+                                None,
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        let message = format!(
+                            "wTON get_jetton_data failed: {err} — 1:1 backing check degraded"
+                        );
+                        log_warn("aegis-sentinel", &message);
+                        findings.push(monitoring_degraded_finding(
+                            "wton-jetton-data",
+                            message,
+                            now,
+                            None,
+                            None,
+                        ));
+                    }
+                },
+                Err(err) => {
+                    let message =
+                        format!("wTON RPC setup failed: {err} — 1:1 backing check degraded");
+                    log_warn("aegis-sentinel", &message);
+                    findings.push(monitoring_degraded_finding(
+                        "wton-jetton-data",
+                        message,
+                        now,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // 4) Governance / timelock queue watchdog with persisted cursor.
+        if let Some(guardian) = self.config.guardian_timelock_address {
+            let delay = fetch_gov_delay_sec(&self.transport, &guardian).await;
+            match poll_gov_transactions(
+                &self.transport,
+                &guardian,
+                prev.gov_cursor.as_ref(),
+                delay,
+                self.config.gov_page_size,
+                self.config.gov_max_pages_per_poll,
+                now,
+            )
+            .await
+            {
+                Ok((gov_findings, new_cursor)) => {
+                    findings.extend(gov_findings);
+                    if let Some(c) = new_cursor {
+                        next.gov_cursor = Some(c);
+                    }
+                }
+                Err(err) => {
+                    let message = format!(
+                        "Governance timelock polling failed: {err} — governance monitoring degraded"
+                    );
+                    log_warn("aegis-sentinel", &message);
+                    findings.push(monitoring_degraded_finding(
+                        "gov-poll",
+                        message,
+                        now,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // 5) Fail-safe emergency pause incident bundles for CRITICAL breaches.
+        let mut incidents_written: Vec<IncidentRef> = Vec::new();
+        for finding in &findings {
+            if !finding.pause_worthy {
+                continue;
+            }
+            let targets: Vec<TonAddress> = match finding.target_pool {
+                Some(t) => vec![t],
+                None => pools.iter().map(|(_, p)| *p).collect(),
+            };
+            for target in targets {
+                let target_raw = target.to_raw_string();
+                let marker_key = format!("{}:{}", target_raw, finding.alert.key);
+                if let Some(last) = next.incident_markers.get(&marker_key).copied() {
+                    if now.saturating_sub(last) < INCIDENT_COOLDOWN_SEC {
+                        continue;
+                    }
+                }
+                let market_id = pools
+                    .iter()
+                    .find(|(_, p)| *p == target)
+                    .map(|(m, _)| *m)
+                    .unwrap_or(0);
+                let op_id = next.next_pause_op_id.max(1);
+                next.next_pause_op_id = op_id.saturating_add(1);
+                let proposal = build_gov_instant_pause_proposal(op_id, &target)?;
+                let incident_ref = self.write_incident_artifacts(
+                    finding,
+                    market_id,
+                    &target,
+                    &proposal,
+                    now,
+                )?;
+                next.incident_markers.insert(marker_key, now);
+                next.incidents.push(incident_ref.clone());
+                incidents_written.push(incident_ref);
+            }
+        }
+        next.bound();
+        next.tick_count = prev.tick_count.saturating_add(1);
+        next.last_run_ts = now;
+        next.version = SENTINEL_CHECKPOINT_VERSION;
+
+        // 6) Cooldown-deduped alert dispatch.
+        let alerts: Vec<AlertEvent> = findings.iter().map(|f| f.alert.clone()).collect();
+        let (alerts_sent, alerts_suppressed, alerts_failed) = if let Some(dispatcher) = &self.dispatcher {
+            let batch = dispatcher.dispatch_many(&alerts, Some(now)).await?;
+            next.alert_cooldowns = dispatcher.export_cooldowns();
+            (batch.sent, batch.suppressed, batch.failed)
+        } else {
+            (0, 0, 0)
+        };
+
+        self.store.save(&next)?;
+        self.state = Some(next);
+        Ok(SentinelTickReport {
+            tick_count: prev.tick_count.saturating_add(1),
+            last_run_ts: now,
+            findings: alerts,
+            alerts_sent,
+            alerts_suppressed,
+            alerts_failed,
+            incidents: incidents_written,
+            monitored_pools: pools,
+        })
+    }
+}
+
+fn ensure_incident_dir(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Io(format!(
+                    "refusing symlink incident directory {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::Io(format!(
+                    "incident directory path is not a directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Io(format!(
+                    "incident directory is unsafe: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(CoreError::Io(format!(
+            "failed to stat incident directory {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Writes raw bytes atomically with mode 0600, unique temp file + fsync +
+/// rename + parent fsync, rejecting symlink targets.
+fn write_bytes_atomic_secure(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_incident_dir(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("incident");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = INCIDENT_TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_path = parent.join(format!(".{base}.{pid}.{nanos}.{counter}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| -> CoreResult<()> {
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(md) = fs::symlink_metadata(path) {
+            if md.file_type().is_symlink() {
+                return Err(CoreError::Io(format!(
+                    "refusing symlink incident path {}",
+                    path.display()
+                )));
+            }
+        }
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir_handle) = fs::File::open(&parent) {
+            let _ = dir_handle.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn build_transport_from_config(
+    config: &SentinelConfig,
+    http: Arc<dyn HttpTransport>,
+) -> CoreResult<Arc<dyn TonRpcTransport>> {
+    let endpoint = config.rpc_endpoint.clone().ok_or_else(|| {
+        CoreError::Config("RPC_ENDPOINT is required to run aegis-sentinel".to_string())
+    })?;
+    let version = if endpoint.contains("/api/v3") {
+        ToncenterApiVersion::V3
+    } else {
+        ToncenterApiVersion::V2
+    };
+    let tc_cfg = match version {
+        ToncenterApiVersion::V2 => ToncenterConfig::v2(endpoint, config.rpc_api_key.clone())?,
+        ToncenterApiVersion::V3 => ToncenterConfig::v3(endpoint, config.rpc_api_key.clone())?,
+    };
+    Ok(Arc::new(ToncenterTransport::new(http, tc_cfg)))
+}
+
+pub fn build_price_provider_from_config(
+    config: &SentinelConfig,
+) -> CoreResult<Arc<dyn SentinelPriceProvider>> {
+    match config.price_mode {
+        PriceMode::File => {
+            let path = config.price_feed_file.clone().ok_or_else(|| {
+                CoreError::Config(
+                    "SENTINEL_PRICE_MODE=file requires SENTINEL_PRICE_FEEDS_FILE or ORACLE_BUNDLE_PATH"
+                        .to_string(),
+                )
+            })?;
+            Ok(Arc::new(FilePriceProvider::new(path)))
+        }
+        PriceMode::Live => Ok(default_live_provider()),
+        PriceMode::None => Ok(Arc::new(StaticPriceProvider::new(Vec::new()))),
+    }
+}
+
+pub async fn run_daemon_from_env(env: &EnvMap) -> CoreResult<()> {
+    let config = load_sentinel_config(env)?;
+    let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+    let transport = build_transport_from_config(&config, http.clone())?;
+    let price_provider = build_price_provider_from_config(&config)?;
+    let dispatcher = create_alert_dispatcher_from_env(env, http)?;
+    let poll_interval_ms = config.poll_interval_ms;
+    let max_errors = config.max_consecutive_errors;
+    let healthcheck = config.healthcheck_path.clone();
+    let daemon = Arc::new(tokio::sync::Mutex::new(SentinelDaemon::new(
+        config,
+        transport,
+        price_provider,
+        dispatcher,
+    )?));
+    run_daemon_loop(
+        "aegis-sentinel",
+        poll_interval_ms,
+        max_errors,
+        healthcheck,
+        move || {
+            let daemon = daemon.clone();
+            async move {
+                let report = daemon.lock().await.run_tick(None).await?;
+                log_info(
+                    "aegis-sentinel",
+                    &format!(
+                        "tick={} findings={} alertsSent={} alertsSuppressed={} incidents={}",
+                        report.tick_count,
+                        report.findings.len(),
+                        report.alerts_sent,
+                        report.alerts_suppressed,
+                        report.incidents.len()
+                    ),
+                );
+                for alert in &report.findings {
+                    log_info("aegis-sentinel", &format_alert_text(alert));
+                }
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+/// Helper used by tests/inspection: returns the monitored target addresses
+/// resolved from the config or registry snapshot (without network I/O).
+pub fn configured_targets(config: &SentinelConfig) -> Vec<(u16, TonAddress)> {
+    config.static_pools()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{default_test_config, DEFAULT_LST_DEPEG_BPS};
+    use aegis_core::alerts::{AlertKind, AlertSeverity, AlertSender};
+    use aegis_core::liquidation::FeedSnapshot;
+    use aegis_core::math::WAD;
+    use aegis_core::ton::cell::{Cell, CellBuilder};
+    use aegis_core::ton::registry::compute_gov_instant_pause_payload_hash;
+    use aegis_core::ton::rpc::{TonMessage, TonTransaction};
+    use aegis_core::ton::stack::{GetMethodResult, SendBocResult, StackValue};
+    use aegis_core::u256::U256;
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    fn addr(byte: u8) -> TonAddress {
+        TonAddress::new(0, [byte; 32])
+    }
+
+    fn addr_boc(a: &TonAddress) -> Vec<u8> {
+        CellBuilder::new()
+            .store_address(a)
+            .unwrap()
+            .build()
+            .unwrap()
+            .to_boc()
+    }
+
+    fn pool_stack(market_id: u16, s_total: u128, b_total: u128, r_reserve: u128) -> Vec<StackValue> {
+        vec![
+            StackValue::int(market_id as u128),
+            StackValue::bool(false),
+            StackValue::bool(false),
+            StackValue::int(s_total),
+            StackValue::int(s_total),
+            StackValue::int(b_total),
+            StackValue::int(b_total),
+            StackValue::int(r_reserve),
+            StackValue::int(0),
+            StackValue::int(1_000_000),
+            StackValue::int(1_000_000),
+            StackValue::int(0),
+            StackValue::int(0),
+        ]
+    }
+
+    #[derive(Clone)]
+    struct PoolMock {
+        market_id: u16,
+        s_total: u128,
+        b_total: u128,
+        r_reserve: u128,
+        epoch_id: u64,
+        epoch_ts: u32,
+        guards: Option<Vec<StackValue>>,
+        escrow: Vec<u64>,
+    }
+
+    impl Default for PoolMock {
+        fn default() -> Self {
+            Self {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 500_000,
+                r_reserve: 100_000,
+                epoch_id: 100,
+                epoch_ts: 1_700_000_000,
+                guards: None,
+                escrow: vec![0, 0, 0, 0, 0],
+            }
+        }
+    }
+
+    struct SentinelMockTransport {
+        pools: Mutex<HashMap<String, PoolMock>>,
+        wton: Mutex<Option<(u128, Option<u128>)>>,
+        balances: Mutex<HashMap<String, u128>>,
+        registry_info: Mutex<Option<Vec<StackValue>>>,
+        latest: Mutex<HashMap<u16, Vec<StackValue>>>,
+        versions: Mutex<HashMap<(u16, u16), Vec<StackValue>>>,
+        gov_txs: Mutex<Vec<TonTransaction>>,
+        gov_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
+        pool_calls: Mutex<Vec<String>>,
+    }
+
+    impl SentinelMockTransport {
+        fn new() -> Self {
+            Self {
+                pools: Mutex::new(HashMap::new()),
+                wton: Mutex::new(None),
+                balances: Mutex::new(HashMap::new()),
+                registry_info: Mutex::new(None),
+                latest: Mutex::new(HashMap::new()),
+                versions: Mutex::new(HashMap::new()),
+                gov_txs: Mutex::new(Vec::new()),
+                gov_calls: Mutex::new(Vec::new()),
+                pool_calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn set_pool(&self, addr: TonAddress, mock: PoolMock) {
+            self.pools
+                .lock()
+                .unwrap()
+                .insert(addr.to_raw_string(), mock);
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for SentinelMockTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            let key = address.to_raw_string();
+            match method {
+                "getPoolState" => {
+                    self.pool_calls.lock().unwrap().push(key.clone());
+                    let p = self
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: pool_stack(p.market_id, p.s_total, p.b_total, p.r_reserve),
+                        gas_used: None,
+                    })
+                }
+                "getOracleState" => {
+                    let p = self
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: vec![
+                            StackValue::int_u64(p.epoch_id),
+                            StackValue::int(p.epoch_ts as u128),
+                            StackValue::Int(aegis_core::ton::stack::TonInt::from_u256(
+                                U256::from_u64(0xfeed),
+                            )),
+                        ],
+                        gas_used: None,
+                    })
+                }
+                "getEscrowCounts" => {
+                    let p = self
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: p.escrow.iter().map(|v| StackValue::int(*v as u128)).collect(),
+                        gas_used: None,
+                    })
+                }
+                "getSecurityGuards" => {
+                    let p = self
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    match p.guards {
+                        Some(stack) => Ok(GetMethodResult {
+                            exit_code: 0,
+                            stack,
+                            gas_used: None,
+                        }),
+                        None => Ok(GetMethodResult {
+                            exit_code: 11,
+                            stack: vec![],
+                            gas_used: None,
+                        }),
+                    }
+                }
+                "getRegistryInfo" => match self.registry_info.lock().unwrap().clone() {
+                    Some(stack) => Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack,
+                        gas_used: None,
+                    }),
+                    None => Err(CoreError::RpcTransport("no registry".to_string())),
+                },
+                "getLatestMarketVersion" | "getMarketVersion" => {
+                    // The test request stack is captured via method-specific maps by
+                    // noting market/version from the stack argument.
+                    let market_id = _stack
+                        .first()
+                        .and_then(|v| match v {
+                            StackValue::Int(i) => i.to_u16().ok(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if method == "getLatestMarketVersion" {
+                        match self.latest.lock().unwrap().get(&market_id).cloned() {
+                            Some(stack) => Ok(GetMethodResult {
+                                exit_code: 0,
+                                stack,
+                                gas_used: None,
+                            }),
+                            None => Ok(GetMethodResult {
+                                exit_code: 0,
+                                stack: vec![
+                                    StackValue::bool(false),
+                                    StackValue::int(0),
+                                    StackValue::Slice(addr_boc(&TonAddress::zero())),
+                                    StackValue::int(0),
+                                    StackValue::Null,
+                                    StackValue::int(0),
+                                ],
+                                gas_used: None,
+                            }),
+                        }
+                    } else {
+                        let version = _stack
+                            .get(1)
+                            .and_then(|v| match v {
+                                StackValue::Int(i) => i.to_u16().ok(),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        match self
+                            .versions
+                            .lock()
+                            .unwrap()
+                            .get(&(market_id, version))
+                            .cloned()
+                        {
+                            Some(stack) => Ok(GetMethodResult {
+                                exit_code: 0,
+                                stack,
+                                gas_used: None,
+                            }),
+                            None => Ok(GetMethodResult {
+                                exit_code: 0,
+                                stack: vec![
+                                    StackValue::bool(false),
+                                    StackValue::Slice(addr_boc(&TonAddress::zero())),
+                                    StackValue::int(0),
+                                    StackValue::Null,
+                                    StackValue::int(0),
+                                    StackValue::int(0),
+                                    StackValue::int(0),
+                                ],
+                                gas_used: None,
+                            }),
+                        }
+                    }
+                }
+                "get_jetton_data" => match self.wton.lock().unwrap().clone() {
+                    Some((total_supply, _)) => {
+                        let empty = CellBuilder::new().build().unwrap();
+                        Ok(GetMethodResult {
+                            exit_code: 0,
+                            stack: vec![
+                                StackValue::int(total_supply),
+                                StackValue::Int(aegis_core::ton::stack::TonInt::from_i64(-1)),
+                                StackValue::Slice(addr_boc(&TonAddress::zero())),
+                                StackValue::Cell(empty.to_boc()),
+                                StackValue::Cell(empty.to_boc()),
+                            ],
+                            gas_used: None,
+                        })
+                    }
+                    None => Err(CoreError::RpcTransport("no wton".to_string())),
+                },
+                "getGovState" => Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        StackValue::int(2),
+                        StackValue::int(3),
+                        StackValue::int(86_400),
+                        StackValue::int_u64(9),
+                    ],
+                    gas_used: None,
+                }),
+                other => Err(CoreError::Protocol(format!("unexpected getter {other}"))),
+            }
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport(
+                "sentinel is read-only and never submits BOCs".to_string(),
+            ))
+        }
+
+        async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
+            let key = address.to_raw_string();
+            if let Some((_, balance)) = self.wton.lock().unwrap().clone() {
+                if self.pools.lock().unwrap().get(&key).is_none() {
+                    return Ok(balance);
+                }
+            }
+            Ok(self.balances.lock().unwrap().get(&key).copied())
+        }
+
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.gov_calls
+                .lock()
+                .unwrap()
+                .push((after_lt, after_hash.map(|s| s.to_string())));
+            let mut txs = self.gov_txs.lock().unwrap().clone();
+            txs.sort_by(|a, b| a.lt.cmp(&b.lt));
+            if let Some(lt) = after_lt {
+                txs.retain(|t| t.lt > lt);
+            }
+            Ok(txs)
+        }
+    }
+
+    struct RecordingSender {
+        sent: Mutex<Vec<AlertEvent>>,
+    }
+
+    #[async_trait]
+    impl AlertSender for RecordingSender {
+        async fn send(&self, alert: &AlertEvent) -> CoreResult<()> {
+            self.sent.lock().unwrap().push(alert.clone());
+            Ok(())
+        }
+    }
+
+    fn feeds(ton: u128, usdt: u128, tston: u128, ts: u32) -> Vec<FeedSnapshot> {
+        vec![
+            FeedSnapshot {
+                feed_id: 0,
+                price_wad: ton,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+            FeedSnapshot {
+                feed_id: 1,
+                price_wad: usdt,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+            FeedSnapshot {
+                feed_id: 2,
+                price_wad: tston,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+        ]
+    }
+
+    fn queue_tx(guardian: TonAddress, lt: u64, now: u32, op_id: u64, target: TonAddress) -> TonTransaction {
+        let mut b = CellBuilder::new();
+        b.store_uint_u64(aegis_core::OP_GOV_QUEUE as u64, 32).unwrap();
+        b.store_uint_u64(op_id, 64).unwrap();
+        b.store_address(&target).unwrap();
+        b.store_coins(1_000_000_000).unwrap();
+        b.store_uint_u64(0, 32).unwrap();
+        b.store_uint_u64(1, 8).unwrap();
+        b.store_ref(CellBuilder::new().build().unwrap()).unwrap();
+        b.store_ref(CellBuilder::new().build().unwrap()).unwrap();
+        TonTransaction {
+            account: guardian,
+            lt,
+            hash: format!("hash-{lt}"),
+            now,
+            in_msg: Some(TonMessage {
+                source: Some(addr(0x99)),
+                destination: Some(guardian),
+                body_boc: b.build().unwrap().to_boc(),
+                created_lt: 1,
+            }),
+            out_msgs: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn solvency_breach_writes_incident_with_exact_pause_hash_and_unsigned_boc_0600() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.guardian_timelock_address = Some(addr(0x77));
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            pool,
+            PoolMock {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 1_500_000,
+                r_reserve: 100_000,
+                ..PoolMock::default()
+            },
+        );
+        let sender = Arc::new(RecordingSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert_eq!(report.incidents.len(), 2); // SOLVENCY_BREACH + UTILIZATION_BREACH
+        let inc_ref = report
+            .incidents
+            .iter()
+            .find(|i| i.reason_key == format!("solvency:{}", pool.to_raw_string()))
+            .expect("solvency incident");
+        assert_eq!(inc_ref.target_pool, pool.to_raw_string());
+        assert_eq!(inc_ref.op_id, 1);
+        // Independent expected OP_GOV_INSTANT_PAUSE hash (guardian_timelock.tolk layout).
+        let expected_hash = compute_gov_instant_pause_payload_hash(1, &pool).unwrap();
+        assert_eq!(inc_ref.payload_hash_hex, hex::encode(expected_hash));
+
+        let json_bytes = fs::read(&inc_ref.json_path).unwrap();
+        let incident: SentinelIncident = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(incident.format, "aegis-sentinel-incident");
+        assert_eq!(incident.op, "OP_GOV_INSTANT_PAUSE");
+        assert_eq!(incident.opcode, 0xae50_0001);
+        assert_eq!(incident.op_id, 1);
+        assert_eq!(incident.payload_hash_hex, hex::encode(expected_hash));
+        assert_eq!(incident.target_pool, pool.to_raw_string());
+        assert_eq!(incident.guardian_timelock.as_deref(), Some(addr(0x77).to_raw_string().as_str()));
+        assert_eq!(incident.reasons[0].kind, "SOLVENCY_BREACH");
+        // Unsigned BOC decodes and matches the exact OP_GOV_INSTANT_PAUSE body layout.
+        let unsigned = base64::engine::general_purpose::STANDARD
+            .decode(&incident.unsigned_boc_base64)
+            .unwrap();
+        let roots = Cell::from_boc(&unsigned).unwrap();
+        assert_eq!(roots[0].bit_len(), 32 + 64 + 267 + 8);
+        assert_eq!(roots[0].read_uint_bits(0, 32).unwrap().low_u64(), 0xae50_0001);
+        assert_eq!(roots[0].read_uint_bits(32, 64).unwrap().low_u64(), 1);
+        let boc_file = fs::read(&inc_ref.boc_path).unwrap();
+        assert_eq!(boc_file, unsigned);
+        // Preimage bytes hash to the payload hash byte-for-byte.
+        let preimage = hex::decode(&incident.payload_preimage_hex).unwrap();
+        let recomputed: [u8; 32] = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(&preimage);
+            h.finalize().into()
+        };
+        assert_eq!(recomputed, expected_hash);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&inc_ref.json_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&inc_ref.boc_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Checkpoint persisted state + incident reference.
+        let saved = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.tick_count, 1);
+        assert_eq!(saved.next_pause_op_id, 3);
+        assert_eq!(saved.incidents.len(), 2);
+        assert_eq!(sender.sent.lock().unwrap().len(), 2);
+        assert!(sender.sent.lock().unwrap().iter().any(|a| a.kind == AlertKind::SolvencyBreach));
+        // Second tick within incident cooldown does not write a duplicate incident.
+        let report2 = daemon.run_tick(Some(1_700_000_020)).await.unwrap();
+        assert!(report2.incidents.is_empty());
+        assert_eq!(sender.sent.lock().unwrap().len(), 2); // alert cooldown suppressed
+    }
+
+    #[tokio::test]
+    async fn wton_underbacking_triggers_critical_incident_for_monitored_pool() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        let master = addr(0x77);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.wton_master_address = Some(master);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        *transport.wton.lock().unwrap() = Some((1_000_000_000, Some(1_049_999_999)));
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::WtonBackingDeficit && a.severity == AlertSeverity::Critical));
+        assert_eq!(report.incidents.len(), 1);
+        assert_eq!(report.incidents[0].target_pool, pool.to_raw_string());
+        // Exactly-backed (supply + min reserve) does not trigger.
+        *transport.wton.lock().unwrap() = Some((1_000_000_000, Some(1_050_000_000)));
+        let dir2 = tempdir().unwrap();
+        cfg.checkpoint_path = dir2.path().join("cp.json");
+        cfg.incident_dir = dir2.path().join("incidents");
+        let mut daemon2 = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report2 = daemon2.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report2.findings.is_empty());
+        assert!(report2.incidents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn moonwell_price_jump_writes_exact_instant_pause_bundle_and_depeg_triggers() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x21);
+        cfg.pool_addresses[2] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let mut pm = PoolMock {
+            market_id: 2,
+            epoch_id: 100,
+            epoch_ts: 1_700_000_000,
+            ..PoolMock::default()
+        };
+        transport.set_pool(pool, pm.clone());
+        // Use a mutable shared price provider for two epochs.
+        struct MutablePrices {
+            feeds: Mutex<Vec<FeedSnapshot>>,
+        }
+        #[async_trait]
+        impl SentinelPriceProvider for MutablePrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                Ok(self.feeds.lock().unwrap().clone())
+            }
+        }
+        let prices = Arc::new(MutablePrices {
+            feeds: Mutex::new(feeds(WAD, WAD, WAD, 1_700_000_000)),
+        });
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            prices.clone(),
+            None,
+        )
+        .unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(r1.findings.is_empty());
+
+        // Epoch 101: Moonwell-style 25% sudden jump on tsTON (feed 2) plus LST depeg.
+        pm.epoch_id = 101;
+        pm.epoch_ts = 1_700_000_030;
+        transport.set_pool(pool, pm);
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, 1_250_000_000_000_000_000, 1_700_000_030);
+        let r2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+        assert!(r2.findings.iter().any(|a| a.kind == AlertKind::PriceJump));
+        assert!(r2.findings.iter().any(|a| a.kind == AlertKind::LstDepeg));
+        assert_eq!(r2.incidents.len(), 2);
+        for inc_ref in &r2.incidents {
+            assert_eq!(inc_ref.target_pool, pool.to_raw_string());
+            let incident: SentinelIncident =
+                serde_json::from_slice(&fs::read(&inc_ref.json_path).unwrap()).unwrap();
+            let expected =
+                compute_gov_instant_pause_payload_hash(incident.op_id, &pool).unwrap();
+            assert_eq!(incident.payload_hash_hex, hex::encode(expected));
+            assert_eq!(incident.opcode, aegis_core::OP_GOV_INSTANT_PAUSE);
+            assert_eq!(incident.unsigned_boc_base64, incident.unsigned_body_boc_base64);
+        }
+        // Restart from checkpoint: incident markers/op ids persist and cursor is
+        // advanced without opId reuse.
+        let cp = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cp.next_pause_op_id, 3);
+        assert_eq!(cp.feed_prev[&2].epoch_id, 101);
+        // Stable depeg (USDT 1.5%) triggers too.
+        *prices.feeds.lock().unwrap() = feeds(WAD, 1_015_000_000_000_000_000, WAD, 1_700_000_050);
+        // Same epoch -> no new jump; depeg should fire.
+        let r3 = daemon.run_tick(Some(1_700_000_060)).await.unwrap();
+        assert!(r3.findings.iter().any(|a| a.kind == AlertKind::StableDepeg));
+        let _ = DEFAULT_LST_DEPEG_BPS;
+    }
+
+    #[tokio::test]
+    async fn governance_queue_execute_cursor_resume_and_critical_alerts() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let guardian = addr(0x77);
+        let pool = addr(0x11);
+        cfg.guardian_timelock_address = Some(guardian);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.gov_page_size = 10;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        *transport.gov_txs.lock().unwrap() = vec![
+            queue_tx(guardian, 100, 1_700_000_000, 7, pool),
+            TonTransaction {
+                account: guardian,
+                lt: 101,
+                hash: "hash-101".to_string(),
+                now: 1_700_000_100,
+                in_msg: Some(TonMessage {
+                    source: Some(addr(0x99)),
+                    destination: Some(guardian),
+                    body_boc: CellBuilder::new()
+                        .store_uint_u64(aegis_core::OP_GOV_EXECUTE as u64, 32)
+                        .unwrap()
+                        .store_uint_u64(7, 64)
+                        .unwrap()
+                        .store_uint_u64(42, 64)
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .to_boc(),
+                    created_lt: 1,
+                }),
+                out_msgs: Vec::new(),
+            },
+        ];
+        let sender = Arc::new(RecordingSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_110)).await.unwrap();
+        let alert_kinds: Vec<AlertKind> = r1.findings.iter().map(|a| a.kind).collect();
+        assert!(alert_kinds.contains(&AlertKind::GovQueue));
+        assert!(alert_kinds.contains(&AlertKind::GovExecute));
+        assert!(r1
+            .findings
+            .iter()
+            .filter(|a| a.kind == AlertKind::GovQueue || a.kind == AlertKind::GovExecute)
+            .all(|a| a.severity == AlertSeverity::Critical));
+        let queue = r1.findings.iter().find(|a| a.kind == AlertKind::GovQueue).unwrap();
+        let qd = queue.details.as_ref().unwrap();
+        assert_eq!(qd["delaySec"], serde_json::json!(86_400));
+        assert_eq!(qd["eta"], serde_json::json!(1_700_086_400u64));
+        assert!(queue.message.contains("24-48h"));
+        let saved = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        let cursor = saved.gov_cursor.unwrap();
+        assert_eq!(cursor.last_lt, 101);
+        assert_eq!(cursor.last_hash, "hash-101");
+        // Next tick resumes from persisted cursor and detects a new instant pause.
+        *transport.gov_txs.lock().unwrap() = vec![TonTransaction {
+            account: guardian,
+            lt: 102,
+            hash: "hash-102".to_string(),
+            now: 1_700_000_200,
+            in_msg: Some(TonMessage {
+                source: Some(addr(0x99)),
+                destination: Some(guardian),
+                body_boc: {
+                    let mut b = CellBuilder::new();
+                    b.store_uint_u64(aegis_core::OP_GOV_INSTANT_PAUSE as u64, 32).unwrap();
+                    b.store_uint_u64(9, 64).unwrap();
+                    b.store_address(&pool).unwrap();
+                    b.store_uint_u64(2, 8).unwrap();
+                    b.store_ref(CellBuilder::new().build().unwrap()).unwrap();
+                    b.build().unwrap().to_boc()
+                },
+                created_lt: 1,
+            }),
+            out_msgs: Vec::new(),
+        }];
+        let r2 = daemon.run_tick(Some(1_700_000_210)).await.unwrap();
+        assert!(r2.findings.iter().any(|a| a.kind == AlertKind::GovInstantPause));
+        let calls = transport.gov_calls.lock().unwrap();
+        assert!(calls.iter().any(|(lt, hash)| *lt == Some(101) && hash.as_deref() == Some("hash-101")));
+    }
+
+    #[tokio::test]
+    async fn registry_auto_discovery_monitors_active_and_sunset_until_debt_zero() {
+        use aegis_core::ton::registry::ProtocolRegistryClient;
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let registry = addr(0x99);
+        cfg.protocol_registry_address = Some(registry);
+        let active0 = addr(0x11);
+        let sunset0 = addr(0x12);
+        let active1 = addr(0x21);
+        let active2 = addr(0x31);
+        let pool = |market_id| {
+            let mut p = PoolMock::default();
+            p.market_id = market_id;
+            p
+        };
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(active0, pool(0));
+        transport.set_pool(sunset0, PoolMock { market_id: 0, b_total: 10, ..PoolMock::default() });
+        transport.set_pool(active1, pool(1));
+        transport.set_pool(active2, pool(2));
+        let info = vec![
+            StackValue::int(2),
+            StackValue::int(1),
+            StackValue::Slice(addr_boc(&addr(0xa1))),
+            StackValue::Slice(addr_boc(&addr(0xa2))),
+            StackValue::Slice(addr_boc(&addr(0xa3))),
+            StackValue::int(6),
+        ];
+        *transport.registry_info.lock().unwrap() = Some(info.clone());
+        let info_decoded = aegis_core::ton::registry::decode_registry_info(&info).unwrap();
+        let guardian = info_decoded.guardian_addr;
+        let _ = guardian;
+        let latest_stack = |active_v: u16, active_pool: &TonAddress, sunset_v: u16, sunset_pool: Option<&TonAddress>, deadline: u32| {
+            vec![
+                StackValue::bool(true),
+                StackValue::int(active_v as u128),
+                StackValue::Slice(addr_boc(active_pool)),
+                StackValue::int(sunset_v as u128),
+                match sunset_pool {
+                    Some(p) => StackValue::Slice(addr_boc(p)),
+                    None => StackValue::Null,
+                },
+                StackValue::int(deadline as u128),
+            ]
+        };
+        transport.latest.lock().unwrap().insert(
+            0,
+            latest_stack(2, &active0, 1, Some(&sunset0), 1_800_000_000),
+        );
+        transport.latest.lock().unwrap().insert(
+            1,
+            latest_stack(2, &active1, 0, None, 0),
+        );
+        transport.latest.lock().unwrap().insert(
+            2,
+            latest_stack(2, &active2, 0, None, 0),
+        );
+        let version_stack = |pool: &TonAddress, status: u8, successor: Option<&TonAddress>, code: u64| {
+            vec![
+                StackValue::bool(true),
+                StackValue::Slice(addr_boc(pool)),
+                StackValue::int(status as u128),
+                match successor {
+                    Some(s) => StackValue::Slice(addr_boc(s)),
+                    None => StackValue::Slice(
+                        CellBuilder::new()
+                            .store_uint_u64(0, 2)
+                            .unwrap()
+                            .build()
+                            .unwrap()
+                            .to_boc(),
+                    ),
+                },
+                StackValue::int(code as u128),
+                StackValue::int(1_700_000_000),
+                StackValue::int(1_800_000_000),
+            ]
+        };
+        transport
+            .versions
+            .lock()
+            .unwrap()
+            .insert((0, 2), version_stack(&active0, 0, None, 0xaa));
+        transport
+            .versions
+            .lock()
+            .unwrap()
+            .insert((0, 1), version_stack(&sunset0, 1, Some(&active0), 0xbb));
+        transport
+            .versions
+            .lock()
+            .unwrap()
+            .insert((1, 2), version_stack(&active1, 0, None, 0xcc));
+        transport
+            .versions
+            .lock()
+            .unwrap()
+            .insert((2, 2), version_stack(&active2, 0, None, 0xdd));
+        let _ = ProtocolRegistryClient::new(transport.clone(), registry).unwrap();
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        let monitored: Vec<TonAddress> = r1.monitored_pools.iter().map(|(_, p)| *p).collect();
+        assert!(monitored.contains(&active0));
+        assert!(monitored.contains(&sunset0));
+        assert!(monitored.contains(&active1));
+        assert!(monitored.contains(&active2));
+        // Once sunset B_total == 0 it is retired and no longer monitored.
+        transport.set_pool(sunset0, PoolMock { market_id: 0, b_total: 0, ..PoolMock::default() });
+        let r2 = daemon.run_tick(Some(1_700_000_020)).await.unwrap();
+        let monitored2: Vec<TonAddress> = r2.monitored_pools.iter().map(|(_, p)| *p).collect();
+        assert!(!monitored2.contains(&sunset0));
+        assert!(monitored2.contains(&active0));
+    }
+
+    #[tokio::test]
+    async fn symlink_incident_dir_and_symlink_checkpoint_are_rejected() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let real_dir = dir.path().join("real-incidents");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.path().join("link-incidents");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        cfg.incident_dir = link_dir;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            pool,
+            PoolMock {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 2_000_000,
+                r_reserve: 0,
+                ..PoolMock::default()
+            },
+        );
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let err = daemon.run_tick(Some(1_700_000_010)).await.unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Symlink checkpoint path rejected on load.
+        let real_cp = dir.path().join("real.json");
+        fs::write(&real_cp, b"{}").unwrap();
+        let link_cp = dir.path().join("link-cp.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_cp, &link_cp).unwrap();
+        let mut cfg2 = cfg;
+        cfg2.incident_dir = dir.path().join("ok-incidents");
+        cfg2.checkpoint_path = link_cp;
+        let mut daemon2 = SentinelDaemon::new(
+            cfg2,
+            transport,
+            Arc::new(StaticPriceProvider::new(Vec::new())),
+            None,
+        )
+        .unwrap();
+        let err = daemon2.run_tick(Some(1_700_000_010)).await.unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn m3_monitoring_failures_emit_degraded_alerts_and_zero_ton_price_is_not_skipped() {
+        use crate::prices::SentinelPriceProvider;
+        struct FailingPrices;
+        #[async_trait]
+        impl SentinelPriceProvider for FailingPrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                Err(CoreError::RpcTransport("price provider outage".to_string()))
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        let master = addr(0x77);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.wton_master_address = Some(master);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        *transport.wton.lock().unwrap() = Some((1_000_000_000, None));
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(FailingPrices),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::MonitoringDegraded
+                && a.key == "monitoring-degraded:price-provider"
+                && a.severity == AlertSeverity::Critical));
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::MonitoringDegraded
+                && a.key == "monitoring-degraded:wton-balance"));
+        // Degraded monitoring alerts are not pause-worthy incidents.
+        assert!(report.incidents.is_empty());
+
+        // Zero TON feed price must emit a critical degraded alert, never skip.
+        let dir2 = tempdir().unwrap();
+        let mut cfg2 = default_test_config(dir2.path());
+        cfg2.pool_addresses[0] = Some(pool);
+        let transport2 = Arc::new(SentinelMockTransport::new());
+        transport2.set_pool(pool, PoolMock::default());
+        let mut daemon2 = SentinelDaemon::new(
+            cfg2,
+            transport2,
+            Arc::new(StaticPriceProvider::new(feeds(0, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report2 = daemon2.run_tick(Some(1_700_000_010)).await.unwrap();
+        let zero = report2
+            .findings
+            .iter()
+            .find(|a| a.key == "monitoring-degraded:ton-feed-zero")
+            .expect("zero TON feed degraded alert");
+        assert_eq!(zero.kind, AlertKind::MonitoringDegraded);
+        assert_eq!(zero.severity, AlertSeverity::Critical);
+    }
+
+    #[tokio::test]
+    async fn l11_single_pool_rpc_failure_is_isolated_and_governance_still_runs() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let good_pool = addr(0x11);
+        let broken_pool = addr(0x12);
+        let guardian = addr(0x77);
+        let target = addr(0x44);
+        cfg.pool_addresses[0] = Some(good_pool);
+        cfg.pool_addresses[1] = Some(broken_pool);
+        cfg.guardian_timelock_address = Some(guardian);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            good_pool,
+            PoolMock {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 2_000_000,
+                r_reserve: 0,
+                ..PoolMock::default()
+            },
+        );
+        // broken_pool intentionally absent -> getPoolState returns NotFound.
+        *transport.gov_txs.lock().unwrap() = vec![queue_tx(guardian, 100, 1_700_000_000, 7, target)];
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::SolvencyBreach && a.market_id == Some(0)));
+        let broken_key = format!("monitoring-degraded:pool:{}", broken_pool.to_raw_string());
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::MonitoringDegraded && a.key == broken_key));
+        assert!(report.findings.iter().any(|a| a.kind == AlertKind::GovQueue));
+        assert!(report.monitored_pools.iter().any(|(_, p)| *p == good_pool));
+    }
+
+    #[tokio::test]
+    async fn l12_incident_bundle_never_writes_placeholder_guardian_cli_hint() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.guardian_timelock_address = None;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            pool,
+            PoolMock {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 2_000_000,
+                r_reserve: 0,
+                ..PoolMock::default()
+            },
+        );
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(!report.incidents.is_empty());
+        for inc in &report.incidents {
+            let raw = fs::read_to_string(&inc.json_path).unwrap();
+            assert!(!raw.contains("<GUARDIAN_TIMELOCK_HASH>"), "{raw}");
+            let incident: SentinelIncident = serde_json::from_str(&raw).unwrap();
+            assert!(incident.guardian_timelock.is_none());
+            assert!(incident.cli_sign_hint.contains("refused"));
+        }
+    }
+}

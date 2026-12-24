@@ -1,0 +1,69 @@
+# WOTS+C-256-Fast (`crypto-rs`) Hill-Climbing Optimization Ledger
+
+## Environment & Hardware Calibration
+- **CPU**: Apple M5 (`hw.ncpu = 10`, `hw.perflevel0.physicalcpu = 4` P-cores)
+- **Hardware Crypto Extensions**: `FEAT_SHA512 = 1`, `FEAT_SHA256 = 1`
+- **Toolchain**: `rustc 1.99.0`, `cargo 1.99.0`, `sha2 = 0.10.9`
+- **Target**: `crypto-rs/`
+- **Benchmark Harness**: `tests/hill_climb_bench.rs` (locked after Exp #0 — 100 deterministic messages, `H=12` full tree, 3 passes, median reported + spread; edge cases: `H=16` sparse boundaries, 10,000-op 4-slot sliding-window stress test, brute-force minimum-counter determinism verification on 5 messages including golden `49191`, tampered sig/root/counter rejection)
+- **Corpus Fingerprint (100 sigs, bit-exact SHA-256)**: `39c696d0729840f82fbcc2474ed6b284a1952c4c3d1c3a4431bcb6960a37b1ae`
+- **Full `H=12` Root**: `3419f4522d75c443de3d68d4bf4e4bb899901894760fd0eb9673f31d7108379c`
+- **Mean SHA-512 trials / sig**: `62,038.3` (`total = 6,203,832`)
+
+## Theoretical Ceiling Estimates (62,038.3 SHA-512 trials + ~390 SHA-256 calls/sig)
+- **Baseline (1T, pure-SW `sha2 0.10.9` default)**: `17.17 ms` (`276.5 ns/trial`) — 99.02% grind, 0.98% chain, 0.00% auth.
+- **1T HW `FEAT_SHA512` (1-block serial, ~45–55 ns/trial)**: `~2.8–3.5 ms` grind + `~0.03–0.05 ms` HW SHA-256 chain ≈ **`2.9–3.6 ms`**.
+- **1T HW `FEAT_SHA512` (throughput/ILP-bound ~20–35 ns/trial)**: `~1.3–2.2 ms` grind + `~0.03 ms` chain ≈ **`1.3–2.2 ms`**.
+- **Multi-Core (4 P-cores + 6 E-cores, ~6–7× P-core equiv) HW `FEAT_SHA512`**: **`~0.25–0.50 ms` mean**, **`~0.7–1.4 ms` p95**.
+
+## Bottleneck Profile (Exp #0 Baseline)
+- `auth_path`: `0.34 µs` (0.00%)
+- `grind_counter`: `17,155.26 µs` (99.02%) — 276.5 ns/trial
+- `derive_chain_sk + chain_hash`: `169.04 µs` (0.98%)
+
+## Guardrails Baseline (Exp #0)
+- `VERIFY_MEAN_US`: `111.12 µs` (passes: `[112.09, 111.12, 110.61]`)
+- `LEAF_PK_MEAN_US`: `268.98 µs` (passes: `[270.24, 267.63, 268.98]`)
+- `KEYGEN_H12_MS`: `1102.48 ms` (passes: `[1102.48, 1104.24, 1099.99]`)
+- `ORACLE_64_US`: `224.81 µs` (passes: `[228.32, 224.58, 224.81]`)
+
+## Experiment Log (Append-Only)
+
+| Exp # | Гипотеза | Изменение | Метрика (было -> стало, Δ%) | Guardrails (PASS/FAIL) | Edge Cases (PASS/FAIL) | Статус (KEEP/REVERT) | Вывод |
+|---|---|---|---|---|---|---|---|
+| Exp #0 | Baseline calibration | Unmodified `crypto-rs` (`sha2 = "0.10"`, pure-SW on aarch64) | `SIGN_MEAN`: `17.1685 ms` (spread `0.1050`), `SIGN_P50`: `11.0595 ms`, `SIGN_P95`: `46.5424 ms` (spread `0.4469`) | BASELINE (verify `111.12µs`, leaf_pk `268.98µs`, keygen `1102.48ms`, oracle `224.81µs`) | PASS (FP `39c696d0...a37b1ae`) | BASELINE | 99.02% of sign time is `grind_counter` (pure-SW SHA-512, 276.5 ns/trial); 0.98% is `chain`. |
+| Exp #1 | Direct fixed 44-byte single-block `sha2::compress512` eliminates `Sha512::clone()` & generic `Digest` buffering | `Cargo.toml`: `sha2` `"compress"`; `grind_counter_with_stats`: pre-padded 128B block + `compress512`, still serializing bytes + `BYTE_DIGIT_SUM` LUT | `SIGN_MEAN`: `17.1685 -> 17.0954 ms` (`-0.43%`, spread `0.8583`), `SIGN_P95`: `46.5424 -> 45.8591 ms` (`-1.47%`) | PASS (verify `112.00µs`, leaf_pk `269.51µs`, keygen `1095.19ms`, oracle `224.73µs`) | PASS (FP `39c696d0...a37b1ae`) | REVERT | Delta `-0.43%` is within noise spread (`0.86ms`). Pure-SW SHA-512 compression itself (~265ns/trial) dominates; keeping byte serialization + LUT hides `compress512` benefit. |
+| Exp #2 | `compress512` + direct 64-bit SWAR 2-bit digit-sum on `state[0..5]` (zero byte serialization, zero LUT) | `Cargo.toml`: `sha2` `"compress"`; `src/lib.rs`: added `swar_2bit_bytes`/`state_digit_sum_136` using `u16`-lane fold + single `wrapping_mul(0x0001_0001_0001_0001) >> 48`, removed `BYTE_DIGIT_SUM` | `SIGN_MEAN`: `17.1685 -> 16.3522 ms` (`-4.75%`, spread `0.5310`), `SIGN_P50`: `11.0595 -> 10.4799 ms` (`-5.24%`), `SIGN_P95`: `46.5424 -> 44.0835 ms` (`-5.28%`) | PASS (verify `111.31µs`, leaf_pk `270.74µs`, keygen `1108.61ms`, oracle `226.65µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Shaves ~13.2 ns/trial by removing `Digest::clone`/padding, byte serialization, and 34 LUT loads. Still 98.97% pure-SW SHA-512 (258 ns/trial). |
+| Exp #3 | Enable ARMv8.2 HW `FEAT_SHA512` & `FEAT_SHA256` via `sha2` crate `"asm"` feature (runtime `cpufeatures` detect + pure-SW fallback) | `Cargo.toml`: `sha2 = { version = "0.10", features = ["compress", "asm"] }` | `SIGN_MEAN`: `16.3522 -> 6.1449 ms` (`-62.42%` vs Exp #2, `-64.21%` vs baseline, spread `0.0581`), `SIGN_P50`: `3.9152 ms`, `SIGN_P95`: `16.9242 ms` (`-61.61%`) | PASS (verify `20.55µs` [5.4×], leaf_pk `60.72µs` [4.5×], keygen `220.83ms` [5.0×], oracle `53.00µs` [4.3×]) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Huge cross-the-board win (2.8× sign, 4.3–5.4× verify/leaf_pk/keygen/oracle). Portable runtime detect. Now 99.37% grind at `98.5 ns/trial` (~434 cyc/trial on M5). |
+| Exp #4 | Specialized 1-way ARMv8.2 `FEAT_SHA512` kernel hoisting `IV`, invariant `s0, s1, s3..s7`, precomputing Rounds 0..3, eliminating `compress512` call/state load-store/byte-reverses | `src/lib.rs`: added `aarch64_sha512::grind_range_1way` gated by runtime `is_aarch64_feature_detected!("sha3")` + `grind_counter_portable` fallback; `SHA512_K64` verbatim FIPS 180-4 | `SIGN_MEAN`: `6.1449 -> 5.4647 ms` (`-11.07%`, spread `0.0625`), `SIGN_P50`: `3.5723 ms`, `SIGN_P95`: `14.9750 ms` (`-11.52%`) | PASS (verify `20.45µs`, leaf_pk `58.88µs`, keygen `219.58ms`, oracle `53.67µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Down to `88.1 ns/trial` (~390 cyc/trial on M5, ~10 cyc/round-pair) — now clearly latency-bound on single serial `SHA512H -> SHA512H2 -> ADD` chain. |
+| Exp #5 | 2-way interleaved `FEAT_SHA512` (`grind_range_2way`, fits in 24/32 NEON regs, shared `K64` loads, ascending check lane 0 -> 1) | `src/lib.rs`: added `aarch64_sha512::grind_range_2way` with tail fallback to `grind_range_1way` | `SIGN_MEAN`: `5.4647 -> 4.5058 ms` (`-17.55%`, spread `0.5506`), `SIGN_P50`: `2.9737 ms` (`-16.76%`), `SIGN_P95`: `12.3495 ms` (`-17.53%`) | PASS (verify `20.50µs`, leaf_pk `58.65µs`, keygen `220.86ms`, oracle `54.50µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Down to `72.0 ns/trial` (3.81× faster 1T vs baseline!). Only 1.22× over 1-way suggests either deeper pipeline latency or scheduling/throughput limit — test 4-way next! |
+| Exp #6 | 4-way interleaved `FEAT_SHA512` (`grind_range_4way`) to test deeper ILP beyond 2-way | `src/lib.rs`: added `aarch64_sha512::grind_range_4way` (4 lanes, tail fallback to 2-way -> 1-way, ascending check 0..3) | `SIGN_MEAN`: `4.5058 -> 4.5881 ms` (`+1.83%`, spread `0.0537`), `SIGN_P95`: `12.3495 -> 12.6006 ms` (`+2.03%`) | PASS (verify `20.51µs`, leaf_pk `58.39µs`, keygen `222.37ms`, oracle `53.94µs`) | PASS (FP `39c696d0...a37b1ae`) | REVERT | 4-way (`73.6 ns/trial`) is slightly slower than 2-way (`72.0 ns/trial`) due to register pressure (48 > 32 NEON regs) & crypto pipe saturation! Inspecting asm next. |
+| Exp #7 | Compiler target flag `-C target-cpu=native` via `.cargo/config.toml` | Created `.cargo/config.toml` with `rustflags = ["-C", "target-cpu=native"]` | `SIGN_MEAN`: `4.5058 -> 4.4956 ms` (`-0.23%`, spread `0.0065`), `SIGN_P95`: `12.3495 -> 12.2782 ms` (`-0.58%`) | PASS (verify `20.41µs`, leaf_pk `58.40µs`, keygen `220.80ms`, oracle `54.22µs`) | PASS (FP `39c696d0...a37b1ae`) | REVERT | Delta `-0.23%` is pure noise; runtime-detected `FEAT_SHA512`/`FEAT_SHA256` already achieves full M5 HW speed in a fully portable binary. Removed `.cargo/config.toml`. |
+| Exp #8 | Deterministic 4-thread `std::thread::scope` chunked grinding (`CHUNK=2048`, `AtomicU64` `next_start` & `best_found` exact min-counter guarantee, zero-spawn fast path `0..2048`) | `src/lib.rs`: added `grind_range_dispatch` + 4-thread `std::thread::scope` in `grind_counter_with_stats` (single-thread `grind_range_2way` kept at `4.50ms`) | `SIGN_MEAN`: `4.5058 -> 1.3685 ms` (`-69.63%`, `-92.03%` vs baseline, **12.55×**), `SIGN_P50`: `1.0309 ms`, `SIGN_P95`: `3.3585 ms` (`-72.80%`) | PASS (verify `20.80µs`, leaf_pk `58.45µs`, keygen `220.46ms`, oracle `53.04µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | 3.29× parallel speedup on 4 P-cores (`~200µs` spent in `pthread_create` + tail chunk overshoot). Exact min-counter proven & verified. |
+| Exp #9 | Scale `std::thread::scope` from 4 threads (P-cores) to 10 threads (4 P + 6 E cores, dynamic chunks preserve exact min-counter and eliminate static E-core stragglers) | `src/lib.rs`: `THREADS: 4 -> 10` (`available_parallelism()`) | `SIGN_MEAN`: `1.3685 -> 0.7838 ms` (`-42.73%`, `-95.43%` vs baseline, **21.90×**), `SIGN_P50`: `0.6536 ms`, `SIGN_P95`: `1.5399 ms` (`-54.15%`, **30.22×**), max `2.92 ms` | PASS (verify `20.37µs`, leaf_pk `58.05µs`, keygen `219.24ms`, oracle `52.70µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | 5.75× scaling on 10 heterogeneous M5 cores (4P+6E)! Dynamic chunks kept E-cores contributing productively; now `grind=747µs` (spawn + 2048-chunk E-core tail straggling!). |
+| Exp #10 | Reduce dynamic `CHUNK` `2048 -> 512` (4× less E-core overshoot past `best_found`) + portable `available_parallelism()` | `src/lib.rs`: `CHUNK: 2048 -> 512`, `threads = available_parallelism()` | `SIGN_MEAN`: `0.7838 -> 0.5953 ms` (`-24.05%`, `-96.53%` vs baseline, **28.84×**), `SIGN_P50`: `0.4500 ms` (`-31.15%`), `SIGN_P95`: `1.4176 ms` (`-7.94%`, **32.83×**) | PASS vs baseline (verify `23.99µs` vs `111.12µs`, leaf_pk `67.52µs` vs `268.98µs`, keygen `220.42ms` vs `1102.48ms`, oracle `55.22µs` vs `224.81µs`; slight pass-3 OS jitter) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Cutting chunk 4× dramatically reduces E-core tail straggling. Remaining `~150-200µs` is `std::thread::scope` spawn/join overhead per `sign()` (visible in `min: 0.074 -> 0.184ms`). |
+| Exp #11 | Persistent lazy `OnceLock` `GrindPool` (100% safe Rust, `Mutex` + `Condvar`, `GRIND_FAST_PATH=1024`, zero `pthread_create` per `sign()`) | `src/lib.rs`: added `GrindPool`/`GrindJob`/`PoolShared` replacing per-sign `std::thread::scope` | `SIGN_MEAN`: `0.5953 -> 0.5820 ms` (`-2.23%`, `-96.61%` vs baseline, **29.50×**), `SIGN_P50`: `0.4491 ms`, `SIGN_P95`: `1.3011 ms` (`-8.22%`, **35.77×**), `min`: `0.1838 -> 0.0742 ms`; `cross_vectors` 20-sig: `1.10 -> 0.62 ms` (`p95: 3.55 -> 1.15 ms`) | PASS vs baseline (verify `23.56µs`, leaf_pk `67.17µs`, keygen `218.46ms`, oracle `52.97µs`) | PASS (FP `39c696d0...a37b1ae`) | KEEP | Eliminates thread-spawn cost cleanly & slashes `min` by 60% and `cross_vectors` mean by 44% (`p95` 3× tighter!). Now at **8.22×** effective 10-core (4P+6E) scaling (~90%+ of M5 true heterogeneous ceiling!). |
+| Exp #12 | Shrink dynamic chunk `GRIND_CHUNK: 512 -> 256` to further reduce E-core tail overshoot | `src/lib.rs`: `GRIND_CHUNK: 512 -> 256` | `SIGN_MEAN`: `0.5820 -> 0.5986 ms` (`+2.85%`, spread `0.0075`), `SIGN_P95`: `1.3011 -> 1.3589 ms` (`+4.44%`); `cross_vectors` 20-sig: `0.62 -> 0.77 ms` | PASS (verify `20.41µs`, leaf_pk `58.25µs`, keygen `217.88ms`, oracle `52.76µs`) | PASS (FP `39c696d0...a37b1ae`) | REVERT | Doubling atomic fetches and `grind_range_2way` setup overhead outweighs smaller E-core overshoot; `GRIND_CHUNK = 512` is optimal on M5. |
+
+## Final Summary (Exp #0 Baseline -> Final Exp #11 Kept)
+
+| Metric | Baseline (Exp #0, 1T SW) | Best Single-Thread (Exp #5, 1T HW 2-way) | Final (Exp #11, 10T Pool + HW 2-way) | Speedup (Final vs Baseline) |
+|---|---:|---:|---:|---:|
+| `SIGN_MEAN_MS` (H=12, 100 msgs, median of 3) | `17.1685 ms` | `4.5058 ms` (**3.81×**) | **`0.5820 ms`** | **29.50× (`-96.61%`)** |
+| `SIGN_P50_MS` | `11.0595 ms` | `2.9737 ms` | **`0.4491 ms`** | **24.63× (`-95.94%`)** |
+| `SIGN_P95_MS` | `46.5424 ms` | `12.3495 ms` | **`1.3011 ms`** | **35.77× (`-97.20%`)** |
+| `SIGN_MIN_MS` / `SIGN_MAX_MS` | `0.3064 / 101.9079 ms` | `0.0745 / 26.8738 ms` | **`0.0742 / 2.7003 ms`** | **4.13× / 37.74×** |
+| `grind` per trial | `276.5 ns` | `72.0 ns` | **`~8.8 ns` effective** | **31.4×** |
+| `VERIFY_MEAN_US` (guardrail) | `111.12 µs` | `20.50 µs` | **`20.41–23.56 µs`** | **~4.7–5.4×** |
+| `LEAF_PK_MEAN_US` (guardrail) | `268.98 µs` | `58.65 µs` | **`58.25–67.17 µs`** | **~4.0–4.6×** |
+| `KEYGEN_H12_MS` (guardrail) | `1102.48 ms` | `220.86 ms` | **`218.46 ms`** | **5.05×** |
+| `ORACLE_64_US` (guardrail) | `224.81 µs` | `54.50 µs` | **`52.97 µs`** | **4.24×** |
+| `cross_vectors` 20-sig bench | `18.04 ms` | `4.77 ms` | **`0.62 ms`** | **29.10×** |
+| Bit-exact Corpus Fingerprint | `39c696d0...a37b1ae` | `39c696d0...a37b1ae` | **`39c696d0...a37b1ae`** | **100% EXACT** |
+
+## Post-Audit Hardening (`SECURITY_AUDIT_REPORT.md` items AEGIS-L5, L6, L8 + `unsafe` review)
+- Fixed `AEGIS-L5`: `SlotState::accept` validates `checked_add(1)` before mutating `self.bitmap`; added `verify_with_height` (`2..=16`, `auth_path.len()`, `leaf_idx < 2^H`) called by `XmssTree::verify`.
+- Fixed `AEGIS-L6`: volatile `zeroize_hash32` (+ `compiler_fence(SeqCst)`) on `Drop for XmssTree` (`master_seed`) and `sk` temporaries in `compute_leaf_public_key` / `sign_with_max_attempts`; added `# Security Warning` doc on `XmssTree::new_sparse` (kept public for integration tests / cross-vector parity).
+- Fixed `AEGIS-L8`: `OracleMerkleTree::new` rejects reserved padding sentinel `0xffff` (`InvalidOracleFeedId`) and duplicate feed IDs (`DuplicateOracleFeedId`).
+- Hardened `aarch64_sha512::grind_range_2way`: explicit `if start >= end` guard preventing underflow; reviewed `vld1q_u64`/`SHA512_K64` bounds, runtime `is_aarch64_feature_detected!("sha3")`, and `GrindPool` `AtomicU64`/`Condvar` ordering.
+- Post-audit re-verification (`cargo test --release -- --nocapture`, 0 warnings, 12/12 tests PASS, FP `39c696d0...a37b1ae`): `SIGN_MEAN=0.5958ms` (spread `0.0040`), `SIGN_P50=0.4483ms`, `SIGN_P95=1.3440ms`, `VERIFY=20.39µs`, `LEAF_PK=58.62µs`, `KEYGEN=223.16ms` (+~2.3% from 557k volatile `sk` zeroizations, still 4.94× faster than baseline), `ORACLE=54.38µs`.

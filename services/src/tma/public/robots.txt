@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /health
+Disallow: /livez
+Disallow: /metrics
+
+Sitemap: https://tinta.inf-dev.org/sitemap.xml

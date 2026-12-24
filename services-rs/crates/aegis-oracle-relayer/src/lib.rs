@@ -1,0 +1,3967 @@
+//! Aegis TON-PQ oracle relayer: multi-source aggregation, Oracle Merkle epoch
+//! bundle construction, atomic commit-before-sign WOTS+C-256 signing when a
+//! keystore is configured, unsigned bundle/payload-hash checkpointing otherwise,
+//! injectable broadcasting and graceful shutdown.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use aegis_core::address::{Hash32, TonAddress};
+use aegis_core::checkpoint::{u128_serde, write_json_atomic, CheckpointStore};
+use aegis_core::daemon::{log_info, log_warn, run_daemon_loop};
+use aegis_core::env::{
+    parse_healthcheck_path_env, parse_integer_env,
+    parse_non_negative_bigint_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env,
+    validate_path_env, EnvMap,
+};
+use aegis_core::error::{CoreError, CoreResult};
+use aegis_core::http::{HttpTransport, UreqHttpTransport};
+use aegis_core::signer_hook::{
+    run_signer_hook, validate_signer_hook_file, DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+    MAX_SIGNER_HOOK_STDERR_BYTES, MAX_SIGNER_HOOK_STDOUT_BYTES, MAX_SIGNER_HOOK_TIMEOUT_MS,
+};
+use aegis_core::ton::cell::{Cell, CellBuilder};
+use aegis_core::keystore::{
+    load_keystore, load_passphrase_file, sign_with_message_fields, signature_json_to_wots,
+    MessageFields, SecretVec, SignatureJson,
+};
+use aegis_core::oracle::aggregator::{
+    aggregate_feed, verify_canonical_feed_coverage, AggregatedFeed, AggregatorOptions,
+    CANONICAL_FEED_IDS, FEED_ID_TON, FEED_ID_TSTON, FEED_ID_USDT,
+};
+use aegis_core::oracle::sources::{
+    collect_quotes, system_now_sec, AdapterOptions, BinanceAdapter, BinancePriceField,
+    DeDustAssetRef, DeDustSpotAdapter, OkxAdapter, PriceSourceAdapter, ProductPriceAdapter,
+    PythHermesAdapter, StonFiSpotAdapter, TonstakersAdapter, DEFAULT_PYTH_TON_PRICE_ID,
+    DEFAULT_PYTH_USDT_PRICE_ID,
+};
+use aegis_core::ton::payloads::{
+    assert_oracle_epoch_timestamp_bounds, build_oracle_update_epoch,
+    compute_oracle_epoch_payload_hash_with_inline_pools, pack_address_list_cell,
+    OracleEpochUpdateParams, QuorumSigEntry,
+};
+use aegis_core::ton::registry::ProtocolRegistryClient;
+use aegis_core::ton::rpc::{
+    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+};
+use aegis_core::{
+    hash_oracle_epoch_payload, hash_oracle_leaf, OracleMerkleTree, OraclePriceLeaf, OracleProof,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_TON_ASSET: &str = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+pub const DEFAULT_USDT_ASSET: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+pub const DEFAULT_TSTON_ASSET: &str = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+#[derive(Clone)]
+pub struct OracleRelayerConfig {
+    pub checkpoint_path: PathBuf,
+    pub poll_interval_ms: u64,
+    pub max_consecutive_errors: u32,
+    pub healthcheck_path: Option<PathBuf>,
+    pub max_source_age_sec: u64,
+    pub future_skew_sec: u64,
+    pub source_timeout_ms: u64,
+    pub min_sources: usize,
+    pub start_epoch_id: u64,
+    pub pyth_base_url: String,
+    pub pyth_api_key: Option<String>,
+    pub pyth_ton_price_id: String,
+    pub pyth_usdt_price_id: String,
+    pub binance_base_url: String,
+    pub binance_ton_symbol: String,
+    pub binance_usdt_symbol: String,
+    pub okx_base_url: String,
+    pub okx_ton_inst_id: String,
+    pub okx_usdt_inst_id: String,
+    pub stonfi_base_url: String,
+    pub stonfi_ton_asset: String,
+    pub stonfi_usdt_asset: String,
+    pub stonfi_tston_asset: String,
+    pub dedust_base_url: String,
+    pub dedust_ton_usdt_pool: Option<String>,
+    pub dedust_tston_ton_pool: Option<String>,
+    pub tonstakers_base_url: String,
+    pub keystore_path: Option<PathBuf>,
+    pub keystore_slot: u8,
+    pub passphrase_file: Option<PathBuf>,
+    pub signer_id: u8,
+    pub oracle_epoch_address: Option<TonAddress>,
+    pub network_id: i32,
+    pub valid_until_sec: u32,
+    pub rpc_endpoint: Option<String>,
+    pub rpc_api_key: Option<String>,
+    pub inline_pools: Vec<TonAddress>,
+    pub protocol_registry_address: Option<TonAddress>,
+    /// Operator-supplied wallet/KMS hook that wraps `OP_ORACLE_UPDATE_EPOCH`
+    /// into a signed external-in message BOC (required for live broadcast).
+    pub oracle_signer_hook_path: Option<PathBuf>,
+    pub oracle_signer_hook_timeout_ms: u64,
+    /// TON value forwarded to the wallet/oracle-epoch internal message.
+    pub forward_ton_amount: u128,
+    /// Staging/testnet multi-signer quorum configured via
+    /// `ORACLE_QUORUM_SIGNERS_JSON` (array of keystore/slot/id entries).
+    pub quorum_signers: Vec<QuorumSignerConfig>,
+    /// Directory of signed cosigner attestation JSON files for distributed
+    /// 2-of-3 / 3-of-5 operators.
+    pub cosigner_signatures_dir: Option<PathBuf>,
+    /// Minimum assembled signatures required before any live broadcast
+    /// (default 2; fail-fast before broadcast).
+    pub min_quorum_signatures: usize,
+    /// Optional standalone OracleBundle JSON output path
+    /// (`ORACLE_BUNDLE_OUT_PATH`) for indexers/liquidators that share storage.
+    pub bundle_out_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuorumSignerConfig {
+    pub keystore_path: PathBuf,
+    pub keystore_slot: u8,
+    pub signer_id: u8,
+    pub passphrase_file: Option<PathBuf>,
+    pub passphrase_env: Option<String>,
+    pub network_id: Option<i32>,
+    pub valid_until_sec: Option<u32>,
+}
+
+impl fmt::Debug for OracleRelayerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OracleRelayerConfig")
+            .field("checkpoint_path", &self.checkpoint_path)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("min_sources", &self.min_sources)
+            .field("start_epoch_id", &self.start_epoch_id)
+            .field("keystore_path", &self.keystore_path)
+            .field("oracle_epoch_address", &self.oracle_epoch_address)
+            .field("protocol_registry_address", &self.protocol_registry_address)
+            .field(
+                "pyth_api_key",
+                &self.pyth_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "rpc_api_key",
+                &self.rpc_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn parse_poll_interval(
+    env: &EnvMap,
+    primary: &str,
+    fallback_name: &str,
+    default: u64,
+) -> CoreResult<u64> {
+    let primary_set = env
+        .get(primary)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if primary_set {
+        parse_u64_env(env, primary, default, 100, 3_600_000)
+    } else {
+        parse_u64_env(env, fallback_name, default, 100, 3_600_000)
+    }
+}
+
+fn validate_price_id(raw: &str, name: &str) -> CoreResult<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let hexpart = trimmed.strip_prefix("0x").unwrap_or(&trimmed);
+    if hexpart.len() != 64 || !hexpart.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CoreError::Config(format!(
+            "Environment variable {name} must be a 32-byte hex Pyth price id"
+        )));
+    }
+    Ok(format!("0x{hexpart}"))
+}
+
+fn validate_ton_address_env(raw: &str, name: &str) -> CoreResult<String> {
+    let addr = TonAddress::parse_basechain(raw.trim())
+        .map_err(|e| CoreError::Config(format!("Environment variable {name}: {e}")))?;
+    Ok(addr.to_friendly(true, false))
+}
+
+fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>> {
+    let raw = env
+        .get("ORACLE_QUORUM_SIGNERS_JSON")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() > 32_768 {
+        return Err(CoreError::Config(
+            "ORACLE_QUORUM_SIGNERS_JSON exceeds max length 32768".to_string(),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+        CoreError::Config("ORACLE_QUORUM_SIGNERS_JSON must be valid JSON".to_string())
+    })?;
+    let arr = if let Some(a) = value.as_array() {
+        a.clone()
+    } else if let Some(a) = value.get("signers").and_then(|v| v.as_array()) {
+        a.clone()
+    } else {
+        return Err(CoreError::Config(
+            "ORACLE_QUORUM_SIGNERS_JSON must be a JSON array (or {signers:[...]})".to_string(),
+        ));
+    };
+    if arr.is_empty() {
+        return Err(CoreError::Config(
+            "ORACLE_QUORUM_SIGNERS_JSON must contain at least one signer".to_string(),
+        ));
+    }
+    if arr.len() > 32 {
+        return Err(CoreError::Config(
+            "ORACLE_QUORUM_SIGNERS_JSON exceeds max 32 signers".to_string(),
+        ));
+    }
+    let get_str = |obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    };
+    let get_u64 = |obj: &serde_json::Map<String, serde_json::Value>,
+                   keys: &[&str],
+                   label: &str,
+                   min: u64,
+                   max: u64|
+     -> CoreResult<Option<u64>> {
+        let Some(v) = keys.iter().find_map(|k| obj.get(*k)) else {
+            return Ok(None);
+        };
+        let n = if let Some(n) = v.as_u64() {
+            n
+        } else if let Some(s) = v.as_str() {
+            s.trim().parse::<u64>().map_err(|_| {
+                CoreError::Config(format!(
+                    "ORACLE_QUORUM_SIGNERS_JSON {label} must be an integer"
+                ))
+            })?
+        } else {
+            return Err(CoreError::Config(format!(
+                "ORACLE_QUORUM_SIGNERS_JSON {label} must be an integer"
+            )));
+        };
+        if n < min || n > max {
+            return Err(CoreError::Config(format!(
+                "ORACLE_QUORUM_SIGNERS_JSON {label} must be in [{min}, {max}]"
+            )));
+        }
+        Ok(Some(n))
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (i, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            CoreError::Config(format!(
+                "ORACLE_QUORUM_SIGNERS_JSON[{i}] must be an object"
+            ))
+        })?;
+        let ks_raw = get_str(obj, &["keystorePath", "keystore_path", "keystore"]).ok_or_else(
+            || {
+                CoreError::Config(format!(
+                    "ORACLE_QUORUM_SIGNERS_JSON[{i}].keystorePath is required"
+                ))
+            },
+        )?;
+        let keystore_path = PathBuf::from(validate_path_env(
+            &ks_raw,
+            &format!("ORACLE_QUORUM_SIGNERS_JSON[{i}].keystorePath"),
+        )?);
+        let keystore_slot = get_u64(
+            obj,
+            &["slot", "keystoreSlot", "keystore_slot"],
+            &format!("[{i}].slot"),
+            0,
+            3,
+        )?
+        .unwrap_or(0) as u8;
+        let signer_id = get_u64(
+            obj,
+            &["signerId", "signer_id", "id"],
+            &format!("[{i}].signerId"),
+            0,
+            255,
+        )?
+        .unwrap_or((i as u64) + 1) as u8;
+        if !seen_ids.insert(signer_id) {
+            return Err(CoreError::Config(format!(
+                "ORACLE_QUORUM_SIGNERS_JSON duplicate signerId {signer_id}"
+            )));
+        }
+        if obj.get("passphrase").is_some() || obj.get("aegisPassphrase").is_some() {
+            return Err(CoreError::Config(
+                "ORACLE_QUORUM_SIGNERS_JSON must not embed passphrases; use passphraseFile or passphraseEnv"
+                    .to_string(),
+            ));
+        }
+        let passphrase_file = match get_str(obj, &["passphraseFile", "passphrase_file"]) {
+            Some(raw) => Some(PathBuf::from(validate_path_env(
+                &raw,
+                &format!("ORACLE_QUORUM_SIGNERS_JSON[{i}].passphraseFile"),
+            )?)),
+            None => None,
+        };
+        let passphrase_env = match get_str(obj, &["passphraseEnv", "passphrase_env"]) {
+            Some(raw) => {
+                if raw.len() > 128
+                    || !raw
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(CoreError::Config(format!(
+                        "ORACLE_QUORUM_SIGNERS_JSON[{i}].passphraseEnv is invalid"
+                    )));
+                }
+                Some(raw)
+            }
+            None => None,
+        };
+        let network_id = if let Some(v) = ["networkId", "network_id"]
+            .iter()
+            .find_map(|k| obj.get(*k))
+        {
+            let signed = if let Some(n) = v.as_i64() {
+                n
+            } else if let Some(s) = v.as_str() {
+                s.trim().parse::<i64>().map_err(|_| {
+                    CoreError::Config(format!(
+                        "ORACLE_QUORUM_SIGNERS_JSON[{i}].networkId must be int32"
+                    ))
+                })?
+            } else {
+                return Err(CoreError::Config(format!(
+                    "ORACLE_QUORUM_SIGNERS_JSON[{i}].networkId must be int32"
+                )));
+            };
+            if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
+                return Err(CoreError::Config(format!(
+                    "ORACLE_QUORUM_SIGNERS_JSON[{i}].networkId must be int32"
+                )));
+            }
+            Some(signed as i32)
+        } else {
+            None
+        };
+        let valid_until_sec = get_u64(
+            obj,
+            &["validUntilSec", "valid_until_sec"],
+            &format!("[{i}].validUntilSec"),
+            1,
+            u32::MAX as u64,
+        )?
+        .map(|n| n as u32);
+        out.push(QuorumSignerConfig {
+            keystore_path,
+            keystore_slot,
+            signer_id,
+            passphrase_file,
+            passphrase_env,
+            network_id,
+            valid_until_sec,
+        });
+    }
+    Ok(out)
+}
+
+fn optional_basechain_env(env: &EnvMap, name: &str) -> CoreResult<Option<String>> {
+    let raw = env
+        .get(name)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    validate_ton_address_env(&raw, name).map(Some)
+}
+
+pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfig> {
+    let checkpoint_raw = env
+        .get("CHECKPOINT_PATH")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.get("ORACLE_CHECKPOINT_PATH")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "./data/oracle-state.json".to_string());
+    let checkpoint_path = PathBuf::from(validate_path_env(
+        &checkpoint_raw,
+        "CHECKPOINT_PATH",
+    )?);
+    let healthcheck_path = parse_healthcheck_path_env(env)?.map(PathBuf::from);
+    let poll_interval_ms =
+        parse_poll_interval(env, "ORACLE_POLL_INTERVAL_MS", "POLL_INTERVAL_MS", 30_000)?;
+    let max_consecutive_errors = parse_u64_env(env, "MAX_CONSECUTIVE_ERRORS", 10, 1, 1_000)? as u32;
+    let max_source_age_sec = parse_u64_env(env, "MAX_SOURCE_AGE_SEC", 60, 1, 3_600)?;
+    let future_skew_sec = parse_u64_env(env, "SOURCE_FUTURE_SKEW_SEC", 5, 0, 60)?;
+    let source_timeout_ms = parse_u64_env(env, "SOURCE_TIMEOUT_MS", 5_000, 100, 120_000)?;
+    // H-8 hardened default: 3 sources. Explicit 2 is allowed (strict
+    // pair-divergence rejection); single-source MIN_SOURCES=1 is forbidden
+    // for signing/broadcasting (AUD2-L2).
+    let min_sources = parse_u64_env(env, "MIN_SOURCES", 3, 2, 32)? as usize;
+    let start_epoch_raw = parse_non_negative_bigint_env(env, "ORACLE_START_EPOCH_ID", 1)?;
+    if start_epoch_raw == 0 || start_epoch_raw > u64::MAX as u128 {
+        return Err(CoreError::Config(
+            "ORACLE_START_EPOCH_ID must be in 1..=u64::MAX".to_string(),
+        ));
+    }
+    let start_epoch_id = start_epoch_raw as u64;
+
+    let pyth_api_key = env
+        .get("PYTH_HERMES_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(k) = &pyth_api_key {
+        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "PYTH_HERMES_API_KEY is invalid".to_string(),
+            ));
+        }
+    }
+    let pyth_ton_price_id = validate_price_id(
+        &env.get("PYTH_TON_PRICE_ID")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_PYTH_TON_PRICE_ID),
+        "PYTH_TON_PRICE_ID",
+    )?;
+    let pyth_usdt_price_id = validate_price_id(
+        &env.get("PYTH_USDT_PRICE_ID")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_PYTH_USDT_PRICE_ID),
+        "PYTH_USDT_PRICE_ID",
+    )?;
+
+    let stonfi_ton_asset = validate_ton_address_env(
+        &env.get("STONFI_TON_ASSET")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_TON_ASSET),
+        "STONFI_TON_ASSET",
+    )?;
+    let stonfi_usdt_asset = validate_ton_address_env(
+        &env.get("STONFI_USDT_ASSET")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_USDT_ASSET),
+        "STONFI_USDT_ASSET",
+    )?;
+    let stonfi_tston_asset = validate_ton_address_env(
+        &env.get("STONFI_TSTON_ASSET")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_TSTON_ASSET),
+        "STONFI_TSTON_ASSET",
+    )?;
+    let dedust_ton_usdt_pool = optional_basechain_env(env, "DEDUST_TON_USDT_POOL")?;
+    let dedust_tston_ton_pool = optional_basechain_env(env, "DEDUST_TSTON_TON_POOL")?;
+
+    // Optional stateful signer configuration.
+    let keystore_path = match env
+        .get("ORACLE_KEYSTORE_PATH")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PathBuf::from(validate_path_env(
+            &raw,
+            "ORACLE_KEYSTORE_PATH",
+        )?)),
+        None => None,
+    };
+    let keystore_slot = parse_u64_env(env, "ORACLE_KEYSTORE_SLOT", 0, 0, 3)? as u8;
+    let passphrase_file = match env
+        .get("ORACLE_KEYSTORE_PASSPHRASE_FILE")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PathBuf::from(validate_path_env(
+            &raw,
+            "ORACLE_KEYSTORE_PASSPHRASE_FILE",
+        )?)),
+        None => None,
+    };
+    let signer_id = parse_u64_env(env, "ORACLE_SIGNER_ID", 1, 0, 255)? as u8;
+    let quorum_signers = parse_quorum_signers_env(env)?;
+    let min_quorum_signatures =
+        parse_u64_env(env, "ORACLE_MIN_QUORUM_SIGNATURES", 2, 1, 32)? as usize;
+    let cosigner_signatures_dir = match env
+        .get("ORACLE_COSIGNER_SIGNATURES_DIR")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PathBuf::from(validate_path_env(
+            &raw,
+            "ORACLE_COSIGNER_SIGNATURES_DIR",
+        )?)),
+        None => None,
+    };
+    let bundle_out_path = match env
+        .get("ORACLE_BUNDLE_OUT_PATH")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PathBuf::from(validate_path_env(
+            &raw,
+            "ORACLE_BUNDLE_OUT_PATH",
+        )?)),
+        None => None,
+    };
+    let oracle_epoch_address = match optional_basechain_env(env, "ORACLE_EPOCH_ADDRESS")? {
+        Some(s) => Some(TonAddress::parse_basechain(&s)?),
+        None => None,
+    };
+    let protocol_registry_address =
+        match optional_basechain_env(env, "PROTOCOL_REGISTRY_ADDRESS")? {
+            Some(s) => Some(TonAddress::parse_basechain(&s)?),
+            None => None,
+        };
+    let network_id = parse_integer_env(
+        env,
+        "ORACLE_NETWORK_ID",
+        -239,
+        i32::MIN as i64,
+        i32::MAX as i64,
+    )? as i32;
+    let valid_until_sec =
+        parse_u64_env(env, "ORACLE_VALID_UNTIL_SEC", 300, 1, u32::MAX as u64)? as u32;
+
+    if keystore_path.is_some() {
+        if oracle_epoch_address.is_none() {
+            return Err(CoreError::Config(
+                "ORACLE_EPOCH_ADDRESS is required when ORACLE_KEYSTORE_PATH is configured"
+                    .to_string(),
+            ));
+        }
+        let env_pass = env
+            .get("AEGIS_PASSPHRASE")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if passphrase_file.is_none() && !env_pass {
+            return Err(CoreError::Config(
+                "keystore configured but no passphrase source (ORACLE_KEYSTORE_PASSPHRASE_FILE or AEGIS_PASSPHRASE)"
+                    .to_string(),
+            ));
+        }
+    }
+    if !quorum_signers.is_empty() {
+        if oracle_epoch_address.is_none() {
+            return Err(CoreError::Config(
+                "ORACLE_EPOCH_ADDRESS is required when ORACLE_QUORUM_SIGNERS_JSON is configured"
+                    .to_string(),
+            ));
+        }
+        let global_env_pass = env
+            .get("AEGIS_PASSPHRASE")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        for signer in &quorum_signers {
+            let per_env = signer
+                .passphrase_env
+                .as_ref()
+                .map(|name| {
+                    env.get(name)
+                        .map(|v| !v.is_empty())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if signer.passphrase_file.is_none()
+                && !per_env
+                && passphrase_file.is_none()
+                && !global_env_pass
+            {
+                return Err(CoreError::Config(format!(
+                    "ORACLE_QUORUM_SIGNERS_JSON signer {} has no passphrase source (passphraseFile/passphraseEnv or ORACLE_KEYSTORE_PASSPHRASE_FILE/AEGIS_PASSPHRASE)",
+                    signer.signer_id
+                )));
+            }
+        }
+    }
+
+    let rpc_endpoint = match env
+        .get("RPC_ENDPOINT")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(_) => Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?),
+        None => None,
+    };
+    let rpc_api_key = env
+        .get("RPC_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(k) = &rpc_api_key {
+        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "RPC_API_KEY is too long or invalid".to_string(),
+            ));
+        }
+    }
+    if protocol_registry_address.is_some() && rpc_endpoint.is_none() {
+        return Err(CoreError::Config(
+            "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+        ));
+    }
+
+    let oracle_signer_hook_path = match env
+        .get("ORACLE_SIGNER_HOOK_PATH")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PathBuf::from(validate_path_env(
+            &raw,
+            "ORACLE_SIGNER_HOOK_PATH",
+        )?)),
+        None => None,
+    };
+    let oracle_signer_hook_timeout_ms = parse_u64_env(
+        env,
+        "ORACLE_SIGNER_HOOK_TIMEOUT_MS",
+        DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+        100,
+        MAX_SIGNER_HOOK_TIMEOUT_MS,
+    )?;
+    let forward_ton_amount =
+        parse_ton_to_nano_env(env, "ORACLE_FORWARD_TON_AMOUNT_TON", "0.05")?;
+
+    let mut inline_pools = Vec::new();
+    if let Some(raw) = env.get("ORACLE_INLINE_POOLS") {
+        for part in raw.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if inline_pools.len() >= 32 {
+                return Err(CoreError::Config(
+                    "ORACLE_INLINE_POOLS exceeds max 32 entries".to_string(),
+                ));
+            }
+            inline_pools.push(TonAddress::parse_basechain(p)?);
+        }
+    }
+
+    // Live broadcast (RPC_ENDPOINT + ORACLE_EPOCH_ADDRESS) MUST use a real
+    // external-in wallet/KMS signer hook; fail fast at startup otherwise.
+    let live_broadcast_enabled = rpc_endpoint.is_some() && oracle_epoch_address.is_some();
+    if live_broadcast_enabled {
+        let hook = oracle_signer_hook_path.as_ref().ok_or_else(|| {
+            CoreError::Config(
+                "live oracle broadcasting (RPC_ENDPOINT + ORACLE_EPOCH_ADDRESS) requires ORACLE_SIGNER_HOOK_PATH (external-in message signer hook)"
+                    .to_string(),
+            )
+        })?;
+        validate_signer_hook_file(hook, "ORACLE_SIGNER_HOOK_PATH")?;
+        if forward_ton_amount == 0 {
+            return Err(CoreError::Config(
+                "ORACLE_FORWARD_TON_AMOUNT_TON must be > 0 when live broadcasting".to_string(),
+            ));
+        }
+    } else if let Some(hook) = &oracle_signer_hook_path {
+        validate_signer_hook_file(hook, "ORACLE_SIGNER_HOOK_PATH")?;
+    }
+
+    aegis_core::alerts::validate_alert_env(env)?;
+
+    Ok(OracleRelayerConfig {
+        checkpoint_path,
+        poll_interval_ms,
+        max_consecutive_errors,
+        healthcheck_path,
+        max_source_age_sec,
+        future_skew_sec,
+        source_timeout_ms,
+        min_sources,
+        start_epoch_id,
+        pyth_base_url: parse_url_env(
+            env,
+            "PYTH_HERMES_URL",
+            Some("https://hermes.pyth.network"),
+            true,
+        )?,
+        pyth_api_key,
+        pyth_ton_price_id,
+        pyth_usdt_price_id,
+        binance_base_url: parse_url_env(
+            env,
+            "BINANCE_BASE_URL",
+            Some("https://api.binance.com"),
+            true,
+        )?,
+        binance_ton_symbol: env
+            .get("BINANCE_TON_SYMBOL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "TONUSDT".to_string()),
+        binance_usdt_symbol: env
+            .get("BINANCE_USDT_SYMBOL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "USDCUSDT".to_string()),
+        okx_base_url: parse_url_env(env, "OKX_BASE_URL", Some("https://www.okx.com"), true)?,
+        okx_ton_inst_id: env
+            .get("OKX_TON_INST_ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "TON-USDT".to_string()),
+        okx_usdt_inst_id: env
+            .get("OKX_USDT_INST_ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "USDT-USDC".to_string()),
+        stonfi_base_url: parse_url_env(env, "STONFI_BASE_URL", Some("https://api.ston.fi"), true)?,
+        stonfi_ton_asset,
+        stonfi_usdt_asset,
+        stonfi_tston_asset,
+        dedust_base_url: parse_url_env(
+            env,
+            "DEDUST_BASE_URL",
+            Some("https://api.dedust.io"),
+            true,
+        )?,
+        dedust_ton_usdt_pool,
+        dedust_tston_ton_pool,
+        tonstakers_base_url: parse_url_env(
+            env,
+            "TONSTAKERS_BASE_URL",
+            Some("https://api.tonstakers.com"),
+            true,
+        )?,
+        keystore_path,
+        keystore_slot,
+        passphrase_file,
+        signer_id,
+        oracle_epoch_address,
+        network_id,
+        valid_until_sec,
+        rpc_endpoint,
+        rpc_api_key,
+        inline_pools,
+        protocol_registry_address,
+        oracle_signer_hook_path,
+        oracle_signer_hook_timeout_ms,
+        forward_ton_amount,
+        quorum_signers,
+        cosigner_signatures_dir,
+        min_quorum_signatures,
+        bundle_out_path,
+    })
+}
+
+// ============================================================================
+// Adapter factory
+// ============================================================================
+
+fn common_opts(
+    source_id: &str,
+    config: &OracleRelayerConfig,
+    now_ts: Option<u64>,
+) -> AdapterOptions {
+    let mut opts = AdapterOptions::new(source_id)
+        .with_timeout_ms(config.source_timeout_ms)
+        .with_max_age_sec(config.max_source_age_sec)
+        .with_future_skew_sec(config.future_skew_sec);
+    if let Some(ts) = now_ts {
+        opts = opts.with_now_ts(ts);
+    }
+    opts
+}
+
+/// Builds the production 3-feed adapter map:
+/// feed 0 TON/USD: Pyth, Binance, OKX, STON.fi (+ optional DeDust)
+/// feed 1 USDT/USD: Pyth, Binance USDC/USDT, OKX USDT/USDC
+/// feed 2 tsTON/USD: Tonstakers × TON/USD sources, STON.fi tsTON/USDT
+pub fn create_oracle_feed_adapters(
+    config: &OracleRelayerConfig,
+    http: Arc<dyn HttpTransport>,
+    now_ts: Option<u64>,
+) -> CoreResult<HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>> {
+    let pyth_ton: Arc<dyn PriceSourceAdapter> = Arc::new(PythHermesAdapter::new(
+        http.clone(),
+        common_opts("pyth-ton-usd", config, now_ts),
+        &config.pyth_ton_price_id,
+        Some(&config.pyth_base_url),
+        config.pyth_api_key.clone(),
+    )?);
+    let binance_ton: Arc<dyn PriceSourceAdapter> = Arc::new(BinanceAdapter::new(
+        http.clone(),
+        common_opts("binance-ton-usd", config, now_ts),
+        &config.binance_ton_symbol,
+        Some(&config.binance_base_url),
+        BinancePriceField::LastPrice,
+    )?);
+    let okx_ton: Arc<dyn PriceSourceAdapter> = Arc::new(OkxAdapter::new(
+        http.clone(),
+        common_opts("okx-ton-usd", config, now_ts),
+        &config.okx_ton_inst_id,
+        Some(&config.okx_base_url),
+    )?);
+    let stonfi_ton: Arc<dyn PriceSourceAdapter> = Arc::new(StonFiSpotAdapter::new(
+        http.clone(),
+        common_opts("stonfi-ton-usd", config, now_ts),
+        &config.stonfi_ton_asset,
+        &config.stonfi_usdt_asset,
+        9,
+        6,
+        None,
+        Some(&config.stonfi_base_url),
+    )?);
+
+    let mut ton_adapters: Vec<Arc<dyn PriceSourceAdapter>> =
+        vec![pyth_ton.clone(), binance_ton.clone(), okx_ton, stonfi_ton];
+    if let Some(pool) = &config.dedust_ton_usdt_pool {
+        ton_adapters.push(Arc::new(DeDustSpotAdapter::new(
+            http.clone(),
+            common_opts("dedust-ton-usd", config, now_ts),
+            DeDustAssetRef::Native,
+            DeDustAssetRef::Jetton {
+                address: config.stonfi_usdt_asset.clone(),
+            },
+            9,
+            6,
+            Some(pool),
+            Some(&config.dedust_base_url),
+        )?));
+    }
+
+    let usdt_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
+        Arc::new(PythHermesAdapter::new(
+            http.clone(),
+            common_opts("pyth-usdt-usd", config, now_ts),
+            &config.pyth_usdt_price_id,
+            Some(&config.pyth_base_url),
+            config.pyth_api_key.clone(),
+        )?),
+        Arc::new(BinanceAdapter::new(
+            http.clone(),
+            common_opts("binance-usdt-usd", config, now_ts),
+            &config.binance_usdt_symbol,
+            Some(&config.binance_base_url),
+            BinancePriceField::LastPrice,
+        )?),
+        Arc::new(OkxAdapter::new(
+            http.clone(),
+            common_opts("okx-usdt-usd", config, now_ts),
+            &config.okx_usdt_inst_id,
+            Some(&config.okx_base_url),
+        )?),
+    ];
+
+    let tonstakers: Arc<dyn PriceSourceAdapter> = Arc::new(TonstakersAdapter::new(
+        http.clone(),
+        common_opts("tonstakers-tston-ton", config, now_ts),
+        Some(&config.tonstakers_base_url),
+    )?);
+    let mut tston_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
+        Arc::new(ProductPriceAdapter::new(
+            "tonstakers-x-pyth-ton",
+            tonstakers.clone(),
+            pyth_ton.clone(),
+            common_opts("tonstakers-x-pyth-ton", config, now_ts),
+        )?),
+        Arc::new(ProductPriceAdapter::new(
+            "tonstakers-x-binance-ton",
+            tonstakers.clone(),
+            binance_ton.clone(),
+            common_opts("tonstakers-x-binance-ton", config, now_ts),
+        )?),
+        Arc::new(StonFiSpotAdapter::new(
+            http.clone(),
+            common_opts("stonfi-tston-usd", config, now_ts),
+            &config.stonfi_tston_asset,
+            &config.stonfi_usdt_asset,
+            9,
+            6,
+            None,
+            Some(&config.stonfi_base_url),
+        )?),
+    ];
+    if let Some(pool) = &config.dedust_tston_ton_pool {
+        let dedust_tston_ton: Arc<dyn PriceSourceAdapter> = Arc::new(DeDustSpotAdapter::new(
+            http.clone(),
+            common_opts("dedust-tston-ton", config, now_ts),
+            DeDustAssetRef::Jetton {
+                address: config.stonfi_tston_asset.clone(),
+            },
+            DeDustAssetRef::Native,
+            9,
+            9,
+            Some(pool),
+            Some(&config.dedust_base_url),
+        )?);
+        tston_adapters.push(Arc::new(ProductPriceAdapter::new(
+            "dedust-tston-x-pyth-ton",
+            dedust_tston_ton,
+            pyth_ton,
+            common_opts("dedust-tston-x-pyth-ton", config, now_ts),
+        )?));
+    }
+
+    let mut map: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
+    map.insert(FEED_ID_TON, ton_adapters);
+    map.insert(FEED_ID_USDT, usdt_adapters);
+    map.insert(FEED_ID_TSTON, tston_adapters);
+    Ok(map)
+}
+
+// ============================================================================
+// Epoch bundle and checkpoint models
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedLeafJson {
+    pub feed_id: u16,
+    #[serde(with = "u128_serde")]
+    pub price_wad: u128,
+    #[serde(with = "u128_serde")]
+    pub sigma_wad: u128,
+    pub sample_ts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleProofStepJson {
+    pub is_right: bool,
+    pub sibling_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleProofJson {
+    pub feed_id: u16,
+    #[serde(with = "u128_serde")]
+    pub price_wad: u128,
+    #[serde(with = "u128_serde")]
+    pub sigma_wad: u128,
+    pub sample_ts: u32,
+    pub leaf_hash_hex: String,
+    pub steps: Vec<OracleProofStepJson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsignedEpochBundle {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub root_hex: String,
+    pub payload_hash_hex: String,
+    pub leaves: Vec<FeedLeafJson>,
+    pub proofs: Vec<OracleProofJson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedEpochBundle {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub root_hex: String,
+    pub payload_hash_hex: String,
+    pub signer_id: u8,
+    pub signature: SignatureJson,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleFeedSummary {
+    pub feed_id: u16,
+    pub symbol: String,
+    #[serde(with = "u128_serde")]
+    pub median_price_wad: u128,
+    #[serde(with = "u128_serde")]
+    pub sigma0_wad: u128,
+    pub sample_ts: u32,
+    pub used_sources: usize,
+    #[serde(default)]
+    pub rejected_sources: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOracleBroadcast {
+    pub epoch_id: u64,
+    pub payload_hash_hex: String,
+    pub reserved_ts: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleCheckpointV1 {
+    pub version: u32,
+    pub cycle_count: u64,
+    pub last_epoch_id: u64,
+    pub last_epoch_ts: u32,
+    pub last_root_hex: String,
+    pub last_payload_hash_hex: String,
+    pub last_updated_ts: u64,
+    #[serde(default)]
+    pub feeds: Vec<OracleFeedSummary>,
+    #[serde(default)]
+    pub last_unsigned_bundle: Option<UnsignedEpochBundle>,
+    #[serde(default)]
+    pub last_signed_bundle: Option<SignedEpochBundle>,
+    /// Set before broadcast submission and cleared once broadcast succeeds, so
+    /// a crash/failure after leaf commit can never reuse the reserved epoch id
+    /// (AUD2-L7).
+    #[serde(default)]
+    pub pending_broadcast: Option<PendingOracleBroadcast>,
+}
+
+impl Default for OracleCheckpointV1 {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            cycle_count: 0,
+            last_epoch_id: 0,
+            last_epoch_ts: 0,
+            last_root_hex: String::new(),
+            last_payload_hash_hex: String::new(),
+            last_updated_ts: 0,
+            feeds: Vec::new(),
+            last_unsigned_bundle: None,
+            last_signed_bundle: None,
+            pending_broadcast: None,
+        }
+    }
+}
+
+pub struct EpochBundle {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub root: Hash32,
+    pub root_hex: String,
+    pub payload_hash: Hash32,
+    pub payload_hash_hex: String,
+    pub leaves: Vec<OraclePriceLeaf>,
+    pub proofs: BTreeMap<u16, OracleProof>,
+}
+
+pub fn build_epoch_bundle(
+    epoch_id: u64,
+    epoch_ts: u32,
+    feeds: &[AggregatedFeed],
+) -> CoreResult<EpochBundle> {
+    verify_canonical_feed_coverage(feeds)?;
+    let mut sorted = feeds.to_vec();
+    sorted.sort_by_key(|f| f.feed_id);
+    let leaves: Vec<OraclePriceLeaf> = sorted
+        .iter()
+        .map(|f| OraclePriceLeaf {
+            feed_id: f.feed_id,
+            price_wad: f.median_price_wad,
+            sigma_wad: f.sigma0_wad,
+            sample_ts: f.sample_ts,
+        })
+        .collect();
+    let tree = OracleMerkleTree::new(&leaves)?;
+    let root = tree.root();
+    let payload_hash = hash_oracle_epoch_payload(epoch_id, epoch_ts, &root);
+    let mut proofs = BTreeMap::new();
+    for leaf in &leaves {
+        proofs.insert(leaf.feed_id, tree.proof_for_feed(leaf.feed_id)?);
+    }
+    Ok(EpochBundle {
+        epoch_id,
+        epoch_ts,
+        root,
+        root_hex: hex::encode(root),
+        payload_hash,
+        payload_hash_hex: hex::encode(payload_hash),
+        leaves,
+        proofs,
+    })
+}
+
+impl EpochBundle {
+    pub fn to_unsigned_bundle_json(&self) -> UnsignedEpochBundle {
+        let leaves: Vec<FeedLeafJson> = self
+            .leaves
+            .iter()
+            .map(|l| FeedLeafJson {
+                feed_id: l.feed_id,
+                price_wad: l.price_wad,
+                sigma_wad: l.sigma_wad,
+                sample_ts: l.sample_ts,
+            })
+            .collect();
+        let mut proofs = Vec::new();
+        for leaf in &self.leaves {
+            if let Some(proof) = self.proofs.get(&leaf.feed_id) {
+                let leaf_hash = hash_oracle_leaf(leaf);
+                proofs.push(OracleProofJson {
+                    feed_id: proof.feed_id,
+                    price_wad: proof.price_wad,
+                    sigma_wad: proof.sigma_wad,
+                    sample_ts: proof.sample_ts,
+                    leaf_hash_hex: hex::encode(leaf_hash),
+                    steps: proof
+                        .steps
+                        .iter()
+                        .map(|s| OracleProofStepJson {
+                            is_right: s.is_right,
+                            sibling_hex: hex::encode(s.sibling),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        UnsignedEpochBundle {
+            epoch_id: self.epoch_id,
+            epoch_ts: self.epoch_ts,
+            root_hex: self.root_hex.clone(),
+            payload_hash_hex: self.payload_hash_hex.clone(),
+            leaves,
+            proofs,
+        }
+    }
+}
+
+// ============================================================================
+// Signer and broadcaster
+// ============================================================================
+
+pub struct OracleSigner {
+    pub keystore_path: PathBuf,
+    pub slot: u8,
+    passphrase: SecretVec,
+    pub signer_id: u8,
+    pub contract_addr: Hash32,
+    pub network_id: i32,
+    pub valid_until_sec: u32,
+}
+
+impl fmt::Debug for OracleSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OracleSigner")
+            .field("keystore_path", &self.keystore_path)
+            .field("slot", &self.slot)
+            .field("passphrase", &"<redacted>")
+            .field("signer_id", &self.signer_id)
+            .field("network_id", &self.network_id)
+            .field("valid_until_sec", &self.valid_until_sec)
+            .finish()
+    }
+}
+
+impl OracleSigner {
+    pub fn new(
+        keystore_path: PathBuf,
+        slot: u8,
+        passphrase: SecretVec,
+        signer_id: u8,
+        contract_addr: Hash32,
+        network_id: i32,
+        valid_until_sec: u32,
+    ) -> CoreResult<Self> {
+        if slot > 3 {
+            return Err(CoreError::invalid("keystore slot must be in 0..=3"));
+        }
+        if passphrase.is_empty() {
+            return Err(CoreError::invalid("keystore passphrase must not be empty"));
+        }
+        // Validate public metadata/header without decrypting at startup.
+        let _ = load_keystore(&keystore_path)?;
+        Ok(Self {
+            keystore_path,
+            slot,
+            passphrase,
+            signer_id,
+            contract_addr,
+            network_id,
+            valid_until_sec,
+        })
+    }
+}
+
+pub struct EpochSubmission {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub epoch_price_root: Hash32,
+    pub payload_hash: Hash32,
+    pub sigs: Vec<QuorumSigEntry>,
+    pub inline_pools: Vec<TonAddress>,
+    pub unsigned_bundle: UnsignedEpochBundle,
+}
+
+#[async_trait]
+pub trait EpochBroadcaster: Send + Sync {
+    async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()>;
+}
+
+pub struct NoopBroadcaster;
+
+#[async_trait]
+impl EpochBroadcaster for NoopBroadcaster {
+    async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()> {
+        log_info(
+            "aegis-oracle",
+            &format!(
+                "no broadcaster configured; checkpointed epoch={} payloadHash={} sigs={}",
+                submission.epoch_id,
+                hex::encode(submission.payload_hash),
+                submission.sigs.len()
+            ),
+        );
+        Ok(())
+    }
+}
+
+/// Complete unsigned `OP_ORACLE_UPDATE_EPOCH` transfer handed to the external
+/// wallet/KMS signer hook. The hook must wrap `body` (addressed to
+/// `destination`, the `OracleEpoch` contract) inside a signed TON external-in
+/// message BOC (wallet transaction with seqno/signature) ready for `sendBoc`.
+#[derive(Clone, Debug)]
+pub struct OracleEpochTxRequest {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub destination: TonAddress,
+    pub payload_hash: Hash32,
+    pub value_nano: u128,
+    pub body: Cell,
+}
+
+#[async_trait]
+pub trait OracleBocSigner: Send + Sync {
+    async fn sign_epoch(&self, request: &OracleEpochTxRequest) -> CoreResult<Vec<u8>>;
+}
+
+/// Production signer hook backed by an operator-supplied executable (KMS/HSM
+/// wallet wrapper). Receives the JSON request on stdin and prints
+/// `{"boc":"<base64 external-in message BOC>"}` (or bare base64/hex BOC).
+pub struct CommandOracleBocSigner {
+    program: PathBuf,
+    timeout_ms: u64,
+}
+
+impl std::fmt::Debug for CommandOracleBocSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandOracleBocSigner")
+            .field("program", &self.program)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl CommandOracleBocSigner {
+    pub fn new(program: PathBuf) -> CoreResult<Self> {
+        validate_signer_hook_file(&program, "ORACLE_SIGNER_HOOK_PATH")?;
+        Ok(Self {
+            program,
+            timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+        })
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> CoreResult<Self> {
+        if timeout_ms < 100 || timeout_ms > MAX_SIGNER_HOOK_TIMEOUT_MS {
+            return Err(CoreError::Config(format!(
+                "ORACLE_SIGNER_HOOK_TIMEOUT_MS must be in [100, {MAX_SIGNER_HOOK_TIMEOUT_MS}]"
+            )));
+        }
+        self.timeout_ms = timeout_ms;
+        Ok(self)
+    }
+}
+
+fn decode_oracle_boc_output(raw: &str) -> CoreResult<Vec<u8>> {
+    use base64::Engine;
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(CoreError::Protocol(
+            "oracle signer hook produced empty output".to_string(),
+        ));
+    }
+    let token = if text.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|_| {
+            CoreError::Protocol("oracle signer hook returned malformed JSON".to_string())
+        })?;
+        value
+            .get("boc")
+            .or_else(|| value.get("boc_base64"))
+            .or_else(|| value.get("signed_boc"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                CoreError::Protocol("oracle signer hook JSON missing boc".to_string())
+            })?
+            .to_string()
+    } else {
+        text.to_string()
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(token.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.as_bytes()))
+        .or_else(|_| {
+            let hexpart = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+                .unwrap_or(&token);
+            hex::decode(hexpart)
+        })
+        .map_err(|_| {
+            CoreError::Protocol("oracle signer hook output is not base64/hex".to_string())
+        })?;
+    if bytes.len() < 4 || bytes[..4] != [0xb5, 0xee, 0x9c, 0x72] {
+        return Err(CoreError::Protocol(
+            "oracle signer hook output is not a valid BOC".to_string(),
+        ));
+    }
+    if bytes.len() > 4_000_000 {
+        return Err(CoreError::Protocol(
+            "oracle signer hook output BOC exceeds max 4 MiB".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[async_trait]
+impl OracleBocSigner for CommandOracleBocSigner {
+    async fn sign_epoch(&self, request: &OracleEpochTxRequest) -> CoreResult<Vec<u8>> {
+        use base64::Engine;
+        let body_boc = request.body.to_boc();
+        let payload = serde_json::json!({
+            "epochId": request.epoch_id,
+            "epochTs": request.epoch_ts,
+            "payloadHash": hex::encode(request.payload_hash),
+            "destination": request.destination.to_raw_string(),
+            "oracleEpochAddress": request.destination.to_raw_string(),
+            "valueNano": request.value_nano.to_string(),
+            "bodyBoc": base64::engine::general_purpose::STANDARD.encode(&body_boc),
+            "bodyHash": hex::encode(request.body.hash()),
+        });
+        let input = serde_json::to_vec(&payload)?;
+        let program = self.program.clone();
+        let timeout_ms = self.timeout_ms;
+        let output = tokio::task::spawn_blocking(move || {
+            run_signer_hook(
+                &program,
+                &input,
+                timeout_ms,
+                MAX_SIGNER_HOOK_STDOUT_BYTES,
+                MAX_SIGNER_HOOK_STDERR_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Io(format!("oracle signer hook join error: {e}")))??;
+        if output.timed_out {
+            return Err(CoreError::Protocol(format!(
+                "oracle signer hook timed out after {} ms",
+                timeout_ms
+            )));
+        }
+        if !output.status_success {
+            return Err(CoreError::Protocol(format!(
+                "oracle signer hook exited with status {:?} (stderr capped at {} bytes)",
+                output.status_code,
+                output.stderr.len()
+            )));
+        }
+        if output.stdout_truncated || output.stdout.len() > MAX_SIGNER_HOOK_STDOUT_BYTES {
+            return Err(CoreError::Protocol(
+                "oracle signer hook stdout exceeds max 4 MiB".to_string(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        decode_oracle_boc_output(&text)
+    }
+}
+
+struct MsgBitCursor<'a> {
+    cell: &'a Cell,
+    pos: usize,
+}
+
+impl<'a> MsgBitCursor<'a> {
+    fn new(cell: &'a Cell) -> Self {
+        Self { cell, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.cell.bit_len().saturating_sub(self.pos)
+    }
+
+    fn ensure(&self, bits: usize) -> CoreResult<()> {
+        if self
+            .pos
+            .checked_add(bits)
+            .map(|end| end > self.cell.bit_len())
+            .unwrap_or(true)
+        {
+            return Err(CoreError::Protocol(
+                "truncated TON message cell".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_u64(&mut self, bits: usize) -> CoreResult<u64> {
+        if bits == 0 || bits > 64 {
+            return Err(CoreError::Protocol(
+                "invalid TON message bit width".to_string(),
+            ));
+        }
+        self.ensure(bits)?;
+        let value = self.cell.read_uint_bits(self.pos, bits)?.low_u64();
+        self.pos += bits;
+        Ok(value)
+    }
+
+    fn read_bit(&mut self) -> CoreResult<bool> {
+        Ok(self.read_u64(1)? != 0)
+    }
+
+    fn read_hash(&mut self) -> CoreResult<[u8; 32]> {
+        self.ensure(256)?;
+        let bytes = self.cell.read_uint_bits(self.pos, 256)?.to_be_bytes();
+        self.pos += 256;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, bits: usize) -> CoreResult<()> {
+        self.ensure(bits)?;
+        self.pos += bits;
+        Ok(())
+    }
+
+    fn read_coins(&mut self) -> CoreResult<()> {
+        let len = self.read_u64(4)? as usize;
+        if len > 15 {
+            return Err(CoreError::Protocol(
+                "Coins varuint length exceeds 15 bytes".to_string(),
+            ));
+        }
+        self.skip(len * 8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedStdAddress {
+    workchain: i8,
+    hash: [u8; 32],
+}
+
+fn read_std_address(
+    cursor: &mut MsgBitCursor<'_>,
+    allow_none: bool,
+) -> CoreResult<Option<ParsedStdAddress>> {
+    let tag = cursor.read_u64(2)?;
+    match tag {
+        0 if allow_none => Ok(None),
+        2 => {
+            let anycast = cursor.read_bit()?;
+            if anycast {
+                return Err(CoreError::Protocol(
+                    "anycast addresses are not supported".to_string(),
+                ));
+            }
+            let wc_raw = cursor.read_u64(8)? as u8;
+            let hash = cursor.read_hash()?;
+            Ok(Some(ParsedStdAddress {
+                workchain: wc_raw as i8,
+                hash,
+            }))
+        }
+        _ => Err(CoreError::Protocol(format!(
+            "unsupported MsgAddressInt tag {tag}"
+        ))),
+    }
+}
+
+fn parse_external_in_destination(cell: &Cell) -> CoreResult<ParsedStdAddress> {
+    let mut cursor = MsgBitCursor::new(cell);
+    let tag = cursor.read_u64(2)?;
+    if tag != 0b10 {
+        return Err(CoreError::Protocol(
+            "BOC root is not an external-in message (ext_in_msg_info$10)".to_string(),
+        ));
+    }
+    let src_tag = cursor.read_u64(2)?;
+    match src_tag {
+        0b00 => {}
+        0b01 => {
+            let len = cursor.read_u64(9)? as usize;
+            cursor.skip(len)?;
+        }
+        other => {
+            return Err(CoreError::Protocol(format!(
+                "external-in source has invalid MsgAddressExt tag {other}"
+            )))
+        }
+    }
+    let dest = read_std_address(&mut cursor, false)?
+        .ok_or_else(|| CoreError::Protocol("external-in destination missing".to_string()))?;
+    cursor.read_coins()?; // import_fee
+    if cursor.remaining() < 2 {
+        return Err(CoreError::Protocol(
+            "external-in message header truncated".to_string(),
+        ));
+    }
+    Ok(dest)
+}
+
+fn try_parse_internal_message(cell: &Cell) -> CoreResult<(TonAddress, Hash32)> {
+    let mut cursor = MsgBitCursor::new(cell);
+    if cursor.read_bit()? {
+        return Err(CoreError::Protocol("not int_msg_info$0".to_string()));
+    }
+    let _ihr_disabled = cursor.read_bit()?;
+    let _bounce = cursor.read_bit()?;
+    let _bounced = cursor.read_bit()?;
+    let _src = read_std_address(&mut cursor, true)?;
+    let dest = read_std_address(&mut cursor, false)?
+        .ok_or_else(|| CoreError::Protocol("internal message dest missing".to_string()))?;
+    cursor.read_coins()?; // value grams
+    if cursor.read_bit()? {
+        return Err(CoreError::Protocol(
+            "internal message extra currencies unsupported".to_string(),
+        ));
+    }
+    cursor.read_coins()?; // ihr_fee
+    cursor.read_coins()?; // fwd_fee
+    cursor.skip(64)?; // created_lt
+    cursor.skip(32)?; // created_at
+    if cursor.read_bit()? {
+        return Err(CoreError::Protocol(
+            "internal message state init unsupported in epoch wrapper".to_string(),
+        ));
+    }
+    let body_is_ref = cursor.read_bit()?;
+    let body_cell = if body_is_ref {
+        cell.refs().first().cloned().ok_or_else(|| {
+            CoreError::Protocol("internal message body ref missing".to_string())
+        })?
+    } else {
+        let remaining = cursor.remaining();
+        let mut builder = CellBuilder::new();
+        for _ in 0..remaining {
+            let bit = cursor.read_bit()?;
+            builder.store_bit(bit)?;
+        }
+        builder.build()?
+    };
+    Ok((
+        TonAddress::new(dest.workchain, dest.hash),
+        body_cell.hash(),
+    ))
+}
+
+fn find_matching_internal_message(
+    cell: &Cell,
+    expected_destination: &TonAddress,
+    expected_body_hash: &Hash32,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if let Ok((dest, body_hash)) = try_parse_internal_message(cell) {
+        if dest == *expected_destination && body_hash == *expected_body_hash {
+            return true;
+        }
+    }
+    cell.refs().iter().any(|child| {
+        find_matching_internal_message(child, expected_destination, expected_body_hash, depth + 1)
+    })
+}
+
+/// Strictly verifies a signer-returned BOC before `send_boc`:
+/// - valid BOC with exactly one root;
+/// - root is a TON external-in message (`ext_in_msg_info$10`) to a Basechain
+///   wallet (never the `OracleEpoch` contract itself, which forbids externals);
+/// - the cell tree contains an internal message whose destination equals
+///   `expected_destination` and whose body cell hash equals `expected_body`.
+pub fn validate_external_in_epoch_boc(
+    boc: &[u8],
+    expected_destination: &TonAddress,
+    expected_body: &Cell,
+) -> CoreResult<()> {
+    if !expected_destination.is_basechain() {
+        return Err(CoreError::Address(
+            "expected oracle epoch destination must be Basechain (wc=0)".to_string(),
+        ));
+    }
+    if boc.len() < 4 || boc[..4] != [0xb5, 0xee, 0x9c, 0x72] {
+        return Err(CoreError::Protocol(
+            "signed oracle BOC is missing valid BOC magic".to_string(),
+        ));
+    }
+    if boc.len() > 4_000_000 {
+        return Err(CoreError::Protocol(
+            "signed oracle BOC exceeds max 4 MiB".to_string(),
+        ));
+    }
+    let roots = Cell::from_boc(boc)
+        .map_err(|e| CoreError::Protocol(format!("signed oracle BOC is invalid: {e}")))?;
+    if roots.len() != 1 {
+        return Err(CoreError::Protocol(
+            "signed oracle BOC must contain exactly one root message".to_string(),
+        ));
+    }
+    let root = &roots[0];
+    let ext_dest = parse_external_in_destination(root)?;
+    if ext_dest.workchain != 0 {
+        return Err(CoreError::Address(
+            "external-in message destination must be Basechain (wc=0)".to_string(),
+        ));
+    }
+    if ext_dest == (ParsedStdAddress { workchain: expected_destination.workchain, hash: expected_destination.hash }) {
+        return Err(CoreError::Protocol(
+            "external-in message must target a wallet, not OracleEpoch.onExternalMessage (forbidden)"
+                .to_string(),
+        ));
+    }
+    let expected_hash = expected_body.hash();
+    if !find_matching_internal_message(root, expected_destination, &expected_hash, 0) {
+        return Err(CoreError::Protocol(format!(
+            "signed oracle BOC does not contain an internal message to {} with expected body hash {}",
+            expected_destination.to_raw_string(),
+            hex::encode(expected_hash)
+        )));
+    }
+    Ok(())
+}
+
+pub struct ToncenterEpochBroadcaster {
+    transport: Arc<dyn TonRpcTransport>,
+    oracle_epoch_address: TonAddress,
+    signer: Arc<dyn OracleBocSigner>,
+    forward_ton_amount: u128,
+    min_quorum: usize,
+}
+
+impl ToncenterEpochBroadcaster {
+    pub fn new(
+        transport: Arc<dyn TonRpcTransport>,
+        oracle_epoch_address: TonAddress,
+        signer: Arc<dyn OracleBocSigner>,
+        forward_ton_amount: u128,
+    ) -> CoreResult<Self> {
+        if !oracle_epoch_address.is_basechain() {
+            return Err(CoreError::Address(
+                "oracle epoch address must be Basechain (wc=0)".to_string(),
+            ));
+        }
+        if forward_ton_amount == 0 {
+            return Err(CoreError::Config(
+                "oracle broadcast forward_ton_amount must be > 0".to_string(),
+            ));
+        }
+        Ok(Self {
+            transport,
+            oracle_epoch_address,
+            signer,
+            forward_ton_amount,
+            min_quorum: 1,
+        })
+    }
+
+    pub fn with_min_quorum(mut self, min_quorum: usize) -> CoreResult<Self> {
+        if min_quorum == 0 || min_quorum > 32 {
+            return Err(CoreError::Config(
+                "ORACLE_MIN_QUORUM_SIGNATURES must be in [1, 32]".to_string(),
+            ));
+        }
+        self.min_quorum = min_quorum;
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl EpochBroadcaster for ToncenterEpochBroadcaster {
+    async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()> {
+        if submission.sigs.is_empty() {
+            return Err(CoreError::Protocol(
+                "cannot broadcast an unsigned oracle epoch".to_string(),
+            ));
+        }
+        if submission.sigs.len() < self.min_quorum {
+            return Err(CoreError::Protocol(format!(
+                "oracle quorum insufficient before broadcast: {} signature(s) < min quorum {} (ERR_PQ_QUORUM_INSUFFICIENT=106)",
+                submission.sigs.len(),
+                self.min_quorum
+            )));
+        }
+        let params = OracleEpochUpdateParams {
+            op_id: submission.epoch_id,
+            new_epoch: submission.epoch_id,
+            epoch_ts: submission.epoch_ts,
+            epoch_price_root: submission.epoch_price_root,
+            sigs: submission.sigs.clone(),
+            inline_pools: submission.inline_pools.clone(),
+        };
+        let built = build_oracle_update_epoch(&params)?;
+        if built.payload_hash != submission.payload_hash {
+            return Err(CoreError::Protocol(
+                "built OP_ORACLE_UPDATE_EPOCH payload hash does not match signed payload hash"
+                    .to_string(),
+            ));
+        }
+        let request = OracleEpochTxRequest {
+            epoch_id: submission.epoch_id,
+            epoch_ts: submission.epoch_ts,
+            destination: self.oracle_epoch_address,
+            payload_hash: built.payload_hash,
+            value_nano: self.forward_ton_amount,
+            body: built.body.clone(),
+        };
+        let signed_boc = self.signer.sign_epoch(&request).await?;
+        // Reject bare internal body cells / wrong destination / wrong body
+        // hash BEFORE calling sendBoc (AUD2-H1).
+        validate_external_in_epoch_boc(&signed_boc, &self.oracle_epoch_address, &built.body)?;
+        let rpc = AegisTonRpc::new(
+            self.transport.clone(),
+            self.oracle_epoch_address,
+            None,
+            None,
+        )?;
+        let res = rpc.send_boc(&signed_boc).await?;
+        if !res.accepted {
+            return Err(CoreError::RpcTransport(
+                "oracle epoch BOC was not accepted".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Oracle relayer daemon
+// ============================================================================
+
+pub struct OracleDaemon {
+    config: OracleRelayerConfig,
+    adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
+    store: CheckpointStore<OracleCheckpointV1>,
+    signers: Vec<Arc<OracleSigner>>,
+    broadcaster: Arc<dyn EpochBroadcaster>,
+    registry_client: Option<ProtocolRegistryClient>,
+    state: Option<OracleCheckpointV1>,
+}
+
+impl OracleDaemon {
+    pub fn new(
+        config: OracleRelayerConfig,
+        adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
+        signer: Option<Arc<OracleSigner>>,
+        broadcaster: Arc<dyn EpochBroadcaster>,
+    ) -> Self {
+        let store = CheckpointStore::new(config.checkpoint_path.clone());
+        Self {
+            config,
+            adapters,
+            store,
+            signers: signer.into_iter().collect(),
+            broadcaster,
+            registry_client: None,
+            state: None,
+        }
+    }
+
+    /// Installs a multi-signer quorum (ORACLE_QUORUM_SIGNERS_JSON).
+    pub fn with_signers(mut self, signers: Vec<Arc<OracleSigner>>) -> Self {
+        self.signers = signers;
+        self
+    }
+
+    /// Enables ProtocolRegistry auto-discovery for inline pool fan-out using
+    /// the supplied RPC transport (active V2 pools always + sunset V1 pools
+    /// while `B_total > 0`).
+    pub fn with_registry_transport(
+        mut self,
+        transport: Arc<dyn TonRpcTransport>,
+    ) -> CoreResult<Self> {
+        if let Some(addr) = self.config.protocol_registry_address {
+            self.registry_client = Some(ProtocolRegistryClient::new(transport, addr)?);
+        }
+        Ok(self)
+    }
+
+    pub fn with_registry_client(mut self, client: ProtocolRegistryClient) -> Self {
+        self.registry_client = Some(client);
+        self
+    }
+
+    async fn resolve_effective_inline_pools(&self) -> CoreResult<Vec<TonAddress>> {
+        let mut pools: Vec<TonAddress> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for addr in &self.config.inline_pools {
+            if seen.insert(addr.to_raw_string()) {
+                pools.push(*addr);
+            }
+        }
+        if let Some(client) = &self.registry_client {
+            let snapshot = client.resolve_markets(&[0, 1, 2]).await?;
+            let transport = client.transport();
+            for pool in snapshot.active_pools() {
+                if seen.insert(pool.pool_addr.to_raw_string()) {
+                    pools.push(pool.pool_addr);
+                }
+            }
+            for pool in snapshot.sunset_pools() {
+                if seen.contains(&pool.pool_addr.to_raw_string()) {
+                    continue;
+                }
+                let rpc = AegisTonRpc::new(transport.clone(), pool.pool_addr, None, None)?;
+                let has_debt = match rpc.get_pool_state().await {
+                    Ok(ps) => ps.b_total > 0,
+                    Err(_) => true, // fail-safe: keep servicing on RPC error
+                };
+                if has_debt {
+                    seen.insert(pool.pool_addr.to_raw_string());
+                    pools.push(pool.pool_addr);
+                }
+            }
+        }
+        if pools.len() > 32 {
+            return Err(CoreError::Protocol(
+                "ORACLE_INLINE_POOLS + ProtocolRegistry fan-out exceeds max 32 entries".to_string(),
+            ));
+        }
+        Ok(pools)
+    }
+
+    fn ensure_state(&mut self) -> CoreResult<&OracleCheckpointV1> {
+        if self.state.is_none() {
+            let loaded = self.store.load()?;
+            let cp = match loaded {
+                Some(cp) => {
+                    if cp.version != 1 {
+                        return Err(CoreError::invalid(format!(
+                            "unsupported oracle checkpoint version {}",
+                            cp.version
+                        )));
+                    }
+                    cp
+                }
+                None => OracleCheckpointV1::default(),
+            };
+            self.state = Some(cp);
+        }
+        self.state
+            .as_ref()
+            .ok_or_else(|| CoreError::invalid("oracle relayer state not initialized"))
+    }
+
+    pub fn state(&self) -> Option<&OracleCheckpointV1> {
+        self.state.as_ref()
+    }
+
+    pub fn config(&self) -> &OracleRelayerConfig {
+        &self.config
+    }
+
+    pub async fn run_cycle(&mut self, now_ts: Option<u64>) -> CoreResult<OracleCheckpointV1> {
+        if !self.signers.is_empty() && self.config.min_sources < 2 {
+            return Err(CoreError::Config(
+                "MIN_SOURCES must be >= 2 when oracle signing is enabled (single-source quorum forbidden)"
+                    .to_string(),
+            ));
+        }
+        let now = now_ts.unwrap_or_else(system_now_sec);
+        if now > u32::MAX as u64 {
+            return Err(CoreError::invalid(
+                "observation timestamp exceeds uint32 epochTs range",
+            ));
+        }
+        let prev = self.ensure_state()?.clone();
+        assert_oracle_epoch_timestamp_bounds(
+            now as u32,
+            now,
+            prev.last_epoch_ts,
+            self.config.future_skew_sec,
+        )?;
+
+        let mut aggregated: Vec<AggregatedFeed> = Vec::with_capacity(CANONICAL_FEED_IDS.len());
+        for feed_id in CANONICAL_FEED_IDS {
+            let adapters = self.adapters.get(&feed_id).cloned().unwrap_or_default();
+            if adapters.is_empty() {
+                return Err(CoreError::config(format!(
+                    "OracleDaemon: no adapters configured for feed {feed_id}"
+                )));
+            }
+            let collection = collect_quotes(&adapters).await;
+            for failure in &collection.failures {
+                log_warn(
+                    "aegis-oracle",
+                    &format!(
+                        "feed {feed_id} source {} rejected: {}",
+                        failure.source_id, failure.error
+                    ),
+                );
+            }
+            let opts = AggregatorOptions {
+                now_ts: now,
+                max_age_sec: self.config.max_source_age_sec,
+                future_skew_sec: self.config.future_skew_sec,
+                min_sources: self.config.min_sources,
+                ..AggregatorOptions::default()
+            };
+            let agg = aggregate_feed(feed_id, &collection.quotes, &opts)?;
+            aggregated.push(agg);
+        }
+
+        let next_epoch_id = {
+            let next = prev
+                .last_epoch_id
+                .checked_add(1)
+                .ok_or_else(|| CoreError::overflow("epoch id overflow"))?;
+            if next >= self.config.start_epoch_id {
+                next
+            } else {
+                self.config.start_epoch_id
+            }
+        };
+        let bundle = build_epoch_bundle(next_epoch_id, now as u32, &aggregated)?;
+        // Inline pool fan-out (static + ProtocolRegistry active/sunset-with-debt)
+        // is bound into the signed payload hash (H2/H3 fix).
+        let effective_inline_pools = self.resolve_effective_inline_pools().await?;
+        let payload_hash = if effective_inline_pools.is_empty() {
+            bundle.payload_hash
+        } else {
+            let inline_cell = pack_address_list_cell(&effective_inline_pools)?;
+            compute_oracle_epoch_payload_hash_with_inline_pools(
+                bundle.epoch_id,
+                bundle.epoch_ts,
+                &bundle.root,
+                &inline_cell,
+            )
+        };
+        let mut unsigned_bundle = bundle.to_unsigned_bundle_json();
+        unsigned_bundle.payload_hash_hex = hex::encode(payload_hash);
+
+        let contract_addr = self
+            .signers
+            .first()
+            .map(|s| s.contract_addr)
+            .or_else(|| self.config.oracle_epoch_address.map(|a| a.hash))
+            .unwrap_or([0u8; 32]);
+        let local_ids: std::collections::BTreeSet<u8> =
+            self.signers.iter().map(|s| s.signer_id).collect();
+        let cosigner_entries = match &self.config.cosigner_signatures_dir {
+            Some(dir) => collect_cosigner_attestations(
+                dir,
+                bundle.epoch_id,
+                bundle.epoch_ts,
+                &bundle.root_hex,
+                &payload_hash,
+                &contract_addr,
+                self.config.network_id,
+                now,
+                &local_ids,
+            )?,
+            None => Vec::new(),
+        };
+        let live_broadcast_enabled =
+            self.config.rpc_endpoint.is_some() && self.config.oracle_epoch_address.is_some();
+        if live_broadcast_enabled
+            && self.signers.len() + cosigner_entries.len()
+                < self.config.min_quorum_signatures
+        {
+            return Err(CoreError::Protocol(format!(
+                "oracle quorum insufficient before broadcast: assembled {} signature source(s) < min quorum {} (ERR_PQ_QUORUM_INSUFFICIENT=106; configure ORACLE_QUORUM_SIGNERS_JSON or ORACLE_COSIGNER_SIGNATURES_DIR)",
+                self.signers.len() + cosigner_entries.len(),
+                self.config.min_quorum_signatures
+            )));
+        }
+
+        let mut signed_bundle: Option<SignedEpochBundle> = None;
+        let mut sigs: Vec<QuorumSigEntry> = Vec::new();
+        let mut seen_signer_ids: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+        for signer in &self.signers {
+            if !seen_signer_ids.insert(signer.signer_id) {
+                return Err(CoreError::Config(format!(
+                    "duplicate oracle signer_id {} in quorum configuration",
+                    signer.signer_id
+                )));
+            }
+            let valid_until = now
+                .checked_add(signer.valid_until_sec as u64)
+                .filter(|v| *v <= u32::MAX as u64)
+                .ok_or_else(|| CoreError::overflow("valid_until exceeds uint32"))?
+                as u32;
+            let fields = MessageFields {
+                workchain: 0,
+                contract_addr: signer.contract_addr,
+                network_id: signer.network_id,
+                valid_until,
+                payload_hash,
+            };
+            let signed = sign_with_message_fields(
+                &signer.keystore_path,
+                Some(signer.slot),
+                None,
+                signer.passphrase.as_bytes(),
+                &fields,
+            )?;
+            let wots = signature_json_to_wots(&signed.signature)?;
+            sigs.push(QuorumSigEntry {
+                signer_id: signer.signer_id,
+                signature: wots,
+            });
+            if signed_bundle.is_none() {
+                signed_bundle = Some(SignedEpochBundle {
+                    epoch_id: bundle.epoch_id,
+                    epoch_ts: bundle.epoch_ts,
+                    root_hex: bundle.root_hex.clone(),
+                    payload_hash_hex: hex::encode(payload_hash),
+                    signer_id: signer.signer_id,
+                    signature: signed.signature,
+                });
+            }
+        }
+        for (entry, bundle_json) in cosigner_entries {
+            if !seen_signer_ids.insert(entry.signer_id) {
+                continue;
+            }
+            sigs.push(entry);
+            if signed_bundle.is_none() {
+                signed_bundle = Some(bundle_json);
+            }
+        }
+        sigs.sort_by_key(|s| s.signer_id);
+        if sigs.len() > aegis_core::ton::payloads::MAX_QUORUM_SIGS {
+            return Err(CoreError::Protocol(format!(
+                "oracle quorum assembled {} signatures exceeds max {}",
+                sigs.len(),
+                aegis_core::ton::payloads::MAX_QUORUM_SIGS
+            )));
+        }
+        if live_broadcast_enabled && sigs.len() < self.config.min_quorum_signatures {
+            return Err(CoreError::Protocol(format!(
+                "oracle quorum insufficient before broadcast: assembled {} signature(s) < min quorum {} (ERR_PQ_QUORUM_INSUFFICIENT=106)",
+                sigs.len(),
+                self.config.min_quorum_signatures
+            )));
+        }
+
+        let next = OracleCheckpointV1 {
+            version: 1,
+            cycle_count: prev.cycle_count.saturating_add(1),
+            last_epoch_id: bundle.epoch_id,
+            last_epoch_ts: bundle.epoch_ts,
+            last_root_hex: bundle.root_hex.clone(),
+            last_payload_hash_hex: hex::encode(payload_hash),
+            last_updated_ts: now,
+            feeds: aggregated
+                .iter()
+                .map(|f| OracleFeedSummary {
+                    feed_id: f.feed_id,
+                    symbol: f.symbol.clone(),
+                    median_price_wad: f.median_price_wad,
+                    sigma0_wad: f.sigma0_wad,
+                    sample_ts: f.sample_ts,
+                    used_sources: f.used_sources,
+                    rejected_sources: f.rejected_sources.clone(),
+                })
+                .collect(),
+            last_unsigned_bundle: Some(unsigned_bundle.clone()),
+            last_signed_bundle: signed_bundle.clone(),
+            pending_broadcast: None,
+        };
+
+        if let Some(_signed) = &signed_bundle {
+            // Persist reserved-epoch intent BEFORE broadcast so a crash or
+            // broadcast failure after leaf commit cannot reuse this epoch id
+            // or leaf on retry (AUD2-L7).
+            let mut reserved = next.clone();
+            reserved.pending_broadcast = Some(PendingOracleBroadcast {
+                epoch_id: bundle.epoch_id,
+                payload_hash_hex: hex::encode(payload_hash),
+                reserved_ts: now,
+            });
+            self.store.save(&reserved)?;
+            self.state = Some(reserved);
+
+            let submission = EpochSubmission {
+                epoch_id: bundle.epoch_id,
+                epoch_ts: bundle.epoch_ts,
+                epoch_price_root: bundle.root,
+                payload_hash,
+                sigs,
+                inline_pools: effective_inline_pools.clone(),
+                unsigned_bundle: unsigned_bundle.clone(),
+            };
+            self.broadcaster.broadcast(&submission).await?;
+        }
+
+        if self.config.bundle_out_path.is_some() {
+            // Standalone unsigned bundle artifact (indexer/liquidator can point
+            // ORACLE_BUNDLE_PATH / ORACLE_CHECKPOINT_PATH at this file).
+            if let Some(path) = &self.config.bundle_out_path {
+                write_json_atomic(path, &unsigned_bundle)?;
+            }
+        }
+        self.store.save(&next)?;
+        self.state = Some(next.clone());
+        Ok(next)
+    }
+}
+
+fn decode_hash32_hex(raw: &str, label: &str) -> CoreResult<[u8; 32]> {
+    let s = raw.trim();
+    let bytes = hex::decode(s)
+        .map_err(|_| CoreError::Protocol(format!("{label} must be 64 hex characters")))?;
+    if bytes.len() != 32 {
+        return Err(CoreError::Protocol(format!(
+            "{label} must be 32 bytes"
+        )));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn collect_cosigner_attestations(
+    dir: &std::path::Path,
+    epoch_id: u64,
+    epoch_ts: u32,
+    root_hex: &str,
+    payload_hash: &[u8; 32],
+    contract_addr: &[u8; 32],
+    network_id: i32,
+    now: u64,
+    exclude_ids: &std::collections::BTreeSet<u8>,
+) -> CoreResult<Vec<(QuorumSigEntry, SignedEpochBundle)>> {
+    let metadata = match std::fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CoreError::Io(format!(
+                "failed to stat ORACLE_COSIGNER_SIGNATURES_DIR {}: {e}",
+                dir.display()
+            )))
+        }
+    };
+    if !metadata.is_dir() {
+        return Err(CoreError::Config(format!(
+            "ORACLE_COSIGNER_SIGNATURES_DIR is not a directory: {}",
+            dir.display()
+        )));
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| {
+        CoreError::Io(format!(
+            "failed to read ORACLE_COSIGNER_SIGNATURES_DIR {}: {e}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths.truncate(256);
+    let expected_payload_hex = hex::encode(payload_hash);
+    let expected_root = root_hex.to_ascii_lowercase();
+    let mut out: Vec<(QuorumSigEntry, SignedEpochBundle)> = Vec::new();
+    let mut seen_ids = exclude_ids.clone();
+    for path in paths {
+        if out.len() + seen_ids.len() >= 64 {
+            break;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > 1_048_576 {
+            log_warn(
+                "aegis-oracle",
+                &format!(
+                    "ignoring oversized cosigner attestation {}",
+                    path.display()
+                ),
+            );
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!("ignoring malformed cosigner JSON {}", path.display()),
+                );
+                continue;
+            }
+        };
+        let obj = value
+            .get("lastSignedBundle")
+            .or_else(|| value.get("last_signed_bundle"))
+            .unwrap_or(&value);
+        let field_str = |names: &[&str]| -> Option<String> {
+            let o = obj.as_object()?;
+            names.iter().find_map(|n| {
+                o.get(*n).and_then(|v| v.as_str().map(|s| s.to_string()))
+            })
+        };
+        let field_u64 = |names: &[&str]| -> Option<u64> {
+            let o = obj.as_object()?;
+            names.iter().find_map(|n| {
+                o.get(*n).and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+            })
+        };
+        let Some(att_epoch_id) = field_u64(&["epochId", "epoch_id"]) else {
+            continue;
+        };
+        let Some(att_epoch_ts) = field_u64(&["epochTs", "epoch_ts"]) else {
+            continue;
+        };
+        let Some(att_root) = field_str(&["rootHex", "root_hex"]) else {
+            continue;
+        };
+        let Some(att_payload) = field_str(&["payloadHashHex", "payload_hash_hex"]) else {
+            continue;
+        };
+        let Some(signer_id_u64) = field_u64(&["signerId", "signer_id"]) else {
+            continue;
+        };
+        let Ok(signer_id) = u8::try_from(signer_id_u64) else {
+            continue;
+        };
+        if att_epoch_id != epoch_id
+            || att_epoch_ts != epoch_ts as u64
+            || att_root.to_ascii_lowercase() != expected_root
+            || att_payload.to_ascii_lowercase() != expected_payload_hex
+            || seen_ids.contains(&signer_id)
+        {
+            continue;
+        }
+        let Some(sig_val) = obj.get("signature") else {
+            continue;
+        };
+        let signature: SignatureJson = match serde_json::from_value(sig_val.clone()) {
+            Ok(s) => s,
+            Err(_) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!("ignoring malformed cosigner signature {}", path.display()),
+                );
+                continue;
+            }
+        };
+        if signature.valid_until as u64 > u32::MAX as u64
+            || (signature.valid_until as u64) < now
+        {
+            continue;
+        }
+        let wots = match signature_json_to_wots(&signature) {
+            Ok(w) => w,
+            Err(_) => continue,
+        };
+        let msg_hash = aegis_core::compute_msg_hash(
+            0,
+            contract_addr,
+            network_id,
+            wots.leaf_idx,
+            wots.valid_until,
+            payload_hash,
+        );
+        if signature.msg_hash.to_ascii_lowercase() != hex::encode(msg_hash) {
+            continue;
+        }
+        let (Some(root_raw), Some(pk_raw), Some(height)) = (
+            signature.root_hex.as_deref(),
+            signature.pk_seed_hex.as_deref(),
+            signature.height,
+        ) else {
+            log_warn(
+                "aegis-oracle",
+                &format!(
+                    "ignoring cosigner attestation without root/pkSeed/height {}",
+                    path.display()
+                ),
+            );
+            continue;
+        };
+        let (Ok(root), Ok(pk)) = (
+            decode_hash32_hex(root_raw, "signature.rootHex"),
+            decode_hash32_hex(pk_raw, "signature.pkSeedHex"),
+        ) else {
+            continue;
+        };
+        if !aegis_core::verify_with_height(&wots, &msg_hash, &pk, &root, height) {
+            log_warn(
+                "aegis-oracle",
+                &format!(
+                    "ignoring cosigner attestation with invalid WOTS signature {}",
+                    path.display()
+                ),
+            );
+            continue;
+        }
+        seen_ids.insert(signer_id);
+        out.push((
+            QuorumSigEntry {
+                signer_id,
+                signature: wots,
+            },
+            SignedEpochBundle {
+                epoch_id,
+                epoch_ts,
+                root_hex: att_root,
+                payload_hash_hex: expected_payload_hex.clone(),
+                signer_id,
+                signature,
+            },
+        ));
+    }
+    out.sort_by_key(|(entry, _)| entry.signer_id);
+    Ok(out)
+}
+
+pub struct OracleDaemonDeps {
+    pub adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
+    pub signer: Option<Arc<OracleSigner>>,
+    pub broadcaster: Arc<dyn EpochBroadcaster>,
+}
+
+pub async fn run_oracle_daemon(
+    config: OracleRelayerConfig,
+    deps: OracleDaemonDeps,
+) -> CoreResult<()> {
+    let signers: Vec<Arc<OracleSigner>> = deps.signer.into_iter().collect();
+    run_oracle_daemon_with_signers(config, deps.adapters, signers, deps.broadcaster).await
+}
+
+async fn run_oracle_daemon_with_signers(
+    config: OracleRelayerConfig,
+    adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
+    signers: Vec<Arc<OracleSigner>>,
+    broadcaster: Arc<dyn EpochBroadcaster>,
+) -> CoreResult<()> {
+    let poll_interval_ms = config.poll_interval_ms;
+    let max_errors = config.max_consecutive_errors;
+    let healthcheck = config.healthcheck_path.clone();
+    let mut daemon_inner = OracleDaemon::new(
+        config.clone(),
+        adapters,
+        None,
+        broadcaster,
+    )
+    .with_signers(signers);
+    if config.protocol_registry_address.is_some() {
+        let endpoint = config.rpc_endpoint.clone().ok_or_else(|| {
+            CoreError::Config(
+                "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+            )
+        })?;
+        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+        let version = if endpoint.contains("/api/v3") {
+            ToncenterApiVersion::V3
+        } else {
+            ToncenterApiVersion::V2
+        };
+        let tc_cfg = match version {
+            ToncenterApiVersion::V2 => {
+                ToncenterConfig::v2(endpoint, config.rpc_api_key.clone())?
+            }
+            ToncenterApiVersion::V3 => {
+                ToncenterConfig::v3(endpoint, config.rpc_api_key.clone())?
+            }
+        };
+        let transport: Arc<dyn TonRpcTransport> =
+            Arc::new(ToncenterTransport::new(http, tc_cfg));
+        daemon_inner = daemon_inner.with_registry_transport(transport)?;
+    }
+    let daemon = Arc::new(tokio::sync::Mutex::new(daemon_inner));
+    run_daemon_loop(
+        "aegis-oracle",
+        poll_interval_ms,
+        max_errors,
+        healthcheck,
+        move || {
+            let daemon = daemon.clone();
+            async move {
+                let cp = daemon.lock().await.run_cycle(None).await?;
+                let root_prefix: String = cp.last_root_hex.chars().take(12).collect();
+                log_info(
+                    "aegis-oracle",
+                    &format!(
+                        "epoch={} ts={} root=0x{}…",
+                        cp.last_epoch_id, cp.last_epoch_ts, root_prefix
+                    ),
+                );
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+fn resolve_signer_passphrase(
+    config: &OracleRelayerConfig,
+    signer: &QuorumSignerConfig,
+    env: &EnvMap,
+) -> CoreResult<SecretVec> {
+    if let Some(path) = &signer.passphrase_file {
+        return load_passphrase_file(path);
+    }
+    if let Some(var) = &signer.passphrase_env {
+        let raw = env.get(var).ok_or_else(|| {
+            CoreError::Config(format!(
+                "quorum signer {} passphrase env {var} is not set",
+                signer.signer_id
+            ))
+        })?;
+        if raw.is_empty() {
+            return Err(CoreError::Config(format!(
+                "quorum signer {} passphrase env {var} is empty",
+                signer.signer_id
+            )));
+        }
+        if raw.len() > 4096 {
+            return Err(CoreError::Config(
+                "AEGIS passphrase exceeds max length 4096".to_string(),
+            ));
+        }
+        return Ok(SecretVec::new(raw.as_bytes().to_vec()));
+    }
+    if let Some(path) = &config.passphrase_file {
+        return load_passphrase_file(path);
+    }
+    let raw = env
+        .get("AEGIS_PASSPHRASE")
+        .ok_or_else(|| CoreError::Config("AEGIS_PASSPHRASE is not set".to_string()))?;
+    if raw.is_empty() {
+        return Err(CoreError::Config(
+            "AEGIS_PASSPHRASE must not be empty".to_string(),
+        ));
+    }
+    if raw.len() > 4096 {
+        return Err(CoreError::Config(
+            "AEGIS_PASSPHRASE exceeds max length 4096".to_string(),
+        ));
+    }
+    Ok(SecretVec::new(raw.as_bytes().to_vec()))
+}
+
+/// Builds the active Oracle signer quorum: prefers `ORACLE_QUORUM_SIGNERS_JSON`
+/// multi-signer entries, otherwise falls back to the single legacy keystore.
+pub fn build_signers_from_env(
+    config: &OracleRelayerConfig,
+    env: &EnvMap,
+) -> CoreResult<Vec<Arc<OracleSigner>>> {
+    if config.quorum_signers.is_empty() {
+        return Ok(build_signer_from_env(config, env)?.into_iter().collect());
+    }
+    let contract = config
+        .oracle_epoch_address
+        .ok_or_else(|| CoreError::Config("ORACLE_EPOCH_ADDRESS is required".to_string()))?;
+    let mut out = Vec::with_capacity(config.quorum_signers.len());
+    for signer_cfg in &config.quorum_signers {
+        let passphrase = resolve_signer_passphrase(config, signer_cfg, env)?;
+        let signer = OracleSigner::new(
+            signer_cfg.keystore_path.clone(),
+            signer_cfg.keystore_slot,
+            passphrase,
+            signer_cfg.signer_id,
+            contract.hash,
+            signer_cfg.network_id.unwrap_or(config.network_id),
+            signer_cfg.valid_until_sec.unwrap_or(config.valid_until_sec),
+        )?;
+        out.push(Arc::new(signer));
+    }
+    Ok(out)
+}
+
+pub fn build_signer_from_env(
+    config: &OracleRelayerConfig,
+    env: &EnvMap,
+) -> CoreResult<Option<Arc<OracleSigner>>> {
+    let Some(keystore_path) = &config.keystore_path else {
+        return Ok(None);
+    };
+    let contract = config
+        .oracle_epoch_address
+        .ok_or_else(|| CoreError::Config("ORACLE_EPOCH_ADDRESS is required".to_string()))?;
+    let passphrase = if let Some(path) = &config.passphrase_file {
+        load_passphrase_file(path)?
+    } else {
+        let raw = env
+            .get("AEGIS_PASSPHRASE")
+            .ok_or_else(|| CoreError::Config("AEGIS_PASSPHRASE is not set".to_string()))?;
+        if raw.is_empty() {
+            return Err(CoreError::Config(
+                "AEGIS_PASSPHRASE must not be empty".to_string(),
+            ));
+        }
+        if raw.len() > 4096 {
+            return Err(CoreError::Config(
+                "AEGIS_PASSPHRASE exceeds max length 4096".to_string(),
+            ));
+        }
+        SecretVec::new(raw.as_bytes().to_vec())
+    };
+    let signer = OracleSigner::new(
+        keystore_path.clone(),
+        config.keystore_slot,
+        passphrase,
+        config.signer_id,
+        contract.hash,
+        config.network_id,
+        config.valid_until_sec,
+    )?;
+    Ok(Some(Arc::new(signer)))
+}
+
+pub fn build_broadcaster_from_env(
+    config: &OracleRelayerConfig,
+    http: Arc<dyn HttpTransport>,
+) -> CoreResult<Arc<dyn EpochBroadcaster>> {
+    match (&config.rpc_endpoint, &config.oracle_epoch_address) {
+        (Some(endpoint), Some(addr)) => {
+            let hook_path = config.oracle_signer_hook_path.clone().ok_or_else(|| {
+                CoreError::Config(
+                    "live oracle broadcast requires ORACLE_SIGNER_HOOK_PATH (external wallet/KMS signer hook)"
+                        .to_string(),
+                )
+            })?;
+            validate_signer_hook_file(&hook_path, "ORACLE_SIGNER_HOOK_PATH")?;
+            let signer: Arc<dyn OracleBocSigner> = Arc::new(
+                CommandOracleBocSigner::new(hook_path)?
+                    .with_timeout_ms(config.oracle_signer_hook_timeout_ms)?,
+            );
+            let version = if endpoint.contains("/api/v3") {
+                ToncenterApiVersion::V3
+            } else {
+                ToncenterApiVersion::V2
+            };
+            let tc_cfg = match version {
+                ToncenterApiVersion::V2 => {
+                    ToncenterConfig::v2(endpoint.clone(), config.rpc_api_key.clone())?
+                }
+                ToncenterApiVersion::V3 => {
+                    ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
+                }
+            };
+            let transport: Arc<dyn TonRpcTransport> =
+                Arc::new(ToncenterTransport::new(http, tc_cfg));
+            Ok(Arc::new(
+                ToncenterEpochBroadcaster::new(
+                    transport,
+                    *addr,
+                    signer,
+                    config.forward_ton_amount,
+                )?
+                .with_min_quorum(config.min_quorum_signatures)?,
+            ))
+        }
+        _ => Ok(Arc::new(NoopBroadcaster)),
+    }
+}
+
+pub async fn run_from_env(env: &EnvMap) -> CoreResult<()> {
+    let config = load_oracle_relayer_config(env)?;
+    let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+    let adapters = create_oracle_feed_adapters(&config, http.clone(), None)?;
+    let signers = build_signers_from_env(&config, env)?;
+    let broadcaster = build_broadcaster_from_env(&config, http)?;
+    run_oracle_daemon_with_signers(config, adapters, signers, broadcaster).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::keystore::{create_keystore_from_seeds, load_keystore, write_keystore_atomic};
+    use aegis_core::oracle::aggregator::PriceQuote;
+    use aegis_core::verify_with_height;
+    use aegis_core::{compute_msg_hash, hash_oracle_epoch_payload, OracleMerkleTree};
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    struct FixedAdapter {
+        id: String,
+        price: u128,
+        sigma: u128,
+        ts: u32,
+    }
+
+    #[async_trait]
+    impl PriceSourceAdapter for FixedAdapter {
+        fn source_id(&self) -> &str {
+            &self.id
+        }
+        async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+            Ok(PriceQuote {
+                source_id: self.id.clone(),
+                price_wad: self.price,
+                sigma_wad: self.sigma,
+                sample_ts: self.ts,
+            })
+        }
+    }
+
+    fn fixed_adapters(ts: u32) -> HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> {
+        let mut map: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
+        let mk = |prefix: &str, price: u128, sigma: u128| -> Vec<Arc<dyn PriceSourceAdapter>> {
+            vec![
+                Arc::new(FixedAdapter {
+                    id: format!("{prefix}-a"),
+                    price,
+                    sigma,
+                    ts,
+                }),
+                Arc::new(FixedAdapter {
+                    id: format!("{prefix}-b"),
+                    price: price + price / 1000,
+                    sigma,
+                    ts,
+                }),
+                Arc::new(FixedAdapter {
+                    id: format!("{prefix}-c"),
+                    price: price - price / 1000,
+                    sigma,
+                    ts,
+                }),
+            ]
+        };
+        map.insert(
+            FEED_ID_TON,
+            mk("ton", 2_500_000_000_000_000_000, 10_000_000_000_000_000),
+        );
+        map.insert(
+            FEED_ID_USDT,
+            mk("usdt", 1_000_000_000_000_000_000, 1_000_000_000_000_000),
+        );
+        map.insert(
+            FEED_ID_TSTON,
+            mk("tston", 2_600_000_000_000_000_000, 20_000_000_000_000_000),
+        );
+        map
+    }
+
+    fn base_config(dir: &std::path::Path) -> OracleRelayerConfig {
+        OracleRelayerConfig {
+            checkpoint_path: dir.join("oracle-state.json"),
+            poll_interval_ms: 1000,
+            max_consecutive_errors: 10,
+            healthcheck_path: None,
+            max_source_age_sec: 60,
+            future_skew_sec: 5,
+            source_timeout_ms: 5_000,
+            min_sources: 3,
+            start_epoch_id: 1,
+            pyth_base_url: "https://hermes.pyth.network".to_string(),
+            pyth_api_key: None,
+            pyth_ton_price_id: DEFAULT_PYTH_TON_PRICE_ID.to_string(),
+            pyth_usdt_price_id: DEFAULT_PYTH_USDT_PRICE_ID.to_string(),
+            binance_base_url: "https://api.binance.com".to_string(),
+            binance_ton_symbol: "TONUSDT".to_string(),
+            binance_usdt_symbol: "USDCUSDT".to_string(),
+            okx_base_url: "https://www.okx.com".to_string(),
+            okx_ton_inst_id: "TON-USDT".to_string(),
+            okx_usdt_inst_id: "USDT-USDC".to_string(),
+            stonfi_base_url: "https://api.ston.fi".to_string(),
+            stonfi_ton_asset: DEFAULT_TON_ASSET.to_string(),
+            stonfi_usdt_asset: DEFAULT_USDT_ASSET.to_string(),
+            stonfi_tston_asset: DEFAULT_TSTON_ASSET.to_string(),
+            dedust_base_url: "https://api.dedust.io".to_string(),
+            dedust_ton_usdt_pool: None,
+            dedust_tston_ton_pool: None,
+            tonstakers_base_url: "https://api.tonstakers.com".to_string(),
+            keystore_path: None,
+            keystore_slot: 0,
+            passphrase_file: None,
+            signer_id: 1,
+            oracle_epoch_address: None,
+            network_id: -239,
+            valid_until_sec: 300,
+            rpc_endpoint: None,
+            rpc_api_key: None,
+            inline_pools: Vec::new(),
+            protocol_registry_address: None,
+            oracle_signer_hook_path: None,
+            oracle_signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+            forward_ton_amount: 50_000_000,
+            quorum_signers: Vec::new(),
+            cosigner_signatures_dir: None,
+            min_quorum_signatures: 2,
+            bundle_out_path: None,
+        }
+    }
+
+    struct RecordingBroadcaster {
+        submissions: Mutex<Vec<EpochSubmission>>,
+        fail: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl EpochBroadcaster for RecordingBroadcaster {
+        async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()> {
+            if *self.fail.lock().unwrap() {
+                return Err(CoreError::Http("broadcast failed".to_string()));
+            }
+            self.submissions.lock().unwrap().push(EpochSubmission {
+                epoch_id: submission.epoch_id,
+                epoch_ts: submission.epoch_ts,
+                epoch_price_root: submission.epoch_price_root,
+                payload_hash: submission.payload_hash,
+                sigs: submission.sigs.clone(),
+                inline_pools: submission.inline_pools.clone(),
+                unsigned_bundle: submission.unsigned_bundle.clone(),
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unsigned_cycle_builds_bundle_and_checkpoints_payload_hash() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster.clone(),
+        );
+        let cp = daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        assert_eq!(cp.cycle_count, 1);
+        assert_eq!(cp.last_epoch_id, 1);
+        assert_eq!(cp.last_epoch_ts, 1_700_000_000);
+        assert_eq!(cp.feeds.len(), 3);
+        assert!(cp.last_signed_bundle.is_none());
+        let unsigned = cp.last_unsigned_bundle.as_ref().unwrap();
+        assert_eq!(unsigned.leaves.len(), 3);
+        assert_eq!(unsigned.proofs.len(), 3);
+        // Verify checkpointed root/payload hash against independently rebuilt tree.
+        let leaves: Vec<OraclePriceLeaf> = unsigned
+            .leaves
+            .iter()
+            .map(|l| OraclePriceLeaf {
+                feed_id: l.feed_id,
+                price_wad: l.price_wad,
+                sigma_wad: l.sigma_wad,
+                sample_ts: l.sample_ts,
+            })
+            .collect();
+        let tree = OracleMerkleTree::new(&leaves).unwrap();
+        assert_eq!(unsigned.root_hex, hex::encode(tree.root()));
+        let expected_payload = hash_oracle_epoch_payload(1, 1_700_000_000, &tree.root());
+        assert_eq!(unsigned.payload_hash_hex, hex::encode(expected_payload));
+        assert_eq!(cp.last_root_hex, unsigned.root_hex);
+        assert_eq!(cp.last_payload_hash_hex, unsigned.payload_hash_hex);
+        // Unsigned mode does not broadcast.
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        // Proof verification: rebuild each proof and check inclusion.
+        for proof_json in &unsigned.proofs {
+            let proof = OracleProof {
+                feed_id: proof_json.feed_id,
+                price_wad: proof_json.price_wad,
+                sigma_wad: proof_json.sigma_wad,
+                sample_ts: proof_json.sample_ts,
+                steps: proof_json
+                    .steps
+                    .iter()
+                    .map(|s| aegis_core::OracleMerkleStep {
+                        is_right: s.is_right,
+                        sibling: aegis_core::keystore::parse_hash32(&s.sibling_hex, "sibling")
+                            .unwrap(),
+                    })
+                    .collect(),
+            };
+            assert!(OracleMerkleTree::verify_proof(&proof, &tree.root()));
+        }
+        // Atomic checkpoint roundtrip.
+        let store = CheckpointStore::<OracleCheckpointV1>::new(&config.checkpoint_path);
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved, cp);
+        // Next cycle increments epoch id and timestamp.
+        let cp2 = daemon.run_cycle(Some(1_700_000_030)).await.unwrap();
+        assert_eq!(cp2.last_epoch_id, 2);
+        assert_eq!(cp2.cycle_count, 2);
+    }
+
+    #[tokio::test]
+    async fn signed_cycle_commits_leaf_before_broadcast_and_verifies() {
+        let dir = tempdir().unwrap();
+        let ks_path = dir.path().join("oracle-ks.json");
+        let master = [0x11u8; 32];
+        let pk = [0x22u8; 32];
+        let passphrase = b"oracle-pass";
+        let ks = create_keystore_from_seeds(&master, &pk, 4, passphrase).unwrap();
+        write_keystore_atomic(&ks_path, &ks).unwrap();
+        let mut config = base_config(dir.path());
+        config.keystore_path = Some(ks_path.clone());
+        config.oracle_epoch_address = Some(TonAddress::new(0, [0x33u8; 32]));
+        config.signer_id = 7;
+        config.max_source_age_sec = 1000;
+        let signer = Arc::new(
+            OracleSigner::new(
+                ks_path.clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                7,
+                [0x33u8; 32],
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            Some(signer.clone()),
+            broadcaster.clone(),
+        );
+        let cp = daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        let signed = cp.last_signed_bundle.as_ref().unwrap();
+        assert_eq!(signed.signer_id, 7);
+        assert_eq!(signed.signature.leaf_idx, 0);
+        assert_eq!(signed.signature.slot, Some(0));
+        assert_eq!(signed.signature.slot_offset, Some(0));
+        let subs = broadcaster.submissions.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].sigs.len(), 1);
+        assert_eq!(
+            subs[0].payload_hash,
+            aegis_core::keystore::parse_hash32(&signed.payload_hash_hex, "payload").unwrap()
+        );
+        let sig = &subs[0].sigs[0];
+        assert_eq!(sig.signer_id, 7);
+        let msg_hash = compute_msg_hash(
+            0,
+            &[0x33u8; 32],
+            -239,
+            sig.signature.leaf_idx,
+            1_700_000_300,
+            &subs[0].payload_hash,
+        );
+        assert_eq!(hex::encode(msg_hash), signed.signature.msg_hash);
+        let xmss_root = aegis_core::keystore::parse_hash32(
+            signed.signature.root_hex.as_ref().unwrap(),
+            "xmss root",
+        )
+        .unwrap();
+        assert!(verify_with_height(
+            &sig.signature,
+            &msg_hash,
+            &pk,
+            &xmss_root,
+            4
+        ));
+        drop(subs);
+        // Keystore leaf committed: next cycle uses leaf 1.
+        let cp2 = daemon.run_cycle(Some(1_700_000_030)).await.unwrap();
+        assert_eq!(
+            cp2.last_signed_bundle.as_ref().unwrap().signature.leaf_idx,
+            1
+        );
+        let loaded = load_keystore(&ks_path).unwrap();
+        assert_eq!(loaded.public.slots[0].next_leaf, 2);
+        // Restart daemon: loads checkpoint epoch id 2 and continues at leaf 2.
+        let mut daemon2 = OracleDaemon::new(
+            config,
+            fixed_adapters(1_700_000_060),
+            Some(signer),
+            broadcaster.clone(),
+        );
+        let cp3 = daemon2.run_cycle(Some(1_700_000_060)).await.unwrap();
+        assert_eq!(cp3.last_epoch_id, 3);
+        assert_eq!(
+            cp3.last_signed_bundle.as_ref().unwrap().signature.leaf_idx,
+            2
+        );
+        // Broadcast failure after signing still consumes the leaf (commit-before-sign).
+        *broadcaster.fail.lock().unwrap() = true;
+        let err = daemon2.run_cycle(Some(1_700_000_090)).await;
+        assert!(err.is_err());
+        let loaded = load_keystore(&ks_path).unwrap();
+        assert_eq!(loaded.public.slots[0].next_leaf, 4);
+        // Next successful cycle uses leaf 4 (slot 0 exhausted at height 4 capacity 4 => fails).
+        *broadcaster.fail.lock().unwrap() = false;
+        let err = daemon2.run_cycle(Some(1_700_000_120)).await;
+        assert!(err.is_err()); // slot 0 exhausted; never reuses a leaf
+    }
+
+    #[test]
+    fn config_env_alignment_and_hardening() {
+        let mut env = EnvMap::new();
+        env.insert("MIN_SOURCES".to_string(), "2".to_string());
+        env.insert("ORACLE_POLL_INTERVAL_MS".to_string(), "12000".to_string());
+        env.insert("ORACLE_START_EPOCH_ID".to_string(), "5".to_string());
+        env.insert(
+            "PYTH_TON_PRICE_ID".to_string(),
+            DEFAULT_PYTH_TON_PRICE_ID.to_string(),
+        );
+        env.insert(
+            "ORACLE_INLINE_POOLS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert(
+            "RPC_API_KEY".to_string(),
+            "super-secret-rpc-key".to_string(),
+        );
+        env.insert(
+            "PYTH_HERMES_API_KEY".to_string(),
+            "super-secret-pyth-key".to_string(),
+        );
+        let cfg = load_oracle_relayer_config(&env).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-rpc-key"));
+        assert!(!dbg.contains("super-secret-pyth-key"));
+        assert!(dbg.contains("redacted"));
+        assert_eq!(cfg.min_sources, 2); // explicit override allowed
+        assert_eq!(cfg.poll_interval_ms, 12000);
+        assert_eq!(cfg.start_epoch_id, 5);
+        assert_eq!(cfg.inline_pools.len(), 1);
+        // Default min_sources is H-8 hardened 3.
+        let cfg_default = load_oracle_relayer_config(&EnvMap::new()).unwrap();
+        assert_eq!(cfg_default.min_sources, 3);
+        assert_eq!(cfg_default.poll_interval_ms, 30_000);
+        assert_eq!(cfg_default.start_epoch_id, 1);
+        // Masterchain inline pool rejected (T-08).
+        let mut bad = EnvMap::new();
+        bad.insert("ORACLE_INLINE_POOLS".to_string(), format!("-1:{:064x}", 1));
+        assert!(load_oracle_relayer_config(&bad).is_err());
+        // Keystore requires epoch address + passphrase source.
+        let mut ks = EnvMap::new();
+        ks.insert(
+            "ORACLE_KEYSTORE_PATH".to_string(),
+            "/tmp/ks.json".to_string(),
+        );
+        assert!(load_oracle_relayer_config(&ks).is_err());
+        ks.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        assert!(load_oracle_relayer_config(&ks).is_err()); // no passphrase source
+        ks.insert("AEGIS_PASSPHRASE".to_string(), "test".to_string());
+        assert!(load_oracle_relayer_config(&ks).is_ok());
+        // Bad Pyth id rejected.
+        let mut bad_id = EnvMap::new();
+        bad_id.insert("PYTH_TON_PRICE_ID".to_string(), "0x1234".to_string());
+        assert!(load_oracle_relayer_config(&bad_id).is_err());
+        // Masterchain STON.fi asset rejected.
+        let mut bad_asset = EnvMap::new();
+        bad_asset.insert("STONFI_TON_ASSET".to_string(), format!("-1:{:064x}", 1));
+        assert!(load_oracle_relayer_config(&bad_asset).is_err());
+    }
+
+    #[test]
+    fn adapter_factory_builds_three_canonical_feeds_and_optional_dedust() {
+        struct MockHttp;
+        #[async_trait]
+        impl HttpTransport for MockHttp {
+            async fn send(
+                &self,
+                _request: aegis_core::http::HttpRequest,
+            ) -> CoreResult<aegis_core::http::HttpResponse> {
+                Err(CoreError::Http("offline test".to_string()))
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut cfg = base_config(dir.path());
+        let http: Arc<dyn HttpTransport> = Arc::new(MockHttp);
+        let map = create_oracle_feed_adapters(&cfg, http.clone(), Some(1_700_000_000)).unwrap();
+        assert_eq!(map.len(), 3);
+        let ids = |feed: u16| -> Vec<String> {
+            map.get(&feed)
+                .unwrap()
+                .iter()
+                .map(|a| a.source_id().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(0),
+            vec![
+                "pyth-ton-usd",
+                "binance-ton-usd",
+                "okx-ton-usd",
+                "stonfi-ton-usd"
+            ]
+        );
+        assert_eq!(
+            ids(1),
+            vec!["pyth-usdt-usd", "binance-usdt-usd", "okx-usdt-usd"]
+        );
+        assert_eq!(
+            ids(2),
+            vec![
+                "tonstakers-x-pyth-ton",
+                "tonstakers-x-binance-ton",
+                "stonfi-tston-usd"
+            ]
+        );
+        cfg.dedust_ton_usdt_pool = Some(DEFAULT_TON_ASSET.to_string());
+        cfg.dedust_tston_ton_pool = Some(DEFAULT_TON_ASSET.to_string());
+        let map2 = create_oracle_feed_adapters(&cfg, http, None).unwrap();
+        assert_eq!(map2.get(&0).unwrap().len(), 5);
+        assert_eq!(map2.get(&2).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn submission_builder_payload_hash_matches_inline_pools() {
+        let sig = QuorumSigEntry {
+            signer_id: 7,
+            signature: aegis_core::WotsSignature {
+                leaf_idx: 5,
+                valid_until: 1_766_260_000,
+                counter: 49_191,
+                chains: vec![[0x11u8; 32]; 136],
+                auth_path: vec![[0x22u8; 32]; 4],
+            },
+        };
+        let pools = vec![TonAddress::new(0, [0u8; 32])];
+        let params = OracleEpochUpdateParams {
+            op_id: 1,
+            new_epoch: 1,
+            epoch_ts: 1_700_000_000,
+            epoch_price_root: [0x55u8; 32],
+            sigs: vec![sig],
+            inline_pools: pools,
+        };
+        let built = build_oracle_update_epoch(&params).unwrap();
+        assert!(built.has_inline_pools);
+        assert_eq!(
+            built.payload_hash,
+            aegis_core::compute_oracle_epoch_payload_hash_with_inline_pools(
+                1,
+                1_700_000_000,
+                &[0x55u8; 32],
+                built.inline_pool_cell.as_ref().unwrap()
+            )
+        );
+    }
+    #[test]
+    fn config_paths_reject_control_chars_and_bad_passphrase_sources() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "ORACLE_KEYSTORE_PATH".to_string(),
+            "/tmp/bad\npath".to_string(),
+        );
+        assert!(load_oracle_relayer_config(&env).is_err());
+        let mut env2 = EnvMap::new();
+        env2.insert(
+            "ORACLE_KEYSTORE_PASSPHRASE_FILE".to_string(),
+            "/tmp/bad\rpath".to_string(),
+        );
+        assert!(load_oracle_relayer_config(&env2).is_err());
+        // A path > 512 chars is rejected before file access.
+        let mut env3 = EnvMap::new();
+        env3.insert(
+            "ORACLE_KEYSTORE_PATH".to_string(),
+            format!("/tmp/{}", "a".repeat(600)),
+        );
+        assert!(load_oracle_relayer_config(&env3).is_err());
+        // Oversized env passphrase is rejected without echoing it.
+        let mut env4 = EnvMap::new();
+        env4.insert(
+            "ORACLE_KEYSTORE_PATH".to_string(),
+            "/tmp/ks.json".to_string(),
+        );
+        env4.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env4.insert("AEGIS_PASSPHRASE".to_string(), "x".repeat(4097));
+        let cfg = load_oracle_relayer_config(&env4).unwrap();
+        let err = build_signer_from_env(&cfg, &env4).err().unwrap();
+        assert!(err.to_string().contains("max length"));
+    }
+
+    struct RegistryOracleTransport {
+        registry: TonAddress,
+        active: [TonAddress; 3],
+        sunset: TonAddress,
+        sunset_b_total: Mutex<u128>,
+    }
+
+    impl RegistryOracleTransport {
+        fn slice_boc(a: &TonAddress) -> Vec<u8> {
+            aegis_core::CellBuilder::new()
+                .store_address(a)
+                .unwrap()
+                .build()
+                .unwrap()
+                .to_boc()
+        }
+        fn none_boc() -> Vec<u8> {
+            aegis_core::CellBuilder::new()
+                .store_uint_u64(0, 2)
+                .unwrap()
+                .build()
+                .unwrap()
+                .to_boc()
+        }
+        fn info() -> Vec<aegis_core::ton::stack::StackValue> {
+            use aegis_core::ton::stack::StackValue;
+            vec![
+                StackValue::int(2),
+                StackValue::int(1),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x90; 32]))),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x91; 32]))),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x92; 32]))),
+                StackValue::int(6),
+            ]
+        }
+        fn version(pool: &TonAddress, status: u8) -> Vec<aegis_core::ton::stack::StackValue> {
+            use aegis_core::ton::stack::StackValue;
+            vec![
+                StackValue::bool(true),
+                StackValue::Slice(Self::slice_boc(pool)),
+                StackValue::int(status as u128),
+                StackValue::Slice(Self::none_boc()),
+                StackValue::int(1),
+                StackValue::int(1_700_000_000),
+                StackValue::int(1_800_000_000),
+            ]
+        }
+        fn latest(active: &TonAddress, sunset: Option<&TonAddress>) -> Vec<aegis_core::ton::stack::StackValue> {
+            use aegis_core::ton::stack::StackValue;
+            vec![
+                StackValue::bool(true),
+                StackValue::int(2),
+                StackValue::Slice(Self::slice_boc(active)),
+                StackValue::int(if sunset.is_some() { 1 } else { 0 }),
+                match sunset {
+                    Some(p) => StackValue::Slice(Self::slice_boc(p)),
+                    None => StackValue::Slice(Self::none_boc()),
+                },
+                StackValue::int(if sunset.is_some() { 1_800_000_000u128 } else { 0 }),
+            ]
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for RegistryOracleTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            use aegis_core::ton::stack::StackValue;
+            let ok = |stack| {
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: 0,
+                    stack,
+                    gas_used: None,
+                })
+            };
+            if *address == self.registry {
+                match method {
+                    "getRegistryInfo" => return ok(Self::info()),
+                    "getLatestMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad market id".to_string())),
+                        };
+                        return ok(match market_id {
+                            0 => Self::latest(&self.active[0], Some(&self.sunset)),
+                            1 => Self::latest(&self.active[1], None),
+                            2 => Self::latest(&self.active[2], None),
+                            _ => vec![
+                                StackValue::bool(false),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::slice_boc(&TonAddress::zero())),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::none_boc()),
+                                StackValue::int(0),
+                            ],
+                        });
+                    }
+                    "getMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad market id".to_string())),
+                        };
+                        let version = match &stack[1] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad version".to_string())),
+                        };
+                        return ok(match (market_id, version) {
+                            (0, 2) => Self::version(&self.active[0], 0),
+                            (0, 1) => Self::version(&self.sunset, 1),
+                            (1, 2) => Self::version(&self.active[1], 0),
+                            (2, 2) => Self::version(&self.active[2], 0),
+                            _ => vec![
+                                StackValue::bool(false),
+                                StackValue::Slice(Self::slice_boc(&TonAddress::zero())),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::none_boc()),
+                                StackValue::int(0),
+                                StackValue::int(0),
+                                StackValue::int(0),
+                            ],
+                        });
+                    }
+                    other => return Err(CoreError::Protocol(format!("unexpected registry getter {other}"))),
+                }
+            }
+            match method {
+                "getPoolState" => {
+                    let market_id = if *address == self.active[1] {
+                        1
+                    } else if *address == self.active[2] {
+                        2
+                    } else {
+                        0
+                    };
+                    let b_total = if *address == self.sunset {
+                        *self.sunset_b_total.lock().unwrap()
+                    } else {
+                        1_000_000u128
+                    };
+                    return ok(vec![
+                        StackValue::int(market_id as u128),
+                        StackValue::bool(false),
+                        StackValue::bool(false),
+                        StackValue::int(1_000_000),
+                        StackValue::int(1_000_000),
+                        StackValue::int(b_total),
+                        StackValue::int(b_total),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(1),
+                        StackValue::int(1),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ]);
+                }
+                other => Err(CoreError::Protocol(format!("unexpected getter {other}"))),
+            }
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Ok(aegis_core::ton::stack::SendBocResult {
+                accepted: true,
+                hash: Some("ok".to_string()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_auto_discovery_includes_sunset_pool_while_btotal_positive_then_drops() {
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let active = [
+            TonAddress::new(0, [0x11; 32]),
+            TonAddress::new(0, [0x21; 32]),
+            TonAddress::new(0, [0x31; 32]),
+        ];
+        let sunset = TonAddress::new(0, [0x12; 32]);
+        let mut config = base_config(dir.path());
+        config.protocol_registry_address = Some(registry);
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        config.inline_pools = Vec::new();
+        let transport = Arc::new(RegistryOracleTransport {
+            registry,
+            active,
+            sunset,
+            sunset_b_total: Mutex::new(1_000_000),
+        });
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config,
+            fixed_adapters(now as u32),
+            None,
+            broadcaster.clone(),
+        )
+        .with_registry_transport(transport.clone())
+        .unwrap();
+        daemon.run_cycle(Some(now)).await.unwrap();
+        let cp1 = daemon.state().unwrap().clone();
+        assert_eq!(cp1.last_epoch_id, 1);
+        let bundle1 = cp1.last_unsigned_bundle.as_ref().unwrap();
+        let root1: [u8; 32] = hex::decode(&bundle1.root_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let expected_pools = vec![active[0], active[1], active[2], sunset];
+        let cell = pack_address_list_cell(&expected_pools).unwrap();
+        let expected_hash = compute_oracle_epoch_payload_hash_with_inline_pools(
+            bundle1.epoch_id,
+            bundle1.epoch_ts,
+            &root1,
+            &cell,
+        );
+        assert_eq!(cp1.last_payload_hash_hex, hex::encode(expected_hash));
+        assert_eq!(bundle1.payload_hash_hex, hex::encode(expected_hash));
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+
+        // Once sunset B_total == 0 it is excluded from inline fan-out.
+        *transport.sunset_b_total.lock().unwrap() = 0;
+        daemon.run_cycle(Some(now + 30)).await.unwrap();
+        let cp2 = daemon.state().unwrap().clone();
+        assert_eq!(cp2.last_epoch_id, 2);
+        let bundle2 = cp2.last_unsigned_bundle.as_ref().unwrap();
+        let root2: [u8; 32] = hex::decode(&bundle2.root_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let expected_pools_no_sunset = vec![active[0], active[1], active[2]];
+        let cell_no_sunset = pack_address_list_cell(&expected_pools_no_sunset).unwrap();
+        let expected_hash_no_sunset = compute_oracle_epoch_payload_hash_with_inline_pools(
+            bundle2.epoch_id,
+            bundle2.epoch_ts,
+            &root2,
+            &cell_no_sunset,
+        );
+        assert_eq!(cp2.last_payload_hash_hex, hex::encode(expected_hash_no_sunset));
+        assert_eq!(bundle2.payload_hash_hex, hex::encode(expected_hash_no_sunset));
+        assert_ne!(cp1.last_payload_hash_hex, cp2.last_payload_hash_hex);
+    }
+
+    #[test]
+    fn registry_env_requires_rpc_endpoint() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        assert!(load_oracle_relayer_config(&env).is_err());
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        let cfg = load_oracle_relayer_config(&env).unwrap();
+        assert!(cfg.protocol_registry_address.is_some());
+    }
+
+    // ---- AUD2-H1 / L2 / L7 regression tests ----
+
+    struct RecordingSendTransport {
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for RecordingSendTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            Err(CoreError::RpcTransport("not used".to_string()))
+        }
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            self.sent.lock().unwrap().push(boc.to_vec());
+            Ok(aegis_core::ton::stack::SendBocResult {
+                accepted: true,
+                hash: Some("accepted".to_string()),
+            })
+        }
+    }
+
+    fn build_external_in_wrapper_boc(
+        wallet: &TonAddress,
+        dest: &TonAddress,
+        value: u128,
+        body: &Cell,
+    ) -> Vec<u8> {
+        let mut ib = CellBuilder::new();
+        ib.store_bit(false).unwrap(); // int_msg_info$0
+        ib.store_bit(true).unwrap(); // ihr_disabled
+        ib.store_bit(true).unwrap(); // bounce
+        ib.store_bit(false).unwrap(); // bounced
+        ib.store_address(wallet).unwrap(); // src
+        ib.store_address(dest).unwrap(); // dest
+        ib.store_coins(value).unwrap(); // value grams
+        ib.store_bit(false).unwrap(); // no extra currencies
+        ib.store_coins(0).unwrap(); // ihr_fee
+        ib.store_coins(0).unwrap(); // fwd_fee
+        ib.store_uint_u64(0, 64).unwrap(); // created_lt
+        ib.store_uint_u64(0, 32).unwrap(); // created_at
+        ib.store_bit(false).unwrap(); // init none
+        ib.store_bit(true).unwrap(); // body ref
+        ib.store_ref(body.clone()).unwrap();
+        let internal = ib.build().unwrap();
+
+        let mut eb = CellBuilder::new();
+        eb.store_uint_u64(0b10, 2).unwrap(); // ext_in_msg_info$10
+        eb.store_uint_u64(0b00, 2).unwrap(); // src addr_none
+        eb.store_address(wallet).unwrap(); // dest wallet
+        eb.store_coins(0).unwrap(); // import_fee
+        eb.store_bit(false).unwrap(); // init none
+        eb.store_bit(true).unwrap(); // body ref
+        eb.store_ref(internal).unwrap();
+        eb.build().unwrap().to_boc()
+    }
+
+    fn dummy_sig_entry(leaf_idx: u32) -> QuorumSigEntry {
+        QuorumSigEntry {
+            signer_id: 7,
+            signature: aegis_core::WotsSignature {
+                leaf_idx,
+                valid_until: 1_766_260_000,
+                counter: 1,
+                chains: vec![[0x11u8; 32]; 136],
+                auth_path: vec![[0x22u8; 32]; 4],
+            },
+        }
+    }
+
+    fn test_submission(epoch_id: u64) -> EpochSubmission {
+        let params = OracleEpochUpdateParams {
+            op_id: epoch_id,
+            new_epoch: epoch_id,
+            epoch_ts: 1_700_000_000,
+            epoch_price_root: [0x55u8; 32],
+            sigs: vec![dummy_sig_entry(1)],
+            inline_pools: vec![TonAddress::new(0, [0x44; 32])],
+        };
+        let built = build_oracle_update_epoch(&params).unwrap();
+        EpochSubmission {
+            epoch_id,
+            epoch_ts: 1_700_000_000,
+            epoch_price_root: [0x55u8; 32],
+            payload_hash: built.payload_hash,
+            sigs: vec![dummy_sig_entry(1)],
+            inline_pools: vec![TonAddress::new(0, [0x44; 32])],
+            unsigned_bundle: UnsignedEpochBundle {
+                epoch_id,
+                epoch_ts: 1_700_000_000,
+                root_hex: hex::encode([0x55u8; 32]),
+                payload_hash_hex: hex::encode(built.payload_hash),
+                leaves: Vec::new(),
+                proofs: Vec::new(),
+            },
+        }
+    }
+
+    struct BareBodySigner;
+    #[async_trait]
+    impl OracleBocSigner for BareBodySigner {
+        async fn sign_epoch(&self, request: &OracleEpochTxRequest) -> CoreResult<Vec<u8>> {
+            Ok(request.body.to_boc())
+        }
+    }
+
+    struct EnvelopeSigner {
+        wallet: TonAddress,
+        wrong_body: bool,
+        wrong_dest: Option<TonAddress>,
+    }
+    #[async_trait]
+    impl OracleBocSigner for EnvelopeSigner {
+        async fn sign_epoch(&self, request: &OracleEpochTxRequest) -> CoreResult<Vec<u8>> {
+            let dest = self.wrong_dest.unwrap_or(request.destination);
+            let body = if self.wrong_body {
+                CellBuilder::new()
+                    .store_uint_u64(0xdead_beef, 32)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+            } else {
+                request.body.clone()
+            };
+            Ok(build_external_in_wrapper_boc(
+                &self.wallet,
+                &dest,
+                request.value_nano,
+                &body,
+            ))
+        }
+    }
+
+    struct ExternalToEpochSigner {
+        wallet: TonAddress,
+    }
+    #[async_trait]
+    impl OracleBocSigner for ExternalToEpochSigner {
+        async fn sign_epoch(&self, request: &OracleEpochTxRequest) -> CoreResult<Vec<u8>> {
+            // Root external-in directly targets OracleEpoch (forbidden).
+            let mut body_builder = CellBuilder::new();
+            body_builder.store_ref(request.body.clone()).unwrap();
+            let body = body_builder.build().unwrap();
+            Ok(build_external_in_wrapper_boc(
+                &self.wallet,
+                &request.destination,
+                request.value_nano,
+                &body,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn h1_bare_internal_body_boc_is_rejected_before_send_boc() {
+        let oracle = TonAddress::new(0, [0x33; 32]);
+        let transport = Arc::new(RecordingSendTransport {
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(BareBodySigner),
+            50_000_000,
+        )
+        .unwrap();
+        let err = broadcaster
+            .broadcast(&test_submission(1))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("external-in") || err.to_string().contains("internal message"),
+            "{err}"
+        );
+        assert!(transport.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn h1_valid_external_in_message_boc_succeeds_with_destination_and_body_hash() {
+        let oracle = TonAddress::new(0, [0x33; 32]);
+        let wallet = TonAddress::new(0, [0x77; 32]);
+        let transport = Arc::new(RecordingSendTransport {
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(EnvelopeSigner {
+                wallet,
+                wrong_body: false,
+                wrong_dest: None,
+            }),
+            50_000_000,
+        )
+        .unwrap();
+        let submission = test_submission(1);
+        broadcaster.broadcast(&submission).await.unwrap();
+        {
+            let sent = transport.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0][..4], [0xb5, 0xee, 0x9c, 0x72]);
+        }
+        let params = OracleEpochUpdateParams {
+            op_id: 1,
+            new_epoch: 1,
+            epoch_ts: 1_700_000_000,
+            epoch_price_root: [0x55u8; 32],
+            sigs: vec![dummy_sig_entry(1)],
+            inline_pools: vec![TonAddress::new(0, [0x44; 32])],
+        };
+        let built = build_oracle_update_epoch(&params).unwrap();
+        validate_external_in_epoch_boc(&transport.sent.lock().unwrap()[0], &oracle, &built.body)
+            .unwrap();
+
+        // Wrong body hash is rejected.
+        let bad_body = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(EnvelopeSigner {
+                wallet,
+                wrong_body: true,
+                wrong_dest: None,
+            }),
+            50_000_000,
+        )
+        .unwrap();
+        assert!(bad_body.broadcast(&submission).await.is_err());
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+        // Wrong internal destination is rejected.
+        let bad_dest = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(EnvelopeSigner {
+                wallet,
+                wrong_body: false,
+                wrong_dest: Some(TonAddress::new(0, [0x99; 32])),
+            }),
+            50_000_000,
+        )
+        .unwrap();
+        assert!(bad_dest.broadcast(&submission).await.is_err());
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+        // External-in message targeting OracleEpoch itself is rejected.
+        let ext_to_epoch = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(ExternalToEpochSigner { wallet }),
+            50_000_000,
+        )
+        .unwrap();
+        assert!(ext_to_epoch.broadcast(&submission).await.is_err());
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn h1_live_broadcast_fails_fast_without_signer_hook_and_l2_rejects_min_sources_one() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("oracle-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho bad").unwrap();
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        let err = load_oracle_relayer_config(&env).unwrap_err();
+        assert!(err.to_string().contains("ORACLE_SIGNER_HOOK_PATH"), "{err}");
+        env.insert(
+            "ORACLE_SIGNER_HOOK_PATH".to_string(),
+            hook.to_string_lossy().to_string(),
+        );
+        let cfg = load_oracle_relayer_config(&env).unwrap();
+        assert!(cfg.oracle_signer_hook_path.is_some());
+
+        let mut one = env.clone();
+        one.insert("MIN_SOURCES".to_string(), "1".to_string());
+        assert!(load_oracle_relayer_config(&one).is_err());
+        // Default remains hardened at 3.
+        let default = load_oracle_relayer_config(&EnvMap::new()).unwrap();
+        assert_eq!(default.min_sources, 3);
+    }
+
+    #[tokio::test]
+    async fn h1_command_oracle_signer_hook_timeout_and_envelope_roundtrip() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir().unwrap();
+            let hook = dir.path().join("oracle-signer.sh");
+            // Echo a bare-body BOC received on stdin so the broadcaster rejects
+            // it: proves JSON bodyBoc passthrough + hook execution.
+            std::fs::write(
+                &hook,
+                "#!/bin/sh\ncat >/dev/null\necho '{\"boc\":\"!!!\"}'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let signer = CommandOracleBocSigner::new(hook).unwrap();
+            let oracle = TonAddress::new(0, [0x33; 32]);
+            let request = OracleEpochTxRequest {
+                epoch_id: 1,
+                epoch_ts: 1_700_000_000,
+                destination: oracle,
+                payload_hash: [0x55; 32],
+                value_nano: 50_000_000,
+                body: CellBuilder::new().build().unwrap(),
+            };
+            let err = signer.sign_epoch(&request).await.unwrap_err();
+            assert!(err.to_string().contains("base64"), "{err}");
+
+            let hang = dir.path().join("hang.sh");
+            std::fs::write(&hang, "#!/bin/sh\nsleep 5\n").unwrap();
+            std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let signer = CommandOracleBocSigner::new(hang)
+                .unwrap()
+                .with_timeout_ms(150)
+                .unwrap();
+            let started = std::time::Instant::now();
+            let err = signer.sign_epoch(&request).await.unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn l7_reserved_epoch_intent_is_persisted_before_broadcast() {
+        let dir = tempdir().unwrap();
+        let ks_path = dir.path().join("oracle-ks.json");
+        let master = [0x11u8; 32];
+        let pk = [0x22u8; 32];
+        let passphrase = b"oracle-pass";
+        let ks = create_keystore_from_seeds(&master, &pk, 4, passphrase).unwrap();
+        write_keystore_atomic(&ks_path, &ks).unwrap();
+        let mut config = base_config(dir.path());
+        config.keystore_path = Some(ks_path.clone());
+        config.oracle_epoch_address = Some(TonAddress::new(0, [0x33u8; 32]));
+        config.signer_id = 7;
+        config.max_source_age_sec = 1000;
+        let signer = Arc::new(
+            OracleSigner::new(
+                ks_path.clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                7,
+                [0x33u8; 32],
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(true),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            Some(signer.clone()),
+            broadcaster.clone(),
+        );
+        let err = daemon.run_cycle(Some(1_700_000_000)).await;
+        assert!(err.is_err());
+        let saved = CheckpointStore::<OracleCheckpointV1>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.last_epoch_id, 1);
+        let pending = saved.pending_broadcast.as_ref().expect("reserved intent");
+        assert_eq!(pending.epoch_id, 1);
+        assert_eq!(pending.reserved_ts, 1_700_000_000);
+        let loaded_ks = load_keystore(&ks_path).unwrap();
+        assert_eq!(loaded_ks.public.slots[0].next_leaf, 1);
+
+        // Recovery after restart uses epoch 2 / leaf 1, never the reserved epoch 1.
+        *broadcaster.fail.lock().unwrap() = false;
+        let mut daemon2 = OracleDaemon::new(
+            config,
+            fixed_adapters(1_700_000_030),
+            Some(signer),
+            broadcaster.clone(),
+        );
+        let cp2 = daemon2.run_cycle(Some(1_700_000_030)).await.unwrap();
+        assert_eq!(cp2.last_epoch_id, 2);
+        assert!(cp2.pending_broadcast.is_none());
+        assert_eq!(
+            cp2.last_signed_bundle.as_ref().unwrap().signature.leaf_idx,
+            1
+        );
+    }
+
+    fn make_test_keystores(
+        dir: &std::path::Path,
+        passphrase: &[u8],
+        count: u8,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let path = dir.join(format!("oracle-ks-{i}.json"));
+            let mut master = [0u8; 32];
+            let mut pk = [0u8; 32];
+            master[0] = 0x10 + i;
+            pk[0] = 0x20 + i;
+            let ks = create_keystore_from_seeds(&master, &pk, 4, passphrase).unwrap();
+            write_keystore_atomic(&path, &ks).unwrap();
+            out.push(path);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn sim_h5_quorum_2_of_3_assembly_and_cosigner_dir_succeeds() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"oracle-quorum-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 3);
+        let signers_json = serde_json::json!([
+            {"keystorePath": ks_paths[0].to_string_lossy(), "slot": 0, "signerId": 1},
+            {"keystorePath": ks_paths[1].to_string_lossy(), "slot": 0, "signerId": 2},
+            {"keystorePath": ks_paths[2].to_string_lossy(), "slot": 0, "signerId": 3}
+        ])
+        .to_string();
+        let mut env = EnvMap::new();
+        env.insert("ORACLE_QUORUM_SIGNERS_JSON".to_string(), signers_json);
+        env.insert(
+            "AEGIS_PASSPHRASE".to_string(),
+            String::from_utf8(passphrase.to_vec()).unwrap(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert("MIN_SOURCES".to_string(), "2".to_string());
+        env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            dir.path().join("oracle-state.json").to_string_lossy().to_string(),
+        );
+        let mut config = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(config.quorum_signers.len(), 3);
+        assert_eq!(config.min_quorum_signatures, 2);
+        let signers = build_signers_from_env(&config, &env).unwrap();
+        assert_eq!(signers.len(), 3);
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(signers.clone());
+        let cp = daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        assert_eq!(cp.last_epoch_id, 1);
+        let subs = broadcaster.submissions.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].sigs.len(), 3);
+        let ids: Vec<u8> = subs[0].sigs.iter().map(|s| s.signer_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        for sig in &subs[0].sigs {
+            assert_eq!(sig.signature.leaf_idx, 0);
+        }
+
+        // Distributed collection: signer 2 writes its SignedEpochBundle JSON,
+        // signer 1 (local) + cosigner 2 assemble a 2-of-3 quorum.
+        let cosig_dir = dir.path().join("cosigs");
+        std::fs::create_dir_all(&cosig_dir).unwrap();
+        let mut cfg2 = base_config(dir.path());
+        cfg2.oracle_epoch_address = config.oracle_epoch_address;
+        cfg2.max_source_age_sec = 1000;
+        let witness_dir = tempdir().unwrap();
+        cfg2.checkpoint_path = witness_dir.path().join("witness-oracle-state.json");
+        let mut witness_daemon = OracleDaemon::new(
+            cfg2,
+            fixed_adapters(1_700_000_000),
+            Some(signers[1].clone()),
+            Arc::new(RecordingBroadcaster {
+                submissions: Mutex::new(Vec::new()),
+                fail: Mutex::new(false),
+            }),
+        );
+        let witness_cp = witness_daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        let witness_bundle = witness_cp.last_signed_bundle.clone().unwrap();
+        std::fs::write(
+            cosig_dir.join("signer-2.json"),
+            serde_json::to_vec(&witness_bundle).unwrap(),
+        )
+        .unwrap();
+        let mut cfg_main = base_config(&dir.path().join("main"));
+        cfg_main.oracle_epoch_address = config.oracle_epoch_address;
+        cfg_main.max_source_age_sec = 1000;
+        cfg_main.quorum_signers = config.quorum_signers[..2].to_vec();
+        cfg_main.cosigner_signatures_dir = Some(cosig_dir.clone());
+        cfg_main.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        cfg_main.min_quorum_signatures = 2;
+        let mut signer1_cfg = cfg_main.quorum_signers[0].clone();
+        signer1_cfg.signer_id = 1;
+        signer1_cfg.passphrase_file = None;
+        cfg_main.quorum_signers = vec![signer1_cfg];
+        let main_signers = build_signers_from_env(&cfg_main, &env).unwrap();
+        assert_eq!(main_signers.len(), 1);
+        let broadcaster_main = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut main_daemon = OracleDaemon::new(
+            cfg_main,
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster_main.clone(),
+        )
+        .with_signers(main_signers);
+        let cp_main = main_daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        assert_eq!(cp_main.last_epoch_id, 1);
+        let subs_main = broadcaster_main.submissions.lock().unwrap();
+        assert_eq!(subs_main.len(), 1);
+        let ids_main: Vec<u8> = subs_main[0].sigs.iter().map(|s| s.signer_id).collect();
+        assert_eq!(ids_main, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn sim_h5_single_sig_live_broadcast_fails_fast_before_leaf_burn() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"oracle-single-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 1);
+        let signers_json = serde_json::json!([
+            {"keystorePath": ks_paths[0].to_string_lossy(), "slot": 0, "signerId": 1}
+        ])
+        .to_string();
+        let mut env = EnvMap::new();
+        env.insert("ORACLE_QUORUM_SIGNERS_JSON".to_string(), signers_json);
+        env.insert(
+            "AEGIS_PASSPHRASE".to_string(),
+            String::from_utf8(passphrase.to_vec()).unwrap(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert("MIN_SOURCES".to_string(), "2".to_string());
+        env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            dir.path().join("single-state.json").to_string_lossy().to_string(),
+        );
+        let mut config = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(config.min_quorum_signatures, 2);
+        let signers = build_signers_from_env(&config, &env).unwrap();
+        assert_eq!(signers.len(), 1);
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(signers);
+        let err = daemon.run_cycle(Some(1_700_000_000)).await.unwrap_err();
+        assert!(err.to_string().contains("quorum insufficient"), "{err}");
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        assert_eq!(load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf, 0);
+        assert!(!config.checkpoint_path.exists());
+    }
+
+    #[tokio::test]
+    async fn sim_i1_checkpoint_alias_and_standalone_bundle_output() {
+        let dir = tempdir().unwrap();
+        let checkpoint_path = dir.path().join("oracle-cp.json");
+        let bundle_out = dir.path().join("oracle-bundle.json");
+        let mut env = EnvMap::new();
+        env.insert(
+            "ORACLE_CHECKPOINT_PATH".to_string(),
+            checkpoint_path.to_string_lossy().to_string(),
+        );
+        env.insert(
+            "ORACLE_BUNDLE_OUT_PATH".to_string(),
+            bundle_out.to_string_lossy().to_string(),
+        );
+        env.insert("ORACLE_MIN_QUORUM_SIGNATURES".to_string(), "3".to_string());
+        let config = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(config.checkpoint_path, checkpoint_path);
+        assert_eq!(config.bundle_out_path.as_deref(), Some(bundle_out.as_path()));
+        assert_eq!(config.min_quorum_signatures, 3);
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config,
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster,
+        );
+        let cp = daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        let text = std::fs::read_to_string(&bundle_out).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["epochId"], 1);
+        assert_eq!(value["leaves"].as_array().unwrap().len(), 3);
+        assert_eq!(value["payloadHashHex"], cp.last_payload_hash_hex);
+        let feeds = aegis_core::load_feed_snapshots_from_file(&bundle_out).unwrap();
+        assert_eq!(feeds.len(), 3);
+        // Missing-file hint for consumers points at the relayer checkpoint / bundle artifact.
+        let err = aegis_core::load_feed_snapshots_from_file(&dir.path().join("missing.json"))
+            .unwrap_err();
+        assert!(err.to_string().contains("ORACLE_BUNDLE_PATH"), "{err}");
+    }
+}

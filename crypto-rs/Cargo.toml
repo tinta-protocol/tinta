@@ -1,0 +1,19 @@
+[package]
+name = "aegis_pq"
+version = "0.1.0"
+edition = "2021"
+description = "High-speed WOTS+C-256-Fast (CNSA 2.0 Cat 5) signer, XMSS tree builder, 4-device replay tracker, and Oracle Merkle verifier for Aegis TON-PQ"
+license = "MIT"
+
+[lib]
+name = "aegis_pq"
+path = "src/lib.rs"
+
+[dependencies]
+hex = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2 = { version = "0.10", features = ["compress", "asm"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sha2 = { version = "0.10", features = ["compress"] }

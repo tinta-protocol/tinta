@@ -1,0 +1,484 @@
+//! Byzantine multi-source price aggregator: median + MAD outlier rejection,
+//! strict 2-source divergence rejection, sigma floor and conservative band.
+//!
+//! H-8 hardened defaults: `min_sources = 3` and strict pair divergence checks
+//! when explicitly configured to allow two sources. No hardcoded peg fallback
+//! exists anywhere (I-23).
+
+use crate::error::{CoreError, CoreResult};
+use crate::math::{compute_conservative_oracle_band, WAD};
+use crate::u256::{mul_div_floor_u128, U256};
+
+pub const FEED_ID_TON: u16 = 0;
+pub const FEED_ID_USDT: u16 = 1;
+pub const FEED_ID_TSTON: u16 = 2;
+pub const FEED_ID_SENTINEL: u16 = 0xffff;
+pub const CANONICAL_FEED_IDS: [u16; 3] = [FEED_ID_TON, FEED_ID_USDT, FEED_ID_TSTON];
+
+pub fn feed_symbol(feed_id: u16) -> String {
+    match feed_id {
+        FEED_ID_TON => "TON/USD".to_string(),
+        FEED_ID_USDT => "USDT/USD".to_string(),
+        FEED_ID_TSTON => "tsTON/USD".to_string(),
+        other => format!("FEED-{other}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriceQuote {
+    pub source_id: String,
+    pub price_wad: u128,
+    pub sigma_wad: u128,
+    pub sample_ts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregatorOptions {
+    pub now_ts: u64,
+    pub max_age_sec: u64,
+    pub future_skew_sec: u64,
+    pub sigma_floor_wad: u128,
+    pub outlier_k: u128,
+    pub gamma_oracle_wad: u128,
+    pub alpha_wad: u128,
+    pub min_sources: usize,
+}
+
+impl AggregatorOptions {
+    pub fn new(now_ts: u64) -> Self {
+        Self {
+            now_ts,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for AggregatorOptions {
+    fn default() -> Self {
+        Self {
+            now_ts: 0,
+            max_age_sec: 60,
+            future_skew_sec: 5,
+            sigma_floor_wad: 1_000_000_000_000_000, // 10 bps
+            outlier_k: 3,
+            gamma_oracle_wad: 20_000_000_000_000_000, // 2% per year-ish per-second expansion
+            alpha_wad: WAD,
+            min_sources: 3, // H-8 hardened default
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregatedFeed {
+    pub feed_id: u16,
+    pub symbol: String,
+    pub median_price_wad: u128,
+    pub sigma_mad_wad: u128,
+    pub sigma0_wad: u128,
+    pub sample_ts: u32,
+    pub used_sources: usize,
+    pub rejected_sources: Vec<String>,
+    pub p_col_low_wad: u128,
+    pub p_debt_high_wad: u128,
+    pub relative_spread_wad: u128,
+}
+
+fn bigint_median(values: &[u128]) -> CoreResult<u128> {
+    if values.is_empty() {
+        return Err(CoreError::invalid("Cannot take median of empty array"));
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() >> 1;
+    if sorted.len() & 1 == 1 {
+        Ok(sorted[mid])
+    } else {
+        let sum = U256::from_u128(sorted[mid - 1]).checked_add(U256::from_u128(sorted[mid]))?;
+        sum.shr1().to_u128()
+    }
+}
+
+fn abs_diff(a: u128, b: u128) -> u128 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+fn scale_outlier_k(k: u128, scale: u128) -> u128 {
+    match U256::from_u128(k)
+        .checked_mul(U256::from_u128(scale))
+        .and_then(|v| v.to_u128().map_err(|_| CoreError::overflow("k")))
+    {
+        Ok(v) => v,
+        Err(_) => u128::MAX,
+    }
+}
+
+pub fn aggregate_feed(
+    feed_id: u16,
+    quotes: &[PriceQuote],
+    opts: &AggregatorOptions,
+) -> CoreResult<AggregatedFeed> {
+    if feed_id == FEED_ID_SENTINEL {
+        return Err(CoreError::invalid(
+            "Feed 65535: reserved padding feedId 0xffff is not allowed",
+        ));
+    }
+    if opts.max_age_sec > 86_400 * 365 {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: invalid age limit"
+        )));
+    }
+    if opts.future_skew_sec > 86_400 {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: invalid future skew limit"
+        )));
+    }
+    if opts.min_sources == 0 || opts.min_sources > 32 {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: minSources must be in 1..=32"
+        )));
+    }
+    if opts.outlier_k == 0 {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: outlierK must be > 0"
+        )));
+    }
+    let max_future_ts = opts
+        .now_ts
+        .checked_add(opts.future_skew_sec)
+        .ok_or_else(|| CoreError::overflow("nowTs + futureSkew overflow"))?;
+
+    let mut rejected_sources: Vec<String> = Vec::new();
+    let mut seen_sources: Vec<String> = Vec::new();
+    let mut fresh: Vec<PriceQuote> = Vec::new();
+
+    for q in quotes {
+        let norm_source = q.source_id.trim().to_ascii_lowercase();
+        let invalid_source =
+            norm_source.is_empty() || seen_sources.iter().any(|s| s == &norm_source);
+        let invalid_price = q.price_wad == 0;
+        let stale = (opts.now_ts as i128 - q.sample_ts as i128) > opts.max_age_sec as i128;
+        let future = (q.sample_ts as u64) > max_future_ts;
+        if invalid_source || invalid_price || stale || future {
+            rejected_sources.push(q.source_id.clone());
+        } else {
+            seen_sources.push(norm_source);
+            fresh.push(q.clone());
+        }
+    }
+
+    if fresh.len() < opts.min_sources {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: insufficient fresh quotes ({} < {})",
+            fresh.len(),
+            opts.min_sources
+        )));
+    }
+
+    let fresh_prices: Vec<u128> = fresh.iter().map(|q| q.price_wad).collect();
+    let raw_median = bigint_median(&fresh_prices)?;
+    let abs_devs: Vec<u128> = fresh
+        .iter()
+        .map(|q| abs_diff(q.price_wad, raw_median))
+        .collect();
+    let mad_raw = bigint_median(&abs_devs)?;
+    let sigma_mad = mul_div_floor_u128(14826, mad_raw, 10000)?;
+    let sigma_floor_abs = mul_div_floor_u128(raw_median, opts.sigma_floor_wad, WAD)?;
+    let outlier_scale = if sigma_mad > sigma_floor_abs {
+        sigma_mad
+    } else {
+        sigma_floor_abs
+    };
+    let outlier_threshold = scale_outlier_k(opts.outlier_k, outlier_scale);
+
+    let mut inliers: Vec<PriceQuote> = Vec::new();
+    if fresh.len() >= 3 {
+        for q in &fresh {
+            if abs_diff(q.price_wad, raw_median) > outlier_threshold {
+                rejected_sources.push(q.source_id.clone());
+            } else {
+                inliers.push(q.clone());
+            }
+        }
+    } else if fresh.len() == 2 {
+        // H-8: strict 2-source spread rejection. With two samples MAD cannot
+        // identify which quote is Byzantine, so reject both when divergence
+        // exceeds outlier_k * max(sigmaFloor, sigmaMad, reported sigmas).
+        let diff = abs_diff(fresh[0].price_wad, fresh[1].price_wad);
+        let max_reported_sigma = fresh[0].sigma_wad.max(fresh[1].sigma_wad);
+        // Do not derive the scale from the two-sample MAD (it is proportional
+        // to the divergence itself and can never reject); use the configured
+        // sigma floor and the reported sigmas.
+        let scale = sigma_floor_abs.max(max_reported_sigma);
+        let threshold = scale_outlier_k(opts.outlier_k, scale);
+        if diff > threshold {
+            rejected_sources.push(fresh[0].source_id.clone());
+            rejected_sources.push(fresh[1].source_id.clone());
+        } else {
+            inliers.extend(fresh.iter().cloned());
+        }
+    } else {
+        inliers.extend(fresh.iter().cloned());
+    }
+
+    if inliers.len() < opts.min_sources {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: insufficient inlier quotes after outlier filtering ({} < {})",
+            inliers.len(),
+            opts.min_sources
+        )));
+    }
+    let active = inliers;
+    let active_prices: Vec<u128> = active.iter().map(|q| q.price_wad).collect();
+    let median_price = bigint_median(&active_prices)?;
+    let inlier_devs: Vec<u128> = active
+        .iter()
+        .map(|q| abs_diff(q.price_wad, median_price))
+        .collect();
+    let inlier_mad_raw = bigint_median(&inlier_devs)?;
+    let inlier_sigma_mad = mul_div_floor_u128(14826, inlier_mad_raw, 10000)?;
+    let active_sigmas: Vec<u128> = active.iter().map(|q| q.sigma_wad).collect();
+    let median_reported_sigma = bigint_median(&active_sigmas)?;
+    let active_floor_abs = mul_div_floor_u128(median_price, opts.sigma_floor_wad, WAD)?;
+    let sigma0 = median_reported_sigma
+        .max(inlier_sigma_mad)
+        .max(active_floor_abs);
+    let sample_ts = active
+        .iter()
+        .map(|q| q.sample_ts)
+        .min()
+        .ok_or_else(|| CoreError::invalid("no active quotes"))?;
+    let age_sec = opts.now_ts.saturating_sub(sample_ts as u64);
+    let band = compute_conservative_oracle_band(
+        median_price,
+        sigma0,
+        age_sec as i64,
+        opts.gamma_oracle_wad,
+        opts.alpha_wad,
+    )?;
+    Ok(AggregatedFeed {
+        feed_id,
+        symbol: feed_symbol(feed_id),
+        median_price_wad: median_price,
+        sigma_mad_wad: sigma_mad,
+        sigma0_wad: sigma0,
+        sample_ts,
+        used_sources: active.len(),
+        rejected_sources,
+        p_col_low_wad: band.p_low_wad,
+        p_debt_high_wad: band.p_high_wad,
+        relative_spread_wad: band.rel_sigma_wad,
+    })
+}
+
+/// Verifies all 3 canonical feeds (`TON/USD`, `USDT/USD`, `tsTON/USD`) are
+/// present exactly once and no sentinel/duplicate feed is included.
+pub fn verify_canonical_feed_coverage(feeds: &[AggregatedFeed]) -> CoreResult<()> {
+    if feeds.len() != CANONICAL_FEED_IDS.len() {
+        return Err(CoreError::Protocol(format!(
+            "expected exactly {} canonical feeds, got {}",
+            CANONICAL_FEED_IDS.len(),
+            feeds.len()
+        )));
+    }
+    for expected in CANONICAL_FEED_IDS {
+        let count = feeds.iter().filter(|f| f.feed_id == expected).count();
+        if count != 1 {
+            return Err(CoreError::Protocol(format!(
+                "canonical feed {expected} coverage invalid (count={count})"
+            )));
+        }
+    }
+    for f in feeds {
+        if f.feed_id == FEED_ID_SENTINEL || !CANONICAL_FEED_IDS.contains(&f.feed_id) {
+            return Err(CoreError::Protocol(format!(
+                "unexpected non-canonical feed id {}",
+                f.feed_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(source: &str, price: u128, sigma: u128, ts: u32) -> PriceQuote {
+        PriceQuote {
+            source_id: source.to_string(),
+            price_wad: price,
+            sigma_wad: sigma,
+            sample_ts: ts,
+        }
+    }
+
+    fn opts(now: u64, min_sources: usize) -> AggregatorOptions {
+        AggregatorOptions {
+            now_ts: now,
+            min_sources,
+            ..AggregatorOptions::default()
+        }
+    }
+
+    #[test]
+    fn default_min_sources_is_three_and_one_source_is_rejected() {
+        assert_eq!(AggregatorOptions::default().min_sources, 3);
+        let quotes = vec![q("pyth", 2 * WAD, 0, 100)];
+        let err = aggregate_feed(0, &quotes, &opts(100, 3)).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("insufficient fresh quotes (1 < 3)"));
+        // Explicit opt-in to single-source works but requires min_sources=1.
+        let agg = aggregate_feed(0, &quotes, &opts(100, 1)).unwrap();
+        assert_eq!(agg.median_price_wad, 2 * WAD);
+        assert_eq!(agg.used_sources, 1);
+    }
+
+    #[test]
+    fn two_source_divergence_is_strictly_rejected_when_two_allowed() {
+        let close = vec![
+            q("pyth", 2_000 * WAD / 1000, 0, 100),
+            q("binance", 2_001 * WAD / 1000, 0, 100),
+        ];
+        let agg = aggregate_feed(0, &close, &opts(100, 2)).unwrap();
+        assert_eq!(agg.used_sources, 2);
+        // 1% divergence exceeds 3 * 10 bps floor => both rejected.
+        let divergent = vec![
+            q("pyth", 2_000 * WAD / 1000, 0, 100),
+            q("binance", 2_100 * WAD / 1000, 0, 100),
+        ];
+        let err = aggregate_feed(0, &divergent, &opts(100, 2)).unwrap_err();
+        assert!(err.to_string().contains("insufficient inlier quotes"));
+        // With 3 sources, the divergent source is outlier-filtered.
+        let three = vec![
+            q("pyth", 2_000 * WAD / 1000, 0, 100),
+            q("binance", 2_001 * WAD / 1000, 0, 100),
+            q("okx", 2_002 * WAD / 1000, 0, 100),
+        ];
+        let agg3 = aggregate_feed(0, &three, &opts(100, 3)).unwrap();
+        assert_eq!(agg3.used_sources, 3);
+    }
+
+    #[test]
+    fn three_sources_with_outlier_needs_quorum_after_filtering() {
+        let quotes = vec![
+            q("pyth", 2 * WAD, 0, 100),
+            q("binance", 2_001 * WAD / 1000, 0, 100),
+            q("okx", 3 * WAD, 0, 100),
+        ];
+        // Default min_sources=3: one outlier leaves 2 inliers => rejected.
+        let err = aggregate_feed(0, &quotes, &opts(100, 3)).unwrap_err();
+        assert!(err.to_string().contains("(2 < 3)"));
+        // min_sources=2: outlier rejected, median of inliers used.
+        let agg = aggregate_feed(0, &quotes, &opts(100, 2)).unwrap();
+        assert_eq!(agg.used_sources, 2);
+        assert_eq!(agg.rejected_sources, vec!["okx".to_string()]);
+        assert_eq!(agg.median_price_wad, (2 * WAD + 2_001 * WAD / 1000) / 2);
+    }
+
+    #[test]
+    fn five_sources_rejects_outlier_and_computes_sigma_floor() {
+        let quotes = vec![
+            q(
+                "pyth",
+                2_000_000_000_000_000_000,
+                5_000_000_000_000_000,
+                100,
+            ),
+            q("binance", 2_001_000_000_000_000_000, 0, 99),
+            q("okx", 1_999_000_000_000_000_000, 0, 98),
+            q("stonfi", 2_002_000_000_000_000_000, 0, 97),
+            q("evil", 3_000_000_000_000_000_000, 0, 100),
+        ];
+        let agg = aggregate_feed(0, &quotes, &opts(100, 3)).unwrap();
+        assert_eq!(agg.used_sources, 4);
+        assert!(agg.rejected_sources.contains(&"evil".to_string()));
+        assert_eq!(agg.sample_ts, 97);
+        assert_eq!(agg.median_price_wad, 2_000_500_000_000_000_000);
+        // sigma0 >= sigma floor (10 bps of median) and > 0
+        assert!(
+            agg.sigma0_wad
+                >= mul_div_floor_u128(agg.median_price_wad, 1_000_000_000_000_000, WAD).unwrap()
+        );
+        assert!(agg.p_col_low_wad < agg.median_price_wad);
+        assert!(agg.p_debt_high_wad > agg.median_price_wad);
+        assert!(agg.relative_spread_wad >= 1_000_000_000_000_000);
+    }
+
+    #[test]
+    fn rejects_stale_future_zero_duplicate_and_sentinel_feeds() {
+        let now = 1_000u64;
+        let o = opts(now, 3);
+        // Stale quote
+        let stale = vec![
+            q("pyth", 2 * WAD, 0, 900),
+            q("binance", 2 * WAD, 0, 999),
+            q("okx", 2 * WAD, 0, 1000),
+        ];
+        assert!(aggregate_feed(0, &stale, &o).is_err());
+        // Future quote beyond skew
+        let future = vec![
+            q("pyth", 2 * WAD, 0, 1006),
+            q("binance", 2 * WAD, 0, 1000),
+            q("okx", 2 * WAD, 0, 1000),
+        ];
+        assert!(aggregate_feed(0, &future, &o).is_err());
+        // Zero price rejected
+        let zero = vec![
+            q("pyth", 0, 0, 1000),
+            q("binance", 2 * WAD, 0, 1000),
+            q("okx", 2 * WAD, 0, 1000),
+        ];
+        let err = aggregate_feed(0, &zero, &o).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("insufficient fresh quotes (2 < 3)"));
+        // Duplicate source id (case-insensitive) rejected
+        let dup = vec![
+            q("Pyth", 2 * WAD, 0, 1000),
+            q("pyth", 2 * WAD, 0, 1000),
+            q("binance", 2 * WAD, 0, 1000),
+            q("okx", 2 * WAD, 0, 1000),
+        ];
+        let agg = aggregate_feed(0, &dup, &o).unwrap();
+        assert_eq!(agg.used_sources, 3);
+        assert_eq!(agg.rejected_sources, vec!["pyth".to_string()]);
+        // Sentinel feed id 0xffff rejected
+        assert!(aggregate_feed(0xffff, &dup, &o).is_err());
+        // Empty source id rejected
+        let empty_src = vec![
+            q("  ", 2 * WAD, 0, 1000),
+            q("binance", 2 * WAD, 0, 1000),
+            q("okx", 2 * WAD, 0, 1000),
+            q("stonfi", 2 * WAD, 0, 1000),
+        ];
+        assert_eq!(aggregate_feed(0, &empty_src, &o).unwrap().used_sources, 3);
+    }
+
+    #[test]
+    fn canonical_feed_coverage_requires_all_three_once() {
+        let mk = |id: u16| AggregatedFeed {
+            feed_id: id,
+            symbol: feed_symbol(id),
+            median_price_wad: WAD,
+            sigma_mad_wad: 0,
+            sigma0_wad: WAD / 1000,
+            sample_ts: 1,
+            used_sources: 3,
+            rejected_sources: vec![],
+            p_col_low_wad: WAD,
+            p_debt_high_wad: WAD,
+            relative_spread_wad: 0,
+        };
+        let all = vec![mk(0), mk(1), mk(2)];
+        assert!(verify_canonical_feed_coverage(&all).is_ok());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(1)]).is_err());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(3)]).is_err());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(0), mk(2)]).is_err());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(0xffff)]).is_err());
+    }
+}

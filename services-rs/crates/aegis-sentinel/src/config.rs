@@ -1,0 +1,616 @@
+//! Strict sentinel environment configuration. Error messages never echo
+//! secret values; all addresses are validated as Basechain (`wc = 0`, T-08).
+
+use std::fmt;
+use std::path::PathBuf;
+
+use aegis_core::address::TonAddress;
+use aegis_core::env::{
+    optional_env, parse_checkpoint_path_env, parse_healthcheck_path_env, parse_integer_env,
+    parse_ton_to_nano_env, parse_u64_env, parse_url_env, parse_wad_decimal_env, validate_path_env,
+    EnvMap,
+};
+use aegis_core::error::{CoreError, CoreResult};
+use aegis_core::math::WAD;
+
+pub const DEFAULT_LST_DEPEG_BPS: u16 = 200; // 2%
+pub const DEFAULT_STABLE_DEPEG_BPS: u16 = 100; // 1%
+pub const DEFAULT_PRICE_JUMP_BPS: u16 = 1500; // 15% Moonwell-class anomaly
+pub const DEFAULT_S_TOTAL_DROP_BPS: u16 = 500; // 5%
+pub const DEFAULT_MAX_ORACLE_AGE_SEC: u64 = 120;
+pub const DEFAULT_MAX_ESCROW_IN: u64 = 32;
+pub const DEFAULT_MAX_ESCROW_OUT: u64 = 32;
+pub const DEFAULT_GOV_PAGE_SIZE: usize = 50;
+pub const DEFAULT_GOV_MAX_PAGES_PER_POLL: usize = 4;
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 30_000;
+pub const DEFAULT_INCIDENT_DIR: &str = "./data/incidents";
+pub const DEFAULT_CHECKPOINT_PATH: &str = "./data/sentinel-state.json";
+/// On-chain `MIN_STORAGE_RESERVE` (0.05 TON) used as the default 1:1 wTON
+/// backing buffer.
+pub const DEFAULT_MIN_WTON_RESERVE_NANO: u128 = 50_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceMode {
+    File,
+    Live,
+    None,
+}
+
+#[derive(Clone)]
+pub struct SentinelConfig {
+    pub checkpoint_path: PathBuf,
+    pub incident_dir: PathBuf,
+    pub poll_interval_ms: u64,
+    pub max_consecutive_errors: u32,
+    pub healthcheck_path: Option<PathBuf>,
+    pub rpc_endpoint: Option<String>,
+    pub rpc_api_key: Option<String>,
+    pub pool_addresses: [Option<TonAddress>; 3],
+    pub protocol_registry_address: Option<TonAddress>,
+    pub guardian_timelock_address: Option<TonAddress>,
+    pub wton_master_address: Option<TonAddress>,
+    pub network_id: i32,
+    pub max_oracle_age_sec: u64,
+    pub max_lst_depeg_bps: u16,
+    pub max_stable_depeg_bps: u16,
+    pub max_price_jump_bps: u16,
+    pub max_s_total_drop_bps: u16,
+    pub max_escrow_in: u64,
+    pub max_escrow_out: u64,
+    pub min_wton_reserve_nano: u128,
+    /// When true (`TSTON_TON_ANCHOR=auto`), prefer Market 2 SecurityGuards
+    /// anchors or bootstrap from the first healthy observed tsTON/TON ratio.
+    pub lst_anchor_auto: bool,
+    pub lst_anchor_ratio_wad: u128,
+    pub stable_anchor_wad: u128,
+    pub price_feed_file: Option<PathBuf>,
+    pub price_mode: PriceMode,
+    pub gov_page_size: usize,
+    pub gov_max_pages_per_poll: usize,
+}
+
+impl fmt::Debug for SentinelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentinelConfig")
+            .field("checkpoint_path", &self.checkpoint_path)
+            .field("incident_dir", &self.incident_dir)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("max_consecutive_errors", &self.max_consecutive_errors)
+            .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("pool_addresses", &self.pool_addresses)
+            .field(
+                "protocol_registry_address",
+                &self.protocol_registry_address,
+            )
+            .field(
+                "guardian_timelock_address",
+                &self.guardian_timelock_address,
+            )
+            .field("wton_master_address", &self.wton_master_address)
+            .field("network_id", &self.network_id)
+            .field("max_oracle_age_sec", &self.max_oracle_age_sec)
+            .field("max_lst_depeg_bps", &self.max_lst_depeg_bps)
+            .field("max_stable_depeg_bps", &self.max_stable_depeg_bps)
+            .field("max_price_jump_bps", &self.max_price_jump_bps)
+            .field("max_s_total_drop_bps", &self.max_s_total_drop_bps)
+            .field(
+                "rpc_api_key",
+                &self.rpc_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl SentinelConfig {
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.poll_interval_ms < 100 || self.poll_interval_ms > 3_600_000 {
+            return Err(CoreError::config(
+                "SENTINEL_POLL_INTERVAL_MS must be in [100, 3600000]",
+            ));
+        }
+        if self.max_consecutive_errors == 0 || self.max_consecutive_errors > 1_000 {
+            return Err(CoreError::config(
+                "MAX_CONSECUTIVE_ERRORS must be in [1, 1000]",
+            ));
+        }
+        if self.checkpoint_path.as_os_str().is_empty() {
+            return Err(CoreError::config("CHECKPOINT_PATH must not be empty"));
+        }
+        if self.incident_dir.as_os_str().is_empty() {
+            return Err(CoreError::config("SENTINEL_INCIDENT_DIR must not be empty"));
+        }
+        if self.max_oracle_age_sec == 0 || self.max_oracle_age_sec > 86_400 {
+            return Err(CoreError::config(
+                "MAX_ORACLE_AGE_SEC must be in [1, 86400]",
+            ));
+        }
+        if !self.lst_anchor_auto && self.lst_anchor_ratio_wad == 0 {
+            return Err(CoreError::config("TSTON_TON_ANCHOR must be > 0"));
+        }
+        if self.stable_anchor_wad == 0 {
+            return Err(CoreError::config("USDT_USD_ANCHOR must be > 0"));
+        }
+        if self.gov_page_size == 0 || self.gov_page_size > 256 {
+            return Err(CoreError::config(
+                "SENTINEL_GOV_PAGE_SIZE must be in [1, 256]",
+            ));
+        }
+        if self.gov_max_pages_per_poll == 0 || self.gov_max_pages_per_poll > 64 {
+            return Err(CoreError::config(
+                "SENTINEL_GOV_MAX_PAGES_PER_POLL must be in [1, 64]",
+            ));
+        }
+        for (i, slot) in self.pool_addresses.iter().enumerate() {
+            if let Some(a) = slot {
+                if !a.is_basechain() {
+                    return Err(CoreError::Address(format!(
+                        "pool address for market {i} must be Basechain (wc=0)"
+                    )));
+                }
+            }
+        }
+        if let Some(a) = &self.protocol_registry_address {
+            if !a.is_basechain() {
+                return Err(CoreError::Address(
+                    "PROTOCOL_REGISTRY_ADDRESS must be Basechain (wc=0)".to_string(),
+                ));
+            }
+        }
+        if let Some(a) = &self.guardian_timelock_address {
+            if !a.is_basechain() {
+                return Err(CoreError::Address(
+                    "GUARDIAN_TIMELOCK_ADDRESS must be Basechain (wc=0)".to_string(),
+                ));
+            }
+        }
+        if let Some(a) = &self.wton_master_address {
+            if !a.is_basechain() {
+                return Err(CoreError::Address(
+                    "WTON_MASTER_ADDRESS must be Basechain (wc=0)".to_string(),
+                ));
+            }
+        }
+        if self.price_mode == PriceMode::File && self.price_feed_file.is_none() {
+            return Err(CoreError::config(
+                "SENTINEL_PRICE_MODE=file requires SENTINEL_PRICE_FEEDS_FILE or ORACLE_BUNDLE_PATH",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn has_static_pools(&self) -> bool {
+        self.pool_addresses.iter().any(|p| p.is_some())
+    }
+
+    pub fn has_any_monitored_target(&self) -> bool {
+        self.has_static_pools()
+            || self.protocol_registry_address.is_some()
+            || self.guardian_timelock_address.is_some()
+            || self.wton_master_address.is_some()
+    }
+
+    pub fn static_pools(&self) -> Vec<(u16, TonAddress)> {
+        let mut out = Vec::new();
+        for (i, slot) in self.pool_addresses.iter().enumerate() {
+            if let Some(a) = slot {
+                out.push((i as u16, *a));
+            }
+        }
+        out
+    }
+}
+
+fn optional_basechain_env(env: &EnvMap, name: &str) -> CoreResult<Option<TonAddress>> {
+    let raw = env
+        .get(name)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let addr = TonAddress::parse_basechain(&raw)
+        .map_err(|e| CoreError::Config(format!("Environment variable {name}: {e}")))?;
+    Ok(Some(addr))
+}
+
+fn optional_path(env: &EnvMap, names: &[&str]) -> CoreResult<Option<PathBuf>> {
+    for name in names {
+        let raw = env
+            .get(*name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        return Ok(Some(PathBuf::from(validate_path_env(&raw, name)?)));
+    }
+    Ok(None)
+}
+
+fn parse_bps_env(
+    env: &EnvMap,
+    name: &str,
+    fallback: u16,
+    max_bps: u16,
+) -> CoreResult<u16> {
+    let v = parse_u64_env(env, name, fallback as u64, 0, max_bps as u64)?;
+    Ok(v as u16)
+}
+
+pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
+    let checkpoint_path = PathBuf::from(parse_checkpoint_path_env(
+        env,
+        DEFAULT_CHECKPOINT_PATH,
+    )?);
+    let incident_dir_raw = optional_env(env, "SENTINEL_INCIDENT_DIR", DEFAULT_INCIDENT_DIR)?;
+    let incident_dir = PathBuf::from(validate_path_env(
+        &incident_dir_raw,
+        "SENTINEL_INCIDENT_DIR",
+    )?);
+    let healthcheck_path = parse_healthcheck_path_env(env)?.map(PathBuf::from);
+
+    let poll_interval_ms = {
+        let primary_set = env
+            .get("SENTINEL_POLL_INTERVAL_MS")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if primary_set {
+            parse_u64_env(
+                env,
+                "SENTINEL_POLL_INTERVAL_MS",
+                DEFAULT_POLL_INTERVAL_MS,
+                100,
+                3_600_000,
+            )?
+        } else {
+            parse_u64_env(
+                env,
+                "POLL_INTERVAL_MS",
+                DEFAULT_POLL_INTERVAL_MS,
+                100,
+                3_600_000,
+            )?
+        }
+    };
+    let max_consecutive_errors = parse_u64_env(env, "MAX_CONSECUTIVE_ERRORS", 10, 1, 1_000)? as u32;
+    let max_oracle_age_sec = parse_u64_env(
+        env,
+        "MAX_ORACLE_AGE_SEC",
+        DEFAULT_MAX_ORACLE_AGE_SEC,
+        1,
+        86_400,
+    )?;
+    let max_lst_depeg_bps = parse_bps_env(
+        env,
+        "MAX_LST_DEPEG_BPS",
+        DEFAULT_LST_DEPEG_BPS,
+        10_000,
+    )?;
+    let max_stable_depeg_bps = parse_bps_env(
+        env,
+        "MAX_STABLE_DEPEG_BPS",
+        DEFAULT_STABLE_DEPEG_BPS,
+        10_000,
+    )?;
+    let max_price_jump_bps = parse_bps_env(
+        env,
+        "MAX_PRICE_JUMP_BPS",
+        DEFAULT_PRICE_JUMP_BPS,
+        u16::MAX,
+    )?;
+    let max_s_total_drop_bps = parse_bps_env(
+        env,
+        "MAX_S_TOTAL_DROP_BPS",
+        DEFAULT_S_TOTAL_DROP_BPS,
+        10_000,
+    )?;
+    let max_escrow_in = parse_u64_env(env, "MAX_ESCROW_IN", DEFAULT_MAX_ESCROW_IN, 0, 1_000_000_000)?;
+    let max_escrow_out = parse_u64_env(
+        env,
+        "MAX_ESCROW_OUT",
+        DEFAULT_MAX_ESCROW_OUT,
+        0,
+        1_000_000_000,
+    )?;
+    let min_wton_reserve_nano =
+        parse_ton_to_nano_env(env, "MIN_WTON_RESERVE_TON", "0.05")?;
+    let lst_anchor_raw = env
+        .get("TSTON_TON_ANCHOR")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let (lst_anchor_auto, lst_anchor_ratio_wad) =
+        if lst_anchor_raw.is_empty() || lst_anchor_raw.eq_ignore_ascii_case("auto") {
+            (true, WAD)
+        } else {
+            (
+                false,
+                parse_wad_decimal_env(env, "TSTON_TON_ANCHOR", "1.0", false)?,
+            )
+        };
+    let stable_anchor_wad = parse_wad_decimal_env(env, "USDT_USD_ANCHOR", "1.0", false)?;
+
+    let protocol_registry_address =
+        optional_basechain_env(env, "PROTOCOL_REGISTRY_ADDRESS")?;
+    let guardian_timelock_address = match optional_basechain_env(env, "GUARDIAN_TIMELOCK_ADDRESS")? {
+        Some(a) => Some(a),
+        None => optional_basechain_env(env, "GUARDIAN_ADDRESS")?,
+    };
+    let wton_master_address = optional_basechain_env(env, "WTON_MASTER_ADDRESS")?;
+
+    let pool_names = [
+        "POOL_ADDRESS_MARKET_0",
+        "POOL_ADDRESS_MARKET_1",
+        "POOL_ADDRESS_MARKET_2",
+    ];
+    let values: Vec<String> = pool_names
+        .iter()
+        .map(|n| {
+            env.get(*n)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    let any = values.iter().any(|v| !v.is_empty());
+    let all = values.iter().all(|v| !v.is_empty());
+    if any && !all {
+        return Err(CoreError::Config(
+            "POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set"
+                .to_string(),
+        ));
+    }
+    let mut pool_addresses: [Option<TonAddress>; 3] = [None, None, None];
+    if all {
+        for (i, raw) in values.iter().enumerate() {
+            pool_addresses[i] = Some(TonAddress::parse_basechain(raw).map_err(|e| {
+                CoreError::Config(format!("Environment variable {}: {e}", pool_names[i]))
+            })?);
+        }
+    } else if let Some(legacy) = optional_basechain_env(env, "POOL_ADDRESS")? {
+        pool_addresses[0] = Some(legacy);
+    }
+
+    let rpc_raw = env
+        .get("RPC_ENDPOINT")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let rpc_endpoint = if rpc_raw.is_empty() {
+        None
+    } else {
+        Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
+    };
+    let rpc_api_key = env
+        .get("RPC_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(k) = &rpc_api_key {
+        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "RPC_API_KEY is too long or invalid".to_string(),
+            ));
+        }
+    }
+
+    let network_id = parse_integer_env(
+        env,
+        "SENTINEL_NETWORK_ID",
+        -239,
+        i32::MIN as i64,
+        i32::MAX as i64,
+    )? as i32;
+
+    let price_feed_file = optional_path(
+        env,
+        &[
+            "SENTINEL_PRICE_FEEDS_FILE",
+            "ORACLE_BUNDLE_PATH",
+            "ORACLE_CHECKPOINT_PATH",
+            "SENTINEL_FEED_SNAPSHOTS_PATH",
+        ],
+    )?;
+    let mode_raw = env
+        .get("SENTINEL_PRICE_MODE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let price_mode = match mode_raw.as_str() {
+        "" => {
+            if price_feed_file.is_some() {
+                PriceMode::File
+            } else {
+                PriceMode::Live
+            }
+        }
+        "file" => PriceMode::File,
+        "live" => PriceMode::Live,
+        "none" | "off" | "disabled" => PriceMode::None,
+        _ => {
+            return Err(CoreError::Config(
+                "SENTINEL_PRICE_MODE must be one of file|live|none".to_string(),
+            ))
+        }
+    };
+
+    let gov_page_size = parse_u64_env(
+        env,
+        "SENTINEL_GOV_PAGE_SIZE",
+        DEFAULT_GOV_PAGE_SIZE as u64,
+        1,
+        256,
+    )? as usize;
+    let gov_max_pages_per_poll = parse_u64_env(
+        env,
+        "SENTINEL_GOV_MAX_PAGES_PER_POLL",
+        DEFAULT_GOV_MAX_PAGES_PER_POLL as u64,
+        1,
+        64,
+    )? as usize;
+
+    aegis_core::alerts::validate_alert_env(env)?;
+
+    let config = SentinelConfig {
+        checkpoint_path,
+        incident_dir,
+        poll_interval_ms,
+        max_consecutive_errors,
+        healthcheck_path,
+        rpc_endpoint,
+        rpc_api_key,
+        pool_addresses,
+        protocol_registry_address,
+        guardian_timelock_address,
+        wton_master_address,
+        network_id,
+        max_oracle_age_sec,
+        max_lst_depeg_bps,
+        max_stable_depeg_bps,
+        max_price_jump_bps,
+        max_s_total_drop_bps,
+        max_escrow_in,
+        max_escrow_out,
+        min_wton_reserve_nano,
+        lst_anchor_auto,
+        lst_anchor_ratio_wad,
+        stable_anchor_wad,
+        price_feed_file,
+        price_mode,
+        gov_page_size,
+        gov_max_pages_per_poll,
+    };
+    config.validate()?;
+    if config.protocol_registry_address.is_some() && config.rpc_endpoint.is_none() {
+        return Err(CoreError::Config(
+            "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+        ));
+    }
+    if config.has_any_monitored_target() && config.rpc_endpoint.is_none() {
+        return Err(CoreError::Config(
+            "RPC_ENDPOINT is required when any monitored address is configured".to_string(),
+        ));
+    }
+    Ok(config)
+}
+
+pub fn default_test_config(dir: &std::path::Path) -> SentinelConfig {
+    SentinelConfig {
+        checkpoint_path: dir.join("sentinel-state.json"),
+        incident_dir: dir.join("incidents"),
+        poll_interval_ms: 1_000,
+        max_consecutive_errors: 10,
+        healthcheck_path: None,
+        rpc_endpoint: Some("https://toncenter.example.com/api/v2/jsonRPC".to_string()),
+        rpc_api_key: None,
+        pool_addresses: [None, None, None],
+        protocol_registry_address: None,
+        guardian_timelock_address: None,
+        wton_master_address: None,
+        network_id: -239,
+        max_oracle_age_sec: DEFAULT_MAX_ORACLE_AGE_SEC,
+        max_lst_depeg_bps: DEFAULT_LST_DEPEG_BPS,
+        max_stable_depeg_bps: DEFAULT_STABLE_DEPEG_BPS,
+        max_price_jump_bps: DEFAULT_PRICE_JUMP_BPS,
+        max_s_total_drop_bps: DEFAULT_S_TOTAL_DROP_BPS,
+        max_escrow_in: DEFAULT_MAX_ESCROW_IN,
+        max_escrow_out: DEFAULT_MAX_ESCROW_OUT,
+        min_wton_reserve_nano: DEFAULT_MIN_WTON_RESERVE_NANO,
+        lst_anchor_auto: true,
+        lst_anchor_ratio_wad: WAD,
+        stable_anchor_wad: WAD,
+        price_feed_file: None,
+        price_mode: PriceMode::None,
+        gov_page_size: DEFAULT_GOV_PAGE_SIZE,
+        gov_max_pages_per_poll: DEFAULT_GOV_MAX_PAGES_PER_POLL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> EnvMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn config_defaults_thresholds_and_redacts_secrets() {
+        let cfg = load_sentinel_config(&EnvMap::new()).unwrap();
+        assert_eq!(cfg.max_lst_depeg_bps, 200);
+        assert!(cfg.lst_anchor_auto, "TSTON_TON_ANCHOR defaults to auto");
+        assert_eq!(cfg.max_stable_depeg_bps, 100);
+        assert_eq!(cfg.max_price_jump_bps, 1500);
+        assert_eq!(cfg.max_s_total_drop_bps, 500);
+        assert_eq!(cfg.min_wton_reserve_nano, 50_000_000);
+        assert_eq!(cfg.network_id, -239);
+        assert_eq!(cfg.incident_dir, PathBuf::from(DEFAULT_INCIDENT_DIR));
+
+        let e = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("RPC_API_KEY", "super-secret-key"),
+            ("PROTOCOL_REGISTRY_ADDRESS", "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c"),
+            ("WTON_MASTER_ADDRESS", "0:1111111111111111111111111111111111111111111111111111111111111111"),
+            ("SENTINEL_INCIDENT_DIR", "/tmp/aegis-incidents"),
+            ("SENTINEL_POLL_INTERVAL_MS", "5000"),
+            ("MAX_LST_DEPEG_BPS", "250"),
+            ("MAX_STABLE_DEPEG_BPS", "75"),
+            ("MAX_PRICE_JUMP_BPS", "1200"),
+            ("MAX_S_TOTAL_DROP_BPS", "400"),
+            ("MAX_ESCROW_IN", "7"),
+            ("MAX_ESCROW_OUT", "9"),
+            ("MIN_WTON_RESERVE_TON", "0.5"),
+            ("TSTON_TON_ANCHOR", "1.05"),
+            ("USDT_USD_ANCHOR", "0.999"),
+            ("SENTINEL_GOV_PAGE_SIZE", "25"),
+            ("SENTINEL_GOV_MAX_PAGES_PER_POLL", "2"),
+        ]);
+        let cfg = load_sentinel_config(&e).unwrap();
+        assert_eq!(cfg.max_lst_depeg_bps, 250);
+        assert_eq!(cfg.max_stable_depeg_bps, 75);
+        assert_eq!(cfg.max_price_jump_bps, 1200);
+        assert_eq!(cfg.max_s_total_drop_bps, 400);
+        assert_eq!(cfg.max_escrow_in, 7);
+        assert_eq!(cfg.max_escrow_out, 9);
+        assert_eq!(cfg.min_wton_reserve_nano, 500_000_000);
+        assert_eq!(cfg.lst_anchor_ratio_wad, 1_050_000_000_000_000_000);
+        assert_eq!(cfg.stable_anchor_wad, 999_000_000_000_000_000);
+        assert_eq!(cfg.gov_page_size, 25);
+        assert_eq!(cfg.gov_max_pages_per_poll, 2);
+        assert!(cfg.protocol_registry_address.is_some());
+        assert!(cfg.wton_master_address.is_some());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-key"));
+        assert!(dbg.contains("redacted"));
+    }
+
+    #[test]
+    fn config_rejects_masterchain_partial_pools_and_bad_modes() {
+        let mc = format!("-1:{}", "00".repeat(32));
+        let base = "0:{}";
+        let e = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("POOL_ADDRESS_MARKET_0", "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c"),
+        ]);
+        assert!(load_sentinel_config(&e).is_err()); // partial pools
+        let e = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("PROTOCOL_REGISTRY_ADDRESS", &mc),
+        ]);
+        assert!(load_sentinel_config(&e).is_err()); // T-08
+        let e = env(&[("PROTOCOL_REGISTRY_ADDRESS", "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c")]);
+        assert!(load_sentinel_config(&e).is_err()); // missing RPC
+        let e = env(&[("SENTINEL_PRICE_MODE", "bogus")]);
+        assert!(load_sentinel_config(&e).is_err());
+        let e = env(&[("SENTINEL_PRICE_MODE", "file")]);
+        assert!(load_sentinel_config(&e).is_err());
+        let e = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("POOL_ADDRESS_MARKET_0", &format!("{}", base.replace("{}", &"11".repeat(32)))),
+            ("POOL_ADDRESS_MARKET_1", &format!("{}", base.replace("{}", &"22".repeat(32)))),
+            ("POOL_ADDRESS_MARKET_2", &format!("{}", base.replace("{}", &"33".repeat(32)))),
+        ]);
+        let cfg = load_sentinel_config(&e).unwrap();
+        assert_eq!(cfg.static_pools().len(), 3);
+        assert!(load_sentinel_config(&env(&[("MAX_LST_DEPEG_BPS", "20000")])).is_err());
+        assert!(load_sentinel_config(&env(&[("MAX_ORACLE_AGE_SEC", "0")])).is_err());
+    }
+}

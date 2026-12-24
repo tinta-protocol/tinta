@@ -1,0 +1,31 @@
+[package]
+name = "aegis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aegis TON-PQ core math, TON RPC/BOC, Byzantine oracle aggregation, keystore, checkpoint and alerts"
+
+[lib]
+name = "aegis_core"
+path = "src/lib.rs"
+
+[dependencies]
+aegis_pq = { path = "../../../crypto-rs" }
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+fs2.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

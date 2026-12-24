@@ -1,0 +1,27 @@
+# Dependencies & Build Artifacts
+node_modules/
+contracts/build/
+contracts/dist/
+services/node_modules/
+services/dist/
+services/tma/dist/
+services/src/tma/src/**/*.js
+crypto-rs/target/
+cli-rs/target/
+wasm-rs/target/
+services-rs/target/
+formal/.lake/
+
+# Env & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.seed.json
+
+# OS / Editor
+.DS_Store
+*.bak
+*.log
+coverage/

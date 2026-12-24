@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Supply-chain note (AUD2-L10):
+# - All third-party GitHub Actions are pinned to commit SHAs verified with
+#   `git ls-remote` (comments record the upstream tag/branch).
+# - Rust jobs are aligned to 1.85.0 to match infra/Dockerfile.rust-services.
+# - Container base images in infra/Dockerfiles + Compose are pinned to OCI
+#   index digests verified via the Docker Hub registry API (never invented).
+
+jobs:
+  formal:
+    name: Formal (Lean 4 proofs + axiom audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: formal
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Lean toolchain
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          lake-package-directory: formal
+          auto-config: "false"
+          build: "false"
+          test: "false"
+          lint: "false"
+      - name: Build proofs and run axiom audit
+        run: lake build && lake env lean AegisFormal/AxiomAudit.lean
+
+  contracts:
+    name: Contracts (Tolk/TS wrapper + Jest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck wrappers
+        run: npx tsc --noEmit
+      - name: Run contract test suite
+        run: npx jest --runInBand
+
+  crypto-rs:
+    name: crypto-rs (Rust PQ crypto library)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crypto-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+      - name: Run Rust tests (release)
+        run: cargo test --release -- --nocapture
+
+  cli-rs:
+    name: cli-rs (air-gapped keystore/signer CLI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: cli-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+      - name: Run CLI tests (release)
+        run: cargo test --release -- --nocapture
+
+  wasm-rs:
+    name: wasm-rs (Pure WASM module + JS loader parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+      - name: Add wasm32 target
+        working-directory: wasm-rs
+        run: rustup target add wasm32-unknown-unknown
+      - name: Run native ABI parity tests
+        working-directory: wasm-rs
+        run: cargo test --release
+      - name: Build wasm32 release artifact
+        working-directory: wasm-rs
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+      - name: Verify WASM golden vectors
+        run: node wasm-rs/js/verify_wasm.mjs
+      - name: Verify WASM SHA-256 parity with checked-in TMA artifact
+        run: |
+          EXPECTED_SHA256="dc8c13e9a7f2f1f12621358b90b2fae21057dce5cd684735777761ca67c54d29"
+          built_hash=$(shasum -a 256 wasm-rs/target/wasm32-unknown-unknown/release/aegis_pq_wasm.wasm | awk '{print $1}')
+          checked_in_hash=$(shasum -a 256 services/src/tma/public/aegis_pq_wasm.wasm | awk '{print $1}')
+          echo "built=$built_hash checked_in=$checked_in_hash expected=$EXPECTED_SHA256"
+          test "$built_hash" = "$checked_in_hash"
+          test "$checked_in_hash" = "$EXPECTED_SHA256"
+
+  services-rs:
+    name: services-rs (Pure Rust backend services)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: services-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@2f23094580934550665656a20a304b836fc9c39b # 1.85.0 (aligned with Dockerfile)
+      - name: Run Rust service tests and build release workspace binaries
+        run: cargo test --release -- --nocapture && cargo build --release --workspace
+      - name: Verify all four release binaries exist
+        run: |
+          for bin in aegis-indexer aegis-oracle-relayer aegis-liquidator aegis-sentinel; do
+            test -x "target/release/$bin" || { echo "missing release binary: $bin"; exit 1; }
+          done
+
+  services:
+    name: services (TypeScript TMA / relayer / liquidator + Jest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+          cache: npm
+          cache-dependency-path: services/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run services tests
+        run: npm test
+      - name: Build runtime + TMA
+        run: npm run build

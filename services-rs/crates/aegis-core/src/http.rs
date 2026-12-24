@@ -1,0 +1,343 @@
+//! Injectable async HTTP transport with a production `ureq` implementation.
+//! All adapters and alert senders accept this trait so tests run offline.
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use url::Url;
+
+use crate::error::{CoreError, CoreResult};
+
+/// Hard cap for any outbound HTTP response body (4,000,000 bytes ≈ 3.8 MiB).
+/// Callers may request a smaller cap, never a larger one.
+pub const MAX_RESPONSE_BYTES_HARD_CAP: usize = 4_000_000;
+
+#[derive(Clone, Debug)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub timeout_ms: u64,
+    pub max_response_bytes: usize,
+}
+
+impl HttpRequest {
+    pub fn get(url: impl Into<String>, timeout_ms: u64) -> Self {
+        Self {
+            method: "GET".to_string(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            timeout_ms,
+            max_response_bytes: 4_000_000,
+        }
+    }
+
+    pub fn post_json(
+        url: impl Into<String>,
+        body: Vec<u8>,
+        timeout_ms: u64,
+        max_response_bytes: usize,
+    ) -> Self {
+        Self {
+            method: "POST".to_string(),
+            url: url.into(),
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: Some(body),
+            timeout_ms,
+            max_response_bytes,
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+#[async_trait]
+pub trait HttpTransport: Send + Sync {
+    async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse>;
+}
+
+#[async_trait]
+impl<T: HttpTransport + ?Sized> HttpTransport for Arc<T> {
+    async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+        (**self).send(request).await
+    }
+}
+
+/// Production HTTPS transport backed by `ureq` + rustls with strict timeouts
+/// and a response byte cap. Blocking I/O runs on Tokio's blocking pool.
+#[derive(Clone, Debug, Default)]
+pub struct UreqHttpTransport;
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~')
+        })
+}
+
+fn valid_header_value(value: &str) -> bool {
+    value.len() <= 8192
+        && !value
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || (c.is_control() && c != '\t'))
+}
+
+fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
+    if request.timeout_ms == 0 || request.timeout_ms > 120_000 {
+        return Err(CoreError::invalid("timeoutMs must be in (0, 120000]"));
+    }
+    if request.max_response_bytes == 0
+        || request.max_response_bytes > MAX_RESPONSE_BYTES_HARD_CAP
+    {
+        return Err(CoreError::invalid(format!(
+            "maxResponseBytes must be in 1..={MAX_RESPONSE_BYTES_HARD_CAP}"
+        )));
+    }
+    if request.method.len() > 16
+        || !request.method.chars().all(|c| c.is_ascii_uppercase())
+    {
+        return Err(CoreError::invalid("invalid HTTP method"));
+    }
+    // Enforce HTTPS (or loopback HTTP for local dev) and reject credentials in
+    // URLs even when called directly without adapter-side validation.
+    validate_https_url(&request.url, "request.url", true)?;
+    for (name, value) in &request.headers {
+        if !valid_header_name(name) || !valid_header_value(value) {
+            return Err(CoreError::invalid("invalid HTTP header name or value"));
+        }
+    }
+    // Redirects are disabled (0) to prevent SSRF via attacker-controlled
+    // Location headers; 3xx responses are returned/treated as non-2xx errors.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(request.timeout_ms))
+        .redirects(0)
+        .build();
+    let mut req = agent.request(&request.method, &request.url);
+    for (name, value) in &request.headers {
+        req = req.set(name, value);
+    }
+    let result = match &request.body {
+        Some(body) => req.send_bytes(body),
+        None => req.call(),
+    };
+    let response = match result {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            // Bound the error-body read too; refuse oversized error responses.
+            let reader = resp.into_reader();
+            let mut buf = Vec::new();
+            let _ = reader
+                .take(request.max_response_bytes as u64 + 1)
+                .read_to_end(&mut buf);
+            if buf.len() > request.max_response_bytes {
+                return Err(CoreError::Http(format!(
+                    "response exceeds max byte cap ({})",
+                    request.max_response_bytes
+                )));
+            }
+            return Ok(HttpResponse {
+                status: code as u16,
+                body: buf,
+                headers: Vec::new(),
+            });
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let msg = t.to_string();
+            if msg.to_ascii_lowercase().contains("timed out")
+                || msg.to_ascii_lowercase().contains("timeout")
+            {
+                return Err(CoreError::Timeout(format!(
+                    "request timed out after {}ms",
+                    request.timeout_ms
+                )));
+            }
+            return Err(CoreError::Http(format!("request failed: {msg}")));
+        }
+    };
+    let status = response.status();
+    let headers: Vec<(String, String)> = response
+        .headers_names()
+        .into_iter()
+        .filter_map(|name| {
+            response
+                .header(&name)
+                .map(|v| (name.to_ascii_lowercase(), v.to_string()))
+        })
+        .collect();
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(request.max_response_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| CoreError::Http(format!("failed to read response: {e}")))?;
+    if body.len() > request.max_response_bytes {
+        return Err(CoreError::Http(format!(
+            "response exceeds max byte cap ({})",
+            request.max_response_bytes
+        )));
+    }
+    Ok(HttpResponse {
+        status: status as u16,
+        body,
+        headers,
+    })
+}
+
+#[async_trait]
+impl HttpTransport for UreqHttpTransport {
+    async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+        tokio::task::spawn_blocking(move || execute_blocking(request))
+            .await
+            .map_err(|e| CoreError::Http(format!("HTTP worker join error: {e}")))?
+    }
+}
+
+/// Validates an HTTPS URL (or loopback HTTP for local development). Rejects
+/// embedded credentials and non-HTTP schemes.
+pub fn validate_https_url(raw: &str, field: &str, allow_loopback_http: bool) -> CoreResult<Url> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c == '\r' || c == '\n' || c == '\0')
+    {
+        return Err(CoreError::Config(format!("{field}: invalid URL")));
+    }
+    let url = Url::parse(raw).map_err(|_| CoreError::Config(format!("{field}: invalid URL")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(CoreError::Config(format!(
+            "{field}: credentials in URL are not allowed"
+        )));
+    }
+    if url.fragment().is_some() {
+        return Err(CoreError::Config(format!(
+            "{field}: URL fragments are not allowed"
+        )));
+    }
+    let host = url.host_str().unwrap_or("");
+    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if allow_loopback_http && loopback => Ok(url),
+        _ => Err(CoreError::Config(format!(
+            "{field}: HTTPS is required (HTTP only allowed for loopback)"
+        ))),
+    }
+}
+
+/// Redacts a secret from error/log text (both raw and percent-encoded forms).
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.replace(secret, "[REDACTED]");
+    let encoded = percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
+    if encoded != secret {
+        out = out.replace(&encoded, "[REDACTED]");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_enforces_https_or_loopback() {
+        assert!(validate_https_url("https://api.example.com", "X", true).is_ok());
+        assert!(validate_https_url("http://127.0.0.1:8545", "X", true).is_ok());
+        assert!(validate_https_url("http://localhost:8080", "X", true).is_ok());
+        assert!(validate_https_url("http://api.example.com", "X", true).is_err());
+        assert!(validate_https_url("https://user:pass@api.example.com", "X", true).is_err());
+        assert!(validate_https_url("ftp://api.example.com", "X", true).is_err());
+        assert!(validate_https_url("not a url", "X", true).is_err());
+    }
+
+    #[test]
+    fn secret_redaction_removes_raw_and_encoded_forms() {
+        let secret = "12345:ABCDEF_secret-token";
+        let text = format!(
+            "failed calling /bot{secret}/sendMessage?token={}",
+            "12345%3AABCDEF_secret-token"
+        );
+        let red = redact_secret(&text, secret);
+        assert!(!red.contains(secret));
+        assert!(red.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn request_validation_rejects_oversize_cap_bad_headers_urls_and_methods() {
+        let base = "https://api.example.com/x";
+        let mk = |f: &dyn Fn(&mut HttpRequest)| {
+            let mut r = HttpRequest::get(base, 1_000);
+            f(&mut r);
+            execute_blocking(r)
+        };
+        assert!(mk(&|r| r.max_response_bytes = 8_000_000).is_err());
+        assert!(mk(&|r| r.max_response_bytes = 0).is_err());
+        assert!(mk(&|r| r.timeout_ms = 0).is_err());
+        assert!(mk(&|r| r.method = "get".to_string()).is_err());
+        assert!(mk(&|r| r.method = "BAD METHOD".to_string()).is_err());
+        assert!(mk(&|r| r.url = "http://api.example.com/x".to_string()).is_err());
+        assert!(mk(&|r| r.url = format!("https://u:p@api.example.com/x")).is_err());
+        assert!(mk(&|r| r.url = format!("https://api.example.com/x#frag")).is_err());
+        assert!(mk(&|r| r.url = format!("https://api.example.com/{}", "a".repeat(3000))).is_err());
+        assert!(mk(&|r| r.headers = vec![("bad name".to_string(), "x".to_string())]).is_err());
+        assert!(mk(&|r| r.headers = vec![("x-test".to_string(), "a\r\nInjected: 1".to_string())]).is_err());
+    }
+
+    #[test]
+    fn ureq_transport_enforces_body_cap_and_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let (status, headers, body) = if String::from_utf8_lossy(&req).contains("/huge") {
+                    ("200 OK", "Content-Length: 5000\r\n", "x".repeat(5000))
+                } else {
+                    (
+                        "302 Found",
+                        "Location: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\n",
+                        String::new(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut r = HttpRequest::get(format!("http://{addr}/huge"), 2_000);
+        r.max_response_bytes = 64;
+        let err = execute_blocking(r).unwrap_err();
+        assert!(err.to_string().contains("exceeds max byte cap"), "{err}");
+        // Redirect is not followed; 3xx response is surfaced as non-2xx status.
+        let r2 = HttpRequest::get(format!("http://{addr}/redirect"), 2_000);
+        let resp = execute_blocking(r2).unwrap();
+        assert_eq!(resp.status, 302);
+        handle.join().unwrap();
+    }
+}

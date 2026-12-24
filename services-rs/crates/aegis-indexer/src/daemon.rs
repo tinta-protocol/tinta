@@ -1,0 +1,4074 @@
+//! Indexer daemon configuration, RPC telemetry fetcher, atomic checkpointing,
+//! alert dispatch, axum server lifecycle and graceful SIGINT/SIGTERM shutdown.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use aegis_core::address::canonicalize_basechain;
+use aegis_core::address::TonAddress;
+use aegis_core::alerts::{create_alert_dispatcher_from_env, AlertDispatcher, GasAlertSnapshot};
+use aegis_core::checkpoint::CheckpointStore;
+use aegis_core::daemon::{log_error, log_info, run_daemon_loop};
+use aegis_core::env::{
+    parse_boolean_env, parse_checkpoint_path_env, parse_healthcheck_path_env, parse_host_env,
+    parse_port_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env, EnvMap,
+};
+use aegis_core::error::{CoreError, CoreResult};
+use aegis_core::http::{HttpTransport, UreqHttpTransport};
+use aegis_core::kyt::{KytConfig, KytGateway};
+use aegis_core::oracle::sources::system_now_sec;
+use aegis_core::ton::registry::{ProtocolRegistryClient, RegistrySnapshot};
+use aegis_core::ton::rpc::{
+    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+};
+use aegis_core::liquidation::{
+    market_config, scan_position, FeedSnapshot, PoolStateSnapshot, PositionSnapshot,
+};
+use aegis_core::math::{to_assets_ceil, to_assets_floor, HF_INFINITE_WAD};
+use aegis_core::oracle::bundle::{load_feed_snapshots_from_file, load_feed_snapshots_with_epoch};
+use aegis_core::ton::payloads::pack_dual_oracle_proof_cell;
+use aegis_core::OracleBundle;
+use aegis_core::ton::discovery::{
+    DiscoveredPosition, DiscoveryConfig, DiscoveryState, PoolSubscription, PositionDiscovery,
+    DEFAULT_DISCOVERY_PAGE_SIZE, DEFAULT_MAX_PAGES_PER_POLL, DEFAULT_MAX_TRACKED_POSITIONS,
+};
+use aegis_core::u256::mul_div_floor_u128;
+use aegis_core::WAD;
+use async_trait::async_trait;
+use tokio::net::TcpListener;
+
+use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
+use crate::state::{
+    create_default_indexer_state, create_empty_live_indexer_state, derive_indexer_alerts,
+    validate_indexer_state, DeviceSlotTelemetry, IndexerState, MarketTelemetry,
+    OracleProofTelemetry, PositionTelemetry, PqAccountMetadata, RegistryTelemetry,
+    SecurityGuardsTelemetry, UserAccountRecord, UserPositionRecord,
+};
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+#[derive(Clone)]
+pub struct IndexerConfig {
+    pub host: String,
+    pub port: u16,
+    pub cors_origins: Vec<String>,
+    pub cors_allow_credentials: bool,
+    pub checkpoint_path: PathBuf,
+    pub poll_interval_ms: u64,
+    pub max_consecutive_errors: u32,
+    pub healthcheck_path: Option<PathBuf>,
+    pub epoch_max_age_sec: u64,
+    pub min_gas_reserve_nano: u128,
+    pub rpc_endpoint: Option<String>,
+    pub rpc_api_key: Option<String>,
+    pub pool_addresses: Option<[TonAddress; 3]>,
+    pub rate_limit_per_sec: f64,
+    pub rate_limit_burst: f64,
+    pub rate_limit_max_ips: usize,
+    pub trust_proxy: bool,
+    pub trusted_proxy_hops: usize,
+    pub max_url_length: usize,
+    pub oracle_epoch_address: Option<TonAddress>,
+    pub guardian_timelock_address: Option<TonAddress>,
+    pub liquidator_address: Option<TonAddress>,
+    pub oracle_bundle_path: Option<PathBuf>,
+    pub protocol_registry_address: Option<TonAddress>,
+    pub discovery_config: DiscoveryConfig,
+    pub kyt: KytConfig,
+    pub demo_seed: bool,
+    pub jetton_metadata: JettonMetadataConfig,
+}
+
+/// Optional live jetton derivation metadata exposed on `/api/v1/markets/:id`
+/// so the TMA can derive user jetton wallet addresses for TON Connect routing.
+#[derive(Clone, Debug, Default)]
+pub struct JettonMetadataConfig {
+    pub usdt_master: Option<String>,
+    pub usdt_wallet_code_boc: Option<String>,
+    pub usdt_layout: u8,
+    pub tston_master: Option<String>,
+    pub tston_wallet_code_boc: Option<String>,
+    pub tston_layout: u8,
+    pub tston_silent_bounce_flag: bool,
+    pub wton_master: Option<String>,
+    pub wton_wallet_code_boc: Option<String>,
+    pub wton_layout: u8,
+    pub wton_silent_bounce_flag: bool,
+}
+
+impl std::fmt::Debug for IndexerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("cors_origins", &self.cors_origins)
+            .field("checkpoint_path", &self.checkpoint_path)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("pool_addresses", &self.pool_addresses)
+            .field("protocol_registry_address", &self.protocol_registry_address)
+            .field(
+                "rpc_api_key",
+                &self.rpc_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("kyt", &self.kyt)
+            .finish_non_exhaustive()
+    }
+}
+
+fn parse_poll_interval(
+    env: &EnvMap,
+    primary: &str,
+    fallback_name: &str,
+    default: u64,
+) -> CoreResult<u64> {
+    let primary_set = env
+        .get(primary)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if primary_set {
+        parse_u64_env(env, primary, default, 100, 3_600_000)
+    } else {
+        parse_u64_env(env, fallback_name, default, 100, 3_600_000)
+    }
+}
+
+fn parse_f64_env(env: &EnvMap, name: &str, fallback: f64) -> CoreResult<f64> {
+    let raw = env
+        .get(name)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(fallback);
+    }
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| CoreError::Config(format!("Environment variable {name} must be a number")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(CoreError::Config(format!(
+            "Environment variable {name} must be a positive finite number"
+        )));
+    }
+    Ok(v)
+}
+
+fn optional_basechain_env_alias_indexer(
+    env: &EnvMap,
+    names: &[&str],
+    label: &str,
+) -> CoreResult<Option<TonAddress>> {
+    for name in names {
+        let raw = env
+            .get(*name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let addr = TonAddress::parse_basechain(&raw).map_err(|e| {
+            CoreError::Config(format!("Environment variable {name} ({label}): {e}"))
+        })?;
+        return Ok(Some(addr));
+    }
+    Ok(None)
+}
+
+fn optional_path_env_alias_indexer(
+    env: &EnvMap,
+    names: &[&str],
+    label: &str,
+) -> CoreResult<Option<PathBuf>> {
+    for name in names {
+        let raw = env
+            .get(*name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        return Ok(Some(PathBuf::from(
+            aegis_core::env::validate_path_env(&raw, label)?,
+        )));
+    }
+    Ok(None)
+}
+
+pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
+    let host = parse_host_env(env, "127.0.0.1")?;
+    let port = parse_port_env(env, 8080)?;
+    let cors_raw = env
+        .get("CORS_ORIGINS")
+        .or_else(|| env.get("CORS_ORIGIN"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://aegis-api.example.com".to_string());
+    let allow_credentials = parse_boolean_env(env, "CORS_ALLOW_CREDENTIALS", true)?;
+    let origins: Vec<String> = cors_raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cors = CorsConfig::new(origins.clone(), allow_credentials)?;
+    let cors_origins = cors.allowed_origins().to_vec();
+
+    let checkpoint_path =
+        PathBuf::from(parse_checkpoint_path_env(env, "./data/indexer-state.json")?);
+    let healthcheck_path = parse_healthcheck_path_env(env)?.map(PathBuf::from);
+    let poll_interval_ms =
+        parse_poll_interval(env, "INDEXER_POLL_INTERVAL_MS", "POLL_INTERVAL_MS", 15_000)?;
+    let max_consecutive_errors = parse_u64_env(env, "MAX_CONSECUTIVE_ERRORS", 10, 1, 1_000)? as u32;
+    let epoch_max_age_sec = parse_u64_env(env, "EPOCH_MAX_AGE_SEC", 120, 1, 86_400)?;
+    let min_gas_reserve_nano = parse_ton_to_nano_env(env, "MIN_GAS_RESERVE_TON", "0.5")?;
+
+    let rpc_raw = env
+        .get("RPC_ENDPOINT")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let rpc_endpoint = if rpc_raw.is_empty() {
+        None
+    } else {
+        Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
+    };
+    let rpc_api_key = env
+        .get("RPC_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(k) = &rpc_api_key {
+        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "RPC_API_KEY is too long or invalid".to_string(),
+            ));
+        }
+    }
+    let names = [
+        "POOL_ADDRESS_MARKET_0",
+        "POOL_ADDRESS_MARKET_1",
+        "POOL_ADDRESS_MARKET_2",
+    ];
+    let values: Vec<String> = names
+        .iter()
+        .map(|n| {
+            env.get(*n)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    let any = values.iter().any(|v| !v.is_empty());
+    let all = values.iter().all(|v| !v.is_empty());
+    if any && !all {
+        return Err(CoreError::Config(
+            "POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set"
+                .to_string(),
+        ));
+    }
+    let protocol_registry_address = optional_basechain_env_alias_indexer(
+        env,
+        &["PROTOCOL_REGISTRY_ADDRESS"],
+        "protocol registry address",
+    )?;
+    if protocol_registry_address.is_some() && rpc_endpoint.is_none() {
+        return Err(CoreError::Config(
+            "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+        ));
+    }
+    if rpc_endpoint.is_some() && !all && protocol_registry_address.is_none() {
+        return Err(CoreError::Config(
+            "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS".to_string(),
+        ));
+    }
+    if rpc_endpoint.is_none() && all {
+        return Err(CoreError::Config(
+            "POOL_ADDRESS_MARKET_0..2 require RPC_ENDPOINT".to_string(),
+        ));
+    }
+    let pool_addresses = if all {
+        Some([
+            TonAddress::parse_basechain(&values[0])?,
+            TonAddress::parse_basechain(&values[1])?,
+            TonAddress::parse_basechain(&values[2])?,
+        ])
+    } else {
+        None
+    };
+
+    let rate_limit_per_sec = parse_f64_env(env, "RATE_LIMIT_PER_SEC", 10.0)?;
+    let rate_limit_burst = parse_f64_env(env, "RATE_LIMIT_BURST", 60.0)?;
+    let rate_limit_max_ips =
+        parse_u64_env(env, "RATE_LIMIT_MAX_IPS", 10_000, 1, 1_000_000)? as usize;
+    let trust_proxy = parse_boolean_env(env, "TRUST_PROXY", false)?;
+    let trusted_proxy_hops = parse_u64_env(env, "TRUSTED_PROXY_HOPS", 1, 1, 32)? as usize;
+    let max_url_length =
+        parse_u64_env(env, "MAX_URL_LENGTH", MAX_URL_LENGTH as u64, 64, 8192)? as usize;
+    // Validate rate limiter bounds eagerly.
+    let _ = RateLimiter::new(rate_limit_per_sec, rate_limit_burst, rate_limit_max_ips)?;
+
+    aegis_core::alerts::validate_alert_env(env)?;
+    let kyt = KytConfig::from_env(env)?;
+    let oracle_epoch_address = optional_basechain_env_alias_indexer(
+        env,
+        &["ORACLE_EPOCH_ADDRESS", "ORACLE_ADDRESS"],
+        "oracle epoch address",
+    )?;
+    let guardian_timelock_address = optional_basechain_env_alias_indexer(
+        env,
+        &["GUARDIAN_TIMELOCK_ADDRESS", "GUARDIAN_ADDRESS"],
+        "guardian timelock address",
+    )?;
+    let liquidator_address = optional_basechain_env_alias_indexer(
+        env,
+        &["LIQUIDATOR_ADDRESS", "LIQUIDATOR_WALLET_ADDRESS"],
+        "liquidator address",
+    )?;
+    let oracle_bundle_path = optional_path_env_alias_indexer(
+        env,
+        &["ORACLE_BUNDLE_PATH", "ORACLE_CHECKPOINT_PATH", "ORACLE_FEEDS_PATH"],
+        "ORACLE_BUNDLE_PATH",
+    )?;
+    let demo_seed = parse_boolean_env(env, "INDEXER_DEMO_SEED", false)?;
+    let jetton_metadata = load_jetton_metadata_config(env)?;
+    let discovery_config = DiscoveryConfig {
+        page_size: parse_u64_env(
+            env,
+            "DISCOVERY_PAGE_SIZE",
+            DEFAULT_DISCOVERY_PAGE_SIZE as u64,
+            1,
+            256,
+        )? as usize,
+        max_tracked_positions: parse_u64_env(
+            env,
+            "MAX_TRACKED_POSITIONS",
+            DEFAULT_MAX_TRACKED_POSITIONS as u64,
+            1,
+            100_000,
+        )? as usize,
+        max_pages_per_poll: parse_u64_env(
+            env,
+            "DISCOVERY_MAX_PAGES_PER_POLL",
+            DEFAULT_MAX_PAGES_PER_POLL as u64,
+            1,
+            64,
+        )? as usize,
+    };
+
+    Ok(IndexerConfig {
+        host,
+        port,
+        cors_origins,
+        cors_allow_credentials: allow_credentials,
+        checkpoint_path,
+        poll_interval_ms,
+        max_consecutive_errors,
+        healthcheck_path,
+        epoch_max_age_sec,
+        min_gas_reserve_nano,
+        rpc_endpoint,
+        rpc_api_key,
+        pool_addresses,
+        rate_limit_per_sec,
+        rate_limit_burst,
+        rate_limit_max_ips,
+        trust_proxy,
+        trusted_proxy_hops,
+        max_url_length,
+        oracle_epoch_address,
+        guardian_timelock_address,
+        liquidator_address,
+        oracle_bundle_path,
+        protocol_registry_address,
+        discovery_config,
+        kyt,
+        demo_seed,
+        jetton_metadata,
+    })
+}
+
+fn load_jetton_metadata_config(env: &EnvMap) -> CoreResult<JettonMetadataConfig> {
+    let opt_addr = |name: &str| -> CoreResult<Option<String>> {
+        let raw = env
+            .get(name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let addr = TonAddress::parse_basechain(&raw)
+            .map_err(|e| CoreError::Config(format!("Environment variable {name}: {e}")))?;
+        Ok(Some(addr.to_raw_string()))
+    };
+    let opt_code = |name: &str| -> CoreResult<Option<String>> {
+        let raw = env
+            .get(name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() > 4096
+            || raw
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_whitespace())
+        {
+            return Err(CoreError::Config(format!(
+                "Environment variable {name} must be a single base64/hex BOC string"
+            )));
+        }
+        let decoded = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(raw.as_bytes())
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw.as_bytes()))
+                .or_else(|_| {
+                    let h = raw.strip_prefix("0x").unwrap_or(&raw);
+                    hex::decode(h)
+                })
+        };
+        if let Ok(bytes) = decoded {
+            if !bytes.is_empty() {
+                let _ = aegis_core::ton::cell::Cell::from_boc(&bytes).map_err(|_| {
+                    CoreError::Config(format!(
+                        "Environment variable {name} must be a valid base64/hex BOC cell"
+                    ))
+                })?;
+            }
+        } else {
+            return Err(CoreError::Config(format!(
+                "Environment variable {name} must be a base64/hex BOC cell"
+            )));
+        }
+        Ok(Some(raw))
+    };
+    Ok(JettonMetadataConfig {
+        usdt_master: opt_addr("USDT_JETTON_MASTER")?,
+        usdt_wallet_code_boc: opt_code("USDT_JETTON_WALLET_CODE_BOC")?,
+        usdt_layout: parse_u64_env(env, "USDT_JETTON_LAYOUT", 1, 0, 1)? as u8,
+        tston_master: opt_addr("TSTON_JETTON_MASTER")?,
+        tston_wallet_code_boc: opt_code("TSTON_JETTON_WALLET_CODE_BOC")?,
+        tston_layout: parse_u64_env(env, "TSTON_JETTON_LAYOUT", 0, 0, 1)? as u8,
+        tston_silent_bounce_flag: parse_boolean_env(env, "TSTON_HAS_SILENT_BOUNCE_FLAG", false)?,
+        wton_master: opt_addr("WTON_MASTER_ADDRESS")?,
+        wton_wallet_code_boc: opt_code("WTON_JETTON_WALLET_CODE_BOC")?,
+        wton_layout: parse_u64_env(env, "WTON_JETTON_LAYOUT", 0, 0, 1)? as u8,
+        wton_silent_bounce_flag: parse_boolean_env(env, "WTON_HAS_SILENT_BOUNCE_FLAG", true)?,
+    })
+}
+
+// ============================================================================
+// Telemetry fetcher
+// ============================================================================
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarketPatch {
+    pub s_total: Option<String>,
+    pub s_shares: Option<String>,
+    pub b_total: Option<String>,
+    pub b_shares: Option<String>,
+    pub r_reserve: Option<String>,
+    pub bad_debt_socialized: Option<String>,
+    pub c_total: Option<String>,
+    pub c_shares: Option<String>,
+    pub utilization_pct: Option<f64>,
+    pub ewma_outflow_wad: Option<String>,
+    pub tvl_ref_ema_wad: Option<String>,
+    pub cb_gamma_pct: Option<f64>,
+    pub cb_utilization_pct: Option<f64>,
+    pub quarantined_count: Option<u64>,
+    pub oracle_age_sec: Option<u64>,
+    pub halted_insolvent: Option<bool>,
+    pub paused: Option<bool>,
+    pub max_supply_cap: Option<String>,
+    pub max_col_cap: Option<String>,
+    pub sunset_mode: Option<bool>,
+    pub registry_status: Option<String>,
+    pub registry_version: Option<u16>,
+    pub successor_addr: Option<String>,
+    pub code_hash: Option<String>,
+    pub migration_deadline: Option<u32>,
+    pub max_price_jump_bps: Option<u16>,
+    pub anchor_col_price_wad: Option<String>,
+    pub anchor_loan_price_wad: Option<String>,
+    pub max_single_borrow: Option<String>,
+    pub max_single_withdraw: Option<String>,
+    pub bad_debt_auto_pause_bps: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochTelemetry {
+    pub epoch_id: u64,
+    pub epoch_ts: u32,
+    pub epoch_root_hex: String,
+}
+
+#[async_trait]
+pub trait OracleFeedProvider: Send + Sync {
+    async fn feed_snapshots(&self, now_ts: u64) -> CoreResult<Vec<FeedSnapshot>>;
+}
+
+pub struct StaticFeedProvider {
+    feeds: Vec<FeedSnapshot>,
+}
+
+impl StaticFeedProvider {
+    pub fn new(feeds: Vec<FeedSnapshot>) -> Self {
+        Self { feeds }
+    }
+}
+
+#[async_trait]
+impl OracleFeedProvider for StaticFeedProvider {
+    async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+        Ok(self.feeds.clone())
+    }
+}
+
+pub struct FileFeedProvider {
+    path: PathBuf,
+}
+
+impl FileFeedProvider {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+#[async_trait]
+impl OracleFeedProvider for FileFeedProvider {
+    async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+        load_feed_snapshots_from_file(&self.path)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TelemetryBatch {
+    pub updates: Vec<(u16, MarketPatch)>,
+    pub epoch: Option<EpochTelemetry>,
+    pub gas: Vec<GasAlertSnapshot>,
+    pub registry: Option<RegistrySnapshot>,
+}
+
+#[async_trait]
+pub trait TelemetryFetcher: Send + Sync {
+    async fn fetch(&self, now_ts: u64) -> CoreResult<TelemetryBatch>;
+
+    /// Resolves live discovered positions against contract state / oracle
+    /// feeds. Providers without position support return an empty vector.
+    async fn fetch_positions(
+        &self,
+        _now_ts: u64,
+        _positions: &[DiscoveredPosition],
+    ) -> CoreResult<Vec<PositionTelemetry>> {
+        Ok(Vec::new())
+    }
+
+    /// Polls live transaction discovery and returns the exported discovery
+    /// state plus all tracked positions. Fetchers without discovery support
+    /// return the persisted state unchanged.
+    async fn poll_discovery(
+        &self,
+        _now_ts: u64,
+        state: DiscoveryState,
+    ) -> CoreResult<(DiscoveryState, Vec<DiscoveredPosition>)> {
+        Ok((state, Vec::new()))
+    }
+}
+
+const MAX_GAS_WATCH_ACCOUNTS: usize = 16;
+const MAX_POSITIONS_PER_POSITION_POLL: usize = 2000;
+
+pub struct RpcTelemetryFetcher {
+    transport: Arc<dyn TonRpcTransport>,
+    pool_addresses: Mutex<[TonAddress; 3]>,
+    registry_client: Option<ProtocolRegistryClient>,
+    resolved_registry: Mutex<Option<RegistrySnapshot>>,
+    min_gas_reserve_nano: u128,
+    extra_gas_accounts: Vec<(String, TonAddress)>,
+    feed_provider: Option<Arc<dyn OracleFeedProvider>>,
+    /// Per-pool ledger snapshots keyed by canonical Basechain pool raw address
+    /// (maintains separate V2 active and V1 sunset pool ratios — AUD2-M1).
+    pool_cache: Mutex<std::collections::HashMap<String, (PoolStateSnapshot, aegis_core::ton::stack::PoolOracleState)>>,
+    discovery: tokio::sync::Mutex<PositionDiscovery>,
+    discovery_config: DiscoveryConfig,
+    discovery_initialized: AtomicBool,
+}
+
+impl RpcTelemetryFetcher {
+    pub fn new(
+        transport: Arc<dyn TonRpcTransport>,
+        pool_addresses: [TonAddress; 3],
+    ) -> CoreResult<Self> {
+        let subscriptions: Vec<PoolSubscription> = (0..3)
+            .map(|i| PoolSubscription {
+                market_id: i as u16,
+                pool_address: pool_addresses[i],
+            })
+            .collect();
+        let discovery =
+            PositionDiscovery::new(transport.clone(), subscriptions, DiscoveryConfig::default())?;
+        Ok(Self {
+            transport,
+            pool_addresses: Mutex::new(pool_addresses),
+            registry_client: None,
+            resolved_registry: Mutex::new(None),
+            min_gas_reserve_nano: 0,
+            extra_gas_accounts: Vec::new(),
+            feed_provider: None,
+            pool_cache: Mutex::new(std::collections::HashMap::new()),
+            discovery: tokio::sync::Mutex::new(discovery),
+            discovery_config: DiscoveryConfig::default(),
+            discovery_initialized: AtomicBool::new(false),
+        })
+    }
+
+    /// Registry auto-discovery constructor: active/sunset pools for markets
+    /// `0, 1, 2` are resolved live from `ProtocolRegistry` on each fetch.
+    pub fn new_with_registry(
+        transport: Arc<dyn TonRpcTransport>,
+        registry_address: TonAddress,
+        discovery_config: DiscoveryConfig,
+    ) -> CoreResult<Self> {
+        let registry_client = ProtocolRegistryClient::new(transport.clone(), registry_address)?;
+        let discovery =
+            PositionDiscovery::new(transport.clone(), Vec::new(), discovery_config.clone())?;
+        Ok(Self {
+            transport,
+            pool_addresses: Mutex::new([TonAddress::zero(); 3]),
+            registry_client: Some(registry_client),
+            resolved_registry: Mutex::new(None),
+            min_gas_reserve_nano: 0,
+            extra_gas_accounts: Vec::new(),
+            feed_provider: None,
+            pool_cache: Mutex::new(std::collections::HashMap::new()),
+            discovery: tokio::sync::Mutex::new(discovery),
+            discovery_config,
+            discovery_initialized: AtomicBool::new(false),
+        })
+    }
+
+    pub fn with_protocol_registry(mut self, registry_address: TonAddress) -> CoreResult<Self> {
+        self.registry_client =
+            Some(ProtocolRegistryClient::new(self.transport.clone(), registry_address)?);
+        *self.resolved_registry.lock().unwrap() = None;
+        Ok(self)
+    }
+
+    pub fn with_discovery_config(mut self, config: DiscoveryConfig) -> CoreResult<Self> {
+        let current = *self.pool_addresses.lock().unwrap();
+        let subscriptions: Vec<PoolSubscription> = if self.registry_client.is_some() {
+            Vec::new()
+        } else {
+            (0..3)
+                .map(|i| PoolSubscription {
+                    market_id: i as u16,
+                    pool_address: current[i],
+                })
+                .collect()
+        };
+        self.discovery = tokio::sync::Mutex::new(PositionDiscovery::new(
+            self.transport.clone(),
+            subscriptions,
+            config.clone(),
+        )?);
+        self.discovery_config = config;
+        self.discovery_initialized = AtomicBool::new(false);
+        Ok(self)
+    }
+
+    /// Enables the live TON gas-reserve balance alert hook. When the configured
+    /// RPC transport supports balance lookups (Toncenter v2 GET
+    /// `/getAddressBalance` / v3 `addressInformation`), each polled pool
+    /// balance is emitted as a `GasAlertSnapshot` and evaluated by
+    /// `derive_indexer_alerts`. Transports without a balance endpoint return
+    /// `Ok(None)` and are skipped cleanly.
+    pub fn with_min_gas_reserve_nano(mut self, min_gas_reserve_nano: u128) -> Self {
+        self.min_gas_reserve_nano = min_gas_reserve_nano;
+        self
+    }
+
+    pub fn with_extra_gas_accounts(
+        mut self,
+        accounts: Vec<(String, TonAddress)>,
+    ) -> CoreResult<Self> {
+        if accounts.len() > MAX_GAS_WATCH_ACCOUNTS {
+            return Err(CoreError::invalid(format!(
+                "gas watch accounts exceed max {MAX_GAS_WATCH_ACCOUNTS}"
+            )));
+        }
+        for (name, addr) in &accounts {
+            if name.is_empty()
+                || name.len() > 64
+                || name.chars().any(|c| c.is_control())
+            {
+                return Err(CoreError::invalid("invalid gas watch account name"));
+            }
+            if !addr.is_basechain() {
+                return Err(CoreError::Address(
+                    "gas watch account must be Basechain (wc=0)".to_string(),
+                ));
+            }
+        }
+        self.extra_gas_accounts = accounts;
+        Ok(self)
+    }
+
+    pub fn with_feed_provider(mut self, provider: Arc<dyn OracleFeedProvider>) -> Self {
+        self.feed_provider = Some(provider);
+        self
+    }
+
+    fn cached_pool(
+        &self,
+        pool_key: &str,
+    ) -> Option<(PoolStateSnapshot, aegis_core::ton::stack::PoolOracleState)> {
+        self.pool_cache
+            .lock()
+            .unwrap()
+            .get(pool_key)
+            .cloned()
+    }
+
+    fn store_cached_pool(
+        &self,
+        pool_key: &str,
+        pool: PoolStateSnapshot,
+        oracle: aegis_core::ton::stack::PoolOracleState,
+    ) {
+        self.pool_cache
+            .lock()
+            .unwrap()
+            .insert(pool_key.to_string(), (pool, oracle));
+    }
+
+    async fn resolve_pools(
+        &self,
+        refresh: bool,
+    ) -> CoreResult<([TonAddress; 3], Option<RegistrySnapshot>)> {
+        if let Some(client) = &self.registry_client {
+            let need = refresh || self.resolved_registry.lock().unwrap().is_none();
+            if need {
+                let snapshot = client.resolve_markets(&[0, 1, 2]).await?;
+                let mut active = [TonAddress::zero(); 3];
+                let mut seen = [false; 3];
+                for m in &snapshot.markets {
+                    let idx = m.market_id as usize;
+                    if idx < 3 {
+                        active[idx] = m.active.pool_addr;
+                        seen[idx] = true;
+                    }
+                }
+                if !seen.iter().all(|v| *v) {
+                    return Err(CoreError::Protocol(
+                        "ProtocolRegistry did not resolve markets 0, 1 and 2".to_string(),
+                    ));
+                }
+                *self.pool_addresses.lock().unwrap() = active;
+                *self.resolved_registry.lock().unwrap() = Some(snapshot);
+            }
+            let snapshot = self.resolved_registry.lock().unwrap().clone();
+            let active = *self.pool_addresses.lock().unwrap();
+            Ok((active, snapshot))
+        } else {
+            Ok((*self.pool_addresses.lock().unwrap(), None))
+        }
+    }
+
+    async fn apply_registry_discovery_pools(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> CoreResult<()> {
+        let mut subscriptions = Vec::new();
+        for m in &snapshot.markets {
+            subscriptions.push(PoolSubscription {
+                market_id: m.market_id,
+                pool_address: m.active.pool_addr,
+            });
+            if let Some(sunset) = &m.sunset {
+                subscriptions.push(PoolSubscription {
+                    market_id: m.market_id,
+                    pool_address: sunset.pool_addr,
+                });
+            }
+        }
+        let mut disc = self.discovery.lock().await;
+        disc.set_pools(subscriptions)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TelemetryFetcher for RpcTelemetryFetcher {
+    async fn fetch(&self, now_ts: u64) -> CoreResult<TelemetryBatch> {
+        let (active, registry_snapshot) = self.resolve_pools(true).await?;
+        if let Some(snapshot) = &registry_snapshot {
+            self.apply_registry_discovery_pools(snapshot).await?;
+        }
+        self.pool_cache.lock().unwrap().clear();
+        let mut clients = Vec::with_capacity(3);
+        for addr in active {
+            clients.push(AegisTonRpc::new(self.transport.clone(), addr, None, None)?);
+        }
+        let mut updates = Vec::with_capacity(3);
+        let mut gas: Vec<GasAlertSnapshot> = Vec::with_capacity(3 + self.extra_gas_accounts.len());
+        let mut newest_epoch: Option<EpochTelemetry> = None;
+        for (idx, rpc) in clients.iter().enumerate() {
+            let pool = rpc.get_pool_state().await?;
+            let oracle = rpc.get_oracle_state().await?;
+            let escrow = rpc.get_escrow_counts().await?;
+            let cb = rpc.get_circuit_breaker_state().await?;
+            let pool_snapshot = PoolStateSnapshot {
+                market_id: pool.market_id,
+                c_total: pool.c_total,
+                c_shares: pool.c_shares,
+                b_total: pool.b_total,
+                b_shares: pool.b_shares,
+                s_total: pool.s_total,
+                s_shares: pool.s_shares,
+                r_reserve: pool.r_reserve,
+                bad_debt_socialized: pool.bad_debt_socialized,
+                halted_insolvent: pool.halted_insolvent,
+                paused: pool.paused,
+            };
+            self.store_cached_pool(
+                &active[idx].to_raw_string(),
+                pool_snapshot,
+                oracle.clone(),
+            );
+            if let Some(balance) = rpc.get_address_balance().await? {
+                gas.push(GasAlertSnapshot {
+                    account: format!("pool-{idx}"),
+                    gas_reserve_nano: balance,
+                    min_gas_reserve_nano: self.min_gas_reserve_nano,
+                });
+            }
+            let threshold = mul_div_floor_u128(cb.tvl_ref_ema, cb.cb_gamma_wad, WAD)?;
+            let cb_util = if threshold > 0 {
+                aegis_core::env::ratio_pct(cb.outflow_ewma, threshold, 2)
+            } else {
+                0.0
+            };
+            let oracle_age_sec = if oracle.epoch_ts == 0 {
+                86_400
+            } else {
+                now_ts.saturating_sub(oracle.epoch_ts as u64)
+            };
+            updates.push((
+                idx as u16,
+                MarketPatch {
+                    s_total: Some(pool.s_total.to_string()),
+                    s_shares: Some(pool.s_shares.to_string()),
+                    b_total: Some(pool.b_total.to_string()),
+                    b_shares: Some(pool.b_shares.to_string()),
+                    r_reserve: Some(pool.r_reserve.to_string()),
+                    bad_debt_socialized: Some(pool.bad_debt_socialized.to_string()),
+                    c_total: Some(pool.c_total.to_string()),
+                    c_shares: Some(pool.c_shares.to_string()),
+                    utilization_pct: Some(aegis_core::env::ratio_pct(
+                        pool.b_total,
+                        pool.s_total,
+                        2,
+                    )),
+                    ewma_outflow_wad: Some(cb.outflow_ewma.to_string()),
+                    tvl_ref_ema_wad: Some(cb.tvl_ref_ema.to_string()),
+                    cb_gamma_pct: Some(aegis_core::env::ratio_pct(cb.cb_gamma_wad, WAD, 2)),
+                    cb_utilization_pct: Some(cb_util),
+                    quarantined_count: Some(escrow.quarantine),
+                    oracle_age_sec: Some(oracle_age_sec),
+                    halted_insolvent: Some(pool.halted_insolvent),
+                    paused: Some(pool.paused),
+                    ..MarketPatch::default()
+                },
+            ));
+            let epoch = EpochTelemetry {
+                epoch_id: oracle.epoch_id,
+                epoch_ts: oracle.epoch_ts,
+                epoch_root_hex: oracle.epoch_price_root.to_hex_string(),
+            };
+            if newest_epoch
+                .as_ref()
+                .map(|e| epoch.epoch_id > e.epoch_id)
+                .unwrap_or(true)
+            {
+                newest_epoch = Some(epoch);
+            }
+        }
+        // Optional getters polled after base getters so transports/mocks that
+        // predate `getCapState` / `getSecurityGuards` fall back gracefully.
+        for (idx, rpc) in clients.iter().enumerate() {
+            let cap = match rpc.get_cap_state().await {
+                Ok(c) => c,
+                // Malformed successful stack must never be silently masked
+                // as zero caps (SIM-L3); only missing getter/non-zero exit
+                // gracefully degrades inside get_cap_state.
+                Err(e) if e.to_string().contains("malformed stack") => return Err(e),
+                Err(_) => aegis_core::ton::stack::CapState::default(),
+            };
+            let guards = match rpc.get_security_guards_optional().await {
+                Ok(g) => g,
+                Err(e) if e.to_string().contains("malformed stack") => return Err(e),
+                Err(_) => None,
+            };
+            if let Some((_, patch)) = updates.iter_mut().find(|(id, _)| *id == idx as u16) {
+                patch.max_supply_cap = Some(cap.max_supply_cap.to_string());
+                patch.max_col_cap = Some(cap.max_col_cap.to_string());
+                patch.sunset_mode = Some(cap.sunset_mode);
+                if let Some(g) = guards {
+                    patch.max_price_jump_bps = Some(g.max_price_jump_bps);
+                    patch.anchor_col_price_wad = Some(g.anchor_col_price_wad.to_string());
+                    patch.anchor_loan_price_wad = Some(g.anchor_loan_price_wad.to_string());
+                    patch.max_single_borrow = Some(g.max_single_borrow.to_string());
+                    patch.max_single_withdraw = Some(g.max_single_withdraw.to_string());
+                    patch.bad_debt_auto_pause_bps = Some(g.bad_debt_auto_pause_bps);
+                }
+            }
+        }
+        for (name, addr) in &self.extra_gas_accounts {
+            if let Some(balance) = self.transport.get_address_balance(addr).await? {
+                gas.push(GasAlertSnapshot {
+                    account: name.clone(),
+                    gas_reserve_nano: balance,
+                    min_gas_reserve_nano: self.min_gas_reserve_nano,
+                });
+            }
+        }
+        Ok(TelemetryBatch {
+            updates,
+            epoch: newest_epoch,
+            gas,
+            registry: registry_snapshot,
+        })
+    }
+
+    async fn fetch_positions(
+        &self,
+        now_ts: u64,
+        positions: &[DiscoveredPosition],
+    ) -> CoreResult<Vec<PositionTelemetry>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (active, registry_snapshot) = self.resolve_pools(false).await?;
+        let subscribed: Vec<(u16, String)> = {
+            let disc = self.discovery.lock().await;
+            disc.pools()
+                .iter()
+                .map(|p| (p.market_id, p.pool_address.to_raw_string()))
+                .collect()
+        };
+        let mut ordered: Vec<&DiscoveredPosition> = positions.iter().collect();
+        ordered.sort_by(|a, b| {
+            a.market_id
+                .cmp(&b.market_id)
+                .then_with(|| a.position_address.cmp(&b.position_address))
+        });
+        ordered.truncate(MAX_POSITIONS_PER_POSITION_POLL);
+        let feeds: Vec<FeedSnapshot> = match &self.feed_provider {
+            Some(provider) => provider.feed_snapshots(now_ts).await?,
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for d in ordered {
+            let market_id = d.market_id;
+            if market_id >= 3 {
+                continue;
+            }
+            let Ok(market) = market_config(market_id) else {
+                continue;
+            };
+            let Ok(pos_addr) = TonAddress::parse_basechain(&d.position_address) else {
+                continue;
+            };
+            // Resolve the originating pool (active V2 or sunset V1) per
+            // position, never assuming the active pool for V1 sunset debt
+            // (AUD2-M1).
+            let expected_pool = if d.pool_address.trim().is_empty() {
+                active[market_id as usize]
+            } else {
+                let Ok(pool) = TonAddress::parse_basechain(&d.pool_address) else {
+                    continue;
+                };
+                let active_match = pool == active[market_id as usize];
+                let registry_match = registry_snapshot
+                    .as_ref()
+                    .map(|snap| {
+                        snap.markets.iter().any(|m| {
+                            m.market_id == market_id
+                                && (m.active.pool_addr == pool
+                                    || m.sunset
+                                        .as_ref()
+                                        .map(|s| s.pool_addr == pool)
+                                        .unwrap_or(false))
+                        })
+                    })
+                    .unwrap_or(false);
+                let pool_raw = pool.to_raw_string();
+                let subscription_match = subscribed
+                    .iter()
+                    .any(|(mid, addr)| *mid == market_id && addr == &pool_raw);
+                if !(active_match || registry_match || subscription_match) {
+                    continue;
+                }
+                pool
+            };
+            let is_sunset = expected_pool != active[market_id as usize];
+            let Ok(rpc) = AegisTonRpc::new(self.transport.clone(), expected_pool, None, None)
+            else {
+                continue;
+            };
+            let ps = match rpc.get_position_state(&pos_addr).await {
+                Ok(ps) => ps,
+                Err(err) => {
+                    // Transient RPC failure: preserve existing telemetry rather
+                    // than overwriting with zeros (AUD2-M6).
+                    aegis_core::daemon::log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "getPositionState failed for {}: {} (preserving previous telemetry)",
+                            pos_addr.to_raw_string(),
+                            err
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let (refund_l, refund_c) = match rpc.get_pending_refund(ps.owner_hash).await {
+                Ok(v) => v,
+                Err(err) => {
+                    aegis_core::daemon::log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "getRefundBalances failed for {}: {} (reporting 0 refund balance)",
+                            pos_addr.to_raw_string(),
+                            err
+                        ),
+                    );
+                    (0, 0)
+                }
+            };
+            if ps.pool_addr != expected_pool {
+                aegis_core::daemon::log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "position {} reports pool {} != expected {}; skipping",
+                        pos_addr.to_raw_string(),
+                        ps.pool_addr.to_raw_string(),
+                        expected_pool.to_raw_string()
+                    ),
+                );
+                continue;
+            }
+            let initialized = ps.initialized;
+            let col_shares = ps.col_shares;
+            let sup_shares = ps.sup_shares;
+            let debt_shares = ps.debt_shares;
+            let pending_wd_col = ps.pending_wd_col;
+            let pending_wd_sup = ps.pending_wd_sup;
+            let owner_from_state = if initialized {
+                Some(TonAddress::new(0, ps.owner_hash.to_be_bytes()).to_raw_string())
+            } else {
+                None
+            };
+            // Real PQ metadata via getPqState(pos_addr); missing/uninitialized
+            // getter degrades gracefully to telemetry-only metadata (AUD2-H3).
+            let pq = match rpc.get_pq_state(&pos_addr).await {
+                Ok(pq) => pq_state_to_metadata(&pq),
+                Err(_) => None,
+            };
+            let owner = match owner_from_state {
+                Some(o) => o,
+                None => match d.owner.as_deref().and_then(|o| canonicalize_basechain(o).ok()) {
+                    Some(o) => o,
+                    None => continue,
+                },
+            };
+            if !initialized
+                && col_shares == 0
+                && sup_shares == 0
+                && debt_shares == 0
+                && pending_wd_col == 0
+                && pending_wd_sup == 0
+            {
+                out.push(PositionTelemetry {
+                    market_id,
+                    owner,
+                    position_address: pos_addr.to_raw_string(),
+                    pool_address: expected_pool.to_raw_string(),
+                    is_sunset,
+                    col_amount: "0".to_string(),
+                    sup_amount: "0".to_string(),
+                    debt_amount: "0".to_string(),
+                    health_factor: 0.0,
+                    health_factor_wad: "0".to_string(),
+                    effective_col_shares: "0".to_string(),
+                    pending_wd_col: "0".to_string(),
+                    pending_wd_sup: "0".to_string(),
+                    col_shares: "0".to_string(),
+                    supply_shares: "0".to_string(),
+                    debt_shares: "0".to_string(),
+                    is_liquidatable: false,
+                    refund_l: refund_l.to_string(),
+                    refund_c: refund_c.to_string(),
+                    pq,
+                });
+                continue;
+            }
+            let pool_key = expected_pool.to_raw_string();
+            let (pool_snapshot, _oracle_state) = match self.cached_pool(&pool_key) {
+                Some(v) => v,
+                None => {
+                    let ps = rpc.get_pool_state().await?;
+                    let os = rpc.get_oracle_state().await?;
+                    if ps.market_id != market_id {
+                        continue;
+                    }
+                    let snap = PoolStateSnapshot {
+                        market_id: ps.market_id,
+                        c_total: ps.c_total,
+                        c_shares: ps.c_shares,
+                        b_total: ps.b_total,
+                        b_shares: ps.b_shares,
+                        s_total: ps.s_total,
+                        s_shares: ps.s_shares,
+                        r_reserve: ps.r_reserve,
+                        bad_debt_socialized: ps.bad_debt_socialized,
+                        halted_insolvent: ps.halted_insolvent,
+                        paused: ps.paused,
+                    };
+                    self.store_cached_pool(&pool_key, snap.clone(), os.clone());
+                    (snap, os)
+                }
+            };
+            if pool_snapshot.market_id != market_id {
+                continue;
+            }
+            let col_amount =
+                to_assets_floor(col_shares, pool_snapshot.c_total, pool_snapshot.c_shares)
+                    .unwrap_or(0);
+            let sup_amount =
+                to_assets_floor(sup_shares, pool_snapshot.s_total, pool_snapshot.s_shares)
+                    .unwrap_or(0);
+            let debt_amount = if debt_shares == 0 {
+                0
+            } else {
+                to_assets_ceil(debt_shares, pool_snapshot.b_total, pool_snapshot.b_shares)
+                    .unwrap_or(0)
+            };
+            let effective_col_shares = col_shares.saturating_add(pending_wd_col);
+            let col_feed = feeds.iter().find(|f| f.feed_id == market.col_feed_id);
+            let loan_feed = feeds.iter().find(|f| f.feed_id == market.loan_feed_id);
+            let (health_factor_wad, is_liquidatable) = match (col_feed, loan_feed) {
+                (Some(cf), Some(lf)) if pool_snapshot.b_shares > 0 && pool_snapshot.c_shares > 0 => {
+                    let pos = PositionSnapshot {
+                        market_id,
+                        owner: owner.clone(),
+                        col_shares,
+                        sup_shares,
+                        debt_shares,
+                        pending_wd_col,
+                        pending_wd_sup,
+                    };
+                    match scan_position(&market, &pool_snapshot, &pos, cf, lf, now_ts) {
+                        Ok(scan) => (scan.health_factor_wad, scan.is_liquidatable),
+                        Err(_) => (0, false),
+                    }
+                }
+                _ => {
+                    if debt_shares == 0 {
+                        (HF_INFINITE_WAD, false)
+                    } else {
+                        (0, false)
+                    }
+                }
+            };
+            out.push(PositionTelemetry {
+                market_id,
+                owner,
+                position_address: pos_addr.to_raw_string(),
+                pool_address: expected_pool.to_raw_string(),
+                is_sunset,
+                col_amount: col_amount.to_string(),
+                sup_amount: sup_amount.to_string(),
+                debt_amount: debt_amount.to_string(),
+                health_factor: aegis_core::env::wad_to_f64(health_factor_wad),
+                health_factor_wad: health_factor_wad.to_string(),
+                effective_col_shares: effective_col_shares.to_string(),
+                pending_wd_col: pending_wd_col.to_string(),
+                pending_wd_sup: pending_wd_sup.to_string(),
+                col_shares: col_shares.to_string(),
+                supply_shares: sup_shares.to_string(),
+                debt_shares: debt_shares.to_string(),
+                is_liquidatable,
+                refund_l: refund_l.to_string(),
+                refund_c: refund_c.to_string(),
+                pq,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn poll_discovery(
+        &self,
+        now_ts: u64,
+        state: DiscoveryState,
+    ) -> CoreResult<(DiscoveryState, Vec<DiscoveredPosition>)> {
+        let (_, snapshot) = self.resolve_pools(false).await?;
+        if let Some(snapshot) = &snapshot {
+            self.apply_registry_discovery_pools(snapshot).await?;
+        }
+        let mut disc = self.discovery.lock().await;
+        if !self.discovery_initialized.swap(true, Ordering::SeqCst) {
+            disc.restore_state(state)?;
+        }
+        let _poll = disc.poll_once(now_ts).await?;
+        let exported = disc.export_state();
+        let positions = exported.positions.clone();
+        Ok((exported, positions))
+    }
+}
+
+// ============================================================================
+// Daemon
+// ============================================================================
+
+fn apply_patch(market: &mut MarketTelemetry, patch: &MarketPatch) {
+    if let Some(v) = &patch.s_total {
+        market.s_total = v.clone();
+    }
+    if let Some(v) = &patch.s_shares {
+        market.s_shares = v.clone();
+    }
+    if let Some(v) = &patch.b_total {
+        market.b_total = v.clone();
+    }
+    if let Some(v) = &patch.b_shares {
+        market.b_shares = v.clone();
+    }
+    if let Some(v) = &patch.r_reserve {
+        market.r_reserve = v.clone();
+    }
+    if let Some(v) = &patch.bad_debt_socialized {
+        market.bad_debt_socialized = v.clone();
+    }
+    if let Some(v) = &patch.c_total {
+        market.c_total = v.clone();
+    }
+    if let Some(v) = &patch.c_shares {
+        market.c_shares = v.clone();
+    }
+    if let Some(v) = patch.utilization_pct {
+        market.utilization_pct = v;
+    }
+    if let Some(v) = &patch.ewma_outflow_wad {
+        market.ewma_outflow_wad = v.clone();
+    }
+    if let Some(v) = &patch.tvl_ref_ema_wad {
+        market.tvl_ref_ema_wad = v.clone();
+    }
+    if let Some(v) = patch.cb_gamma_pct {
+        market.cb_gamma_pct = v;
+    }
+    if let Some(v) = patch.cb_utilization_pct {
+        market.cb_utilization_pct = v;
+    }
+    if let Some(v) = patch.quarantined_count {
+        market.quarantined_count = v;
+        if v == 0 {
+            market.quarantine_amount_loan = "0".to_string();
+        }
+    }
+    if let Some(v) = patch.oracle_age_sec {
+        market.oracle_age_sec = v;
+    }
+    if let Some(v) = patch.halted_insolvent {
+        market.halted_insolvent = v;
+    }
+    if let Some(v) = patch.paused {
+        market.paused = v;
+    }
+    if let Some(v) = &patch.max_supply_cap {
+        market.max_supply_cap = v.clone();
+    }
+    if let Some(v) = &patch.max_col_cap {
+        market.max_col_cap = v.clone();
+    }
+    if let Some(v) = patch.sunset_mode {
+        market.sunset_mode = v;
+    }
+    if let Some(v) = &patch.registry_status {
+        market.registry_status = Some(v.clone());
+    }
+    if let Some(v) = patch.registry_version {
+        market.registry_version = Some(v);
+    }
+    if let Some(v) = patch.successor_addr.clone() {
+        market.successor_addr = Some(v);
+    }
+    if let Some(v) = patch.code_hash.clone() {
+        market.code_hash = Some(v);
+    }
+    if let Some(v) = patch.migration_deadline {
+        market.migration_deadline = Some(v);
+    }
+    if let Some(v) = patch.max_price_jump_bps {
+        market.max_price_jump_bps = Some(v);
+    }
+    if let Some(v) = patch.anchor_col_price_wad.clone() {
+        market.anchor_col_price_wad = Some(v);
+    }
+    if let Some(v) = patch.anchor_loan_price_wad.clone() {
+        market.anchor_loan_price_wad = Some(v);
+    }
+    if let Some(v) = patch.max_single_borrow.clone() {
+        market.max_single_borrow = Some(v);
+    }
+    if let Some(v) = patch.max_single_withdraw.clone() {
+        market.max_single_withdraw = Some(v);
+    }
+    if let Some(v) = patch.bad_debt_auto_pause_bps {
+        market.bad_debt_auto_pause_bps = Some(v);
+    }
+    // Mirror the guard fields into the nested SecurityGuards object (SIM-M2)
+    // while retaining the legacy top-level fields for backward compatibility.
+    let has_any_guard = market.max_price_jump_bps.is_some()
+        || market.anchor_col_price_wad.is_some()
+        || market.anchor_loan_price_wad.is_some()
+        || market.max_single_borrow.is_some()
+        || market.max_single_withdraw.is_some()
+        || market.bad_debt_auto_pause_bps.is_some();
+    if has_any_guard {
+        market.security_guards = Some(SecurityGuardsTelemetry {
+            max_price_jump_bps: market.max_price_jump_bps,
+            anchor_col_price_wad: market.anchor_col_price_wad.clone(),
+            anchor_loan_price_wad: market.anchor_loan_price_wad.clone(),
+            max_single_borrow: market.max_single_borrow.clone(),
+            max_single_withdraw: market.max_single_withdraw.clone(),
+            bad_debt_auto_pause_bps: market.bad_debt_auto_pause_bps,
+        });
+    }
+}
+
+fn market_name_for(state: &IndexerState, market_id: u16) -> String {
+    state
+        .markets
+        .iter()
+        .find(|m| m.market_id == market_id)
+        .map(|m| m.name.clone())
+        .or_else(|| market_config(market_id).ok().map(|m| m.name))
+        .unwrap_or_else(|| format!("Market {market_id}"))
+}
+
+fn pq_state_to_metadata(pq: &aegis_core::ton::stack::PqState) -> Option<PqAccountMetadata> {
+    if !(2..=16).contains(&pq.xmss_height) {
+        return None;
+    }
+    let capacity = 1u32 << (pq.xmss_height - 2);
+    let mut slots = Vec::with_capacity(4);
+    for (i, s) in pq.slots.iter().enumerate() {
+        let next_leaf = s.next_leaf as u32;
+        if next_leaf > capacity {
+            return None;
+        }
+        slots.push(DeviceSlotTelemetry {
+            slot: i as u8,
+            next_leaf,
+            capacity,
+            remaining: capacity - next_leaf,
+        });
+    }
+    let backup = if pq.tep911_backup_hash.is_zero() {
+        None
+    } else {
+        Some(hex::encode(pq.tep911_backup_hash.to_be_bytes()))
+    };
+    Some(PqAccountMetadata {
+        xmss_height: pq.xmss_height,
+        xmss_root_hex: hex::encode(pq.xmss_root.to_be_bytes()),
+        network_id: pq.network_id,
+        tep911_backup_hash: backup,
+        slots,
+    })
+}
+
+/// Returns true only when the account map actually mutated (R-H4).
+fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) -> bool {
+    let market_id = telemetry.market_id;
+    let Ok(owner_addr) = TonAddress::parse_basechain(&telemetry.owner) else {
+        return false;
+    };
+    let canonical = owner_addr.to_raw_string();
+    let market_name = market_name_for(state, market_id);
+    let pq = telemetry.pq.clone();
+    let pool_address = telemetry.pool_address.clone();
+    let record = telemetry.into_user_position_record(&market_name);
+    let account = state
+        .accounts
+        .entry(canonical)
+        .or_insert_with(|| UserAccountRecord {
+            address: owner_addr.to_friendly(false, false),
+            xmss_height: 0,
+            xmss_root_hex: String::new(),
+            network_id: -239,
+            tep911_backup_hash: None,
+            slots: Vec::new(),
+            positions: Vec::new(),
+        });
+    let mut changed = false;
+    if let Some(pq) = pq {
+        if account.xmss_height != pq.xmss_height {
+            account.xmss_height = pq.xmss_height;
+            changed = true;
+        }
+        if account.xmss_root_hex != pq.xmss_root_hex {
+            account.xmss_root_hex = pq.xmss_root_hex;
+            changed = true;
+        }
+        if account.network_id != pq.network_id {
+            account.network_id = pq.network_id;
+            changed = true;
+        }
+        if account.tep911_backup_hash != pq.tep911_backup_hash {
+            account.tep911_backup_hash = pq.tep911_backup_hash;
+            changed = true;
+        }
+        if account.slots != pq.slots {
+            account.slots = pq.slots;
+            changed = true;
+        }
+    }
+    // Key live positions by (marketId, poolAddress) so V1 SUNSET and V2 ACTIVE
+    // UserPositions coexist (SIM-H2).
+    if let Some(existing) = account.positions.iter_mut().find(|p| {
+        p.market_id == market_id
+            && (p.pool_address == pool_address
+                || (p.pool_address.is_empty() && p.position_address == record.position_address))
+    }) {
+        if *existing != record {
+            *existing = record;
+            changed = true;
+        }
+    } else {
+        account.positions.push(record);
+        changed = true;
+    }
+    if changed {
+        account.positions.sort_by(|a, b| {
+            a.market_id
+                .cmp(&b.market_id)
+                .then_with(|| a.pool_address.cmp(&b.pool_address))
+                .then_with(|| a.position_address.cmp(&b.position_address))
+        });
+    }
+    changed
+}
+
+/// Bounds `state.accounts` consistently with discovery capacity: evicts
+/// inactive accounts (no current discovered position) first, then oldest
+/// activity / lexicographically smallest, until within `max_accounts` (AUD2-L13).
+fn bound_accounts_map(state: &mut IndexerState, max_accounts: usize) {
+    let cap = max_accounts.max(1);
+    if state.accounts.len() <= cap {
+        return;
+    }
+    let mut activity: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    for d in &state.discovery.positions {
+        if let Some(owner) = d.owner.as_deref() {
+            if let Ok(addr) = TonAddress::parse_basechain(owner) {
+                let key = addr.to_raw_string();
+                activity
+                    .entry(key)
+                    .and_modify(|v| *v = (*v).max(d.last_seen_ts))
+                    .or_insert(d.last_seen_ts);
+            }
+        }
+    }
+    let mut ranked: Vec<(u64, String)> = state
+        .accounts
+        .keys()
+        .map(|k| (*activity.get(k).unwrap_or(&0), k.clone()))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let excess = state.accounts.len() - cap;
+    for (_, key) in ranked.into_iter().take(excess) {
+        state.accounts.remove(&key);
+    }
+}
+
+/// Returns true only when the account map actually mutated (R-H4).
+fn merge_discovered_minimal_positions(
+    state: &mut IndexerState,
+    discovered: &[DiscoveredPosition],
+) -> bool {
+    let mut changed = false;
+    for d in discovered {
+        let Some(owner_raw) = d.owner.as_deref() else {
+            continue;
+        };
+        let Ok(owner_addr) = TonAddress::parse_basechain(owner_raw) else {
+            continue;
+        };
+        let canonical = owner_addr.to_raw_string();
+        if let Some(account) = state.accounts.get(&canonical) {
+            if account.positions.iter().any(|p| {
+                p.market_id == d.market_id
+                    && (p.position_address == d.position_address
+                        || (!d.pool_address.is_empty() && p.pool_address == d.pool_address))
+            }) {
+                continue;
+            }
+        }
+        let market_name = market_name_for(state, d.market_id);
+        let record = UserPositionRecord {
+            market_id: d.market_id,
+            market_name,
+            col_amount: "0".to_string(),
+            sup_amount: "0".to_string(),
+            debt_amount: "0".to_string(),
+            health_factor: 0.0,
+            pending_wd_col: "0".to_string(),
+            pending_wd_sup: "0".to_string(),
+            health_factor_wad: "0".to_string(),
+            effective_col_shares: "0".to_string(),
+            col_shares: "0".to_string(),
+            supply_shares: "0".to_string(),
+            debt_shares: "0".to_string(),
+            is_liquidatable: false,
+            position_address: d.position_address.clone(),
+            pool_address: d.pool_address.clone(),
+            is_sunset: false,
+            refund_l: "0".to_string(),
+            refund_c: "0".to_string(),
+        };
+        let account = state
+            .accounts
+            .entry(canonical)
+            .or_insert_with(|| UserAccountRecord {
+                address: owner_addr.to_friendly(false, false),
+                xmss_height: 0,
+                xmss_root_hex: String::new(),
+                network_id: -239,
+                tep911_backup_hash: None,
+                slots: Vec::new(),
+                positions: Vec::new(),
+            });
+        if account.positions.iter().any(|p| {
+            p.market_id == d.market_id
+                && (p.position_address == d.position_address
+                    || (!d.pool_address.is_empty() && p.pool_address == d.pool_address))
+        }) {
+            continue;
+        }
+        account.positions.push(record);
+        account.positions.sort_by(|a, b| {
+            a.market_id
+                .cmp(&b.market_id)
+                .then_with(|| a.pool_address.cmp(&b.pool_address))
+                .then_with(|| a.position_address.cmp(&b.position_address))
+        });
+        changed = true;
+    }
+    changed
+}
+
+fn apply_jetton_metadata(state: &mut IndexerState, cfg: &JettonMetadataConfig) {
+    for market in &mut state.markets {
+        let (loan_master, loan_code, loan_layout, loan_silent, col_master, col_code, col_layout, col_silent) =
+            match market.market_id {
+                0 => (
+                    cfg.usdt_master.clone(),
+                    cfg.usdt_wallet_code_boc.clone(),
+                    cfg.usdt_layout,
+                    false,
+                    cfg.wton_master.clone(),
+                    cfg.wton_wallet_code_boc.clone(),
+                    cfg.wton_layout,
+                    cfg.wton_silent_bounce_flag,
+                ),
+                1 => (
+                    cfg.usdt_master.clone(),
+                    cfg.usdt_wallet_code_boc.clone(),
+                    cfg.usdt_layout,
+                    false,
+                    cfg.tston_master.clone(),
+                    cfg.tston_wallet_code_boc.clone(),
+                    cfg.tston_layout,
+                    cfg.tston_silent_bounce_flag,
+                ),
+                2 => (
+                    cfg.wton_master.clone(),
+                    cfg.wton_wallet_code_boc.clone(),
+                    cfg.wton_layout,
+                    cfg.wton_silent_bounce_flag,
+                    cfg.tston_master.clone(),
+                    cfg.tston_wallet_code_boc.clone(),
+                    cfg.tston_layout,
+                    cfg.tston_silent_bounce_flag,
+                ),
+                _ => continue,
+            };
+        market.loan_jetton_master = loan_master;
+        market.loan_jetton_wallet_code_boc_base64 = loan_code;
+        market.loan_jetton_layout = if market.loan_jetton_master.is_some()
+            || market.loan_jetton_wallet_code_boc_base64.is_some()
+        {
+            Some(loan_layout)
+        } else {
+            None
+        };
+        market.loan_jetton_has_silent_bounce_flag = if market.loan_jetton_layout == Some(0) {
+            Some(loan_silent)
+        } else {
+            None
+        };
+        market.col_jetton_master = col_master;
+        market.col_jetton_wallet_code_boc_base64 = col_code;
+        market.col_jetton_layout = if market.col_jetton_master.is_some()
+            || market.col_jetton_wallet_code_boc_base64.is_some()
+        {
+            Some(col_layout)
+        } else {
+            None
+        };
+        market.col_jetton_has_silent_bounce_flag = if market.col_jetton_layout == Some(0) {
+            Some(col_silent)
+        } else {
+            None
+        };
+    }
+}
+
+fn build_oracle_proof_telemetry(
+    path: &std::path::Path,
+    fallback_epoch_id: &str,
+) -> CoreResult<std::collections::BTreeMap<u16, OracleProofTelemetry>> {
+    use base64::Engine;
+    let (epoch_id, feeds) = load_feed_snapshots_with_epoch(path)?;
+    let bundle = OracleBundle::from_feed_snapshots(&feeds)?;
+    let epoch_id_str = epoch_id
+        .map(|e| e.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_epoch_id.to_string());
+    let root_hex = bundle.root_hex();
+    let mut out = std::collections::BTreeMap::new();
+    for market_id in 0u16..3 {
+        let Ok(market) = market_config(market_id) else {
+            continue;
+        };
+        let (Some(col_feed), Some(loan_feed)) = (
+            feeds.iter().find(|f| f.feed_id == market.col_feed_id),
+            feeds.iter().find(|f| f.feed_id == market.loan_feed_id),
+        ) else {
+            continue;
+        };
+        let (col_proof, loan_proof) = match (
+            bundle.proof_for_feed(market.col_feed_id),
+            bundle.proof_for_feed(market.loan_feed_id),
+        ) {
+            (Ok(c), Ok(l)) => (c, l),
+            _ => continue,
+        };
+        let Ok(dual_cell) = pack_dual_oracle_proof_cell(&col_proof, &loan_proof) else {
+            continue;
+        };
+        out.insert(
+            market_id,
+            OracleProofTelemetry {
+                market_id,
+                epoch_id: epoch_id_str.clone(),
+                epoch_root_hex: root_hex.clone(),
+                col_feed_id: market.col_feed_id,
+                loan_feed_id: market.loan_feed_id,
+                col_price_wad: col_feed.price_wad.to_string(),
+                loan_price_wad: loan_feed.price_wad.to_string(),
+                sample_ts: col_feed.sample_ts.max(loan_feed.sample_ts),
+                dual_proof_boc_base64: base64::engine::general_purpose::STANDARD
+                    .encode(dual_cell.to_boc()),
+            },
+        );
+    }
+    Ok(out)
+}
+
+pub struct IndexerDaemon {
+    config: IndexerConfig,
+    store: CheckpointStore<IndexerState>,
+    state: Arc<RwLock<IndexerState>>,
+    dispatcher: Option<Arc<AlertDispatcher>>,
+    fetcher: Option<Arc<dyn TelemetryFetcher>>,
+    discovery: Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
+    discovery_restored: AtomicBool,
+    cors: Arc<CorsConfig>,
+    rate_limiter: Arc<RateLimiter>,
+    max_accounts: usize,
+    kyt: Arc<KytGateway>,
+    oracle_proofs: Arc<RwLock<std::collections::BTreeMap<u16, OracleProofTelemetry>>>,
+    ticks_completed: Arc<AtomicU64>,
+    ready: Arc<AtomicBool>,
+}
+
+impl IndexerDaemon {
+    pub fn new(
+        config: IndexerConfig,
+        fetcher: Option<Arc<dyn TelemetryFetcher>>,
+        dispatcher: Option<Arc<AlertDispatcher>>,
+    ) -> CoreResult<Self> {
+        let store = CheckpointStore::new(config.checkpoint_path.clone());
+        let mut state = match store.load()? {
+            Some(s) => {
+                validate_indexer_state(&s)?;
+                s
+            }
+            None => {
+                if config.demo_seed {
+                    create_default_indexer_state(system_now_sec())
+                } else {
+                    create_empty_live_indexer_state(system_now_sec())
+                }
+            }
+        };
+        // Enforce the account cap on checkpoint load as well as during ticks.
+        bound_accounts_map(&mut state, config.discovery_config.max_tracked_positions);
+        apply_jetton_metadata(&mut state, &config.jetton_metadata);
+        let cors = Arc::new(CorsConfig::new(
+            config.cors_origins.clone(),
+            config.cors_allow_credentials,
+        )?);
+        let max_accounts = config.discovery_config.max_tracked_positions;
+        let rate_limiter = Arc::new(RateLimiter::new(
+            config.rate_limit_per_sec,
+            config.rate_limit_burst,
+            config.rate_limit_max_ips,
+        )?);
+        // Offline default (blank KYT_DENYLIST_PATH) constructs an empty
+        // denylist without any network or file access.
+        let kyt = Arc::new(KytGateway::new(
+            config.kyt.clone(),
+            Arc::new(UreqHttpTransport),
+        )?);
+        // R-H3: loud structured warning when a non-demo production startup
+        // runs with KYT enabled but an empty local denylist (screening inert).
+        if !config.demo_seed && !kyt.is_ready() {
+            aegis_core::daemon::log_warn(
+                "aegis-indexer",
+                &format!(
+                    "kyt_not_ready provider={} denylistEntries={} reason=\"local denylist is empty; sanctions screening inactive\"",
+                    kyt.provider_name(),
+                    kyt.denylist_entry_count()
+                ),
+            );
+        }
+        Ok(Self {
+            config,
+            store,
+            state: Arc::new(RwLock::new(state)),
+            dispatcher,
+            fetcher,
+            discovery: None,
+            discovery_restored: AtomicBool::new(false),
+            cors,
+            rate_limiter,
+            max_accounts,
+            kyt,
+            oracle_proofs: Arc::new(RwLock::new(std::collections::BTreeMap::new())),
+            ticks_completed: Arc::new(AtomicU64::new(0)),
+            ready: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn with_discovery(
+        mut self,
+        discovery: Arc<tokio::sync::Mutex<PositionDiscovery>>,
+    ) -> Self {
+        self.discovery = Some(discovery);
+        self
+    }
+
+    /// Replaces the KYT gateway (tests / injected HTTP transport).
+    pub fn with_kyt_gateway(mut self, kyt: Arc<KytGateway>) -> Self {
+        self.kyt = kyt;
+        self
+    }
+
+    pub fn server_state(&self) -> Arc<IndexerServerState> {
+        Arc::new(
+            IndexerServerState::new(
+                self.state.clone(),
+                self.cors.clone(),
+                self.rate_limiter.clone(),
+                self.config.trust_proxy,
+                self.config.trusted_proxy_hops,
+                self.config.max_url_length,
+            )
+            .with_kyt(self.kyt.clone())
+            .with_oracle_proofs(self.oracle_proofs.clone())
+            .with_live_health(self.ticks_completed.clone(), self.ready.clone()),
+        )
+    }
+
+    pub fn state_snapshot(&self) -> IndexerState {
+        self.state.read().unwrap().clone()
+    }
+
+    pub fn config(&self) -> &IndexerConfig {
+        &self.config
+    }
+
+    pub async fn run_tick(&self, now_ts: u64) -> CoreResult<()> {
+        let mut dirty = false;
+        let mut gas: Vec<GasAlertSnapshot> = Vec::new();
+        if let Some(fetcher) = &self.fetcher {
+            let batch = fetcher.fetch(now_ts).await?;
+            gas = batch.gas;
+            {
+                let mut state = self.state.write().unwrap();
+                let before_markets = state.markets.clone();
+                let before_epoch_id = state.epoch_id.clone();
+                let before_epoch_ts = state.epoch_ts;
+                let before_epoch_root_hex = state.epoch_root_hex.clone();
+                let mut registry_changed = false;
+                for (market_id, patch) in &batch.updates {
+                    if let Some(market) =
+                        state.markets.iter_mut().find(|m| m.market_id == *market_id)
+                    {
+                        apply_patch(market, patch);
+                    }
+                }
+                if let Some(epoch) = &batch.epoch {
+                    state.epoch_id = epoch.epoch_id.to_string();
+                    state.epoch_ts = epoch.epoch_ts as u64;
+                    state.epoch_root_hex = epoch.epoch_root_hex.clone();
+                }
+                if let Some(snapshot) = &batch.registry {
+                    let refreshed = RegistryTelemetry::from_snapshot(snapshot, now_ts);
+                    registry_changed = state
+                        .registry
+                        .as_ref()
+                        .map(|existing| !existing.same_content(&refreshed))
+                        .unwrap_or(true);
+                    if registry_changed {
+                        state.registry = Some(refreshed);
+                    }
+                    for rm in &snapshot.markets {
+                        if let Some(market) =
+                            state.markets.iter_mut().find(|m| m.market_id == rm.market_id)
+                        {
+                            market.registry_status = Some(rm.active.status.as_str().to_string());
+                            market.registry_version = Some(rm.active.version);
+                            market.successor_addr =
+                                rm.active.successor_addr.map(|a| a.to_raw_string());
+                            market.code_hash = Some(rm.active.code_hash.to_hex_string());
+                            market.migration_deadline = Some(rm.latest.migration_deadline);
+                        }
+                    }
+                }
+                // R-H4: only mark checkpoint dirty when telemetry actually changed.
+                if registry_changed
+                    || state.markets != before_markets
+                    || state.epoch_id != before_epoch_id
+                    || state.epoch_ts != before_epoch_ts
+                    || state.epoch_root_hex != before_epoch_root_hex
+                {
+                    dirty = true;
+                }
+            }
+        }
+        let mut discovered_positions: Vec<DiscoveredPosition> = Vec::new();
+        if let Some(discovery) = &self.discovery {
+            let mut disc = discovery.lock().await;
+            if !self.discovery_restored.swap(true, Ordering::SeqCst) {
+                let persisted = self.state.read().unwrap().discovery.clone();
+                disc.restore_state(persisted)?;
+            }
+            let before = self.state.read().unwrap().discovery.clone();
+            let poll = disc.poll_once(now_ts).await?;
+            let exported = disc.export_state();
+            discovered_positions = exported.positions.clone();
+            let changed = exported != before
+                || poll.new_positions > 0
+                || poll.updated_owners > 0
+                || poll.scanned_transactions > 0;
+            if changed {
+                self.state.write().unwrap().discovery = exported;
+                dirty = true;
+            }
+        }
+        else if let Some(fetcher) = &self.fetcher {
+            let persisted = self.state.read().unwrap().discovery.clone();
+            let (exported, positions) = fetcher.poll_discovery(now_ts, persisted.clone()).await?;
+            discovered_positions = positions;
+            if exported != persisted {
+                self.state.write().unwrap().discovery = exported;
+                dirty = true;
+            }
+        }
+        let live_positions = if !discovered_positions.is_empty() {
+            match &self.fetcher {
+                Some(fetcher) => fetcher.fetch_positions(now_ts, &discovered_positions).await?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if !live_positions.is_empty() || !discovered_positions.is_empty() {
+            let mut state = self.state.write().unwrap();
+            let mut accounts_changed = false;
+            for telemetry in live_positions {
+                if upsert_live_position(&mut state, telemetry) {
+                    accounts_changed = true;
+                }
+            }
+            if merge_discovered_minimal_positions(&mut state, &discovered_positions) {
+                accounts_changed = true;
+            }
+            let before_bound_len = state.accounts.len();
+            bound_accounts_map(&mut state, self.max_accounts);
+            if state.accounts.len() != before_bound_len {
+                accounts_changed = true;
+            }
+            if accounts_changed {
+                dirty = true;
+            }
+        }
+        if let Some(path) = &self.config.oracle_bundle_path {
+            let fallback_epoch = self.state.read().unwrap().epoch_id.clone();
+            let proofs = build_oracle_proof_telemetry(path, &fallback_epoch)?;
+            *self.oracle_proofs.write().unwrap() = proofs;
+        }
+        // R-H1/R-H4: derive alerts and serialize checkpoints from a borrowed
+        // read guard instead of cloning the full account map per tick.
+        let alerts = {
+            let state = self.state.read().unwrap();
+            derive_indexer_alerts(&state, now_ts, self.config.epoch_max_age_sec, &gas)?
+        };
+        if let Some(dispatcher) = &self.dispatcher {
+            if !alerts.is_empty() {
+                let result = dispatcher.dispatch_many(&alerts, Some(now_ts)).await?;
+                if result.failed > 0 {
+                    aegis_core::daemon::log_warn(
+                        "aegis-indexer",
+                        &format!("{} alert(s) failed to send", result.failed),
+                    );
+                }
+            }
+        }
+        if dirty {
+            let state = self.state.read().unwrap();
+            self.store.save(&*state)?;
+        }
+        self.ticks_completed.fetch_add(1, Ordering::SeqCst);
+        self.ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub async fn save_checkpoint(&self) -> CoreResult<()> {
+        let state = self.state.read().unwrap();
+        validate_indexer_state(&state)?;
+        self.store.save(&*state)
+    }
+}
+
+pub struct IndexerDaemonDeps {
+    pub fetcher: Option<Arc<dyn TelemetryFetcher>>,
+    pub dispatcher: Option<Arc<AlertDispatcher>>,
+    pub discovery: Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
+}
+
+pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) -> CoreResult<()> {
+    let mut daemon_inner = IndexerDaemon::new(
+        config.clone(),
+        deps.fetcher,
+        deps.dispatcher,
+    )?;
+    if let Some(discovery) = deps.discovery {
+        daemon_inner = daemon_inner.with_discovery(discovery);
+    }
+    let daemon = Arc::new(daemon_inner);
+    let server_state = daemon.server_state();
+    let router = build_router(server_state);
+    let listener = TcpListener::bind((config.host.as_str(), config.port))
+        .await
+        .map_err(|e| CoreError::Io(format!("bind {}:{} failed: {e}", config.host, config.port)))?;
+    let local_addr = listener
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], config.port)));
+    log_info("aegis-indexer", &format!("listening on {}", local_addr));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.changed().await;
+        })
+        .await
+    });
+    let poll_interval_ms = config.poll_interval_ms;
+    let max_errors = config.max_consecutive_errors;
+    let healthcheck = config.healthcheck_path.clone();
+    let loop_result = run_daemon_loop(
+        "aegis-indexer",
+        poll_interval_ms,
+        max_errors,
+        healthcheck,
+        move || {
+            let daemon = daemon.clone();
+            async move { daemon.run_tick(system_now_sec()).await }
+        },
+    )
+    .await;
+    let _ = shutdown_tx.send(true);
+    match server.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log_error("aegis-indexer", &format!("server error: {e}")),
+        Err(e) => log_error("aegis-indexer", &format!("server join error: {e}")),
+    }
+    loop_result
+}
+
+pub fn build_daemon_from_env(
+    config: &IndexerConfig,
+    env: &EnvMap,
+    http: Arc<dyn HttpTransport>,
+) -> CoreResult<IndexerDaemonDeps> {
+    let dispatcher = create_alert_dispatcher_from_env(env, http.clone())?;
+    let (fetcher, discovery): (
+        Option<Arc<dyn TelemetryFetcher>>,
+        Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
+    ) = match (
+        &config.rpc_endpoint,
+        config.pool_addresses.is_some() || config.protocol_registry_address.is_some(),
+    ) {
+        (Some(endpoint), true) => {
+            let version = if endpoint.contains("/api/v3") {
+                ToncenterApiVersion::V3
+            } else {
+                ToncenterApiVersion::V2
+            };
+            let tc_cfg = match version {
+                ToncenterApiVersion::V2 => {
+                    ToncenterConfig::v2(endpoint.clone(), config.rpc_api_key.clone())?
+                }
+                ToncenterApiVersion::V3 => {
+                    ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
+                }
+            };
+            let transport: Arc<dyn TonRpcTransport> =
+                Arc::new(ToncenterTransport::new(http, tc_cfg));
+            let mut fetcher = match config.pool_addresses {
+                Some(pools) => RpcTelemetryFetcher::new(transport.clone(), pools)?,
+                None => RpcTelemetryFetcher::new_with_registry(
+                    transport.clone(),
+                    config.protocol_registry_address.ok_or_else(|| {
+                        CoreError::Config(
+                            "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS"
+                                .to_string(),
+                        )
+                    })?,
+                    config.discovery_config.clone(),
+                )?,
+            };
+            if let Some(registry) = config.protocol_registry_address {
+                fetcher = fetcher.with_protocol_registry(registry)?;
+            }
+            fetcher = fetcher
+                .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+                .with_discovery_config(config.discovery_config.clone())?;
+            if let Some(path) = &config.oracle_bundle_path {
+                fetcher = fetcher
+                    .with_feed_provider(Arc::new(FileFeedProvider::new(path.clone())));
+            }
+            let mut extra_gas = Vec::new();
+            if let Some(addr) = config.oracle_epoch_address {
+                extra_gas.push(("oracle".to_string(), addr));
+            }
+            if let Some(addr) = config.guardian_timelock_address {
+                extra_gas.push(("guardian".to_string(), addr));
+            }
+            if let Some(addr) = config.liquidator_address {
+                extra_gas.push(("liquidator".to_string(), addr));
+            }
+            if !extra_gas.is_empty() {
+                fetcher = fetcher.with_extra_gas_accounts(extra_gas)?;
+            }
+            (Some(Arc::new(fetcher)), None)
+        }
+        _ => (None, None),
+    };
+    Ok(IndexerDaemonDeps {
+        fetcher,
+        dispatcher,
+        discovery,
+    })
+}
+
+pub async fn run_from_env(env: &EnvMap) -> CoreResult<()> {
+    let config = load_indexer_config(env)?;
+    let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+    let deps = build_daemon_from_env(&config, env, http)?;
+    run_indexer_daemon(config, deps).await
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::alerts::{AlertEvent, AlertSender};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    fn base_config(dir: &std::path::Path) -> IndexerConfig {
+        IndexerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            cors_origins: vec!["https://aegis-api.example.com".to_string()],
+            cors_allow_credentials: true,
+            checkpoint_path: dir.join("indexer-state.json"),
+            poll_interval_ms: 15_000,
+            max_consecutive_errors: 10,
+            healthcheck_path: None,
+            epoch_max_age_sec: 120,
+            min_gas_reserve_nano: 500_000_000,
+            rpc_endpoint: None,
+            rpc_api_key: None,
+            pool_addresses: None,
+            rate_limit_per_sec: 10.0,
+            rate_limit_burst: 60.0,
+            rate_limit_max_ips: 10_000,
+            trust_proxy: false,
+            trusted_proxy_hops: 1,
+            max_url_length: MAX_URL_LENGTH,
+            oracle_epoch_address: None,
+            guardian_timelock_address: None,
+            liquidator_address: None,
+            oracle_bundle_path: None,
+            protocol_registry_address: None,
+            discovery_config: DiscoveryConfig::default(),
+            kyt: KytConfig::default(),
+            demo_seed: false,
+            jetton_metadata: JettonMetadataConfig::default(),
+        }
+    }
+
+    #[test]
+    fn config_env_alignment_security_and_t08() {
+        let mut env = EnvMap::new();
+        env.insert("HOST".to_string(), "0.0.0.0".to_string());
+        env.insert("PORT".to_string(), "9090".to_string());
+        env.insert(
+            "CORS_ORIGIN".to_string(),
+            "https://app.example.com,https://admin.example.com".to_string(),
+        );
+        env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            "/tmp/indexer.json".to_string(),
+        );
+        env.insert("INDEXER_POLL_INTERVAL_MS".to_string(), "5000".to_string());
+        env.insert("EPOCH_MAX_AGE_SEC".to_string(), "60".to_string());
+        env.insert("MIN_GAS_RESERVE_TON".to_string(), "0.25".to_string());
+        env.insert("RATE_LIMIT_PER_SEC".to_string(), "5".to_string());
+        env.insert("RATE_LIMIT_BURST".to_string(), "10".to_string());
+        env.insert("RATE_LIMIT_MAX_IPS".to_string(), "100".to_string());
+        env.insert("TRUST_PROXY".to_string(), "true".to_string());
+        env.insert("RPC_API_KEY".to_string(), "secret-indexer-key".to_string());
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        env.insert(
+            "POOL_ADDRESS_MARKET_0".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert(
+            "POOL_ADDRESS_MARKET_1".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert(
+            "POOL_ADDRESS_MARKET_2".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        let cfg = load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.port, 9090);
+        assert_eq!(cfg.cors_origins.len(), 2);
+        assert_eq!(cfg.poll_interval_ms, 5000);
+        assert_eq!(cfg.epoch_max_age_sec, 60);
+        assert_eq!(cfg.min_gas_reserve_nano, 250_000_000);
+        assert_eq!(cfg.rate_limit_per_sec, 5.0);
+        assert_eq!(cfg.rate_limit_burst, 10.0);
+        assert_eq!(cfg.rate_limit_max_ips, 100);
+        assert!(cfg.trust_proxy);
+        assert!(cfg.pool_addresses.is_some());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-indexer-key"));
+        assert!(dbg.contains("redacted"));
+        // Wildcard CORS rejected.
+        let mut wildcard = EnvMap::new();
+        wildcard.insert("CORS_ORIGIN".to_string(), "*".to_string());
+        assert!(load_indexer_config(&wildcard).is_err());
+        // Partial pool addresses rejected.
+        let mut partial = env.clone();
+        partial.remove("POOL_ADDRESS_MARKET_2");
+        assert!(load_indexer_config(&partial).is_err());
+        // RPC without pools rejected.
+        let mut no_pools = env.clone();
+        no_pools.remove("POOL_ADDRESS_MARKET_0");
+        no_pools.remove("POOL_ADDRESS_MARKET_1");
+        no_pools.remove("POOL_ADDRESS_MARKET_2");
+        assert!(load_indexer_config(&no_pools).is_err());
+        // Masterchain pool address rejected (T-08).
+        let mut mc = env.clone();
+        mc.insert(
+            "POOL_ADDRESS_MARKET_1".to_string(),
+            format!("-1:{:064x}", 1),
+        );
+        assert!(load_indexer_config(&mc).is_err());
+        // Defaults: no RPC dry-run allowed.
+        let cfg = load_indexer_config(&EnvMap::new()).unwrap();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 8080);
+        assert!(cfg.rpc_endpoint.is_none());
+        assert_eq!(cfg.cors_origins, vec!["https://aegis-api.example.com"]);
+        assert_eq!(cfg.rate_limit_burst, 60.0);
+    }
+
+    #[test]
+    fn sim_h6_i1_demo_seed_and_checkpoint_alias_env() {
+        let default_cfg = load_indexer_config(&EnvMap::new()).unwrap();
+        assert!(!default_cfg.demo_seed);
+        let mut env = EnvMap::new();
+        env.insert("INDEXER_DEMO_SEED".to_string(), "true".to_string());
+        env.insert(
+            "ORACLE_CHECKPOINT_PATH".to_string(),
+            "/tmp/oracle-checkpoint.json".to_string(),
+        );
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.demo_seed);
+        assert_eq!(
+            cfg.oracle_bundle_path,
+            Some(PathBuf::from("/tmp/oracle-checkpoint.json"))
+        );
+    }
+
+    #[test]
+    fn kyt_env_is_loaded_and_secret_is_redacted_from_debug() {
+        let mut env = EnvMap::new();
+        env.insert("KYT_ENABLED".to_string(), "true".to_string());
+        env.insert("KYT_PROVIDER".to_string(), "chainalysis".to_string());
+        env.insert("KYT_API_KEY".to_string(), "super-secret-kyt-key".to_string());
+        env.insert("KYT_FAIL_MODE".to_string(), "closed".to_string());
+        env.insert("KYT_BLOCK_SEVERITY".to_string(), "high".to_string());
+        env.insert("KYT_CACHE_TTL_SEC".to_string(), "120".to_string());
+        env.insert("KYT_TIMEOUT_MS".to_string(), "4000".to_string());
+        let cfg = load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.kyt.provider, aegis_core::kyt::KytProviderKind::Chainalysis);
+        assert_eq!(cfg.kyt.block_severity, aegis_core::kyt::KytBlockSeverity::High);
+        assert_eq!(cfg.kyt.cache_ttl_sec, 120);
+        assert_eq!(cfg.kyt.timeout_ms, 4000);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-kyt-key"));
+        assert!(dbg.contains("<redacted>"));
+        // Blank KYT_DENYLIST_PATH + default provider keeps offline empty
+        // denylist startup working with no crash and no secret.
+        let defaults = load_indexer_config(&EnvMap::new()).unwrap();
+        assert_eq!(
+            defaults.kyt.provider,
+            aegis_core::kyt::KytProviderKind::LocalDenylist
+        );
+        assert!(defaults.kyt.denylist_path.is_none());
+        assert!(defaults.kyt.enabled);
+        assert!(!defaults.kyt.require_nonempty_denylist);
+        // API-M-04: KYT_REQUIRE_NONEMPTY_DENYLIST is parsed and enforced.
+        let mut require_env = EnvMap::new();
+        require_env.insert(
+            "KYT_REQUIRE_NONEMPTY_DENYLIST".to_string(),
+            "true".to_string(),
+        );
+        let require_loaded = load_indexer_config(&require_env).unwrap();
+        assert!(require_loaded.kyt.require_nonempty_denylist);
+        let require_dir = tempdir().unwrap();
+        let mut require_cfg = base_config(require_dir.path());
+        require_cfg.kyt.require_nonempty_denylist = true;
+        let err = IndexerDaemon::new(require_cfg, None, None)
+            .err()
+            .expect("empty denylist must fail when required");
+        assert!(err.to_string().contains("KYT_REQUIRE_NONEMPTY_DENYLIST"), "{err}");
+        // Non-HTTPS and missing-key remote config fail eagerly without echo.
+        let mut bad = EnvMap::new();
+        bad.insert("KYT_PROVIDER".to_string(), "custom".to_string());
+        bad.insert("KYT_API_KEY".to_string(), "ultra-secret".to_string());
+        bad.insert(
+            "KYT_ENDPOINT_URL".to_string(),
+            "http://kyt.example.com/screen".to_string(),
+        );
+        let err = load_indexer_config(&bad).unwrap_err();
+        assert!(!err.to_string().contains("ultra-secret"));
+    }
+
+    struct MockFetcher {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TelemetryFetcher for MockFetcher {
+        async fn fetch(&self, now_ts: u64) -> CoreResult<TelemetryBatch> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TelemetryBatch {
+                updates: vec![(
+                    0,
+                    MarketPatch {
+                        s_total: Some("1000".to_string()),
+                        b_total: Some("900".to_string()),
+                        utilization_pct: Some(90.0),
+                        quarantined_count: Some(2),
+                        halted_insolvent: Some(false),
+                        paused: Some(true),
+                        oracle_age_sec: Some(5),
+                        ..MarketPatch::default()
+                    },
+                )],
+                epoch: Some(EpochTelemetry {
+                    epoch_id: 2000,
+                    epoch_ts: (now_ts as u32).saturating_sub(5),
+                    epoch_root_hex: "ab".repeat(32),
+                }),
+                gas: vec![GasAlertSnapshot {
+                    account: "pool-0".to_string(),
+                    gas_reserve_nano: 100_000_000,
+                    min_gas_reserve_nano: 500_000_000,
+                }],
+                registry: None,
+            })
+        }
+    }
+
+    struct StaticFetcher;
+
+    #[async_trait]
+    impl TelemetryFetcher for StaticFetcher {
+        async fn fetch(&self, _now_ts: u64) -> CoreResult<TelemetryBatch> {
+            Ok(TelemetryBatch {
+                updates: vec![(
+                    0,
+                    MarketPatch {
+                        s_total: Some("1000".to_string()),
+                        ..MarketPatch::default()
+                    },
+                )],
+                epoch: Some(EpochTelemetry {
+                    epoch_id: 2000,
+                    epoch_ts: 1_700_000_000,
+                    epoch_root_hex: "ab".repeat(32),
+                }),
+                gas: Vec::new(),
+                registry: None,
+            })
+        }
+    }
+
+    struct MockSender {
+        sent: Mutex<Vec<AlertEvent>>,
+    }
+
+    #[async_trait]
+    impl AlertSender for MockSender {
+        async fn send(&self, alert: &AlertEvent) -> CoreResult<()> {
+            self.sent.lock().unwrap().push(alert.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_updates_state_checkpoints_and_dispatches_deduped_alerts() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let fetcher = Arc::new(MockFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let sender = Arc::new(MockSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let daemon = IndexerDaemon::new(
+            config.clone(),
+            Some(fetcher.clone()),
+            Some(dispatcher.clone()),
+        )
+        .unwrap();
+        let now = 1_700_000_000u64;
+        daemon.run_tick(now).await.unwrap();
+        let state = daemon.state_snapshot();
+        assert_eq!(state.markets[0].s_total, "1000");
+        assert_eq!(state.markets[0].quarantined_count, 2);
+        assert_eq!(state.epoch_id, "2000");
+        assert_eq!(state.epoch_root_hex, "ab".repeat(32));
+        // Checkpoint saved atomically with updated state.
+        let store = CheckpointStore::<IndexerState>::new(&config.checkpoint_path);
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.epoch_id, "2000");
+        assert_eq!(saved.markets[0].paused, true);
+        // Alerts: quarantine:0, paused:0, gas:pool-0, oracle-stale? epoch age 5 <=120 => no stale.
+        let sent = sender.sent.lock().unwrap();
+        let keys: Vec<&str> = sent.iter().map(|a| a.key.as_str()).collect();
+        assert!(keys.contains(&"quarantine:0"));
+        assert!(keys.contains(&"paused:0"));
+        assert!(keys.contains(&"gas:pool-0"));
+        let count_after_first = sent.len();
+        drop(sent);
+        // Second tick within cooldown: alerts suppressed.
+        daemon.run_tick(now + 10).await.unwrap();
+        assert_eq!(sender.sent.lock().unwrap().len(), count_after_first);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // Restart loads checkpoint state.
+        let daemon2 = IndexerDaemon::new(config, Some(fetcher), Some(dispatcher)).unwrap();
+        let state2 = daemon2.state_snapshot();
+        assert_eq!(state2.epoch_id, "2000");
+        assert_eq!(state2.markets[0].s_total, "1000");
+    }
+
+    #[tokio::test]
+    async fn rpc_fetcher_patches_from_mock_transport() {
+        struct MockTransport {
+            responses: Mutex<std::collections::VecDeque<aegis_core::ton::stack::GetMethodResult>>,
+        }
+        #[async_trait]
+        impl TonRpcTransport for MockTransport {
+            async fn run_get_method(
+                &self,
+                _address: &TonAddress,
+                _method: &str,
+                _stack: Vec<aegis_core::ton::stack::StackValue>,
+            ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| CoreError::RpcTransport("no mock response".to_string()))
+            }
+            async fn send_boc(
+                &self,
+                _boc: &[u8],
+            ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+                Ok(aegis_core::ton::stack::SendBocResult {
+                    accepted: true,
+                    hash: None,
+                })
+            }
+        }
+        use aegis_core::ton::stack::StackValue;
+        let pool_stack = vec![
+            StackValue::int(0),
+            StackValue::bool(false),
+            StackValue::bool(false),
+            StackValue::int(1_000),
+            StackValue::int(2_000),
+            StackValue::int(500),
+            StackValue::int(600),
+            StackValue::int(10),
+            StackValue::int(0),
+            StackValue::int(100),
+            StackValue::int(200),
+            StackValue::int(0),
+            StackValue::int(0),
+        ];
+        let oracle_stack = vec![
+            StackValue::int_u64(1042),
+            StackValue::int(1_700_000_000),
+            StackValue::int(7),
+        ];
+        let escrow_stack = vec![
+            StackValue::int(0),
+            StackValue::int(0),
+            StackValue::int(0),
+            StackValue::int(1),
+            StackValue::int(5),
+        ];
+        let cb_stack = vec![
+            StackValue::int(1),
+            StackValue::int(2),
+            StackValue::int(3),
+            StackValue::int(4),
+            StackValue::int(3600),
+            StackValue::int(5),
+        ];
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..3 {
+            q.push_back(aegis_core::ton::stack::GetMethodResult {
+                exit_code: 0,
+                stack: pool_stack.clone(),
+                gas_used: None,
+            });
+            q.push_back(aegis_core::ton::stack::GetMethodResult {
+                exit_code: 0,
+                stack: oracle_stack.clone(),
+                gas_used: None,
+            });
+            q.push_back(aegis_core::ton::stack::GetMethodResult {
+                exit_code: 0,
+                stack: escrow_stack.clone(),
+                gas_used: None,
+            });
+            q.push_back(aegis_core::ton::stack::GetMethodResult {
+                exit_code: 0,
+                stack: cb_stack.clone(),
+                gas_used: None,
+            });
+        }
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(MockTransport {
+            responses: Mutex::new(q),
+        });
+        let addr = TonAddress::zero();
+        let fetcher = RpcTelemetryFetcher::new(transport, [addr, addr, addr]).unwrap();
+        let batch = fetcher.fetch(1_700_000_010).await.unwrap();
+        assert_eq!(batch.updates.len(), 3);
+        assert_eq!(batch.updates[0].1.s_total.as_deref(), Some("1000"));
+        assert_eq!(batch.updates[0].1.quarantined_count, Some(1));
+        assert_eq!(batch.epoch.as_ref().unwrap().epoch_id, 1042);
+        assert_eq!(batch.epoch.as_ref().unwrap().epoch_ts, 1_700_000_000);
+    }
+    #[tokio::test]
+    async fn rpc_gas_reserve_balance_polling_hook_emits_gas_alerts() {
+        struct BalanceTransport;
+        #[async_trait]
+        impl TonRpcTransport for BalanceTransport {
+            async fn run_get_method(
+                &self,
+                _address: &TonAddress,
+                method: &str,
+                _stack: Vec<aegis_core::ton::stack::StackValue>,
+            ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+                use aegis_core::ton::stack::StackValue;
+                let stack = match method {
+                    "getPoolState" => vec![
+                        StackValue::int(0),
+                        StackValue::bool(false),
+                        StackValue::bool(false),
+                        StackValue::int(1_000),
+                        StackValue::int(2_000),
+                        StackValue::int(500),
+                        StackValue::int(600),
+                        StackValue::int(10),
+                        StackValue::int(0),
+                        StackValue::int(100),
+                        StackValue::int(200),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ],
+                    "getOracleState" => vec![
+                        StackValue::int_u64(1042),
+                        StackValue::int(1_700_000_000),
+                        StackValue::int(7),
+                    ],
+                    "getEscrowCounts" => vec![
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(5),
+                    ],
+                    "getCircuitBreakerState" => vec![
+                        StackValue::int(1),
+                        StackValue::int(2),
+                        StackValue::int(3),
+                        StackValue::int(4),
+                        StackValue::int(3600),
+                        StackValue::int(5),
+                    ],
+                    other => return Err(CoreError::Protocol(format!("unexpected {other}"))),
+                };
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: 0,
+                    stack,
+                    gas_used: None,
+                })
+            }
+            async fn send_boc(
+                &self,
+                _boc: &[u8],
+            ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+                Ok(aegis_core::ton::stack::SendBocResult {
+                    accepted: true,
+                    hash: None,
+                })
+            }
+            async fn get_address_balance(
+                &self,
+                _address: &TonAddress,
+            ) -> CoreResult<Option<u128>> {
+                Ok(Some(100_000_000))
+            }
+        }
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(BalanceTransport);
+        let addr = TonAddress::zero();
+        let fetcher = RpcTelemetryFetcher::new(transport, [addr, addr, addr])
+            .unwrap()
+            .with_min_gas_reserve_nano(500_000_000);
+        let batch = fetcher.fetch(1_700_000_010).await.unwrap();
+        assert_eq!(batch.gas.len(), 3);
+        assert_eq!(batch.gas[0].account, "pool-0");
+        assert_eq!(batch.gas[0].gas_reserve_nano, 100_000_000);
+        assert_eq!(batch.gas[0].min_gas_reserve_nano, 500_000_000);
+        // Gas snapshot derives LOW_TON_GAS_RESERVE via the alert pipeline.
+        let alerts = aegis_core::alerts::derive_operational_alerts(
+            &aegis_core::alerts::OperationalSnapshot {
+                now_ts: 1_700_000_010,
+                markets: Vec::new(),
+                gas: batch.gas,
+            },
+        )
+        .unwrap();
+        assert_eq!(alerts.len(), 3);
+        assert!(alerts.iter().all(|a| a.key.starts_with("gas:pool-")));
+    }
+
+    use aegis_core::ton::rpc::{TonMessage, TonTransaction};
+    use aegis_core::ton::stack::{GetMethodResult, SendBocResult, StackValue, TonInt};
+    use aegis_core::u256::U256;
+    use std::collections::HashMap;
+    use tower::ServiceExt;
+
+    fn idx_addr_boc(addr: &TonAddress) -> Vec<u8> {
+        aegis_core::CellBuilder::new()
+            .store_address(addr)
+            .unwrap()
+            .build()
+            .unwrap()
+            .to_boc()
+    }
+
+    fn idx_pool_stack(market_id: u16) -> Vec<StackValue> {
+        vec![
+            StackValue::int(market_id as u128),
+            StackValue::bool(false),
+            StackValue::bool(false),
+            StackValue::int(1_000_000_000_000_000_000), // sTotal
+            StackValue::int(1_000_000_000_000_000_000), // sShares
+            StackValue::int(1_000_000_000_000_000_000), // bTotal
+            StackValue::int(1_000_000_000_000_000_000), // bShares
+            StackValue::int(0),
+            StackValue::int(0),
+            StackValue::int(1_000_000_000_000_000_000), // cTotal
+            StackValue::int(1_000_000_000_000_000_000), // cShares
+            StackValue::int(0),
+            StackValue::int(0),
+        ]
+    }
+
+    fn idx_position_stack(
+        pool: &TonAddress,
+        owner_hash: [u8; 32],
+        sup_shares: u128,
+        col_shares: u128,
+        debt_shares: u128,
+        pending_col: u128,
+        pending_sup: u128,
+    ) -> Vec<StackValue> {
+        vec![
+            StackValue::bool(true),
+            StackValue::Slice(idx_addr_boc(pool)),
+            StackValue::Int(TonInt::from_u256(U256::from_be_bytes(owner_hash))),
+            StackValue::int(sup_shares),
+            StackValue::int(col_shares),
+            StackValue::int(debt_shares),
+            StackValue::int(pending_col),
+            StackValue::int(pending_sup),
+            StackValue::int_u64(0),
+            StackValue::int(0),
+            StackValue::int(0),
+        ]
+    }
+
+    struct LiveMockTransport {
+        pools: HashMap<String, u16>,
+        pool_stacks: HashMap<String, Vec<StackValue>>,
+        positions: HashMap<String, Vec<StackValue>>,
+        pq_stacks: HashMap<String, Vec<StackValue>>,
+        fail_positions_once: Mutex<std::collections::HashSet<String>>,
+        transactions: HashMap<String, Vec<TonTransaction>>,
+        caps: HashMap<u16, (u128, u128, bool)>,
+        balances: HashMap<String, u128>,
+        default_balance: u128,
+        tx_calls: Mutex<Vec<(String, Option<u64>, Option<String>)>>,
+    }
+
+    impl LiveMockTransport {
+        fn new(pools: [TonAddress; 3]) -> Self {
+            let mut pool_map = HashMap::new();
+            for (i, p) in pools.iter().enumerate() {
+                pool_map.insert(p.to_raw_string(), i as u16);
+            }
+            Self {
+                pools: pool_map,
+                pool_stacks: HashMap::new(),
+                positions: HashMap::new(),
+                pq_stacks: HashMap::new(),
+                fail_positions_once: Mutex::new(std::collections::HashSet::new()),
+                transactions: HashMap::new(),
+                caps: HashMap::new(),
+                balances: HashMap::new(),
+                default_balance: 1_000_000_000,
+                tx_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for LiveMockTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            let key = address.to_raw_string();
+            match method {
+                "getPoolState" => {
+                    if let Some(stack) = self.pool_stacks.get(&key) {
+                        return Ok(GetMethodResult {
+                            exit_code: 0,
+                            stack: stack.clone(),
+                            gas_used: None,
+                        });
+                    }
+                    let market_id = *self
+                        .pools
+                        .get(&key)
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: idx_pool_stack(market_id),
+                        gas_used: None,
+                    })
+                }
+                "getOracleState" => Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        StackValue::int_u64(1042),
+                        StackValue::int(1_700_000_000u128),
+                        StackValue::int(0),
+                    ],
+                    gas_used: None,
+                }),
+                "getEscrowCounts" => Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ],
+                    gas_used: None,
+                }),
+                "getCircuitBreakerState" => Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        StackValue::int(0),
+                        StackValue::int(1_000_000_000_000_000_000),
+                        StackValue::int(0),
+                        StackValue::int(150_000_000_000_000_000),
+                        StackValue::int(3600),
+                        StackValue::int(500_000_000_000_000_000),
+                    ],
+                    gas_used: None,
+                }),
+                "getPositionState" => {
+                    if self.fail_positions_once.lock().unwrap().remove(&key) {
+                        return Err(CoreError::RpcTransport(format!(
+                            "transient getPositionState RPC failure for {key}"
+                        )));
+                    }
+                    let stack = self
+                        .positions
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("position {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack,
+                        gas_used: None,
+                    })
+                }
+                "getPqState" => {
+                    let stack = self
+                        .pq_stacks
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("getPqState {key}")))?;
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack,
+                        gas_used: None,
+                    })
+                }
+                "getCapState" => {
+                    let market_id = *self
+                        .pools
+                        .get(&key)
+                        .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    match self.caps.get(&market_id) {
+                        Some((supply, col, sunset)) => Ok(GetMethodResult {
+                            exit_code: 0,
+                            stack: vec![
+                                StackValue::int(*supply),
+                                StackValue::int(*col),
+                                StackValue::bool(*sunset),
+                            ],
+                            gas_used: None,
+                        }),
+                        None => Err(CoreError::RpcTransport(
+                            "getCapState unavailable".to_string(),
+                        )),
+                    }
+                }
+                other => Err(CoreError::Protocol(format!("unexpected getter {other}"))),
+            }
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Ok(SendBocResult {
+                accepted: true,
+                hash: None,
+            })
+        }
+
+        async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
+            Ok(Some(
+                *self
+                    .balances
+                    .get(&address.to_raw_string())
+                    .unwrap_or(&self.default_balance),
+            ))
+        }
+
+        async fn get_transactions(
+            &self,
+            address: &TonAddress,
+            _limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            let key = address.to_raw_string();
+            self.tx_calls.lock().unwrap().push((
+                key.clone(),
+                after_lt,
+                after_hash.map(|s| s.to_string()),
+            ));
+            Ok(self.transactions.get(&key).cloned().unwrap_or_default())
+        }
+    }
+
+    fn idx_feeds(now_ts: u64) -> Vec<FeedSnapshot> {
+        let ts = now_ts as u32;
+        vec![
+            FeedSnapshot {
+                feed_id: 0,
+                price_wad: WAD,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+            FeedSnapshot {
+                feed_id: 1,
+                price_wad: WAD,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+            FeedSnapshot {
+                feed_id: 2,
+                price_wad: WAD,
+                sigma0_wad: 0,
+                sample_ts: ts,
+            },
+        ]
+    }
+
+    fn idx_discovery_tx(
+        pool: TonAddress,
+        pos: TonAddress,
+        owner_hash: [u8; 32],
+        lt: u64,
+    ) -> TonTransaction {
+        let mut b = aegis_core::CellBuilder::new();
+        b.store_uint_u64(0xae20_0001, 32).unwrap(); // OP_CREDIT_SUP
+        b.store_uint_u64(1, 64).unwrap();
+        b.store_uint_u64(100, 128).unwrap();
+        b.store_bytes(&owner_hash).unwrap();
+        let body = b.build().unwrap().to_boc();
+        TonTransaction {
+            account: pool,
+            lt,
+            hash: format!("h{lt}"),
+            now: 1_700_000_000,
+            in_msg: None,
+            out_msgs: vec![TonMessage {
+                source: Some(pool),
+                destination: Some(pos),
+                body_boc: body,
+                created_lt: 1,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn live_discovery_positions_are_polled_persisted_and_served_by_api() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let owner_hash = [0x31u8; 32];
+        let owner_raw = TonAddress::new(0, owner_hash).to_raw_string();
+        let pos = TonAddress::new(0, [0x21u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.transactions.insert(
+            pools[0].to_raw_string(),
+            vec![idx_discovery_tx(pools[0], pos, owner_hash, 100)],
+        );
+        transport.positions.insert(
+            pos.to_raw_string(),
+            idx_position_stack(
+                &pools[0],
+                owner_hash,
+                250_000_000,
+                1_000_000_000_000,
+                900_000_000,
+                5_000_000,
+                1_000_000,
+            ),
+        );
+        // Market 0 advertises caps; markets 1/2 predate getCapState -> fallback (0,0,false).
+        transport.caps.insert(0, (123_000, 456_000, true));
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport.clone(), pools)
+            .unwrap()
+            .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let daemon = IndexerDaemon::new(config.clone(), Some(Arc::new(fetcher)), None).unwrap();
+        daemon.run_tick(now).await.unwrap();
+        let state = daemon.state_snapshot();
+        assert_eq!(state.discovery.positions.len(), 1);
+        assert_eq!(
+            state.discovery.positions[0].position_address,
+            pos.to_raw_string()
+        );
+        assert_eq!(
+            state.discovery.positions[0].owner.as_deref(),
+            Some(owner_raw.as_str())
+        );
+        assert_eq!(
+            state.discovery.cursors[&pools[0].to_raw_string()].last_lt,
+            100
+        );
+        let account = state.accounts.get(&owner_raw).unwrap();
+        assert_eq!(account.positions.len(), 1);
+        let p = &account.positions[0];
+        assert_eq!(p.market_id, 0);
+        assert_eq!(p.col_shares, "1000000000000");
+        assert_eq!(p.pending_wd_col, "5000000");
+        assert_eq!(p.effective_col_shares, "1000005000000");
+        assert_eq!(p.supply_shares, "250000000");
+        assert_eq!(p.debt_shares, "900000000");
+        assert!(p.is_liquidatable);
+        let hf: u128 = p.health_factor_wad.parse().unwrap();
+        assert!(hf > 0 && hf < WAD);
+        assert_eq!(state.markets[0].max_supply_cap, "123000");
+        assert_eq!(state.markets[0].max_col_cap, "456000");
+        assert!(state.markets[0].sunset_mode);
+        assert_eq!(state.markets[1].max_supply_cap, "0");
+        assert_eq!(state.markets[1].max_col_cap, "0");
+        assert!(!state.markets[1].sunset_mode);
+        // Checkpoint persisted discovery cursors/positions + live account updates.
+        let saved = CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.discovery.positions.len(), 1);
+        assert_eq!(saved.accounts[&owner_raw].positions[0].is_liquidatable, true);
+        // HTTP API serves live position with all required fields.
+        let router = build_router(daemon.server_state());
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/v1/positions/{owner_raw}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let jp = &body["positions"][0];
+        assert_eq!(jp["marketId"], 0);
+        assert_eq!(jp["healthFactorWad"], p.health_factor_wad);
+        assert_eq!(jp["effectiveColShares"], "1000005000000");
+        assert_eq!(jp["pendingWdCol"], "5000000");
+        assert_eq!(jp["colShares"], "1000000000000");
+        assert_eq!(jp["supplyShares"], "250000000");
+        assert_eq!(jp["debtShares"], "900000000");
+        assert_eq!(jp["isLiquidatable"], true);
+        // Markets endpoints include cap fields (fallback + success).
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/markets")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["markets"][0]["maxSupplyCap"], "123000");
+        assert_eq!(body["markets"][0]["maxColCap"], "456000");
+        assert_eq!(body["markets"][0]["sunsetMode"], true);
+        assert_eq!(body["markets"][1]["maxSupplyCap"], "0");
+        assert_eq!(body["markets"][1]["maxColCap"], "0");
+        assert_eq!(body["markets"][1]["sunsetMode"], false);
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/markets/0/positions?liquidatable_only=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["positions"][0]["owner"], owner_raw);
+        // Second tick resumes cursor (passes last_lt/last_hash) and does not duplicate.
+        daemon.run_tick(now + 1).await.unwrap();
+        let calls = transport.tx_calls.lock().unwrap();
+        let pool0_calls: Vec<_> = calls
+            .iter()
+            .filter(|(addr, _, _)| addr == &pools[0].to_raw_string())
+            .collect();
+        assert_eq!(pool0_calls.len(), 2);
+        let last = pool0_calls.last().unwrap();
+        assert_eq!(last.1, Some(100));
+        assert_eq!(last.2.as_deref(), Some("h100"));
+        drop(calls);
+        assert_eq!(daemon.state_snapshot().discovery.positions.len(), 1);
+    }
+
+    fn idx_pq_stack(
+        root: [u8; 32],
+        backup: [u8; 32],
+        height: u8,
+        next_leaves: [u16; 4],
+    ) -> Vec<StackValue> {
+        let mut stack = vec![
+            StackValue::Int(TonInt::from_u256(U256::from_be_bytes(root))),
+            StackValue::Int(TonInt::from_u256(U256::from_be_bytes([0x55; 32]))),
+            StackValue::int(height as u128),
+            StackValue::int_i64(-239),
+            StackValue::Int(TonInt::from_u256(U256::from_be_bytes(backup))),
+        ];
+        for next in next_leaves {
+            stack.push(StackValue::int(next as u128));
+            stack.push(StackValue::int(0));
+        }
+        stack
+    }
+
+    #[tokio::test]
+    async fn m1_h3_sunset_pool_valuation_mismatch_skip_and_pq_metadata_enrichment() {
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let sunset = TonAddress::new(0, [0x14u8; 32]);
+        let owner_hash = [0x31u8; 32];
+        let owner2_hash = [0x32u8; 32];
+        let pos = TonAddress::new(0, [0x21u8; 32]);
+        let pos2 = TonAddress::new(0, [0x22u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.pools.insert(sunset.to_raw_string(), 0);
+        // Sunset pool has 0.5 cTotal/cShares ratio (V1) instead of the active
+        // pool's 1:1 ratio, so mis-attributing the position to the active pool
+        // would double its reported collateral.
+        let mut sunset_stack = idx_pool_stack(0);
+        sunset_stack[3] = StackValue::int(1_000);
+        sunset_stack[4] = StackValue::int(1_000);
+        sunset_stack[5] = StackValue::int(2_000);
+        sunset_stack[6] = StackValue::int(1_000);
+        sunset_stack[9] = StackValue::int(1_000);
+        sunset_stack[10] = StackValue::int(2_000);
+        transport
+            .pool_stacks
+            .insert(sunset.to_raw_string(), sunset_stack);
+        transport.positions.insert(
+            pos.to_raw_string(),
+            idx_position_stack(&sunset, owner_hash, 0, 1_000_000, 100, 0, 0),
+        );
+        transport.positions.insert(
+            pos2.to_raw_string(),
+            // pool_addr mismatch: discovered under sunset but reports active pool.
+            idx_position_stack(&pools[0], owner2_hash, 0, 1_000_000, 100, 0, 0),
+        );
+        transport.pq_stacks.insert(
+            pos.to_raw_string(),
+            idx_pq_stack([0xaa; 32], [0xbb; 32], 12, [7, 0, 0, 0]),
+        );
+        transport.transactions.insert(
+            sunset.to_raw_string(),
+            vec![
+                idx_discovery_tx(sunset, pos, owner_hash, 10),
+                idx_discovery_tx(sunset, pos2, owner2_hash, 11),
+            ],
+        );
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport, pools)
+            .unwrap()
+            .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        {
+            let mut disc = fetcher.discovery.lock().await;
+            disc.set_pools(vec![PoolSubscription {
+                market_id: 0,
+                pool_address: sunset,
+            }])
+            .unwrap();
+        }
+        let (_, positions) = fetcher
+            .poll_discovery(now, DiscoveryState::default())
+            .await
+            .unwrap();
+        assert_eq!(positions.len(), 2);
+        let telemetry = fetcher.fetch_positions(now, &positions).await.unwrap();
+        assert_eq!(telemetry.len(), 1, "mismatched pool_addr must be skipped");
+        let tp = &telemetry[0];
+        assert_eq!(tp.position_address, pos.to_raw_string());
+        // Values come from the sunset V1 pool snapshot (cTotal/cShares 0.5),
+        // not the active V2 1:1 pool.
+        let expected_col = to_assets_floor(1_000_000, 1_000, 2_000).unwrap();
+        let expected_debt = to_assets_ceil(100, 2_000, 1_000).unwrap();
+        let active_col = to_assets_floor(1_000_000, 1_000_000_000_000_000_000, 1_000_000_000_000_000_000).unwrap();
+        assert_eq!(tp.col_amount, expected_col.to_string());
+        assert_eq!(tp.debt_amount, expected_debt.to_string());
+        assert_ne!(tp.col_amount, active_col.to_string());
+        assert_eq!(tp.col_shares, "1000000");
+        assert_eq!(tp.debt_shares, "100");
+        // AUD2-H3: real getPqState metadata is attached to live telemetry.
+        let pq = tp.pq.as_ref().expect("pq metadata");
+        assert_eq!(pq.xmss_height, 12);
+        assert_eq!(pq.xmss_root_hex, "aa".repeat(32));
+        assert_eq!(pq.tep911_backup_hash.as_deref(), Some("bb".repeat(32).as_str()));
+        assert_eq!(pq.slots.len(), 4);
+        assert_eq!(pq.slots[0].next_leaf, 7);
+        assert_eq!(pq.slots[0].capacity, 1024);
+        assert_eq!(pq.slots[0].remaining, 1017);
+        assert_eq!(pq.network_id, -239);
+        assert_eq!(tp.pool_address, sunset.to_raw_string());
+        assert!(tp.is_sunset);
+        assert_eq!(tp.refund_l, "0");
+        assert_eq!(tp.refund_c, "0");
+        assert!(!telemetry.iter().any(|p| p.position_address == pos2.to_raw_string()));
+    }
+
+    #[test]
+    fn sim_h2_dual_v1_v2_positions_coexist_and_keep_refunds() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        let owner = TonAddress::new(0, [0x31u8; 32]).to_raw_string();
+        let v1_pool = TonAddress::new(0, [0x11u8; 32]).to_raw_string();
+        let v2_pool = TonAddress::new(0, [0x12u8; 32]).to_raw_string();
+        let base = PositionTelemetry {
+            market_id: 0,
+            owner: owner.clone(),
+            position_address: TonAddress::new(0, [0x21u8; 32]).to_raw_string(),
+            pool_address: v1_pool.clone(),
+            is_sunset: true,
+            col_amount: "100".to_string(),
+            sup_amount: "2".to_string(),
+            debt_amount: "3".to_string(),
+            health_factor: 1.2,
+            health_factor_wad: "1200000000000000000".to_string(),
+            effective_col_shares: "100".to_string(),
+            pending_wd_col: "0".to_string(),
+            pending_wd_sup: "0".to_string(),
+            col_shares: "100".to_string(),
+            supply_shares: "2".to_string(),
+            debt_shares: "3".to_string(),
+            is_liquidatable: false,
+            refund_l: "1500".to_string(),
+            refund_c: "2500".to_string(),
+            pq: None,
+        };
+        upsert_live_position(&mut state, base.clone());
+        let mut v2 = base.clone();
+        v2.position_address = TonAddress::new(0, [0x22u8; 32]).to_raw_string();
+        v2.pool_address = v2_pool.clone();
+        v2.is_sunset = false;
+        v2.col_amount = "50".to_string();
+        v2.refund_l = "0".to_string();
+        v2.refund_c = "0".to_string();
+        upsert_live_position(&mut state, v2);
+        let account = state.accounts.get(&owner).unwrap();
+        assert_eq!(account.positions.len(), 2);
+        let v1 = account
+            .positions
+            .iter()
+            .find(|p| p.pool_address == v1_pool)
+            .unwrap();
+        assert!(v1.is_sunset);
+        assert_eq!(v1.refund_l, "1500");
+        assert_eq!(v1.refund_c, "2500");
+        let v2 = account
+            .positions
+            .iter()
+            .find(|p| p.pool_address == v2_pool)
+            .unwrap();
+        assert!(!v2.is_sunset);
+        assert_eq!(v2.col_amount, "50");
+        let json = serde_json::to_value(account).unwrap();
+        assert_eq!(json["positions"].as_array().unwrap().len(), 2);
+        assert!(json["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["poolAddress"].is_string() && p["isSunset"].is_boolean()));
+        assert_eq!(json["positions"][0]["refundL"], "1500");
+        assert_eq!(json["positions"][0]["refundC"], "2500");
+    }
+
+    #[tokio::test]
+    async fn sim_h6_clean_empty_live_start_degraded_health_until_tick() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        assert!(!config.demo_seed);
+        let daemon = IndexerDaemon::new(config.clone(), None, None).unwrap();
+        let snapshot = daemon.state_snapshot();
+        assert!(snapshot.accounts.is_empty());
+        assert_eq!(snapshot.markets.len(), 3);
+        assert!(snapshot
+            .markets
+            .iter()
+            .all(|m| m.s_total == "0" && m.b_total == "0" && m.c_total == "0"));
+        let router = crate::server::build_router(daemon.server_state());
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["ticksCompleted"], 0);
+        assert_eq!(body["epochRootHex"], "0".repeat(64));
+        // R-H3: default enabled local denylist with 0 entries is not ready.
+        assert_eq!(body["kytEnabled"], true);
+        assert_eq!(body["kytProvider"], "local_denylist");
+        assert_eq!(body["kytDenylistEntries"], 0);
+        assert_eq!(body["kytReady"], false);
+        daemon.run_tick(1_700_000_000).await.unwrap();
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["ticksCompleted"], 1);
+        // Demo seed only when explicitly enabled.
+        let mut demo_cfg = base_config(&dir.path().join("demo"));
+        demo_cfg.demo_seed = true;
+        let demo_daemon = IndexerDaemon::new(demo_cfg, None, None).unwrap();
+        assert_eq!(demo_daemon.state_snapshot().accounts.len(), 1);
+        assert!(demo_daemon.state_snapshot().markets[0].s_total != "0");
+    }
+
+    #[tokio::test]
+    async fn sim_c2_oracle_proof_endpoint_and_m2_nested_guards() {
+        use base64::Engine;
+        let dir = tempdir().unwrap();
+        let feeds_path = dir.path().join("oracle-bundle.json");
+        std::fs::write(
+            &feeds_path,
+            serde_json::json!({
+                "epochId": 1042,
+                "leaves": [
+                    {"feed_id": 0, "price_wad": "5000000000000000000", "sigma_wad": "10000000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 1, "price_wad": "1000000000000000000", "sigma_wad": "1000000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 2, "price_wad": "5400000000000000000", "sigma_wad": "20000000000000000", "sample_ts": 1_700_000_001u64}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = base_config(dir.path());
+        config.oracle_bundle_path = Some(feeds_path.clone());
+        // M2 nested guards emitted alongside legacy top-level fields.
+        {
+            let mut state = create_empty_live_indexer_state(1_700_000_000);
+            apply_patch(
+                &mut state.markets[0],
+                &MarketPatch {
+                    max_price_jump_bps: Some(1500),
+                    anchor_col_price_wad: Some("5000000000000000000".to_string()),
+                    anchor_loan_price_wad: Some("1000000000000000000".to_string()),
+                    max_single_borrow: Some("100000000".to_string()),
+                    max_single_withdraw: Some("200000000".to_string()),
+                    bad_debt_auto_pause_bps: Some(500),
+                    ..MarketPatch::default()
+                },
+            );
+            let market_json = serde_json::to_value(&state.markets[0]).unwrap();
+            assert_eq!(market_json["maxPriceJumpBps"], 1500);
+            assert_eq!(market_json["securityGuards"]["maxPriceJumpBps"], 1500);
+            assert_eq!(
+                market_json["securityGuards"]["anchorColPriceWad"],
+                "5000000000000000000"
+            );
+            assert_eq!(market_json["securityGuards"]["badDebtAutoPauseBps"], 500);
+            assert_eq!(
+                market_json["securityGuards"]["maxSingleBorrow"],
+                "100000000"
+            );
+        }
+        let daemon = IndexerDaemon::new(config, None, None).unwrap();
+        daemon.run_tick(1_700_000_010).await.unwrap();
+        let router = crate::server::build_router(daemon.server_state());
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/oracle/proof/0")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["marketId"], 0);
+        assert_eq!(body["epochId"], "1042");
+        assert_eq!(body["colFeedId"], 0);
+        assert_eq!(body["loanFeedId"], 1);
+        assert_eq!(body["colPriceWad"], "5000000000000000000");
+        assert_eq!(body["loanPriceWad"], "1000000000000000000");
+        assert_eq!(body["sampleTs"], 1_700_000_000u64);
+        assert_eq!(body["epochRootHex"].as_str().unwrap().len(), 64);
+        let boc = base64::engine::general_purpose::STANDARD
+            .decode(body["dualProofBocBase64"].as_str().unwrap())
+            .unwrap();
+        let feeds = load_feed_snapshots_from_file(&feeds_path).unwrap();
+        let bundle = OracleBundle::from_feed_snapshots(&feeds).unwrap();
+        let expected = bundle.dual_proof_cell(0, 1).unwrap().to_boc();
+        assert_eq!(boc, expected);
+        // Market 2 proof uses col=2 loan=0.
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/oracle/proof/2")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["colFeedId"], 2);
+        assert_eq!(body["loanFeedId"], 0);
+        for (uri, status) in [
+            ("/api/v1/oracle/proof/9", axum::http::StatusCode::NOT_FOUND),
+            ("/api/v1/oracle/proof/abc", axum::http::StatusCode::BAD_REQUEST),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn m6_transient_get_position_state_rpc_error_preserves_existing_telemetry() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let owner_hash = [0x31u8; 32];
+        let owner_raw = TonAddress::new(0, owner_hash).to_raw_string();
+        let pos = TonAddress::new(0, [0x21u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.transactions.insert(
+            pools[0].to_raw_string(),
+            vec![idx_discovery_tx(pools[0], pos, owner_hash, 100)],
+        );
+        transport.positions.insert(
+            pos.to_raw_string(),
+            idx_position_stack(
+                &pools[0],
+                owner_hash,
+                250_000_000,
+                1_000_000_000_000,
+                900_000_000,
+                5_000_000,
+                1_000_000,
+            ),
+        );
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport.clone(), pools)
+            .unwrap()
+            .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let daemon = IndexerDaemon::new(config, Some(Arc::new(fetcher)), None).unwrap();
+        daemon.run_tick(now).await.unwrap();
+        let before = daemon.state_snapshot();
+        let saved = before.accounts[&owner_raw].positions[0].clone();
+        assert_eq!(saved.col_shares, "1000000000000");
+        assert_eq!(saved.debt_shares, "900000000");
+        assert_ne!(saved.health_factor_wad, "0");
+
+        // Next tick: getPositionState fails transiently; existing telemetry
+        // must be preserved instead of overwritten with an all-zero record.
+        transport
+            .fail_positions_once
+            .lock()
+            .unwrap()
+            .insert(pos.to_raw_string());
+        daemon.run_tick(now + 1).await.unwrap();
+        let after = daemon.state_snapshot();
+        let kept = &after.accounts[&owner_raw].positions[0];
+        assert_eq!(kept, &saved);
+        assert_eq!(kept.col_amount, before.accounts[&owner_raw].positions[0].col_amount);
+    }
+
+    #[test]
+    fn l13_bound_accounts_map_respects_cap_and_prefers_active_accounts() {
+        let mut state = create_default_indexer_state(1_700_000_000);
+        state.accounts.clear();
+        let add_account = |state: &mut IndexerState, byte: u8| -> String {
+            let addr = TonAddress::new(0, [byte; 32]);
+            let raw = addr.to_raw_string();
+            state.accounts.insert(
+                raw.clone(),
+                UserAccountRecord {
+                    address: addr.to_friendly(false, false),
+                    xmss_height: 0,
+                    xmss_root_hex: String::new(),
+                    network_id: -239,
+                    tep911_backup_hash: None,
+                    slots: Vec::new(),
+                    positions: Vec::new(),
+                },
+            );
+            raw
+        };
+        let active_old = add_account(&mut state, 0x01);
+        let active_new = add_account(&mut state, 0x02);
+        let _inactive_a = add_account(&mut state, 0x03);
+        let _inactive_b = add_account(&mut state, 0x04);
+        let _inactive_c = add_account(&mut state, 0x05);
+        assert_eq!(state.accounts.len(), 5);
+        state.discovery.positions = vec![
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: TonAddress::new(0, [0x21; 32]).to_raw_string(),
+                pool_address: TonAddress::new(0, [0x11; 32]).to_raw_string(),
+                owner: Some(active_old.clone()),
+                last_seen_lt: 10,
+                first_seen_ts: 10,
+                last_seen_ts: 100,
+            },
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: TonAddress::new(0, [0x22; 32]).to_raw_string(),
+                pool_address: TonAddress::new(0, [0x11; 32]).to_raw_string(),
+                owner: Some(active_new.clone()),
+                last_seen_lt: 20,
+                first_seen_ts: 20,
+                last_seen_ts: 300,
+            },
+        ];
+        bound_accounts_map(&mut state, 3);
+        assert_eq!(state.accounts.len(), 3);
+        assert!(state.accounts.contains_key(&active_old));
+        assert!(state.accounts.contains_key(&active_new));
+    }
+
+    #[tokio::test]
+    async fn fetcher_polls_multi_wallet_gas_reserves_and_emits_low_gas_alerts() {
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let oracle = TonAddress::new(0, [0x71u8; 32]);
+        let guardian = TonAddress::new(0, [0x72u8; 32]);
+        let liquidator = TonAddress::new(0, [0x73u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.balances.insert(pools[0].to_raw_string(), 100_000_000); // low
+        transport.balances.insert(pools[1].to_raw_string(), 1_000_000_000); // healthy
+        transport.balances.insert(pools[2].to_raw_string(), 0); // critical
+        transport.balances.insert(oracle.to_raw_string(), 50_000_000); // low
+        transport.balances.insert(guardian.to_raw_string(), 600_000_000); // healthy
+        transport.balances.insert(liquidator.to_raw_string(), 10_000_000); // low
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport, pools)
+            .unwrap()
+            .with_min_gas_reserve_nano(500_000_000)
+            .with_extra_gas_accounts(vec![
+                ("oracle".to_string(), oracle),
+                ("guardian".to_string(), guardian),
+                ("liquidator".to_string(), liquidator),
+            ])
+            .unwrap();
+        let batch = fetcher.fetch(now).await.unwrap();
+        assert_eq!(batch.updates.len(), 3);
+        assert_eq!(batch.gas.len(), 6);
+        let by_account: HashMap<&str, u128> = batch
+            .gas
+            .iter()
+            .map(|g| (g.account.as_str(), g.gas_reserve_nano))
+            .collect();
+        assert_eq!(by_account["pool-0"], 100_000_000);
+        assert_eq!(by_account["pool-1"], 1_000_000_000);
+        assert_eq!(by_account["pool-2"], 0);
+        assert_eq!(by_account["oracle"], 50_000_000);
+        assert_eq!(by_account["guardian"], 600_000_000);
+        assert_eq!(by_account["liquidator"], 10_000_000);
+        let state = create_default_indexer_state(now);
+        let alerts = derive_indexer_alerts(&state, now, 120, &batch.gas).unwrap();
+        let gas_alerts: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.kind == aegis_core::alerts::AlertKind::LowTonGasReserve)
+            .collect();
+        let keys: Vec<&str> = gas_alerts.iter().map(|a| a.key.as_str()).collect();
+        assert!(keys.contains(&"gas:pool-0"));
+        assert!(keys.contains(&"gas:pool-2"));
+        assert!(keys.contains(&"gas:oracle"));
+        assert!(keys.contains(&"gas:liquidator"));
+        assert!(!keys.contains(&"gas:pool-1"));
+        assert!(!keys.contains(&"gas:guardian"));
+        assert_eq!(gas_alerts.len(), 4);
+        // Empty TON reserve alerts are critical.
+        let critical = gas_alerts
+            .iter()
+            .find(|a| a.key == "gas:pool-2")
+            .unwrap();
+        assert_eq!(critical.severity, aegis_core::alerts::AlertSeverity::Critical);
+    }
+
+    #[test]
+    fn indexer_config_parses_gas_watch_accounts_bundle_discovery_and_t08() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v3".to_string(),
+        );
+        for i in 0..3 {
+            env.insert(
+                format!("POOL_ADDRESS_MARKET_{i}"),
+                format!("0:{}", format!("{:02x}", i + 1).repeat(32)),
+            );
+        }
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            format!("0:{}", "71".repeat(32)),
+        );
+        env.insert(
+            "GUARDIAN_TIMELOCK_ADDRESS".to_string(),
+            format!("0:{}", "72".repeat(32)),
+        );
+        env.insert(
+            "LIQUIDATOR_ADDRESS".to_string(),
+            format!("0:{}", "73".repeat(32)),
+        );
+        env.insert(
+            "ORACLE_BUNDLE_PATH".to_string(),
+            "/tmp/oracle-bundle.json".to_string(),
+        );
+        env.insert("DISCOVERY_PAGE_SIZE".to_string(), "50".to_string());
+        env.insert("MAX_TRACKED_POSITIONS".to_string(), "123".to_string());
+        env.insert("DISCOVERY_MAX_PAGES_PER_POLL".to_string(), "2".to_string());
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.oracle_epoch_address.is_some());
+        assert!(cfg.guardian_timelock_address.is_some());
+        assert!(cfg.liquidator_address.is_some());
+        assert_eq!(
+            cfg.oracle_bundle_path.as_deref(),
+            Some(std::path::Path::new("/tmp/oracle-bundle.json"))
+        );
+        assert_eq!(cfg.discovery_config.page_size, 50);
+        assert_eq!(cfg.discovery_config.max_tracked_positions, 123);
+        assert_eq!(cfg.discovery_config.max_pages_per_poll, 2);
+        // Masterchain optional watch account rejected (T-08).
+        let mut mc = env.clone();
+        mc.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            format!("-1:{}", "00".repeat(32)),
+        );
+        assert!(load_indexer_config(&mc).is_err());
+    }
+
+    struct IndexerRegistryMock {
+        registry: TonAddress,
+        active: [TonAddress; 3],
+        sunset: TonAddress,
+    }
+
+    impl IndexerRegistryMock {
+        fn slice_boc(a: &TonAddress) -> Vec<u8> {
+            aegis_core::CellBuilder::new()
+                .store_address(a)
+                .unwrap()
+                .build()
+                .unwrap()
+                .to_boc()
+        }
+        fn none_boc() -> Vec<u8> {
+            aegis_core::CellBuilder::new()
+                .store_uint_u64(0, 2)
+                .unwrap()
+                .build()
+                .unwrap()
+                .to_boc()
+        }
+        fn registry_info() -> Vec<StackValue> {
+            vec![
+                StackValue::int(2),
+                StackValue::int(1),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x90; 32]))),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x91; 32]))),
+                StackValue::Slice(Self::slice_boc(&TonAddress::new(0, [0x92; 32]))),
+                StackValue::int(6),
+            ]
+        }
+        fn version_stack(pool: &TonAddress, status: u8, code: u64, successor: Option<&TonAddress>) -> Vec<StackValue> {
+            vec![
+                StackValue::bool(true),
+                StackValue::Slice(Self::slice_boc(pool)),
+                StackValue::int(status as u128),
+                match successor {
+                    Some(s) => StackValue::Slice(Self::slice_boc(s)),
+                    None => StackValue::Slice(Self::none_boc()),
+                },
+                StackValue::int(code as u128),
+                StackValue::int(1_700_000_000),
+                StackValue::int(1_800_000_000),
+            ]
+        }
+        fn latest_stack(active: &TonAddress, sunset: Option<&TonAddress>) -> Vec<StackValue> {
+            vec![
+                StackValue::bool(true),
+                StackValue::int(2),
+                StackValue::Slice(Self::slice_boc(active)),
+                StackValue::int(if sunset.is_some() { 1 } else { 0 }),
+                match sunset {
+                    Some(p) => StackValue::Slice(Self::slice_boc(p)),
+                    None => StackValue::Slice(Self::none_boc()),
+                },
+                StackValue::int(if sunset.is_some() { 1_800_000_000u128 } else { 0 }),
+            ]
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for IndexerRegistryMock {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            let key = *address;
+            let ok = |stack: Vec<StackValue>| {
+                Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack,
+                    gas_used: None,
+                })
+            };
+            if key == self.registry {
+                match method {
+                    "getRegistryInfo" => return ok(Self::registry_info()),
+                    "getLatestMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad market id".to_string())),
+                        };
+                        return ok(match market_id {
+                            0 => Self::latest_stack(&self.active[0], Some(&self.sunset)),
+                            1 => Self::latest_stack(&self.active[1], None),
+                            2 => Self::latest_stack(&self.active[2], None),
+                            _ => vec![
+                                StackValue::bool(false),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::slice_boc(&TonAddress::zero())),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::none_boc()),
+                                StackValue::int(0),
+                            ],
+                        });
+                    }
+                    "getMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad market id".to_string())),
+                        };
+                        let version = match &stack[1] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => return Err(CoreError::Protocol("bad version".to_string())),
+                        };
+                        return ok(match (market_id, version) {
+                            (0, 2) => Self::version_stack(&self.active[0], 0, 0xaa, None),
+                            (0, 1) => Self::version_stack(&self.sunset, 1, 0xbb, Some(&self.active[0])),
+                            (1, 2) => Self::version_stack(&self.active[1], 0, 0xcc, None),
+                            (2, 2) => Self::version_stack(&self.active[2], 0, 0xdd, None),
+                            _ => vec![
+                                StackValue::bool(false),
+                                StackValue::Slice(Self::slice_boc(&TonAddress::zero())),
+                                StackValue::int(0),
+                                StackValue::Slice(Self::none_boc()),
+                                StackValue::int(0),
+                                StackValue::int(0),
+                                StackValue::int(0),
+                            ],
+                        });
+                    }
+                    other => return Err(CoreError::Protocol(format!("unexpected registry getter {other}"))),
+                }
+            }
+            let market_for_pool = if key == self.active[0] {
+                0u16
+            } else if key == self.active[1] {
+                1
+            } else if key == self.active[2] {
+                2
+            } else {
+                return Err(CoreError::NotFound(format!("pool {key}")));
+            };
+            match method {
+                "getPoolState" => ok(idx_pool_stack(market_for_pool)),
+                "getOracleState" => ok(vec![
+                    StackValue::int_u64(1042),
+                    StackValue::int(1_700_000_000u128),
+                    StackValue::int(7),
+                ]),
+                "getEscrowCounts" => ok(vec![
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                ]),
+                "getCircuitBreakerState" => ok(vec![
+                    StackValue::int(0),
+                    StackValue::int(1_000_000_000_000_000_000u128),
+                    StackValue::int(0),
+                    StackValue::int(150_000_000_000_000_000u128),
+                    StackValue::int(3600),
+                    StackValue::int(500_000_000_000_000_000u128),
+                ]),
+                "getCapState" => ok(vec![
+                    StackValue::int(122_000u128),
+                    StackValue::int(455_000u128),
+                    StackValue::bool(false),
+                ]),
+                "getSecurityGuards" => match market_for_pool {
+                    0 => ok(vec![
+                        StackValue::int(1500),
+                        StackValue::int(1_000_000_000_000_000_000u128),
+                        StackValue::int(2_500_000_000_000_000_000u128),
+                        StackValue::int(100_000u128),
+                        StackValue::int(200_000u128),
+                        StackValue::int(500),
+                    ]),
+                    1 => Ok(GetMethodResult {
+                        exit_code: 11,
+                        stack: vec![],
+                        gas_used: None,
+                    }),
+                    _ => ok(vec![
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ]),
+                },
+                other => Err(CoreError::Protocol(format!("unexpected getter {other}"))),
+            }
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Ok(SendBocResult {
+                accepted: true,
+                hash: None,
+            })
+        }
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_auto_discovery_enriches_api_registry_and_markets_with_guards() {
+        let dir = tempdir().unwrap();
+        let mut cfg = base_config(dir.path());
+        let registry = TonAddress::new(0, [0x99; 32]);
+        cfg.protocol_registry_address = Some(registry);
+        cfg.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        let active = [
+            TonAddress::new(0, [0x11; 32]),
+            TonAddress::new(0, [0x21; 32]),
+            TonAddress::new(0, [0x31; 32]),
+        ];
+        let sunset = TonAddress::new(0, [0x12; 32]);
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(IndexerRegistryMock {
+            registry,
+            active,
+            sunset,
+        });
+        let now = 1_700_000_000u64;
+        let fetcher = RpcTelemetryFetcher::new_with_registry(
+            transport,
+            registry,
+            DiscoveryConfig::default(),
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000)
+        .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let daemon =
+            IndexerDaemon::new(cfg.clone(), Some(Arc::new(fetcher)), None).unwrap();
+        daemon.run_tick(now).await.unwrap();
+        let state = daemon.state_snapshot();
+        let reg = state.registry.as_ref().expect("registry telemetry");
+        assert_eq!(reg.protocol_version, 2);
+        assert_eq!(reg.min_client_version, 1);
+        assert_eq!(reg.entry_count, 6);
+        assert_eq!(reg.guardian_addr, TonAddress::new(0, [0x90; 32]).to_raw_string());
+        assert_eq!(reg.markets.len(), 3);
+        let rm0 = &reg.markets[0];
+        assert_eq!(rm0.market_id, 0);
+        assert_eq!(rm0.status, "ACTIVE");
+        assert_eq!(rm0.active_version, 2);
+        assert_eq!(rm0.active_pool_addr, active[0].to_raw_string());
+        assert!(rm0.active_code_hash.ends_with("aa"));
+        assert_eq!(rm0.sunset_version, 1);
+        assert_eq!(rm0.sunset_pool_addr.as_deref(), Some(sunset.to_raw_string().as_str()));
+        assert_eq!(rm0.sunset_status.as_deref(), Some("SUNSET"));
+        assert!(rm0.sunset_code_hash.as_deref().unwrap().ends_with("bb"));
+        assert_eq!(rm0.migration_deadline, 1_800_000_000);
+
+        // /api/v1/markets is enriched with registry status + optional guards.
+        assert_eq!(state.markets[0].registry_status.as_deref(), Some("ACTIVE"));
+        assert_eq!(state.markets[0].registry_version, Some(2));
+        assert!(state.markets[0].code_hash.as_deref().unwrap().ends_with("aa"));
+        assert_eq!(state.markets[0].migration_deadline, Some(1_800_000_000));
+        assert_eq!(state.markets[0].max_price_jump_bps, Some(1500));
+        assert_eq!(
+            state.markets[0].anchor_col_price_wad.as_deref(),
+            Some("1000000000000000000")
+        );
+        assert_eq!(
+            state.markets[0].anchor_loan_price_wad.as_deref(),
+            Some("2500000000000000000")
+        );
+        assert_eq!(state.markets[0].max_single_borrow.as_deref(), Some("100000"));
+        assert_eq!(state.markets[0].max_single_withdraw.as_deref(), Some("200000"));
+        assert_eq!(state.markets[0].bad_debt_auto_pause_bps, Some(500));
+        // Market 1 predates getSecurityGuards -> optional fields omitted.
+        assert_eq!(state.markets[1].max_price_jump_bps, None);
+        assert_eq!(state.markets[1].anchor_col_price_wad, None);
+        assert_eq!(state.markets[2].max_price_jump_bps, Some(0));
+
+        let router = build_router(daemon.server_state());
+        // GET /api/v1/registry + security headers.
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/registry")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let headers = resp.headers().clone();
+        assert!(headers.contains_key("content-security-policy"));
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert!(headers.contains_key("strict-transport-security"));
+        assert!(headers.contains_key("permissions-policy"));
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["protocolVersion"], 2);
+        assert_eq!(body["minClientVersion"], 1);
+        assert_eq!(
+            body["guardianAddr"],
+            serde_json::json!(TonAddress::new(0, [0x90; 32]).to_raw_string())
+        );
+        assert_eq!(
+            body["oracleAddr"],
+            serde_json::json!(TonAddress::new(0, [0x91; 32]).to_raw_string())
+        );
+        assert_eq!(
+            body["wtonMasterAddr"],
+            serde_json::json!(TonAddress::new(0, [0x92; 32]).to_raw_string())
+        );
+        assert_eq!(body["entryCount"], 6);
+        assert_eq!(body["markets"].as_array().unwrap().len(), 3);
+        let m0 = &body["markets"][0];
+        assert_eq!(m0["activeVersion"], 2);
+        assert_eq!(m0["activePoolAddr"], active[0].to_raw_string());
+        assert_eq!(m0["sunsetVersion"], 1);
+        assert_eq!(m0["sunsetPoolAddr"], sunset.to_raw_string());
+        assert_eq!(m0["migrationDeadline"], 1_800_000_000u64);
+        assert!(m0["codeHash"].as_str().unwrap().ends_with("aa"));
+        assert!(m0["sunsetCodeHash"].as_str().unwrap().ends_with("bb"));
+
+        // Enriched /api/v1/markets.
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/markets")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let jm0 = &body["markets"][0];
+        assert_eq!(jm0["registryStatus"], "ACTIVE");
+        assert_eq!(jm0["registryVersion"], 2);
+        assert!(jm0["codeHash"].as_str().unwrap().ends_with("aa"));
+        assert_eq!(jm0["migrationDeadline"], 1_800_000_000u64);
+        assert_eq!(jm0["maxPriceJumpBps"], 1500);
+        assert_eq!(jm0["anchorColPriceWad"], "1000000000000000000");
+        assert_eq!(jm0["anchorLoanPriceWad"], "2500000000000000000");
+        assert_eq!(jm0["maxSingleBorrow"], "100000");
+        assert_eq!(jm0["maxSingleWithdraw"], "200000");
+        assert_eq!(jm0["badDebtAutoPauseBps"], 500);
+        let jm1 = &body["markets"][1];
+        assert_eq!(jm1["registryStatus"], "ACTIVE");
+        assert!(jm1.get("maxPriceJumpBps").is_none());
+        // Checkpoint persisted registry snapshot.
+        let saved = CheckpointStore::<IndexerState>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(saved.registry.is_some());
+    }
+
+    #[tokio::test]
+    async fn r_h4_idle_tick_skips_checkpoint_write_and_uses_compact_json() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let daemon =
+            IndexerDaemon::new(config.clone(), Some(Arc::new(StaticFetcher)), None).unwrap();
+        daemon.run_tick(1_700_000_010).await.unwrap();
+        let saved_raw = std::fs::read_to_string(&config.checkpoint_path).unwrap();
+        // R-H4: compact single-line checkpoint JSON (no pretty indentation).
+        assert_eq!(saved_raw.trim_end().lines().count(), 1);
+        // First tick persisted state; remove the file and run an idle tick with
+        // identical telemetry: it must not fsync/recreate the checkpoint.
+        std::fs::remove_file(&config.checkpoint_path).unwrap();
+        daemon.run_tick(1_700_000_025).await.unwrap();
+        assert!(
+            !config.checkpoint_path.exists(),
+            "idle tick must not rewrite checkpoint"
+        );
+        assert_eq!(daemon.state_snapshot().epoch_id, "2000");
+    }
+
+    #[test]
+    fn registry_env_config_allows_rpc_registry_without_static_pools_and_enforces_t08() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v3".to_string(),
+        );
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.protocol_registry_address.is_some());
+        assert!(cfg.pool_addresses.is_none());
+        // Registry without RPC rejected.
+        let mut no_rpc = env.clone();
+        no_rpc.remove("RPC_ENDPOINT");
+        assert!(load_indexer_config(&no_rpc).is_err());
+        // Masterchain registry address rejected (T-08).
+        let mut mc = env.clone();
+        mc.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("-1:{}", "00".repeat(32)),
+        );
+        assert!(load_indexer_config(&mc).is_err());
+    }
+
+}

@@ -1,0 +1,266 @@
+import { WAD } from '../config/markets';
+
+export interface PolicyConfig {
+  minMarginUsdWad: bigint;
+  cooldownSec: number;
+  maxGlobalTxPerMinute: number;
+  inFlightTtlSec?: number;
+  /** TTL for `lastAttemptByKey` entries (seconds). */
+  lastAttemptTtlSec?: number;
+  /** Hard cap on entries retained in each tracking map (oldest evicted first). */
+  maxTrackedKeys?: number;
+}
+
+export interface LiquidationCandidate {
+  marketId: number;
+  owner: string;
+  healthFactorWad: bigint;
+  oracleAgeSec: number;
+  maxOracleAgeSec: number;
+  relativeSpreadWad: bigint;
+  maxRelativeSpreadWad: bigint;
+  debtAmt: bigint;
+  seizeAmt: bigint;
+  expectedProfitUsdWad: bigint;
+  gasCostUsdWad: bigint;
+  marketHaltedInsolvent: boolean;
+  nowTs: number;
+}
+
+export interface PolicyDecision {
+  allow: boolean;
+  reasons: string[];
+  netProfitUsdWad: bigint;
+}
+
+export interface PolicyEngineSnapshot {
+  lastAttemptByKey: Record<string, number>;
+  inFlightKeys: Record<string, number>;
+  recentTxTimestamps: number[];
+}
+
+const DEFAULT_CONFIG: Required<PolicyConfig> = {
+  minMarginUsdWad: 1_000_000_000_000_000_000n, // $1.00
+  cooldownSec: 30,
+  maxGlobalTxPerMinute: 20,
+  inFlightTtlSec: 180,
+  lastAttemptTtlSec: 3_600,
+  maxTrackedKeys: 4_096,
+};
+
+const RAW_TON_ADDR_RE = /^(-?\d+):([0-9a-fA-F]{64})$/;
+const FRIENDLY_TON_ADDR_RE = /^[A-Za-z0-9+/_-]{48}$/;
+
+function crc16Ccitt(bytes: Buffer): number {
+  let crc = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i] << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+/**
+ * Canonicalizes TON raw (`wc:hex64`) and user-friendly (`EQ...`/`UQ...` 36-byte) addresses
+ * so bounceable/non-bounceable/raw encodings share one deduplication key.
+ */
+export function canonicalizeOwner(owner: string): string {
+  const trimmed = owner.trim();
+  const rawMatch = RAW_TON_ADDR_RE.exec(trimmed);
+  if (rawMatch) {
+    const wc = Number(rawMatch[1]);
+    if (Number.isInteger(wc) && wc >= -128 && wc <= 127) {
+      return `${wc}:${rawMatch[2].toLowerCase()}`;
+    }
+  }
+  if (FRIENDLY_TON_ADDR_RE.test(trimmed)) {
+    const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+    const buf = Buffer.from(normalized, 'base64');
+    if (buf.length === 36) {
+      const expectedCrc = crc16Ccitt(buf.subarray(0, 34));
+      const actualCrc = buf.readUInt16BE(34);
+      const tag = buf[0] & 0x7f;
+      if (expectedCrc === actualCrc && (tag === 0x11 || tag === 0x51)) {
+        const wc = buf.readInt8(1);
+        const hashHex = buf.subarray(2, 34).toString('hex');
+        return `${wc}:${hashHex}`;
+      }
+    }
+  }
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Tether-style dry-run stateful policy engine executed BEFORE broadcasting any liquidation tx.
+ * Grounded in `2611.25599.pdf` (cited in spec/01 §4).
+ */
+export class PolicyEngine {
+  private readonly cfg: Required<PolicyConfig>;
+  private readonly lastAttemptByKey = new Map<string, number>();
+  private readonly inFlightKeys = new Map<string, number>();
+  private recentTxTimestamps: number[] = [];
+
+  constructor(config?: Partial<PolicyConfig>) {
+    this.cfg = { ...DEFAULT_CONFIG, ...config };
+    if (!Number.isInteger(this.cfg.inFlightTtlSec) || this.cfg.inFlightTtlSec < 1) {
+      throw new Error('PolicyEngine inFlightTtlSec must be a positive integer');
+    }
+    if (!Number.isInteger(this.cfg.lastAttemptTtlSec) || this.cfg.lastAttemptTtlSec < 1) {
+      throw new Error('PolicyEngine lastAttemptTtlSec must be a positive integer');
+    }
+    if (!Number.isInteger(this.cfg.maxTrackedKeys) || this.cfg.maxTrackedKeys < 1) {
+      throw new Error('PolicyEngine maxTrackedKeys must be a positive integer');
+    }
+    if (!Number.isInteger(this.cfg.cooldownSec) || this.cfg.cooldownSec < 0) {
+      throw new Error('PolicyEngine cooldownSec must be a non-negative integer');
+    }
+    if (!Number.isInteger(this.cfg.maxGlobalTxPerMinute) || this.cfg.maxGlobalTxPerMinute < 1) {
+      throw new Error('PolicyEngine maxGlobalTxPerMinute must be a positive integer');
+    }
+  }
+
+  private key(marketId: number, owner: string): string {
+    return `${marketId}:${canonicalizeOwner(owner)}`;
+  }
+
+  private enforceMapCap(map: Map<string, number>, maxEntries: number): void {
+    if (map.size <= maxEntries) return;
+    // Evict oldest entries (smallest timestamp/expiry) first.
+    const ordered = [...map.entries()].sort((a, b) => a[1] - b[1]);
+    const excess = map.size - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      map.delete(ordered[i][0]);
+    }
+  }
+
+  private pruneRateWindow(nowTs: number): void {
+    const cutoff = nowTs - 60;
+    this.recentTxTimestamps = this.recentTxTimestamps.filter((ts) => ts > cutoff);
+    for (const [k, expiresAt] of this.inFlightKeys.entries()) {
+      if (nowTs >= expiresAt) {
+        this.inFlightKeys.delete(k);
+      }
+    }
+    for (const [k, lastTs] of this.lastAttemptByKey.entries()) {
+      if (nowTs - lastTs >= this.cfg.lastAttemptTtlSec || lastTs > nowTs + this.cfg.lastAttemptTtlSec) {
+        this.lastAttemptByKey.delete(k);
+      }
+    }
+    this.enforceMapCap(this.inFlightKeys, this.cfg.maxTrackedKeys);
+    this.enforceMapCap(this.lastAttemptByKey, this.cfg.maxTrackedKeys);
+  }
+
+  /**
+   * Pure dry-run evaluation. Does not mutate state unless `reserve` is true and allowed.
+   */
+  evaluate(candidate: LiquidationCandidate, reserve = false): PolicyDecision {
+    const reasons: string[] = [];
+    const netProfitUsdWad = candidate.expectedProfitUsdWad - candidate.gasCostUsdWad;
+    if (!Number.isFinite(candidate.nowTs)) {
+      return { allow: false, reasons: ['ERR_INVALID_TIMESTAMP'], netProfitUsdWad };
+    }
+    const k = this.key(candidate.marketId, candidate.owner);
+    this.pruneRateWindow(candidate.nowTs);
+
+    if (candidate.marketHaltedInsolvent) {
+      reasons.push('ERR_MARKET_HALTED_INSOLVENT');
+    }
+    if (candidate.debtAmt <= 0n) {
+      reasons.push('ERR_ZERO_DEBT');
+    }
+    if (candidate.healthFactorWad < 0n || candidate.healthFactorWad >= WAD) {
+      reasons.push('ERR_HEALTHY_POSITION');
+    }
+    if (
+      !Number.isFinite(candidate.oracleAgeSec) ||
+      candidate.oracleAgeSec < 0 ||
+      candidate.oracleAgeSec > candidate.maxOracleAgeSec
+    ) {
+      reasons.push('ERR_ORACLE_STALE');
+    }
+    if (
+      candidate.relativeSpreadWad < 0n ||
+      candidate.relativeSpreadWad > candidate.maxRelativeSpreadWad
+    ) {
+      reasons.push('ERR_ORACLE_SPREAD_HIGH');
+    }
+    if (candidate.seizeAmt <= 0n) {
+      reasons.push('ERR_ZERO_SEIZE_VALUE');
+    }
+
+    if (
+      candidate.gasCostUsdWad < 0n ||
+      candidate.expectedProfitUsdWad <= candidate.gasCostUsdWad + this.cfg.minMarginUsdWad
+    ) {
+      reasons.push('ERR_UNPROFITABLE');
+    }
+
+    if (this.inFlightKeys.has(k)) {
+      reasons.push('ERR_DUPLICATE_IN_FLIGHT');
+    }
+
+    const lastTs = this.lastAttemptByKey.get(k);
+    if (lastTs !== undefined && candidate.nowTs - lastTs < this.cfg.cooldownSec) {
+      reasons.push('ERR_COOLDOWN_ACTIVE');
+    }
+
+    if (this.recentTxTimestamps.length >= this.cfg.maxGlobalTxPerMinute) {
+      reasons.push('ERR_GLOBAL_RATE_LIMIT');
+    }
+
+    const allow = reasons.length === 0;
+    if (allow && reserve) {
+      this.recordBroadcast(candidate.marketId, candidate.owner, candidate.nowTs);
+    }
+    return { allow, reasons, netProfitUsdWad };
+  }
+
+  recordBroadcast(marketId: number, owner: string, nowTs: number): void {
+    const k = this.key(marketId, owner);
+    // Refresh insertion order (LRU-style) on every broadcast.
+    this.inFlightKeys.delete(k);
+    this.inFlightKeys.set(k, nowTs + this.cfg.inFlightTtlSec);
+    this.lastAttemptByKey.delete(k);
+    this.lastAttemptByKey.set(k, nowTs);
+    this.recentTxTimestamps.push(nowTs);
+    this.pruneRateWindow(nowTs);
+  }
+
+  markSettled(marketId: number, owner: string): void {
+    this.inFlightKeys.delete(this.key(marketId, owner));
+  }
+
+  exportState(): PolicyEngineSnapshot {
+    return {
+      lastAttemptByKey: Object.fromEntries(this.lastAttemptByKey.entries()),
+      inFlightKeys: Object.fromEntries(this.inFlightKeys.entries()),
+      recentTxTimestamps: [...this.recentTxTimestamps],
+    };
+  }
+
+  restoreState(snapshot: PolicyEngineSnapshot): void {
+    if (!snapshot || typeof snapshot !== 'object') {
+      throw new Error('Invalid PolicyEngine snapshot');
+    }
+    const last: Record<string, number> = {};
+    for (const [k, v] of Object.entries(snapshot.lastAttemptByKey ?? {})) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) last[k] = v;
+    }
+    const inFlight: Record<string, number> = {};
+    for (const [k, v] of Object.entries(snapshot.inFlightKeys ?? {})) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) inFlight[k] = v;
+    }
+    const recent = (snapshot.recentTxTimestamps ?? []).filter(
+      (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+    );
+    this.lastAttemptByKey.clear();
+    for (const [k, v] of Object.entries(last)) this.lastAttemptByKey.set(k, v);
+    this.inFlightKeys.clear();
+    for (const [k, v] of Object.entries(inFlight)) this.inFlightKeys.set(k, v);
+    this.enforceMapCap(this.lastAttemptByKey, this.cfg.maxTrackedKeys);
+    this.enforceMapCap(this.inFlightKeys, this.cfg.maxTrackedKeys);
+    this.recentTxTimestamps = [...recent];
+  }
+}

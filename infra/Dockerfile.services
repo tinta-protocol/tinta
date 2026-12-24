@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+# Aegis TON-PQ production services image (indexer / oracle-relayer / liquidator).
+# Build context: repository root
+#   docker build -f infra/Dockerfile.services -t aegis-ton-pq-services:local .
+
+# ------------------------------------------------------------
+# Stage 1: build TypeScript runtime + Vite TMA bundle
+# ------------------------------------------------------------
+# Base image digest verified via Docker Hub registry API (multi-arch OCI index).
+FROM node:22.12.0-bookworm-slim@sha256:35531c52ce27b6575d69755c73e65d4468dba93a25644eed56dc12879cae9213 AS build
+
+WORKDIR /build
+ENV npm_config_update_notifier=false \
+    npm_config_fund=false
+
+COPY services/package.json services/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY services/tsconfig.json services/tsconfig.build.json ./
+COPY services/src ./src
+# sync-wasm.mjs (prebuild) verifies the pinned WASM SHA-256 in isolated builds.
+COPY services/scripts ./scripts
+
+RUN npm run build && npm prune --omit=dev
+
+# ------------------------------------------------------------
+# Stage 2: minimal non-root runtime (no build tools, no npm, no secrets)
+# ------------------------------------------------------------
+FROM node:22.12.0-bookworm-slim@sha256:35531c52ce27b6575d69755c73e65d4468dba93a25644eed56dc12879cae9213 AS runtime
+
+ENV NODE_ENV=production \
+    PORT=8080 \
+    HOST=0.0.0.0 \
+    CHECKPOINT_PATH=/app/data/indexer-state.json
+
+WORKDIR /app
+
+# Remove package manager/build tooling from runtime and create non-root user.
+RUN rm -rf /usr/local/lib/node_modules/npm \
+           /usr/local/bin/npm \
+           /usr/local/bin/npx \
+           /usr/local/bin/corepack \
+    && groupadd --system --gid 10001 aegis \
+    && useradd --system --uid 10001 --gid aegis --home-dir /app --shell /usr/sbin/nologin aegis \
+    && mkdir -p /app/data /app/tmp \
+    && chown -R aegis:aegis /app
+
+COPY --from=build --chown=aegis:aegis /build/package.json ./package.json
+COPY --from=build --chown=aegis:aegis /build/node_modules ./node_modules
+COPY --from=build --chown=aegis:aegis /build/dist ./dist
+
+USER 10001:10001
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||'8080')+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+
+CMD ["node", "dist/runtime/indexerDaemon.js"]

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'"
+    />
+    <meta
+      name="description"
+      content="Tinta Protocol Privacy Policy — zero analytics, local browser-encrypted PQ keystore, public API calls, and contact details."
+    />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://tinta.inf-dev.org/privacy-policy.html" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>Privacy Policy — Tinta Protocol</title>
+    <link rel="stylesheet" href="./legal.css" />
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">Tinta Protocol</p>
+      <h1>Privacy Policy</h1>
+      <p class="meta">Last updated: December 25, 2026</p>
+
+      <p>
+        This Privacy Policy explains how the Tinta Protocol Interface handles
+        information. Tinta Protocol is a non-custodial, open-source client. We
+        do not operate user accounts, do not ask for personal identity
+        documents, and do not collect analytics or advertising profiles.
+      </p>
+
+      <h2>1. Zero analytics and zero trackers</h2>
+      <p>
+        The Interface contains no analytics SDKs, advertising pixels, session
+        recorders, fingerprinting scripts, or cross-site tracking cookies. We do
+        not sell or rent personal information. Standard server access logs may
+        be processed by the hosting provider for security and reliability and
+        are retained only as long as needed for that purpose.
+      </p>
+
+      <h2>2. Local browser-encrypted PQ keystore</h2>
+      <p>
+        Your post-quantum WOTS+C signing key is created and stored locally in
+        your browser using WebAssembly. The encrypted keystore and leaf-tracker
+        metadata are kept in your browser's local storage on your device. Your
+        passphrase is used only in memory to derive encryption keys; it is never
+        sent to our servers and is never stored by the Interface. We cannot
+        access, recover, or decrypt your keystore. If you lose your passphrase
+        or backup, the key cannot be recovered.
+      </p>
+
+      <h2>3. Public API calls and third-party services</h2>
+      <p>
+        To display market data and process user-initiated actions, your browser
+        may make direct requests to public application programming interfaces,
+        including the first-party Tinta indexer API, TonAPI, STON.fi, and
+        DeFiLlama. When you connect a wallet, your wallet provider and TON
+        Connect bridge may process connection data and public blockchain
+        addresses. These third-party services receive standard technical
+        request data such as your IP address, user agent, and requested public
+        address or market parameters. Their handling of data is governed by
+        their own privacy policies.
+      </p>
+
+      <h2>4. Public blockchain data</h2>
+      <p>
+        Blockchain networks are public and permanent. Wallet addresses,
+        transaction payloads, signatures, and on-chain activity may be visible
+        to anyone and cannot be deleted or modified by us. Do not associate
+        personal information with blockchain addresses you use with the
+        Interface.
+      </p>
+
+      <h2>5. Data retention and security</h2>
+      <p>
+        We do not maintain a database of users. Local browser data remains on
+        your device until you clear it or uninstall the browser. Because the
+        Interface is non-custodial, you are responsible for protecting your
+        device, browser profile, passphrase, and keystore backups.
+      </p>
+
+      <h2>6. Contact</h2>
+      <p>
+        Questions about this Privacy Policy may be sent to
+        <a href="mailto:tinta@inf-dev.org">tinta@inf-dev.org</a>.
+      </p>
+
+      <nav class="footer-links" aria-label="Related pages">
+        <a href="https://tinta.inf-dev.org/">Tinta Protocol home</a>
+        <a href="./terms-of-use.html">Terms of Use</a>
+        <a
+          href="https://github.com/tinta-protocol/tinta"
+          target="_blank"
+          rel="noopener noreferrer"
+          >Source code on GitHub</a
+        >
+      </nav>
+    </main>
+  </body>
+</html>

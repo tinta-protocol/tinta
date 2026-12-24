@@ -1,0 +1,2832 @@
+import './bufferShim';
+import { Address } from '@ton/core';
+import { sanitizeAmountInput } from './sanitize';
+import { initAsciiShader } from './asciiShader';
+import { buildBrandLogoImg, buildTokenIcon } from './tokenIcons';
+import { type PoolChartLineStyle } from './poolChart';
+import {
+  AEGIS_KEYSTORE_STORAGE_KEY, AegisPqKeystoreV1, AegisWasmLike,
+  exportAegisPqKeystoreJson, setDefaultAegisWasmLoader,
+} from './pqKeystore';
+import { loadAegisWasm } from './wasm/aegisWasm';
+import {
+  createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError, getConfiguredApiBaseUrl,
+  resolveDefaultApiBaseUrl, resolveTestnetApiBaseUrl,
+  type HealthResponse, type IndexerClient, type MarketHistoryPoint, type MarketsResponse,
+  type ProtocolRegistryResponse, type UserAccountRecord,
+} from './apiClient';
+import {
+  fetchLivePairPriceHistory, fetchWalletTokenBalances,
+  type LiveMarketPricesSnapshot, type LivePriceHistoryResult, type WalletTokenBalances,
+} from './livePrices';
+import {
+  applyLocalTestAction, buildLocalTestAccountRecord, clearSessionWalletAddress,
+  computeLiquidationMetrics, getAvailableActionBalance, loadLocalTestLedger,
+  loadSessionWalletAddress, NATIVE_TON_GAS_RESERVE, resetLocalTestLedger,
+  saveLocalTestLedger, saveSessionWalletAddress,
+  type LocalTestLedgerState,
+} from './app/localLedger';
+import {
+  canonicalizeTonAddress, createWalletAdapter, DEFAULT_TEST_WALLET_ADDRESS, WalletAdapterError,
+} from './walletAdapter';
+import { getKytDisplayStatus, type KytActorScreening } from './kytClient';
+import {
+  type MigrationDepositAsset, type MigrationExitAsset, type MigrationTxResult,
+} from './migrationPanel';
+import {
+  generateRandomOpId, resolveNetworkId, TX_ACTIONS, type TxAction, type BuiltTransaction,
+} from './txBuilder';
+import {
+  el, button,
+} from './app/dom';
+import { displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
+import {
+  localizeActionLabel, translate, type UiLang,
+} from './app/i18n';
+import {
+  APP_UI_TEXT, actionApplyCustomUrl, actionBuildMigrationStep1, actionBuildMigrationStep2,
+  actionCreateEncryptedKeystore, actionExportKeystore, actionFetchAccount, actionImportKeystore,
+  actionKytRefresh, actionKytWidgetCheck, actionLockKeystore, actionMigrationTonConnectSend,
+  actionReconcileKeystoreFromVault, actionRefreshData, actionRefreshKytScreening, actionRefreshLivePrices,
+  actionReloadData, actionReserveDeviceLeaf, actionRunKytScreenedAction, actionUnlockKeystore,
+  buildMigrationSettingsPanel, buildNetworkSettingsPanel, buildOracleSettingsPanel, buildPqSettingsPanel,
+  createKeystoreRuntime, startOracleFeed, stopOracleFeed, type SecurityOracleTab, type SettingsPanelsContext,
+  type SettingsTab, type SignResultView, type VaultLeftTab, type VaultRightTab,
+} from './app/settingsPanels';
+import {
+  buildRecoveryModal, decodeRecoveryCode, encodeRecoveryCode, type RecoveryModalMode,
+} from './app/recoveryModal';
+import {
+  buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
+} from './app/marketsView';
+import {
+  buildSwapPage, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart,
+  type SwapViewContext,
+} from './app/swapView';
+import {
+  badge, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
+  ensureLivePriceHistory, errorMessage, fetchOracleProofIfNeeded, formatUsd, getVisibleSecondaryActions,
+  modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
+  realPoolHistoryKey,
+  redrawExchangeChart, redrawInlineIrmChart, refreshOrderTicketLiveState, refreshOutputPanel,
+  resolveLiveHf, resolveLiveHfForContext, resolveTonConnectDestinationFor, stopPoolChartPulse,
+  type LineChartTimeframe, type TradeActionsController, type TradeChartMode,
+  type TradeSessionTx, type TradeViewContext,
+} from './app/tradeView';
+import {
+  isWalletChainMismatch,
+  networkMismatchTargetMode,
+} from './networkGuard';
+import { PREVIEW_BADGE_LABEL, PREVIEW_CAPTION } from './registryStatus';
+
+// ---------------------------------------------------------------------------
+// Localization dictionary (extra keys; shared base lives in ./app/i18n)
+// ---------------------------------------------------------------------------
+
+const UI_TEXT = APP_UI_TEXT;
+
+declare const __VITE_ENABLE_DEV_MODE__: string | undefined;
+
+function canUseDevMode(): boolean {
+  try {
+    // @ts-ignore -- Vite injects import.meta.env at build time; tsc compiles as CommonJS.
+    const viteDev = Boolean(import.meta.env?.DEV);
+    if (viteDev) return true;
+  } catch {
+    // Ignore import.meta access outside Vite.
+  }
+  return (
+    typeof __VITE_ENABLE_DEV_MODE__ === 'string' &&
+    __VITE_ENABLE_DEV_MODE__ === 'true'
+  );
+}
+
+function tr(_ru: string, en: string): string {
+  return en;
+}
+
+function t(key: string): string {
+  const extra = UI_TEXT.en?.[key];
+  if (extra !== undefined) return extra;
+  return translate('en', key);
+}
+
+function actionDisplayLabel(action: TxAction): string {
+  return localizeActionLabel('en', action);
+}
+
+// ---------------------------------------------------------------------------
+// Generic helpers
+// ---------------------------------------------------------------------------
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    const clipboard = navigator.clipboard;
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      await clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Clipboard can be unavailable in insecure contexts or restricted frames.
+  }
+  return false;
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showToast(message: string): void {
+  if (typeof document === 'undefined') return;
+  let pill = document.getElementById('toastPill');
+  if (!pill) {
+    pill = el('div', 'toast-pill');
+    pill.id = 'toastPill';
+    pill.setAttribute('role', 'status');
+    pill.setAttribute('aria-live', 'polite');
+    document.body.appendChild(pill);
+  }
+  const toastEl = pill;
+  toastEl.textContent = message;
+  toastEl.classList.add('show');
+  if (toastTimer !== null) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('show');
+  }, 2600);
+}
+
+function shortFriendly(friendly: string): string { return shortAddr(friendly, 4, 4); }
+
+type UiMode = 'mainnet' | 'testnet' | 'demo';
+type HealthState = 'loading' | 'ok' | 'degraded' | 'demo' | 'error';
+type StatusKind = 'info' | 'ok' | 'error';
+type AppRoute = 'markets' | 'trade' | 'swap';
+
+interface AppState {
+  mode: UiMode; customUrl: string; client: IndexerClient; health: HealthResponse | null;
+  healthState: HealthState; healthError: string | null; marketsResp: MarketsResponse | null;
+  registry: ProtocolRegistryResponse | null; registryConfigured: boolean | null;
+  registryError: string | null; dataError: string | null;
+  loading: boolean; demoSimulateUpgrade: boolean; migrationMarketId: number | null;
+  migrationStep1Asset: MigrationExitAsset; migrationStep1Amount: string;
+  migrationStep2Asset: MigrationDepositAsset; migrationStep2Amount: string;
+  migrationStep1: MigrationTxResult | null; migrationStep2: MigrationTxResult | null;
+  migrationError: string | null; selectedMarketId: number; account: UserAccountRecord | null;
+  accountError: string | null; walletError: string | null; walletNotice: string | null;
+  recipientInput: string; kytScreening: KytActorScreening | null; kytWidgetResult: KytActorScreening | null;
+  kytError: string | null; action: TxAction; amountInput: string; guardInput: string; exitIsCol: boolean;
+  selectedSlot: number; poolAddressInput: string; userPositionAddressInput: string;
+  userJettonWalletAddressInput: string; wtonMasterInput: string; oneClickDepositCol: boolean;
+  claimIsCol: boolean; priceDropPct: number; built: BuiltTransaction | null; buildError: string | null;
+  signError: string | null; lastSign: SignResultView | null; ksStatus: string; ksStatusKind: StatusKind;
+  unlockedKeystore: AegisPqKeystoreV1 | null; unlockedPassphrase: string; keystoreExportText: string;
+  keystoreImportText: string; hasStoredKeystore: boolean; busy: string | null; wasmStatus: string;
+  wasmReady: boolean; lang: UiLang; route: AppRoute; irmUtilPct: number | null; marketFilter: string;
+  marketSearch: string; marketSortKey: MarketSortKey; marketSortDir: 1 | -1; kytCheckInput: string;
+  kytCheckNotice: string | null; kytCheckError: string | null; openPanels: Set<string>;
+  pairDropdownOpen: boolean; livePrices: LiveMarketPricesSnapshot | null;
+  livePriceHistory: Record<string, LivePriceHistoryResult>;
+  realPoolHistory: Record<string, MarketHistoryPoint[] | null>;
+  lastTxSent: boolean; vaultLeftTab: VaultLeftTab;
+  vaultRightTab: VaultRightTab; securityOracleTab: SecurityOracleTab; settingsOpen: boolean;
+  settingsTab: SettingsTab; inlinePqPrompt: boolean; walletMenuOpen: boolean; terminalMoreOpen: boolean;
+  chartMetric: TradeChartMode; tradeChartMode: TradeChartMode; chartTimeframe: LineChartTimeframe;
+  chartLineStyle: PoolChartLineStyle; chartLogScale: boolean; chartShowVolume: boolean;
+  chartShowGrid: boolean; chartShowLastLine: boolean; chartShowMa7: boolean; chartShowEma20: boolean;
+  chartViewStart: number | null; chartViewEnd: number | null;
+  chartOpenPopover: 'tf' | 'style' | 'fx' | 'gear' | null;
+  chartHoverNormX: number | null; tradeBottomTab: 'position' | 'liquidity' | 'history';
+  sessionFlowsUsd: Record<number, number>; sessionTxHistory: TradeSessionTx[];
+  walletConnecting: boolean; walletTestAddressInput: string;
+  localLedger: LocalTestLedgerState; walletBalances: WalletTokenBalances | null;
+  localTestApplied: boolean; devModeUnlocked: boolean;
+  swap: ReturnType<typeof createSwapViewState>;
+  recoveryModalOpen: boolean; recoveryModalMode: RecoveryModalMode;
+  recoverySavedMethod: 'none' | 'file' | 'code'; recoveryConfirmed: boolean;
+  recoveryCodeRevealed: boolean; recoveryRestoreInput: string;
+  recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
+}
+
+function parseRouteFromHash(hash: string): AppRoute {
+  const queryAt = hash.indexOf('?');
+  const raw = (queryAt === -1 ? hash : hash.slice(0, queryAt))
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, '');
+  if (['#/swap', '#swap', '#/app/swap'].includes(raw)) return 'swap';
+  return ['#/trade', '#trade', '#/terminal', '#/app/trade', '#/app/terminal'].includes(raw)
+    ? 'trade' : 'markets';
+}
+
+function parseHashQuery(hash: string): URLSearchParams {
+  const queryAt = hash.indexOf('?');
+  if (queryAt === -1) return new URLSearchParams();
+  return new URLSearchParams(hash.slice(queryAt + 1));
+}
+
+function applyHashQueryParams(hash: string): void {
+  if (state.busy !== null) return;
+  const params = parseHashQuery(hash);
+  const marketRaw = params.get('market');
+  if (marketRaw !== null) {
+    const marketId = Number(marketRaw);
+    if (Number.isInteger(marketId) && marketId >= 0 && marketId <= 2) {
+      const markets = sortedMarkets();
+      if (markets.length === 0 || markets.some((m) => m.marketId === marketId)) {
+        state.selectedMarketId = marketId;
+        state.poolAddressInput = '';
+        state.userPositionAddressInput = '';
+        state.chartHoverNormX = null;
+        state.chartViewStart = null;
+        state.chartViewEnd = null;
+        state.chartOpenPopover = null;
+        state.built = null;
+        state.buildError = null;
+        state.signError = null;
+        state.localTestApplied = false;
+      }
+    }
+  }
+  const amountRaw = params.get('amount');
+  if (amountRaw !== null) {
+    const sanitized = sanitizeAmountInput(amountRaw);
+    if (sanitized && parseFloat(sanitized) > 0) {
+      state.amountInput = sanitized;
+      state.built = null;
+      state.buildError = null;
+      state.signError = null;
+      state.localTestApplied = false;
+    }
+  }
+  const actionRaw = params.get('action');
+  if (actionRaw && TX_ACTIONS.includes(actionRaw as TxAction)) {
+    state.action = actionRaw as TxAction;
+    state.guardInput = '0';
+    if (state.action !== 'supply' && state.action !== 'borrow') state.terminalMoreOpen = true;
+    state.built = null;
+    state.buildError = null;
+    state.signError = null;
+    state.localTestApplied = false;
+  }
+}
+
+function routeHref(route: AppRoute): string {
+  if (route === 'trade') return '#/trade';
+  if (route === 'swap') return '#/swap';
+  return '#/markets';
+}
+
+// ---------------------------------------------------------------------------
+// Persistent encrypted keystore + monotonic four-slot leaf guard
+// ---------------------------------------------------------------------------
+
+function resolveWasmAssetUrl(): string {
+  if (typeof document !== 'undefined' && document.baseURI) {
+    return new URL('aegis_pq_wasm.wasm', document.baseURI).href;
+  }
+  return 'aegis_pq_wasm.wasm';
+}
+
+let wasmPromise: Promise<AegisWasmLike> | null = null;
+
+function loadWasmCached(): Promise<AegisWasmLike> {
+  if (!wasmPromise) {
+    state.wasmStatus = 'Loading aegis_pq_wasm.wasm…';
+    wasmPromise = loadAegisWasm(resolveWasmAssetUrl())
+      .then((wasm) => {
+        state.wasmReady = true;
+        state.wasmStatus = 'WASM ready (real aegis_pq_wasm.wasm)';
+        return wasm as AegisWasmLike;
+      })
+      .catch((err: unknown) => {
+        wasmPromise = null;
+        state.wasmReady = false;
+        state.wasmStatus = `WASM load failed: ${errorMessage(err, 'unknown error')}`;
+        throw err;
+      });
+  }
+  return wasmPromise;
+}
+
+setDefaultAegisWasmLoader(loadWasmCached);
+
+const keystoreRuntime = createKeystoreRuntime();
+const keystoreVault = keystoreRuntime.keystoreVault;
+
+function syncLeafTrackerFromKeystore(ks: AegisPqKeystoreV1): void {
+  keystoreRuntime.syncLeafTrackerFromKeystore(ks);
+}
+const walletAdapter = createWalletAdapter({ manifestUrl: './tonconnect-manifest.json' });
+
+const initialHash = typeof window !== 'undefined' ? window.location.hash : '';
+const initialRoute = parseRouteFromHash(initialHash);
+let lastSyncedHash = initialHash;
+
+const DEMO_FALLBACK_PRICES = { TON: 0.74, tsTON: 0.88, USDT: 1.0 } as const;
+
+function initDevModeUnlocked(): boolean {
+  if (!canUseDevMode()) return false;
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.location.search.includes('dev=1')) return true;
+    const hashParams = parseHashQuery(window.location.hash);
+    if (hashParams.get('dev') === '1') return true;
+    if (window.localStorage.getItem('aegis_dev_mode') === '1') return true;
+  } catch {
+    // Storage / location can be unavailable in restricted frames.
+  }
+  return false;
+}
+
+function isLocalDevHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const host = (window.location?.hostname ?? '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function buildDemoFallbackPrices(): LiveMarketPricesSnapshot {
+  const now = Math.floor(Date.now() / 1000);
+  const make = (
+    symbol: 'TON' | 'tsTON' | 'USDT',
+    priceUsd: number
+  ): LiveMarketPricesSnapshot['TON'] => ({
+    symbol,
+    priceUsd,
+    diff24hPct: 0,
+    diff7dPct: 0,
+    diff30dPct: 0,
+    sources: ['demo-fallback'],
+    updatedAtSec: now,
+  });
+  return {
+    TON: make('TON', DEMO_FALLBACK_PRICES.TON),
+    tsTON: make('tsTON', DEMO_FALLBACK_PRICES.tsTON),
+    USDT: make('USDT', DEMO_FALLBACK_PRICES.USDT),
+    tstonPerTon: DEMO_FALLBACK_PRICES.tsTON / DEMO_FALLBACK_PRICES.TON,
+    sourcesUsed: ['demo-fallback'],
+    fetchedAtSec: now,
+  };
+}
+
+function resolveTestnetModeBaseUrl(): string {
+  const configured = getConfiguredApiBaseUrl();
+  if (configured) return configured;
+  if (isLocalDevHost()) return 'http://127.0.0.1:8080';
+  return resolveTestnetApiBaseUrl();
+}
+
+const state: AppState = {
+  mode: 'mainnet', customUrl: resolveDefaultApiBaseUrl(),
+  client: createIndexerClient({ mode: 'live', baseUrl: resolveDefaultApiBaseUrl() }), health: null,
+  healthState: 'loading', healthError: null, marketsResp: null, registry: null, registryConfigured: null,
+  registryError: null, dataError: null, loading: true, demoSimulateUpgrade: false, migrationMarketId: null,
+  migrationStep1Asset: 'col', migrationStep1Amount: '100', migrationStep2Asset: 'col',
+  migrationStep2Amount: '100', migrationStep1: null, migrationStep2: null, migrationError: null,
+  selectedMarketId: 0, account: null, accountError: null, walletError: null, walletNotice: null,
+  recipientInput: '', kytScreening: null, kytWidgetResult: null, kytError: null, action: 'supply',
+  amountInput: '', guardInput: '0', exitIsCol: true, selectedSlot: 0, poolAddressInput: '',
+  userPositionAddressInput: '', userJettonWalletAddressInput: '', wtonMasterInput: '',
+  oneClickDepositCol: false, claimIsCol: true, priceDropPct: 0, built: null, buildError: null,
+  signError: null, lastSign: null, ksStatus: keystoreRuntime.initialStatus,
+  ksStatusKind: keystoreRuntime.initialStatusKind, unlockedKeystore: null, unlockedPassphrase: '',
+  keystoreExportText: '', keystoreImportText: '', hasStoredKeystore: keystoreRuntime.initialStoredKeystore,
+  busy: null, wasmStatus: 'WASM not loaded yet', wasmReady: false, lang: 'en', route: initialRoute,
+  irmUtilPct: null, marketFilter: 'ALL', marketSearch: '', marketSortKey: 'tvl', marketSortDir: -1,
+  kytCheckInput: '', kytCheckNotice: null, kytCheckError: null, openPanels: new Set<string>(),
+  pairDropdownOpen: false, livePrices: null, livePriceHistory: {}, realPoolHistory: {},
+  lastTxSent: false, vaultLeftTab: 'key',
+  vaultRightTab: 'devices', securityOracleTab: 'feed', settingsOpen: false, settingsTab: 'network',
+  inlinePqPrompt: false, walletMenuOpen: false, terminalMoreOpen: false, chartMetric: 'price',
+  tradeChartMode: 'price', chartTimeframe: '7d', chartLineStyle: 'area', chartLogScale: false,
+  chartShowVolume: true, chartShowGrid: true, chartShowLastLine: true, chartShowMa7: false,
+  chartShowEma20: false, chartViewStart: null, chartViewEnd: null, chartOpenPopover: null,
+  chartHoverNormX: null, tradeBottomTab: 'position', sessionFlowsUsd: {}, sessionTxHistory: [],
+  walletConnecting: false,
+  walletTestAddressInput: DEFAULT_TEST_WALLET_ADDRESS,
+  localLedger: { ton: 0, usdt: 0, tston: 0, positions: {} },
+  walletBalances: null, localTestApplied: false, devModeUnlocked: initDevModeUnlocked(),
+  swap: createSwapViewState(),
+  recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
+  recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
+  recoveryRestoreError: null, recoveryKeystoreJson: null,
+};
+
+const marketData = createMarketDataHelpers(state);
+const sortedMarkets = marketData.sortedMarkets;
+const currentMarket = marketData.currentMarket;
+const currentMetrics = marketData.currentMetrics;
+const resolveSelectedPoolAddress = marketData.resolveSelectedPoolAddress;
+const resolveActivePositionRecord = marketData.resolveActivePositionRecord;
+
+function applyLegacyHashRoute(hash: string): boolean {
+  const raw = hash
+    .split('?')[0]
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, '');
+  if (raw === '#/keys' || raw === '#keys' || raw === '#/app/keys' || raw === '#/vault') {
+    state.route = 'markets';
+    state.settingsOpen = true;
+    state.settingsTab = 'pq';
+    state.inlinePqPrompt = false;
+    return true;
+  }
+  if (
+    raw === '#/security' ||
+    raw === '#security' ||
+    raw === '#/app/security' ||
+    raw === '#/safety'
+  ) {
+    state.route = 'markets';
+    state.settingsOpen = true;
+    state.settingsTab = 'oracle';
+    state.inlinePqPrompt = false;
+    return true;
+  }
+  if (raw === '#/rates' || raw === '#rates' || raw === '#/app/rates') {
+    state.route = 'trade';
+    state.chartMetric = 'irm';
+    state.tradeChartMode = 'irm';
+    state.settingsOpen = false;
+    state.inlinePqPrompt = false;
+    state.chartOpenPopover = null;
+    return true;
+  }
+  if (
+    raw === '#/migration' ||
+    raw === '#migration' ||
+    raw === '#/app/migration' ||
+    raw === '#/migration-v2'
+  ) {
+    state.route = 'markets';
+    state.settingsOpen = true;
+    state.settingsTab = 'migration';
+    state.inlinePqPrompt = false;
+    return true;
+  }
+  return false;
+}
+
+function normalizeActiveTradeAction(): void {
+  try {
+    normalizeActionForCurrentMarket(tradeCtx());
+    if (state.action === 'claim_refund') {
+      const market = currentMarket();
+      if (market) {
+        const allowed = getVisibleSecondaryActions(tradeCtx(), market);
+        if (!allowed.includes('claim_refund')) {
+          state.action = 'supply';
+          state.guardInput = '0';
+          state.built = null;
+          state.buildError = null;
+          state.signError = null;
+          state.localTestApplied = false;
+        }
+      }
+    }
+  } catch {
+    // Market data may not be initialized yet during early bootstrap.
+  }
+}
+
+applyHashQueryParams(initialHash);
+applyLegacyHashRoute(initialHash);
+let pendingFocusId: string | null = null;
+let walletRequestGen = 0;
+let inlinePromptWasOpen = false;
+
+const DEFAULT_TEST_WALLET_CANONICAL_RAW = (() => {
+  try {
+    return canonicalizeTonAddress(DEFAULT_TEST_WALLET_ADDRESS).raw;
+  } catch {
+    return DEFAULT_TEST_WALLET_ADDRESS;
+  }
+})();
+
+function isDefaultTestWalletAddress(address: string | null | undefined): boolean {
+  if (!address) return false;
+  try {
+    return canonicalizeTonAddress(address).raw === DEFAULT_TEST_WALLET_CANONICAL_RAW;
+  } catch {
+    return address.trim().toLowerCase() === DEFAULT_TEST_WALLET_CANONICAL_RAW.toLowerCase();
+  }
+}
+
+function isLocalLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function isLocalLoopbackClient(client: IndexerClient): boolean {
+  return client.mode === 'demo' || isLocalLoopbackBaseUrl(client.baseUrl);
+}
+
+function walletConnectedChain(): string | null {
+  const connectedChain = (walletAdapter as { connectedChain?: string | null }).connectedChain;
+  return connectedChain === null || connectedChain === undefined ? null : connectedChain;
+}
+
+function isOracleProofUnavailableError(err: unknown): boolean {
+  if (err instanceof IndexerApiError) {
+    return (
+      err.status === 404 ||
+      err.code === 'not_found' ||
+      err.apiError === 'oracle_proof_unavailable'
+    );
+  }
+  const message = errorMessage(err, '');
+  return /(?:^|\b)404\b|oracle_proof_unavailable|not[_\s-]?found/i.test(message);
+}
+
+function deterministicLocalPositionAddress(marketId: number): string {
+  const suffix = Math.max(0, Math.trunc(marketId)).toString(16).padStart(2, '0').slice(-2);
+  return `0:a1e5${'0'.repeat(58)}${suffix}`;
+}
+
+function normalizeLocalLedgerAccount(account: UserAccountRecord): UserAccountRecord {
+  const decimalize = (raw: string | undefined): string => {
+    const text = (raw ?? '0').trim();
+    if (!text) return '0.0';
+    return /^[0-9]+$/.test(text) ? `${text}.0` : text;
+  };
+  return {
+    ...account,
+    positions: account.positions.map((pos) => ({
+      ...pos,
+      colAmount: decimalize(pos.colAmount),
+      supAmount: decimalize(pos.supAmount),
+      debtAmount: decimalize(pos.debtAmount),
+      pendingWdCol: decimalize(pos.pendingWdCol),
+      pendingWdSup: decimalize(pos.pendingWdSup),
+      refundL: decimalize(pos.refundL),
+      refundC: decimalize(pos.refundC),
+      positionAddress:
+        typeof pos.positionAddress === 'string' && pos.positionAddress.trim().length > 0
+          ? pos.positionAddress
+          : deterministicLocalPositionAddress(pos.marketId),
+    })),
+  };
+}
+
+function buildLocalTestAccountIfApplicable(
+  address: string | null | undefined
+): UserAccountRecord | null {
+  if (state.mode !== 'demo') return null;
+  if (!address) return null;
+  if (!isDefaultTestWalletAddress(address)) return null;
+  if (!isLocalLoopbackClient(state.client)) return null;
+  let raw = address;
+  try {
+    raw = canonicalizeTonAddress(address).raw;
+  } catch {
+    // keep provided address string
+  }
+  const markets = state.marketsResp?.markets ?? [];
+  try {
+    return normalizeLocalLedgerAccount(
+      buildLocalTestAccountRecord(raw, state.localLedger, markets, state.livePrices)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function deriveLocalTestWalletBalances(address: string): WalletTokenBalances {
+  return {
+    address,
+    ton: state.localLedger.ton,
+    usdt: state.localLedger.usdt,
+    tston: state.localLedger.tston,
+    source: 'tonapi',
+    fetchedAtSec: Math.floor(Date.now() / 1000),
+  };
+}
+
+function syncLocalTestAccountState(): void {
+  if (state.mode !== 'demo') return;
+  const watched = walletAdapter.address;
+  if (!watched) return;
+  if (!isDefaultTestWalletAddress(watched.raw)) return;
+  if (!isLocalLoopbackClient(state.client)) return;
+  const account = buildLocalTestAccountIfApplicable(watched.raw);
+  if (account) {
+    state.account = account;
+    state.accountError = null;
+  }
+  state.walletBalances = deriveLocalTestWalletBalances(watched.raw);
+}
+
+async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
+  const gen = walletRequestGen;
+  const watched = walletAdapter.address;
+  if (!watched) {
+    const changed = state.walletBalances !== null;
+    state.walletBalances = null;
+    return changed;
+  }
+  if (isDefaultTestWalletAddress(watched.raw)) {
+    if (state.mode !== 'demo') {
+      state.walletBalances = null;
+      return false;
+    }
+    const next = deriveLocalTestWalletBalances(watched.raw);
+    const prev = state.walletBalances;
+    const changed =
+      !prev ||
+      prev.address !== next.address ||
+      prev.ton !== next.ton ||
+      prev.usdt !== next.usdt ||
+      prev.tston !== next.tston;
+    state.walletBalances = next;
+    return changed;
+  }
+  const previous = state.walletBalances;
+  const balances = await fetchWalletTokenBalances(
+    watched.raw,
+    forceRefresh ? { forceRefresh: true } : undefined
+  );
+  if (gen !== walletRequestGen) return false;
+  if (!walletAdapter.address || walletAdapter.address.raw !== watched.raw) return false;
+  state.walletBalances = balances;
+  if (previous === balances) return false;
+  if (
+    previous &&
+    balances &&
+    previous.address === balances.address &&
+    previous.ton === balances.ton &&
+    previous.usdt === balances.usdt &&
+    previous.tston === balances.tston
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isLocalTestModeActive(): boolean {
+  return (
+    state.mode === 'demo' &&
+    isDefaultTestWalletAddress(walletAdapter.address?.raw) &&
+    isLocalLoopbackClient(state.client)
+  );
+}
+
+function resetChartViewState(): void {
+  state.chartHoverNormX = null;
+  state.chartViewStart = null;
+  state.chartViewEnd = null;
+  state.chartOpenPopover = null;
+}
+
+function hasRealPoolHistoryForSelection(): boolean {
+  const points =
+    state.realPoolHistory[realPoolHistoryKey(state.selectedMarketId, state.chartTimeframe)] ??
+    state.realPoolHistory[String(state.selectedMarketId)];
+  return Array.isArray(points) && points.length >= 2;
+}
+
+function normalizeChartMetricForMode(): void {
+  if (
+    state.mode !== 'demo' &&
+    (state.chartMetric === 'tvl' || state.chartMetric === 'apy') &&
+    !hasRealPoolHistoryForSelection()
+  ) {
+    state.chartMetric = 'price';
+    state.tradeChartMode = 'price';
+    state.chartViewStart = null;
+    state.chartViewEnd = null;
+    state.chartOpenPopover = null;
+  }
+}
+
+function setChartMode(mode: TradeChartMode): void {
+  const poolHistoryUnavailable =
+    state.mode !== 'demo' &&
+    (mode === 'tvl' || mode === 'apy') &&
+    !hasRealPoolHistoryForSelection();
+  const allowedMode: TradeChartMode = poolHistoryUnavailable ? 'price' : mode;
+  state.chartMetric = allowedMode;
+  state.tradeChartMode = allowedMode;
+  resetChartViewState();
+}
+
+function hasLiveStoredKeystore(): boolean {
+  if (!keystoreVault) return false;
+  try { return keystoreVault.loadKeystore() !== null; } catch { return state.hasStoredKeystore; }
+}
+
+// ---------------------------------------------------------------------------
+// Key recovery / mandatory backup modal state machine
+// ---------------------------------------------------------------------------
+
+function readStoredKeystoreJson(): string | null {
+  if (keystoreVault) {
+    try {
+      const raw = keystoreVault.backingStorage().getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+      if (typeof raw === 'string' && raw.trim().length > 0) return raw;
+    } catch {
+      // Fall through to the validated vault view below.
+    }
+    try {
+      const ks = keystoreVault.loadKeystore();
+      if (ks) return exportAegisPqKeystoreJson(ks);
+    } catch {
+      // Corrupted storage is surfaced by the unlock UI.
+    }
+  }
+  if (state.unlockedKeystore) {
+    try { return exportAegisPqKeystoreJson(state.unlockedKeystore); } catch { return null; }
+  }
+  return null;
+}
+
+function recoveryRootHex(keystoreJson: string | null): string | null {
+  if (state.unlockedKeystore?.public?.root_hex) return state.unlockedKeystore.public.root_hex;
+  if (!keystoreJson) return null;
+  try {
+    const parsed = JSON.parse(keystoreJson) as { public?: { root_hex?: unknown } } | null;
+    const root =
+      parsed && typeof parsed === 'object' && parsed.public && typeof parsed.public === 'object'
+        ? parsed.public.root_hex
+        : null;
+    return typeof root === 'string' && root.trim().length > 0 ? root.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function openRecoveryModal(mode: RecoveryModalMode): void {
+  state.recoveryModalMode = mode;
+  state.recoverySavedMethod = 'none';
+  state.recoveryConfirmed = false;
+  state.recoveryCodeRevealed = false;
+  state.recoveryRestoreInput = '';
+  state.recoveryRestoreError = null;
+  state.recoveryKeystoreJson = readStoredKeystoreJson();
+  state.recoveryModalOpen = true;
+  state.walletMenuOpen = false;
+  pendingFocusId = null;
+  render();
+}
+
+function openMandatoryRecoveryBackup(keystoreJson: string): void {
+  state.recoveryModalMode = 'mandatory-backup';
+  state.recoverySavedMethod = 'none';
+  state.recoveryConfirmed = false;
+  state.recoveryCodeRevealed = false;
+  state.recoveryRestoreInput = '';
+  state.recoveryRestoreError = null;
+  state.recoveryKeystoreJson = keystoreJson || readStoredKeystoreJson();
+  state.recoveryModalOpen = true;
+  state.walletMenuOpen = false;
+  pendingFocusId = null;
+}
+
+function closeRecoveryModal(): void {
+  if (!state.recoveryModalOpen) return;
+  if (state.recoveryModalMode === 'mandatory-backup') {
+    if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
+  }
+  state.recoveryModalOpen = false;
+  state.recoveryRestoreError = null;
+  state.recoveryCodeRevealed = false;
+  pendingFocusId = 'navWalletCta';
+  render();
+}
+
+function downloadRecoveryKeystoreFile(): void {
+  const json = state.recoveryKeystoreJson ?? readStoredKeystoreJson();
+  if (!json) {
+    showToast(t('toast_error'));
+    return;
+  }
+  state.recoveryKeystoreJson = json;
+  try {
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = el('a');
+    anchor.href = url;
+    anchor.download = 'tinta-recovery-key.json';
+    anchor.rel = 'noopener';
+    anchor.hidden = true;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }, 1000);
+  } catch {
+    showToast(t('toast_error'));
+    return;
+  }
+  state.recoverySavedMethod = 'file';
+  render();
+}
+
+async function copyRecoveryKeystoreCode(): Promise<void> {
+  const json = state.recoveryKeystoreJson ?? readStoredKeystoreJson();
+  if (!json) {
+    showToast(t('toast_error'));
+    return;
+  }
+  state.recoveryKeystoreJson = json;
+  const code = encodeRecoveryCode(json);
+  let ok = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(code);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    showToast(t('toast_copy_failed'));
+    return;
+  }
+  state.recoverySavedMethod = 'code';
+  render();
+  showToast(tr('Код восстановления скопирован ✓', 'Recovery code copied ✓'));
+}
+
+function importKeystoreJson(keystoreJson: string): AegisPqKeystoreV1 {
+  if (!keystoreVault) throw new Error('Persistent keystore vault is unavailable');
+  const parsed: unknown = JSON.parse(keystoreJson);
+  return keystoreVault.saveKeystore(parsed);
+}
+
+function submitRecoveryRestore(): void {
+  if (state.busy) return;
+  const decoded = decodeRecoveryCode(state.recoveryRestoreInput);
+  if (decoded === null) {
+    state.recoveryRestoreError = tr(
+      'Не удалось распознать код или JSON. Вставьте код tinta-rk1:… или файл tinta-recovery-key.json целиком.',
+      'Could not read that recovery code or JSON. Paste the full tinta-rk1:… code or tinta-recovery-key.json file.'
+    );
+    render();
+    return;
+  }
+  try {
+    importKeystoreJson(decoded);
+  } catch (err) {
+    state.recoveryRestoreError = tr(
+      `Не удалось восстановить ключ: ${errorMessage(err, 'некорректный keystore')}`,
+      `Could not restore key: ${errorMessage(err, 'invalid keystore')}`
+    );
+    render();
+    return;
+  }
+  state.hasStoredKeystore = true;
+  state.unlockedKeystore = null;
+  state.unlockedPassphrase = '';
+  state.lastSign = null;
+  state.signError = null;
+  state.keystoreImportText = '';
+  state.ksStatus =
+    'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
+  state.ksStatusKind = 'info';
+  state.recoveryModalOpen = false;
+  state.recoveryRestoreInput = '';
+  state.recoveryRestoreError = null;
+  state.recoveryKeystoreJson = decoded;
+  render();
+  showToast(
+    tr(
+      'Ключ восстановлен ✓ Введите пароль для разблокировки',
+      'Signing key restored ✓ Enter your password to unlock'
+    )
+  );
+}
+
+function buildRecoveryModalNode(): HTMLElement {
+  return buildRecoveryModal({
+    lang: 'en',
+    mode: state.recoveryModalMode,
+    keystoreJson: state.recoveryKeystoreJson,
+    rootHex: recoveryRootHex(state.recoveryKeystoreJson),
+    savedMethod: state.recoverySavedMethod,
+    confirmed: state.recoveryConfirmed,
+    codeRevealed: state.recoveryCodeRevealed,
+    restoreInput: state.recoveryRestoreInput,
+    restoreError: state.recoveryRestoreError,
+    busy: state.busy !== null,
+    onDownloadFile: () => { downloadRecoveryKeystoreFile(); },
+    onCopyCode: () => { void copyRecoveryKeystoreCode(); },
+    onToggleRevealCode: () => {
+      state.recoveryCodeRevealed = !state.recoveryCodeRevealed;
+      render();
+    },
+    onToggleConfirm: (checked) => {
+      state.recoveryConfirmed = checked;
+      render();
+    },
+    onRestoreInput: (value) => {
+      state.recoveryRestoreInput = value.slice(0, 131_072);
+      if (state.recoveryRestoreError !== null) {
+        state.recoveryRestoreError = null;
+        render();
+      }
+    },
+    onRestoreFileSelected: (jsonText) => {
+      state.recoveryRestoreInput = jsonText.slice(0, 131_072);
+      state.recoveryRestoreError = null;
+      render();
+    },
+    onSubmitRestore: () => { submitRecoveryRestore(); },
+    onSwitchMode: (mode) => {
+      if (state.recoveryModalMode === 'mandatory-backup') return;
+      state.recoveryModalMode = mode;
+      state.recoveryRestoreError = null;
+      if (mode === 'backup' && !state.recoveryKeystoreJson) {
+        state.recoveryKeystoreJson = readStoredKeystoreJson();
+      }
+      render();
+    },
+    onCompleteOrClose: () => { closeRecoveryModal(); },
+  });
+}
+
+const issuedOpIds = new Set<bigint>();
+function nextOpId(): bigint {
+  // 64-bit CSPRNG via crypto.getRandomValues (generateRandomOpId) — never time.
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = generateRandomOpId(issuedOpIds);
+    if (!issuedOpIds.has(candidate)) {
+      issuedOpIds.add(candidate);
+      while (issuedOpIds.size > 10_000) {
+        const oldest = issuedOpIds.values().next().value;
+        if (oldest === undefined) break;
+        issuedOpIds.delete(oldest);
+      }
+      return candidate;
+    }
+  }
+  throw new Error('Unable to allocate a unique CSPRNG opId');
+}
+
+function readConfiguredNetworkId(): number | null {
+  const raw =
+    (globalThis as { __AEGIS_NETWORK_ID__?: unknown; AEGIS_NETWORK_ID?: unknown })
+      .__AEGIS_NETWORK_ID__ ??
+    (globalThis as { __AEGIS_NETWORK_ID__?: unknown; AEGIS_NETWORK_ID?: unknown }).AEGIS_NETWORK_ID;
+  if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
+  if (typeof raw === 'string' && /^-?[0-9]+$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (Number.isInteger(parsed)) return parsed;
+  }
+  return null;
+}
+
+function currentNetworkId(): number {
+  return resolveNetworkId({
+    mode: state.mode === 'testnet' ? 'testnet' : state.mode === 'demo' ? 'demo' : 'local',
+    onChainNetworkId: state.account?.networkId ?? null,
+    configuredNetworkId: readConfiguredNetworkId(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Keystore actions
+// ---------------------------------------------------------------------------
+
+function reconcileKeystoreFromVault(): AegisPqKeystoreV1 | null {
+  return actionReconcileKeystoreFromVault(settingsCtx());
+}
+
+async function handleLoadWasmDev(): Promise<void> {
+  if (state.busy) return;
+  state.busy = t('wasm_loading_busy');
+  render();
+  try {
+    await loadWasmCached();
+    showToast(t('toast_wasm_ready'));
+  } catch {
+    showToast(t('toast_error'));
+  } finally {
+    state.busy = null;
+    render();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Indexer loading + live refresh
+// ---------------------------------------------------------------------------
+
+function fetchAccount(): Promise<void> { return actionFetchAccount(settingsCtx()); }
+function refreshKytScreening(
+  extraAddresses: Array<string | null | undefined> = []
+): Promise<KytActorScreening | null> {
+  return actionRefreshKytScreening(settingsCtx(), extraAddresses);
+}
+function runKytScreenedAction<T>(
+  actorAddresses: Array<string | null | undefined>,
+  actionLabel: string,
+  action: () => Promise<T> | T
+): Promise<{ allowed: boolean; screening: KytActorScreening; result?: T; error?: string }> {
+  return actionRunKytScreenedAction(settingsCtx(), actorAddresses, actionLabel, action);
+}
+const realPoolHistoryInFlight = new Map<string, symbol>();
+const realPoolHistoryLastAttempt = new Map<string, number>();
+const REAL_POOL_HISTORY_RETRY_MS = 30_000;
+
+function resetRealPoolHistoryCache(): void {
+  state.realPoolHistory = {};
+  realPoolHistoryLastAttempt.clear();
+  realPoolHistoryInFlight.clear();
+}
+
+function ensureRealPoolHistoryFor(market: { marketId: number }): void {
+  if (state.mode === 'demo') return;
+  const marketId = market.marketId;
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
+  const timeframe = state.chartTimeframe;
+  const key = realPoolHistoryKey(marketId, timeframe);
+  const existing = state.realPoolHistory[key];
+  if (Array.isArray(existing) && existing.length >= 2) return;
+  if (realPoolHistoryInFlight.has(key)) return;
+  const now = Date.now();
+  const lastAttempt = realPoolHistoryLastAttempt.get(key) ?? 0;
+  if (now - lastAttempt < REAL_POOL_HISTORY_RETRY_MS) return;
+  const client = state.client;
+  const historyClient = client as {
+    fetchMarketHistory?: (id: number, tf: string) => Promise<unknown>;
+  };
+  if (typeof historyClient.fetchMarketHistory !== 'function') return;
+  realPoolHistoryLastAttempt.set(key, now);
+  const token = Symbol(key);
+  realPoolHistoryInFlight.set(key, token);
+  let request: Promise<unknown>;
+  try {
+    const pending = (state.client as {
+      fetchMarketHistory?: (id: number, tf: string) => Promise<unknown>;
+    }).fetchMarketHistory?.(market.marketId, state.chartTimeframe);
+    if (!pending) {
+      if (realPoolHistoryInFlight.get(key) === token) realPoolHistoryInFlight.delete(key);
+      state.realPoolHistory[key] = null;
+      return;
+    }
+    request = Promise.resolve(pending);
+  } catch {
+    if (realPoolHistoryInFlight.get(key) === token) realPoolHistoryInFlight.delete(key);
+    state.realPoolHistory[key] = null;
+    return;
+  }
+  void request
+    .then((raw) => {
+      if (state.client !== client) return;
+      const points = normalizeMarketHistoryPoints(raw);
+      if (points.length >= 2) {
+        state.realPoolHistory[key] = points;
+        if (
+          state.route === 'trade' &&
+          state.selectedMarketId === market.marketId &&
+          state.chartTimeframe === timeframe
+        ) {
+          render();
+        }
+      } else {
+        state.realPoolHistory[key] = null;
+      }
+    })
+    .catch(() => {
+      if (state.client === client) state.realPoolHistory[key] = null;
+    })
+    .finally(() => {
+      if (realPoolHistoryInFlight.get(key) === token) realPoolHistoryInFlight.delete(key);
+    });
+}
+
+function ensureSelectedMarketRealPoolHistory(): void {
+  const market = currentMarket();
+  if (market) ensureRealPoolHistoryFor(market);
+}
+
+async function reloadData(): Promise<void> {
+  const gen = walletRequestGen;
+  await actionReloadData(settingsCtx());
+  if (gen !== walletRequestGen) return;
+  normalizeActiveTradeAction();
+  ensureSelectedMarketRealPoolHistory();
+  const balancesChanged = await refreshWalletBalances();
+  if (gen !== walletRequestGen) return;
+  if (balancesChanged) render();
+}
+async function refreshData(): Promise<void> {
+  const gen = walletRequestGen;
+  await actionRefreshData(settingsCtx());
+  if (gen !== walletRequestGen) return;
+  normalizeActiveTradeAction();
+  ensureSelectedMarketRealPoolHistory();
+  const balancesChanged = await refreshWalletBalances();
+  if (gen !== walletRequestGen) return;
+  if (balancesChanged) render();
+}
+async function refreshLivePrices(): Promise<void> {
+  if (state.mode === 'demo') {
+    const changed = state.livePrices === null;
+    if (changed) state.livePrices = buildDemoFallbackPrices();
+    syncLocalTestAccountState();
+    if (changed) render();
+    return;
+  }
+  await actionRefreshLivePrices(settingsCtx());
+  syncLocalTestAccountState();
+}
+function applyCustomUrl(): void {
+  actionApplyCustomUrl(settingsCtx());
+  resetRealPoolHistoryCache();
+}
+
+let lastWalletSyncRaw: string | null = null;
+let walletSyncInitialized = false;
+let pendingWalletConnectToast: string | null = null;
+let pendingWalletNotice: string | null = null;
+let suppressNextDisconnectToast = false;
+
+function openWalletModal(): void {
+  state.walletMenuOpen = false;
+  if (state.mode === 'demo') {
+    connectDemoTestWallet();
+    return;
+  }
+  const gen = walletRequestGen;
+  state.walletError = null;
+  void walletAdapter.openOfficialTonConnectModal('en').catch((err: unknown) => {
+    if (gen !== walletRequestGen) return;
+    state.walletError = errorMessage(
+      err,
+      tr('Ошибка подключения кошелька', 'Wallet connection failed')
+    );
+    showToast(t('toast_error'));
+    render();
+  });
+}
+
+function clearWalletAsyncState(): void {
+  state.account = null;
+  state.accountError = null;
+  state.kytScreening = null;
+  state.kytWidgetResult = null;
+  state.kytError = null;
+  state.walletBalances = null;
+  state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.localTestApplied = false;
+  state.lastTxSent = false;
+}
+
+function resetWalletSessionState(): void {
+  walletRequestGen++;
+  clearWalletAsyncState();
+  state.walletMenuOpen = false;
+  state.walletConnecting = false;
+}
+
+async function refreshWalletAccountAndKyt(): Promise<void> {
+  const gen = ++walletRequestGen;
+  clearWalletAsyncState();
+  try {
+    await refreshKytScreening();
+    if (gen !== walletRequestGen) return;
+    await fetchAccount();
+    if (gen !== walletRequestGen) return;
+    normalizeActiveTradeAction();
+    if (gen !== walletRequestGen) return;
+    await refreshWalletBalances(true);
+    if (gen !== walletRequestGen) return;
+    render();
+  } catch (err) {
+    if (gen !== walletRequestGen) return;
+    state.walletError = errorMessage(
+      err,
+      tr('Ошибка проверки адреса', 'Address check failed')
+    );
+    showToast(t('toast_error'));
+    render();
+  }
+}
+
+function connectDemoTestWallet(): void {
+  if (state.mode !== 'demo' || !canUseDevMode()) {
+    state.walletError = tr(
+      'Тестовый кошелёк доступен только в демо-режиме разработчика.',
+      'Test wallet is available only in developer demo mode.'
+    );
+    showToast(t('toast_error'));
+    render();
+    return;
+  }
+  try {
+    pendingWalletConnectToast = tr('Тестовый кошелёк подключён ✓', 'Test wallet connected ✓');
+    pendingWalletNotice = tr(
+      'Тестовый кошелёк подключён (локальные данные).',
+      'Test wallet connected (local data).'
+    );
+    lastWalletSyncRaw = null;
+    walletRequestGen++;
+    clearWalletAsyncState();
+    const canonical = walletAdapter.connectWatch(DEFAULT_TEST_WALLET_ADDRESS);
+    saveSessionWalletAddress(canonical.raw);
+    state.walletTestAddressInput = canonical.friendly;
+    state.walletError = null;
+    state.walletMenuOpen = false;
+    state.localTestApplied = false;
+    if (lastWalletSyncRaw !== canonical.raw) {
+      pendingWalletConnectToast = null;
+      pendingWalletNotice = null;
+      lastWalletSyncRaw = canonical.raw;
+      walletSyncInitialized = true;
+      resetWalletSessionState();
+      state.walletNotice = tr(
+        'Тестовый кошелёк подключён (локальные данные).',
+        'Test wallet connected (local data).'
+      );
+      showToast(tr('Тестовый кошелёк подключён ✓', 'Test wallet connected ✓'));
+      render();
+      void refreshWalletAccountAndKyt();
+    }
+  } catch (err) {
+    pendingWalletConnectToast = null;
+    pendingWalletNotice = null;
+    state.walletError =
+      err instanceof WalletAdapterError
+        ? err.message
+        : errorMessage(err, tr('Некорректный адрес TON Basechain', 'Invalid TON Basechain address'));
+    showToast(t('toast_error'));
+    render();
+  }
+}
+
+function syncWalletStateFromAdapter(nextState: {
+  connected: boolean;
+  address: { raw: string } | null;
+}): void {
+  const nextRaw = nextState.connected && nextState.address ? nextState.address.raw : null;
+  if (walletSyncInitialized && nextRaw === lastWalletSyncRaw) return;
+  const prevRaw = lastWalletSyncRaw;
+  lastWalletSyncRaw = nextRaw;
+  walletSyncInitialized = true;
+  if (!nextRaw) {
+    if (!prevRaw) return;
+    clearSessionWalletAddress();
+    resetWalletSessionState();
+    state.walletNotice = tr('Кошелёк отключён.', 'Wallet disconnected.');
+    state.walletError = null;
+    state.chartOpenPopover = null;
+    if (suppressNextDisconnectToast) {
+      suppressNextDisconnectToast = false;
+    } else {
+      showToast(t('toast_wallet_disconnected'));
+    }
+    render();
+    return;
+  }
+  saveSessionWalletAddress(nextRaw);
+  const toastMessage = pendingWalletConnectToast;
+  const noticeMessage = pendingWalletNotice;
+  pendingWalletConnectToast = null;
+  pendingWalletNotice = null;
+  resetWalletSessionState();
+  state.walletNotice = noticeMessage;
+  state.walletError = null;
+  state.chartOpenPopover = null;
+  render();
+  if (toastMessage !== '') {
+    showToast(toastMessage ?? t('toast_wallet_connected'));
+  }
+  void refreshWalletAccountAndKyt();
+}
+
+function subscribeWalletChanges(): void {
+  walletAdapter.onWalletChange((wState) => {
+    syncWalletStateFromAdapter(wState);
+  });
+}
+
+async function restoreWalletSessionOnStartup(): Promise<void> {
+  const restoreGen = ++walletRequestGen;
+  let tonConnectError: unknown = null;
+  try {
+    pendingWalletConnectToast = '';
+    pendingWalletNotice = null;
+    const restored = await walletAdapter.restoreTonConnectSession();
+    pendingWalletConnectToast = null;
+    pendingWalletNotice = null;
+    if (restoreGen !== walletRequestGen) return;
+    if (restored) {
+      saveSessionWalletAddress(restored.raw);
+      state.walletError = null;
+      if (!walletSyncInitialized || lastWalletSyncRaw !== restored.raw) {
+        lastWalletSyncRaw = restored.raw;
+        walletSyncInitialized = true;
+        resetWalletSessionState();
+        state.walletNotice = tr(
+          `Кошелёк восстановлен: ${restored.raw}`,
+          `Wallet restored: ${restored.raw}`
+        );
+        await refreshWalletAccountAndKyt();
+      }
+      return;
+    }
+  } catch (err) {
+    pendingWalletConnectToast = null;
+    pendingWalletNotice = null;
+    if (restoreGen !== walletRequestGen) return;
+    tonConnectError = err;
+  }
+  if (restoreGen !== walletRequestGen) return;
+  const savedWatch = loadSessionWalletAddress();
+  if (
+    savedWatch &&
+    (state.mode === 'demo' ||
+      (canUseDevMode() && state.devModeUnlocked && !isDefaultTestWalletAddress(savedWatch)))
+  ) {
+    try {
+      pendingWalletConnectToast = '';
+      pendingWalletNotice = tr(
+        `Кошелёк восстановлен: ${savedWatch}`,
+        `Wallet restored: ${savedWatch}`
+      );
+      lastWalletSyncRaw = null;
+      const canonical = walletAdapter.connectWatch(savedWatch);
+      pendingWalletConnectToast = null;
+      pendingWalletNotice = null;
+      state.walletTestAddressInput = canonical.friendly;
+      state.walletError = null;
+      if (lastWalletSyncRaw !== canonical.raw) {
+        lastWalletSyncRaw = canonical.raw;
+        walletSyncInitialized = true;
+        resetWalletSessionState();
+        state.walletNotice = tr(
+          `Кошелёк восстановлен: ${canonical.raw}`,
+          `Wallet restored: ${canonical.raw}`
+        );
+        await refreshWalletAccountAndKyt();
+      }
+      return;
+    } catch {
+      clearSessionWalletAddress();
+    }
+  }
+  if (tonConnectError !== null) {
+    state.walletError = errorMessage(
+      tonConnectError,
+      tr('Ошибка восстановления TON Connect', 'TON Connect restore failed')
+    );
+    render();
+  }
+}
+
+function handleDisconnectWallet(): void {
+  walletRequestGen++;
+  clearWalletAsyncState();
+  const wasConnected = walletAdapter.address !== null;
+  walletAdapter.disconnect();
+  if (!wasConnected) {
+    clearSessionWalletAddress();
+    resetWalletSessionState();
+    state.walletNotice = tr('Кошелёк отключён.', 'Wallet disconnected.');
+    state.walletError = null;
+    state.chartOpenPopover = null;
+    showToast(t('toast_wallet_disconnected'));
+    render();
+  }
+}
+
+function resetTestBalances(): void {
+  if (state.mode !== 'demo') return;
+  state.localLedger = resetLocalTestLedger();
+  saveLocalTestLedger(state.localLedger);
+  state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.localTestApplied = false;
+  state.lastTxSent = false;
+  syncLocalTestAccountState();
+  normalizeActiveTradeAction();
+  state.walletNotice = tr('Тестовый баланс сброшен.', 'Test balance reset.');
+  showToast(tr('Тестовый баланс сброшен ✓', 'Test balance reset ✓'));
+  render();
+}
+
+function setDevModeUnlocked(unlocked: boolean): void {
+  if (unlocked && !canUseDevMode()) return;
+  state.devModeUnlocked = unlocked;
+  if (typeof window !== 'undefined') {
+    try {
+      if (unlocked) window.localStorage.setItem('aegis_dev_mode', '1');
+      else window.localStorage.removeItem('aegis_dev_mode');
+    } catch {
+      // Ignore storage restrictions; in-memory state still toggles.
+    }
+  }
+  if (!unlocked && state.mode === 'demo') {
+    selectMode('mainnet');
+    return;
+  }
+  render();
+}
+
+function selectMode(mode: UiMode): void {
+  if (state.busy !== null) return;
+  if (mode === 'demo' && (!canUseDevMode() || !state.devModeUnlocked)) {
+    showToast(tr('Демо-режим доступен только в режиме разработчика.', 'Demo mode is dev-only.'));
+    return;
+  }
+  const previousMode = state.mode;
+  walletRequestGen++;
+  state.mode = mode;
+  state.swap.quoteGeneration += 1;
+  state.swap.simulation = null;
+  state.swap.simulationError = null;
+  state.swap.simulationLoading = false;
+  state.swap.receipt = null;
+  state.swap.busy = false;
+  resetRealPoolHistoryCache();
+  normalizeChartMetricForMode();
+  if (mode !== 'demo') {
+    state.localLedger = { ton: 0, usdt: 0, tston: 0, positions: {} };
+  }
+  state.dataError = null;
+  state.health = null;
+  state.healthState = 'loading';
+  state.healthError = null;
+  state.marketsResp = null;
+  state.registry = null;
+  state.registryConfigured = null;
+  state.registryError = null;
+  state.loading = true;
+  state.account = null;
+  state.accountError = null;
+  state.kytScreening = null;
+  state.kytWidgetResult = null;
+  state.kytError = null;
+  state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.localTestApplied = false;
+  state.lastTxSent = false;
+  state.walletBalances = null;
+  state.migrationStep1 = null;
+  state.migrationStep2 = null;
+  state.migrationError = null;
+  state.chartOpenPopover = null;
+  if (mode === 'demo') {
+    state.localLedger = loadLocalTestLedger();
+    state.client = createIndexerClient({
+      mode: 'demo',
+      simulateV1SunsetUpgrade: state.demoSimulateUpgrade,
+    });
+    state.customUrl = '';
+    state.livePrices = buildDemoFallbackPrices();
+    render();
+    if (!isDefaultTestWalletAddress(walletAdapter.address?.raw)) {
+      state.devModeUnlocked = true;
+      connectDemoTestWallet();
+    }
+    void reloadData();
+    return;
+  }
+  if (state.livePrices && previousMode === 'demo') state.livePrices = null;
+  if (isDefaultTestWalletAddress(walletAdapter.address?.raw)) {
+    walletAdapter.disconnect();
+  }
+  const baseUrl =
+    mode === 'testnet' ? resolveTestnetModeBaseUrl() : resolveDefaultApiBaseUrl();
+  state.client = createIndexerClient({ mode: 'live', baseUrl });
+  state.customUrl = baseUrl;
+  normalizeActiveTradeAction();
+  render();
+  void reloadData();
+  void refreshLivePrices();
+}
+
+function buildWalletPopover(): HTMLElement {
+  const watched = walletAdapter.address;
+  const pop = el('div', 'glass-card wallet-popover popover-wallet');
+  pop.id = 'walletPopover';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', t('nav_wallet_title'));
+  if (!watched) return pop;
+
+  const kyt = getKytDisplayStatus(state.kytScreening, 'en');
+  const walletName =
+    walletAdapter.connectedWalletName ??
+    (state.mode === 'demo' ? tr('Тестовый кошелёк', 'Test wallet') : tr('Кошелёк', 'Wallet'));
+  const head = el('div', 'popover-head');
+  head.append(el('span', 'micro-label', walletName));
+  const kytStatusText = kyt.label.replace(/^KYT:\s*/, '');
+  const kytChipText =
+    kyt.code === 'clear'
+      ? tr('Проверка адреса · Чисто', 'KYT · Clean')
+      : `KYT · ${kytStatusText}`;
+  const kytBadge = badge(kytChipText, kyt.kind);
+  kytBadge.title = `${kyt.label} — ${kyt.detail}`;
+  head.append(kytBadge);
+  pop.append(head);
+
+  const addrLine = el('div', 'small muted popover-detail mono', watched.friendly);
+  addrLine.title = watched.raw;
+  pop.append(addrLine);
+
+  const copyBtn = button(t('wallet_copy'), 'btn ghost sm', 'walletCopyAddressBtn');
+  copyBtn.addEventListener('click', () => {
+    void copyText(watched.friendly).then((ok) => {
+      copyBtn.textContent = ok ? t('wallet_copied') : t('copy_failed');
+      showToast(ok ? t('toast_copied') : t('toast_copy_failed'));
+      setTimeout(() => {
+        copyBtn.textContent = t('wallet_copy');
+      }, 1200);
+    });
+  });
+  const switchBtn = button(t('wallet_switch'), 'btn ghost sm', 'walletSwitchBtn');
+  switchBtn.addEventListener('click', () => {
+    state.walletMenuOpen = false;
+    if (state.mode === 'demo') {
+      connectDemoTestWallet();
+      return;
+    }
+    if (walletAdapter.address) {
+      suppressNextDisconnectToast = true;
+      walletAdapter.disconnect();
+    }
+    const gen = walletRequestGen;
+    void walletAdapter.openOfficialTonConnectModal('en').catch((err: unknown) => {
+      suppressNextDisconnectToast = false;
+      if (gen !== walletRequestGen) return;
+      state.walletError = errorMessage(
+        err,
+        tr('Ошибка подключения кошелька', 'Wallet connection failed')
+      );
+      showToast(t('toast_error'));
+      render();
+    });
+  });
+  const disconnectBtn = button(t('wallet_disconnect'), 'btn ghost sm', 'walletDisconnectBtn');
+  disconnectBtn.addEventListener('click', () => handleDisconnectWallet());
+  const actions = el('div', 'popover-actions');
+  actions.append(copyBtn, switchBtn);
+  if (state.mode === 'demo' && isDefaultTestWalletAddress(watched.raw)) {
+    const resetLedgerBtn = button(
+      tr('Сбросить тестовый баланс', 'Reset test balance'),
+      'btn ghost sm',
+      'walletResetLedgerBtn'
+    );
+    resetLedgerBtn.addEventListener('click', () => resetTestBalances());
+    actions.append(resetLedgerBtn);
+  }
+  actions.append(disconnectBtn);
+  pop.append(actions);
+
+  const hasKeystore = state.hasStoredKeystore || hasLiveStoredKeystore();
+  const recoveryBtn = button(
+    hasKeystore
+      ? tr('Резервная копия ключа', 'Key recovery kit')
+      : tr('Восстановить ключ', 'Restore signing key'),
+    'btn ghost sm wallet-recovery-btn',
+    'walletRecoveryBtn'
+  );
+  recoveryBtn.addEventListener('click', () => {
+    state.hasStoredKeystore = hasKeystore;
+    openRecoveryModal(hasKeystore ? 'backup' : 'restore');
+  });
+  pop.append(recoveryBtn);
+
+  if (canUseDevMode()) {
+    const pqLink = button(
+      t('wallet_pq_settings_link'),
+      'text-toggle wallet-pq-link',
+      'wallet-pq-settings-link'
+    );
+    pqLink.addEventListener('click', () => {
+      state.walletMenuOpen = false;
+      openSettings('pq');
+    });
+    pop.append(pqLink);
+  }
+  return pop;
+}
+
+// ---------------------------------------------------------------------------
+// KYT widget actions
+// ---------------------------------------------------------------------------
+
+function handleSelectMigrationMarket(marketId: number): void {
+  if (!Number.isInteger(marketId)) return;
+  state.migrationMarketId = marketId;
+  state.migrationStep1 = null;
+  state.migrationStep2 = null;
+  state.migrationError = null;
+  render();
+}
+
+let tradeActionsInstance: TradeActionsController | null = null;
+
+function tradeActions(): TradeActionsController {
+  if (!tradeActionsInstance) tradeActionsInstance = createTradeActions(tradeCtx());
+  return tradeActionsInstance;
+}
+
+async function handlePrimaryAction(): Promise<void> {
+  if (state.busy) return;
+  await tradeActions().handlePrimaryAction();
+}
+
+function invalidateDraft(): void {
+  state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.lastTxSent = false;
+  state.localTestApplied = false;
+  const ctx = tradeCtx();
+  refreshOutputPanel(ctx);
+  refreshOrderTicketLiveState(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Oracle terminal typewriter + market value helpers
+// ---------------------------------------------------------------------------
+
+function tonPriceUsd(): number | null {
+  const live = state.livePrices?.TON?.priceUsd;
+  if (typeof live === 'number' && Number.isFinite(live) && live > 0) return live;
+  if (state.mode === 'demo') return DEMO_FALLBACK_PRICES.TON;
+  return null;
+}
+
+function totalTvlUsd(): number | null {
+  if (!state.livePrices && state.mode !== 'demo') return null;
+  return sortedMarkets().reduce((sum, market) => sum + currentMetrics(market).tvlUsd, 0);
+}
+
+function bottomNetworkLabel(): string {
+  if (state.mode === 'testnet') {
+    if (state.healthState === 'loading') return tr('Тестнет · подключение…', 'Testnet · connecting…');
+    if (state.healthState === 'error') return tr('Тестнет · офлайн', 'Testnet · offline');
+    return tr('Тестнет', 'Testnet');
+  }
+  if (state.healthState === 'error') return tr('Нет связи', 'Offline');
+  if (state.healthState === 'loading') return tr('Подключение…', 'Connecting…');
+  if (state.mode === 'demo') return tr('Демо', 'Demo');
+  return tr('Сеть активна', 'Network online');
+}
+
+function buildNetworkMismatchBanner(): HTMLElement | null {
+  if (state.mode === 'demo') return null;
+  if (!walletAdapter.address) return null;
+  const connectedChain = walletConnectedChain();
+  if (!isWalletChainMismatch(state.mode, connectedChain)) return null;
+  const expectedLabel =
+    state.mode === 'testnet' ? 'Testnet (-3)' : 'Mainnet (-239)';
+  const actualLabel =
+    connectedChain === '-239'
+      ? 'Mainnet (-239)'
+      : connectedChain === '-3'
+        ? 'Testnet (-3)'
+        : tr('неизвестна', 'unknown');
+  const targetMode = networkMismatchTargetMode(state.mode, connectedChain);
+  const banner = el('div', 'banner error network-mismatch-banner');
+  banner.id = 'networkMismatchBanner';
+  banner.setAttribute('role', 'alert');
+  banner.append(
+    el(
+      'div',
+      'banner-title',
+      tr(
+        'Сеть кошелька не совпадает с сетью приложения',
+        'Wallet network does not match app network'
+      )
+    ),
+    el(
+      'div',
+      'banner-copy',
+      tr(
+        `Кошелёк подключён к сети ${actualLabel}, а приложение работает в ${expectedLabel}. Переключите сеть, чтобы отправлять операции.`,
+        `Wallet is connected to ${actualLabel}, while the app is on ${expectedLabel}. Switch networks to send transactions.`
+      )
+    )
+  );
+  const switchBtn = button(
+    targetMode === 'testnet'
+      ? tr('Переключить на Testnet', 'Switch to Testnet')
+      : tr('Переключить на Mainnet', 'Switch to Mainnet'),
+    'btn-glass sm',
+    'networkMismatchSwitchBtn'
+  );
+  switchBtn.addEventListener('click', () => {
+    if (targetMode === 'testnet') selectMode('testnet');
+    else selectMode('mainnet');
+  });
+  banner.append(switchBtn);
+  return banner;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation / settings / popover helpers
+// ---------------------------------------------------------------------------
+
+function openSettings(tab?: SettingsTab): void {
+  if (tab) state.settingsTab = tab;
+  state.settingsOpen = true;
+  state.walletMenuOpen = false;
+  state.inlinePqPrompt = false;
+  pendingFocusId = 'settingsCloseBtn';
+  render();
+}
+
+function closeSettings(): void {
+  if (!state.settingsOpen) return;
+  state.settingsOpen = false;
+  pendingFocusId = 'bottomSettingsBtn';
+  render();
+}
+
+function closeWalletMenu(restoreFocus = true): void {
+  if (!state.walletMenuOpen) return;
+  state.walletMenuOpen = false;
+  if (restoreFocus) pendingFocusId = 'navWalletCta';
+  render();
+}
+
+function trapSettingsFocus(event: KeyboardEvent): void {
+  const drawer = document.getElementById('settingsDrawer');
+  if (!drawer) return;
+  const focusables = Array.from(
+    drawer.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((node) => node.tabIndex >= 0);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const outside = !(active instanceof Node) || !drawer.contains(active);
+  if (event.shiftKey) {
+    if (outside || active === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (outside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getRecoveryModalCard(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(
+    '.recovery-modal-card, .recovery-modal'
+  );
+}
+
+function recoveryFocusables(card: HTMLElement): HTMLElement[] {
+  return Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (node) => node.tabIndex >= 0 && !node.hasAttribute('hidden')
+  );
+}
+
+function focusFirstRecoveryControl(): void {
+  const card = getRecoveryModalCard();
+  if (!card) return;
+  const first = recoveryFocusables(card)[0];
+  if (!first) return;
+  try {
+    first.focus({ preventScroll: true });
+  } catch {
+    try {
+      first.focus();
+    } catch {
+      // Focus can be unavailable in restricted frames.
+    }
+  }
+}
+
+function trapRecoveryFocus(event: KeyboardEvent): void {
+  const card = getRecoveryModalCard();
+  if (!card) return;
+  const focusables = recoveryFocusables(card);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const outside = !(active instanceof Node) || !card.contains(active);
+  if (event.shiftKey) {
+    if (outside || active === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (outside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function navigate(route: AppRoute): void {
+  state.walletConnecting = false;
+  state.walletError = null;
+  state.walletMenuOpen = false;
+  state.settingsOpen = false;
+  state.inlinePqPrompt = false;
+  state.pairDropdownOpen = false;
+  resetChartViewState();
+  state.route = route;
+  normalizeActiveTradeAction();
+  render();
+  if (typeof window !== 'undefined') {
+    try {
+      const target = routeHref(route);
+      lastSyncedHash = target;
+      if (window.location.hash !== target) window.location.hash = target;
+    } catch {
+      // Ignore hash update restrictions in sandboxed frames.
+    }
+    try {
+      window.scrollTo(0, 0);
+    } catch {
+      // Ignore scroll failures in non-visual environments.
+    }
+  }
+}
+
+function syncRouteFromHash(): void {
+  if (typeof window === 'undefined') return;
+  const hash = window.location.hash;
+  if (hash === lastSyncedHash) return;
+  lastSyncedHash = hash;
+  state.route = parseRouteFromHash(hash);
+  state.walletMenuOpen = false;
+  state.inlinePqPrompt = false;
+  state.pairDropdownOpen = false;
+  resetChartViewState();
+  state.settingsOpen = false;
+  applyHashQueryParams(hash);
+  applyLegacyHashRoute(hash);
+  normalizeActiveTradeAction();
+  ensureSelectedMarketRealPoolHistory();
+  render();
+  try {
+    window.scrollTo(0, 0);
+  } catch {
+    // Ignore scroll failures in non-visual environments.
+  }
+}
+
+function openTradeForMarket(
+  marketId?: number,
+  opts: { action?: TxAction; amount?: string } = {}
+): void {
+  if (state.busy !== null) {
+    showToast(
+      tr('Дождитесь завершения текущей операции…', 'Wait for the current operation to finish…')
+    );
+    return;
+  }
+  let targetMarketId: number | null = null;
+  if (typeof marketId === 'number' && Number.isInteger(marketId) && marketId >= 0 && marketId <= 2) {
+    const list = sortedMarkets();
+    const valid = list.length === 0 || list.some((m) => m.marketId === marketId);
+    if (valid) {
+      state.selectedMarketId = marketId;
+      state.irmUtilPct = null;
+      state.poolAddressInput = '';
+      state.userPositionAddressInput = '';
+      state.inlinePqPrompt = false;
+      targetMarketId = marketId;
+    }
+  }
+  if (opts.action && TX_ACTIONS.includes(opts.action)) {
+    state.action = opts.action;
+    state.guardInput = '0';
+    state.inlinePqPrompt = false;
+    if (opts.action !== 'supply' && opts.action !== 'borrow') state.terminalMoreOpen = true;
+  }
+  if (opts.amount !== undefined) state.amountInput = sanitizeAmountInput(opts.amount);
+  resetChartViewState();
+  state.pairDropdownOpen = false;
+  state.built = null;
+  state.lastTxSent = false;
+  state.localTestApplied = false;
+  state.buildError = null;
+  state.signError = null;
+  state.walletMenuOpen = false;
+  state.settingsOpen = false;
+  state.route = 'trade';
+  normalizeActiveTradeAction();
+  ensureSelectedMarketRealPoolHistory();
+  render();
+  if (typeof window !== 'undefined') {
+    try {
+      const targetHash = targetMarketId !== null ? `#/trade?market=${targetMarketId}` : '#/trade';
+      lastSyncedHash = targetHash;
+      if (window.location.hash !== targetHash) window.location.hash = targetHash;
+    } catch {
+      // Ignore hash update restrictions in sandboxed frames.
+    }
+    try {
+      window.scrollTo(0, 0);
+    } catch {
+      // Ignore scroll failures in non-visual environments.
+    }
+  }
+}
+
+function handleActionSelect(action: TxAction): void {
+  if (state.busy !== null) return;
+  if (state.action === action) return;
+  const market = currentMarket();
+  if (market && action !== 'supply' && action !== 'borrow') {
+    const allowed = getVisibleSecondaryActions(tradeCtx(), market);
+    if (!allowed.includes(action)) return;
+  }
+  state.action = action;
+  if (action !== 'supply' && action !== 'borrow') state.terminalMoreOpen = true;
+  state.inlinePqPrompt = false;
+  state.guardInput = '0';
+  state.built = null;
+  state.lastTxSent = false;
+  state.localTestApplied = false;
+  state.buildError = null;
+  state.signError = null;
+  normalizeActiveTradeAction();
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: top bar, bottom bar, settings drawer shell, route content
+// ---------------------------------------------------------------------------
+
+function resolveCanonicalSiteHref(): string {
+  if (
+    typeof window !== 'undefined' &&
+    window.location &&
+    window.location.hostname === 'app-tinta.inf-dev.org'
+  ) {
+    return 'https://tinta.inf-dev.org/';
+  }
+  return './';
+}
+
+function buildTopBar(): HTMLElement {
+  const header = el('header', 'app-topbar');
+  header.id = 'liquidNav';
+  const inner = el('div', 'topbar-inner');
+
+  const brand = el('a', 'nav-brand');
+  brand.href = resolveCanonicalSiteHref();
+  brand.setAttribute('aria-label', tr('TINTA — на главную', 'TINTA — main site'));
+  const squircle = el('div', 'crystal-squircle');
+  squircle.append(buildBrandLogoImg('brand-logo-img'));
+  const wordmark = el('span', 'nav-wordmark', 'TINTA');
+  brand.append(squircle, wordmark);
+
+  const nav = el('nav', 'topbar-nav');
+  nav.setAttribute('aria-label', tr('Разделы приложения', 'App views'));
+  const navItems: Array<[AppRoute, string, string]> = [
+    ['markets', t('nav_markets'), 'top-nav-markets'],
+    ['trade', t('nav_trade'), 'top-nav-trade'],
+    ['swap', t('nav_swap'), 'top-nav-swap'],
+  ];
+  for (const [route, label, id] of navItems) {
+    const active = state.route === route;
+    const link = el('a', `topbar-tab${active ? ' active' : ''}`, label);
+    link.id = id;
+    link.href = routeHref(route);
+    if (active) link.setAttribute('aria-current', 'page');
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      navigate(route);
+    });
+    nav.append(link);
+  }
+
+  const left = el('div', 'topbar-left');
+  left.append(brand, nav);
+
+  const right = el('div', 'topbar-right');
+
+  const watched = walletAdapter.address;
+  const walletText = watched ? shortFriendly(watched.friendly) : t('nav_connect_wallet');
+  const walletCta = button(walletText, 'btn-ceramic nav-wallet-cta', 'navWalletCta');
+  walletCta.title = watched ? watched.raw : t('nav_connect_wallet');
+  const expanded = watched ? state.walletMenuOpen : false;
+  walletCta.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  walletCta.setAttribute('aria-haspopup', 'dialog');
+  if (watched) walletCta.setAttribute('aria-controls', 'walletPopover');
+  walletCta.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!walletAdapter.address) {
+      openWalletModal();
+      return;
+    }
+    state.walletMenuOpen = !state.walletMenuOpen;
+    state.pairDropdownOpen = false;
+    state.chartOpenPopover = null;
+    render();
+  });
+  right.append(walletCta);
+
+  inner.append(left, right);
+  header.append(inner);
+  if (state.walletMenuOpen && watched) header.append(buildWalletPopover());
+  return header;
+}
+
+function buildBottomBar(): HTMLElement {
+  const bar = el('footer', 'bottom-bar');
+  bar.id = 'bottomBar';
+  const left = el('div', 'bottom-bar-group');
+  const tonWrap = el('span', 'bottom-bar-item bottom-ton');
+  tonWrap.append(buildTokenIcon('TON', 'bar-token-icon'));
+  tonWrap.append(el('span', 'bottom-ton-label mono', displayTokenSymbol('TON')));
+  const price = tonPriceUsd();
+  tonWrap.append(el('span', 'mono', price === null ? '—' : fmtPriceUsd(price)));
+  left.append(tonWrap);
+
+  const tvl = totalTvlUsd();
+  left.append(el('span', 'bottom-bar-item bottom-tvl', `TVL ${tvl === null ? '—' : formatUsd(tvl)}`));
+  if (state.registryConfigured === false) {
+    const previewPill = el('span', 'bottom-bar-item bottom-preview-pill', PREVIEW_BADGE_LABEL);
+    previewPill.id = 'bottomPreviewPill';
+    previewPill.title = PREVIEW_CAPTION;
+    left.append(previewPill);
+  }
+
+  const epoch = state.health?.epochId ?? state.marketsResp?.epochId ?? '—';
+  left.append(el('span', 'bottom-bar-item bottom-epoch', `${t('era_epoch')} #${epoch}`));
+
+  const networkBtn = button(`● ${bottomNetworkLabel()}`, 'bottom-bar-btn bottom-network-btn', 'bottomNetworkBtn');
+  networkBtn.title = t('settings_tab_network');
+  networkBtn.addEventListener('click', () => openSettings('network'));
+  left.append(networkBtn);
+
+  const right = el('div', 'bottom-bar-group');
+  if (canUseDevMode()) {
+    const settingsBtn = button(t('settings_button'), 'bottom-settings-btn', 'bottomSettingsBtn');
+    settingsBtn.setAttribute('aria-haspopup', 'dialog');
+    settingsBtn.setAttribute('aria-expanded', state.settingsOpen ? 'true' : 'false');
+    settingsBtn.setAttribute('aria-controls', 'settingsDrawer');
+    settingsBtn.addEventListener('click', () => openSettings());
+    right.append(settingsBtn);
+  }
+  const siteLink = el('a', 'bottom-bar-link', t('bottom_site_link'));
+  siteLink.href = resolveCanonicalSiteHref();
+  right.append(siteLink);
+
+  bar.append(left, right);
+  return bar;
+}
+
+function buildSettingsDrawer(): HTMLElement {
+  const backdrop = el('div', 'settings-backdrop');
+  backdrop.id = 'settingsBackdrop';
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) closeSettings();
+  });
+  const drawer = el('aside', 'settings-drawer');
+  drawer.id = 'settingsDrawer';
+  drawer.setAttribute('role', 'dialog');
+  drawer.setAttribute('aria-modal', 'true');
+  drawer.setAttribute('aria-label', t('settings_title'));
+  drawer.addEventListener('click', (event) => event.stopPropagation());
+
+  const head = el('div', 'settings-head');
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('h2', 'card-title display', t('settings_title')),
+    el('p', 'card-sub', t('settings_drawer_sub'))
+  );
+  const closeBtn = button('✕', 'btn ghost sm', 'settingsCloseBtn');
+  closeBtn.setAttribute('aria-label', t('settings_close'));
+  closeBtn.addEventListener('click', () => closeSettings());
+  head.append(titleWrap, closeBtn);
+  drawer.append(head);
+
+  const tabs = el('div', 'seg-tabs settings-tabs');
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', t('settings_title'));
+  const tabDefs: Array<[SettingsTab, string]> = [
+    ['network', t('settings_tab_network')],
+    ['pq', t('settings_tab_pq')],
+    ['oracle', t('settings_tab_oracle')],
+    ['migration', t('settings_tab_migration')],
+  ];
+  for (const [tab, label] of tabDefs) {
+    const btn = button(
+      label,
+      `seg-tab${state.settingsTab === tab ? ' active' : ''}`,
+      `settings-tab-${tab}`
+    );
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(state.settingsTab === tab));
+    btn.setAttribute('aria-controls', 'settingsBody');
+    btn.addEventListener('click', () => {
+      if (state.settingsTab === tab) return;
+      state.settingsTab = tab;
+      render();
+    });
+    tabs.append(btn);
+  }
+  drawer.append(tabs);
+
+  const body = el('div', 'settings-body');
+  body.id = 'settingsBody';
+  body.setAttribute('role', 'tabpanel');
+  body.setAttribute('aria-labelledby', `settings-tab-${state.settingsTab}`);
+  const ctx = settingsCtx();
+  if (state.settingsTab === 'network') body.append(...buildNetworkSettingsPanel(ctx));
+  else if (state.settingsTab === 'pq') body.append(...buildPqSettingsPanel(ctx));
+  else if (state.settingsTab === 'oracle') body.append(...buildOracleSettingsPanel(ctx));
+  else body.append(...buildMigrationSettingsPanel(ctx));
+  drawer.append(body);
+
+  drawer.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab') trapSettingsFocus(event);
+  });
+
+  backdrop.append(drawer);
+  return backdrop;
+}
+
+function buildRouteContent(): HTMLElement[] {
+  if (state.route === 'trade') return buildTradePage(tradeCtx());
+  if (state.route === 'swap') return buildSwapPage(swapCtx());
+  return buildMarketsPage(marketsCtx());
+}
+
+// ---------------------------------------------------------------------------
+// Typed context factories delegated to ./app view modules
+// ---------------------------------------------------------------------------
+
+let cachedTradeCtx: TradeViewContext | null = null;
+
+function tradeCtx(): TradeViewContext {
+  if (cachedTradeCtx) return cachedTradeCtx;
+  cachedTradeCtx = {
+    state, t, tr, sortedMarkets, currentMarket, currentMetrics,
+    resolveActivePositionRecord, resolveSelectedPoolAddress,
+    ownerRaw: () => walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null),
+    fetchOracleDualProof: async (marketId) => {
+      try {
+        return await state.client.fetchOracleDualProof(marketId);
+      } catch (err) {
+        if (
+          isOracleProofUnavailableError(err) &&
+          state.mode === 'demo' &&
+          isLocalLoopbackClient(state.client) &&
+          isDefaultTestWalletAddress(walletAdapter.address?.raw)
+        ) {
+          return new DemoIndexerClient().fetchOracleDualProof(marketId);
+        }
+        throw err;
+      }
+    },
+    isTestWallet: () =>
+      state.mode === 'demo' && isDefaultTestWalletAddress(walletAdapter.address?.raw),
+    isLocalLoopback: () => state.mode === 'demo' && isLocalLoopbackClient(state.client),
+    isLocalTestMode: () => isLocalTestModeActive(),
+    applyLocalTestAction: (market, action, amount, colPriceUsd, loanPriceUsd) => {
+      if (state.mode !== 'demo') {
+        return {
+          ok: false,
+          nextState: state.localLedger,
+          flowUsdDelta: 0,
+          errorRu: 'Локальный тест-леджер доступен только в демо-режиме.',
+          errorEn: 'Local test ledger is available only in demo mode.',
+        };
+      }
+      const result = applyLocalTestAction(state.localLedger, {
+        market,
+        action,
+        amount,
+        colPriceUsd,
+        loanPriceUsd,
+      });
+      if (result.ok) {
+        state.localLedger = result.nextState;
+        saveLocalTestLedger(state.localLedger);
+        syncLocalTestAccountState();
+      }
+      return result;
+    },
+    refreshWalletAfterSend: async () => {
+      const gen = walletRequestGen;
+      const raw = walletAdapter.address?.raw ?? null;
+      await refreshData();
+      if (gen !== walletRequestGen || !raw) return;
+      const balances = await fetchWalletTokenBalances(raw, { forceRefresh: true });
+      if (gen === walletRequestGen && walletAdapter.address?.raw === raw) {
+        state.walletBalances = balances;
+      }
+    },
+    currentNetworkId, hasLiveStoredKeystore, copyText, showToast, rerender: render,
+    invalidateDraft, actionDisplayLabel, onActionSelect: handleActionSelect,
+    devModeAvailable: canUseDevMode,
+    onMoreToggle: () => { state.terminalMoreOpen = !state.terminalMoreOpen; render(); },
+    onPanelToggle: (key) => {
+      if (state.openPanels.has(key)) state.openPanels.delete(key);
+      else state.openPanels.add(key);
+      render();
+    },
+    onPrimaryAction: () => { void handlePrimaryAction(); },
+    onInlinePqSubmit: (mode, password) => { void tradeActions().handleInlinePqSubmit(mode, password); },
+    onCancelInlinePq: () => {
+      state.inlinePqPrompt = false;
+      state.ksStatusKind = 'info';
+      pendingFocusId = 'orderPrimaryCta';
+      render();
+    },
+    onClaimRefund: (isCol) => { void tradeActions().handleClaimRefund(isCol); },
+    onResetDraft: () => {
+      state.built = null; state.lastTxSent = false; state.localTestApplied = false;
+      state.buildError = null; state.signError = null;
+      state.poolAddressInput = ''; state.userPositionAddressInput = '';
+      state.userJettonWalletAddressInput = ''; state.wtonMasterInput = ''; state.recipientInput = '';
+      render();
+    },
+    onTxHistoryLink: () => { state.tradeBottomTab = 'history'; render(); },
+    onOpenTrade: (marketId) => openTradeForMarket(marketId),
+    onPairDropdownToggle: () => {
+      if (state.busy !== null) return;
+      state.pairDropdownOpen = !state.pairDropdownOpen;
+      state.chartOpenPopover = null;
+      state.walletMenuOpen = false;
+      render();
+    },
+    onChartModeSelect: (mode) => { setChartMode(mode); state.irmUtilPct = null; render(); },
+    onTimeframeSelect: (tf) => {
+      state.chartTimeframe = tf;
+      resetChartViewState();
+      const market = currentMarket();
+      if (market) ensureRealPoolHistoryFor(market);
+      normalizeChartMetricForMode();
+      render();
+    },
+    onChartPopoverToggle: (kind) => {
+      state.chartOpenPopover = state.chartOpenPopover === kind ? null : kind;
+      if (state.chartOpenPopover !== null) {
+        state.pairDropdownOpen = false;
+        state.walletMenuOpen = false;
+      }
+      render();
+    },
+    onChartLineStyleSelect: (style) => {
+      state.chartLineStyle = style;
+      state.chartOpenPopover = null;
+      render();
+    },
+    onChartOptionToggle: (key) => {
+      switch (key) {
+        case 'logScale':
+          state.chartLogScale = !state.chartLogScale;
+          break;
+        case 'showVolume':
+          state.chartShowVolume = !state.chartShowVolume;
+          break;
+        case 'showGrid':
+          state.chartShowGrid = !state.chartShowGrid;
+          break;
+        case 'showLastLine':
+          state.chartShowLastLine = !state.chartShowLastLine;
+          break;
+        case 'showMa7':
+          state.chartShowMa7 = !state.chartShowMa7;
+          break;
+        case 'showEma20':
+          state.chartShowEma20 = !state.chartShowEma20;
+          break;
+      }
+      render();
+    },
+    onChartResetView: () => {
+      state.chartViewStart = null;
+      state.chartViewEnd = null;
+      render();
+    },
+    onBottomTabSelect: (tab) => { state.tradeBottomTab = tab; render(); },
+    onSelectSlot: (slot) => {
+      if (state.selectedSlot === slot) return;
+      state.selectedSlot = slot; state.built = null; state.buildError = null; state.signError = null;
+      state.localTestApplied = false;
+      render();
+    },
+    slotLeafNext: (slot) => {
+      try { return keystoreRuntime.getLeafTracker().getNextLeafIndex(slot); } catch { return 0; }
+    },
+    modalMaxAmount: (market) => modalMaxAmount(tradeCtx(), market),
+    presetAmountFor: (market, pct) => presetAmountFor(tradeCtx(), market, pct),
+    primaryActionLabel: (market) => tradeActions().primaryActionLabel(market),
+    buildPostTradeHfDelta: (market, snapshot) => buildPostTradeHfDelta(tradeCtx(), market, snapshot),
+    onOpenSettings: (tab) => openSettings(tab ?? 'pq'),
+    keystoreVault, walletAddressRaw: () => walletAdapter.address?.raw ?? null,
+    walletMode: walletAdapter.mode,
+    walletSendTransaction: walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    walletConnectedChain,
+    runKytScreenedAction, fetchAccount, nextOpId, syncLeafTrackerFromKeystore, reconcileKeystoreFromVault,
+    setPendingFocus: (id) => { pendingFocusId = id; },
+    openWalletModal,
+    createEncryptedKeystore: (password) => actionCreateEncryptedKeystore(settingsCtx(), password),
+    unlockKeystore: (password) => actionUnlockKeystore(settingsCtx(), password),
+  };
+  return cachedTradeCtx;
+}
+
+function marketsCtx(): MarketsViewContext {
+  return {
+    state, t, tr, sortedMarkets, currentMarket, currentMetrics, resolveActivePositionRecord,
+    liveHfValue: (market) => {
+      const snapshot = buildUiSnapshot(tradeCtx(), market);
+      return resolveLiveHfForContext(tradeCtx(), market, snapshot);
+    },
+    walletConnected: () => walletAdapter.address !== null,
+    ensureSparklineHistory: (marketId) => ensureMarketSparklineHistory(marketId),
+    onOpenTrade: (marketId) => openTradeForMarket(marketId),
+    onOpenMigration: () => openSettings('migration'),
+    onRetryMarkets: () => {
+      void reloadData();
+    },
+  };
+}
+
+function swapCtx(): SwapViewContext {
+  return {
+    state: state.swap,
+    lang: () => state.lang,
+    mode: () => state.mode,
+    tr,
+    livePrices: () => state.livePrices,
+    walletConnected: () => walletAdapter.address !== null,
+    walletAddressRaw: () => walletAdapter.address?.raw ?? null,
+    walletMode: () => walletAdapter.mode,
+    walletConnectedChain: () => walletAdapter.connectedChain,
+    walletSendTransaction: () =>
+      walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    walletBalances: () => {
+      if (state.mode === 'demo' && walletAdapter.address) {
+        return (
+          state.walletBalances ?? deriveLocalTestWalletBalances(walletAdapter.address.raw)
+        );
+      }
+      return state.walletBalances;
+    },
+    openWalletModal: () => openWalletModal(),
+    refreshWalletBalances: async () => {
+      const gen = walletRequestGen;
+      await refreshWalletBalances(true);
+      if (gen !== walletRequestGen) return;
+      syncLocalTestAccountState();
+    },
+    applyDemoSwap: (params) => {
+      if (state.mode !== 'demo') {
+        return {
+          ok: false,
+          error: tr(
+            'Локальный обмен доступен только в демо-режиме',
+            'Local swap is available only in demo mode'
+          ),
+        };
+      }
+      const keyFor = (token: string): 'ton' | 'usdt' | 'tston' | null =>
+        token === 'GRAM'
+          ? 'ton'
+          : token === 'USDT'
+            ? 'usdt'
+            : token === 'tsTON'
+              ? 'tston'
+              : null;
+      const offerKey = keyFor(params.offerToken);
+      const askKey = keyFor(params.askToken);
+      if (!offerKey || !askKey || offerKey === askKey) {
+        return { ok: false, error: tr('Некорректная пара токенов', 'Invalid token pair') };
+      }
+      if (
+        !Number.isFinite(params.offerAmount) ||
+        params.offerAmount <= 0 ||
+        !Number.isFinite(params.askAmount) ||
+        params.askAmount <= 0
+      ) {
+        return { ok: false, error: tr('Некорректная сумма обмена', 'Invalid swap amount') };
+      }
+      const reserve = offerKey === 'ton' ? NATIVE_TON_GAS_RESERVE : 0;
+      const available = state.localLedger[offerKey] - reserve;
+      if (params.offerAmount > available + 1e-9) {
+        return {
+          ok: false,
+          error: tr(
+            `Недостаточно ${displayTokenSymbol(params.offerToken)} на балансе`,
+            `Insufficient ${displayTokenSymbol(params.offerToken)} balance`
+          ),
+        };
+      }
+      const next: LocalTestLedgerState = {
+        ton: state.localLedger.ton,
+        usdt: state.localLedger.usdt,
+        tston: state.localLedger.tston,
+        positions: { ...state.localLedger.positions },
+      };
+      next[offerKey] = Math.max(0, next[offerKey] - params.offerAmount);
+      next[askKey] = next[askKey] + params.askAmount;
+      state.localLedger = next;
+      saveLocalTestLedger(next);
+      syncLocalTestAccountState();
+      return { ok: true };
+    },
+    currentNetworkId,
+    switchNetworkMode: (mode) => selectMode(mode),
+    showToast,
+    rerender: render,
+    fetchPriceHistory: (marketId, timeframe) =>
+      fetchLivePairPriceHistory(marketId, timeframe),
+  };
+}
+
+function settingsCtx(): SettingsPanelsContext {
+  return {
+    state, t, tr, rerender: render, copyText, showToast, keystoreVault, syncLeafTrackerFromKeystore,
+    setLeafTrackerBroken: keystoreRuntime.setLeafTrackerBroken,
+    reconcileKeystoreFromVault: () => actionReconcileKeystoreFromVault(settingsCtx()),
+    applyCustomUrl,
+    onKeystoreCreated: (keystoreJson) => { openMandatoryRecoveryBackup(keystoreJson); },
+    createEncryptedKeystore: (pw) => actionCreateEncryptedKeystore(settingsCtx(), pw),
+    unlockKeystore: (pw) => actionUnlockKeystore(settingsCtx(), pw),
+    exportKeystore: (pw) => actionExportKeystore(settingsCtx(), pw),
+    importKeystore: (pw) => actionImportKeystore(settingsCtx(), pw),
+    lockKeystore: () => actionLockKeystore(settingsCtx()),
+    reserveDeviceLeaf: (slot) => actionReserveDeviceLeaf(settingsCtx(), slot),
+    handleLoadWasmDev,
+    handleKytWidgetCheck: () => actionKytWidgetCheck(settingsCtx()),
+    handleKytRefresh: () => actionKytRefresh(settingsCtx()),
+    refreshKytScreening,
+    handleBuildMigrationStep1: () => actionBuildMigrationStep1(settingsCtx()),
+    handleBuildMigrationStep2: () => actionBuildMigrationStep2(settingsCtx()),
+    handleMigrationTonConnectSend: (step) => actionMigrationTonConnectSend(settingsCtx(), step),
+    handleSelectMigrationMarket,
+    onSelectSlot: (slot) => {
+      if (state.selectedSlot === slot) return;
+      state.selectedSlot = slot; state.built = null; state.buildError = null; state.signError = null;
+      state.localTestApplied = false;
+      render();
+    },
+    actionDisplayLabel, currentMarket, currentMetrics, sortedMarkets,
+    leafTracker: keystoreRuntime.getLeafTracker(),
+    leafTrackerBroken: keystoreRuntime.getLeafTrackerBroken(),
+    tonConnectReady: walletAdapter.mode === 'tonconnect',
+    currentNetworkId, nextOpId, fetchAccount, runKytScreenedAction,
+    localTestAccountFor: (address) => buildLocalTestAccountIfApplicable(address),
+    fetchOracleProofIfNeeded: (marketId, action, hasDebt) =>
+      fetchOracleProofIfNeeded(tradeCtx(), marketId, action, hasDebt),
+    walletAddressRaw: () => walletAdapter.address?.raw ?? null,
+    walletMode: walletAdapter.mode,
+    walletSendTransaction: walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    walletConnectedChain,
+    walletGeneration: () => walletRequestGen,
+    resolveTonConnectDestination: (built) => resolveTonConnectDestinationFor(built, state.mode),
+    selectNetworkMode: (mode) => selectMode(mode),
+    setDevModeUnlocked: (unlocked) => setDevModeUnlocked(unlocked),
+    devModeAvailable: canUseDevMode,
+    connectDemoWallet: () => connectDemoTestWallet(),
+    resetTestBalances: () => resetTestBalances(),
+    refreshNetworkData: () => {
+      void reloadData();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic widgets + render loop
+// ---------------------------------------------------------------------------
+
+const sparklineHistoryInFlight = new Set<number>();
+const sparklineHistoryLastAttempt = new Map<number, number>();
+const sparklineHistoryFetchedAt = new Map<number, number>();
+const SPARKLINE_HISTORY_TTL_MS = 60_000;
+
+function ensureMarketSparklineHistory(marketId: number, force = false): void {
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
+  const now = Date.now();
+  const key = `${marketId}:7d`;
+  const existing = state.livePriceHistory[key];
+  if (existing && existing.points.length > 0) {
+    const fetchedAt = sparklineHistoryFetchedAt.get(marketId) ?? 0;
+    if (!force && now - fetchedAt < SPARKLINE_HISTORY_TTL_MS) return;
+  }
+  if (sparklineHistoryInFlight.has(marketId)) return;
+  const lastAttempt = sparklineHistoryLastAttempt.get(marketId) ?? 0;
+  if (!force && now - lastAttempt < 15_000) return;
+  sparklineHistoryLastAttempt.set(marketId, now);
+  sparklineHistoryInFlight.add(marketId);
+  void fetchLivePairPriceHistory(marketId, '7d')
+    .then((result) => {
+      if (!result || result.points.length === 0) return;
+      state.livePriceHistory[key] = result;
+      sparklineHistoryFetchedAt.set(marketId, Date.now());
+      if (state.route === 'markets') {
+        drawMarketSparklines(marketsCtx());
+      } else if (
+        state.route === 'trade' &&
+        state.chartMetric === 'price' &&
+        state.chartTimeframe === '7d'
+      ) {
+        redrawExchangeChart(tradeCtx());
+      }
+    })
+    .catch(() => {
+      // Leave the calm sparkline placeholder until real history is available.
+    })
+    .finally(() => {
+      sparklineHistoryInFlight.delete(marketId);
+    });
+}
+
+let irmResizeObserver: ResizeObserver | null = null;
+let poolChartResizeObserver: ResizeObserver | null = null;
+
+function mountDynamicWidgets(): void {
+  if (document.getElementById('irmCanvas')) {
+    redrawInlineIrmChart(tradeCtx());
+    const wrap = document.getElementById('irmInlineWrap');
+    if (wrap && typeof ResizeObserver !== 'undefined') {
+      irmResizeObserver = new ResizeObserver(() => {
+        redrawInlineIrmChart(tradeCtx());
+      });
+      irmResizeObserver.observe(wrap);
+    }
+  }
+  if (document.querySelector('canvas.sparkline-canvas[data-spark-market]')) {
+    drawMarketSparklines(marketsCtx());
+    for (const market of sortedMarkets()) ensureMarketSparklineHistory(market.marketId);
+  }
+  if (document.getElementById('poolExchangeCanvas')) {
+    redrawExchangeChart(tradeCtx());
+    const wrap = document.getElementById('poolChartWrap');
+    if (wrap && typeof ResizeObserver !== 'undefined') {
+      poolChartResizeObserver = new ResizeObserver(() => {
+        redrawExchangeChart(tradeCtx());
+      });
+      poolChartResizeObserver.observe(wrap);
+    }
+  }
+  if (document.getElementById('swapChartCanvas')) {
+    redrawSwapChart(swapCtx());
+    maybeScheduleSwapQuote(swapCtx());
+  }
+  if (state.route === 'trade') {
+    ensureSelectedMarketRealPoolHistory();
+    if (state.chartMetric === 'price') {
+      const market = currentMarket();
+      if (market) void ensureLivePriceHistory(tradeCtx(), market, state.chartTimeframe);
+    }
+  }
+  if (document.getElementById('oracleCurrent')) startOracleFeed(settingsCtx());
+}
+
+interface FocusSnapshot {
+  id: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+}
+
+function captureFocusSnapshot(): FocusSnapshot | null {
+  if (typeof document === 'undefined') return null;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !active.id) return null;
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+    try {
+      selectionStart = active.selectionStart;
+      selectionEnd = active.selectionEnd;
+    } catch {
+      // Input types without text selection throw.
+    }
+  }
+  return { id: active.id, selectionStart, selectionEnd };
+}
+
+function focusById(targetId: string, snapshot: FocusSnapshot | null): void {
+  const node = document.getElementById(targetId);
+  if (!(node instanceof HTMLElement)) return;
+  try {
+    node.focus({ preventScroll: true });
+  } catch {
+    try {
+      node.focus();
+    } catch {
+      return;
+    }
+  }
+  if (
+    snapshot &&
+    snapshot.selectionStart !== null &&
+    snapshot.selectionEnd !== null &&
+    (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement)
+  ) {
+    try {
+      node.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+    } catch {
+      // Ignore non-text inputs.
+    }
+  }
+}
+
+function render(): void {
+  document.documentElement.lang = 'en';
+  document.title = 'Tinta App — Lending & Swaps on TON';
+  normalizeChartMetricForMode();
+  const focusSnapshot = captureFocusSnapshot();
+  if (irmResizeObserver) {
+    irmResizeObserver.disconnect();
+    irmResizeObserver = null;
+  }
+  if (poolChartResizeObserver) {
+    poolChartResizeObserver.disconnect();
+    poolChartResizeObserver = null;
+  }
+  stopPoolChartPulse();
+  stopOracleFeed();
+
+  const root = document.getElementById('app');
+  if (!root) return;
+  const activeId = focusSnapshot ? focusSnapshot.id : null;
+  const selectionSnapshot =
+    focusSnapshot &&
+    focusSnapshot.selectionStart !== null &&
+    focusSnapshot.selectionEnd !== null
+      ? focusSnapshot
+      : null;
+  const shell = el('div', 'app-shell');
+  shell.append(buildTopBar());
+  const main = el('main', 'app-main');
+  main.id = 'top';
+  const networkMismatchBanner = buildNetworkMismatchBanner();
+  if (networkMismatchBanner) main.append(networkMismatchBanner);
+  if (state.dataError) {
+    main.append(el('div', 'banner', `${tr('Индексер:', 'Indexer:')} ${state.dataError}`));
+  }
+  if (state.accountError) {
+    main.append(el('div', 'banner compact', state.accountError));
+  }
+  if (state.loading) {
+    main.append(el('div', 'status-line', t('loading_indexer')));
+  }
+  main.append(...buildRouteContent());
+  shell.append(main);
+  shell.append(buildBottomBar());
+  if (state.settingsOpen) shell.append(buildSettingsDrawer());
+  const staleRecoveryModal = document.getElementById('recoveryModalBackdrop');
+  if (staleRecoveryModal) staleRecoveryModal.remove();
+  root.replaceChildren(shell);
+  if (state.recoveryModalOpen) {
+    const recoveryModal = buildRecoveryModalNode();
+    recoveryModal.id = 'recoveryModalBackdrop';
+    document.body.appendChild(recoveryModal);
+  }
+  mountDynamicWidgets();
+
+  const promptNowOpen =
+    state.inlinePqPrompt &&
+    !state.unlockedKeystore &&
+    document.getElementById('inline-pq-prompt') !== null;
+  const pending = pendingFocusId;
+  pendingFocusId = null;
+  let targetId: string | null = pending;
+  if (!targetId && promptNowOpen && !inlinePromptWasOpen) targetId = 'inline-pq-password';
+  if (!targetId && state.settingsOpen && !focusSnapshot) targetId = 'settingsCloseBtn';
+  if (!targetId && activeId) targetId = activeId;
+  if (targetId) {
+    const restoreSelection = selectionSnapshot && selectionSnapshot.id === targetId ? selectionSnapshot : null;
+    focusById(targetId, restoreSelection);
+  }
+  if (state.recoveryModalOpen) {
+    const card = getRecoveryModalCard();
+    const active = document.activeElement;
+    if (!card || !(active instanceof Node) || !card.contains(active)) {
+      focusFirstRecoveryControl();
+    }
+  }
+  inlinePromptWasOpen = promptNowOpen;
+}
+
+// ---------------------------------------------------------------------------
+// App bootstrap
+// ---------------------------------------------------------------------------
+
+const shaderHandle = initAsciiShader({ canvasId: 'asciiBg', preset: 'app' });
+
+window.addEventListener('keydown', (event) => {
+  if (state.recoveryModalOpen) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      // Mandatory first-key backup gate cannot be dismissed with Escape.
+      if (state.recoveryModalMode !== 'mandatory-backup') closeRecoveryModal();
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapRecoveryFocus(event);
+    }
+    return;
+  }
+  if (state.settingsOpen && event.key === 'Tab') {
+    if (!event.defaultPrevented) trapSettingsFocus(event);
+    return;
+  }
+  if (event.key !== 'Escape') return;
+  if (state.settingsOpen) {
+    closeSettings();
+  } else if (state.chartOpenPopover !== null) {
+    state.chartOpenPopover = null;
+    render();
+  } else if (state.pairDropdownOpen) {
+    state.pairDropdownOpen = false;
+    pendingFocusId = 'pairDropdownBtn';
+    render();
+  } else if (state.walletMenuOpen) {
+    closeWalletMenu(true);
+  }
+});
+
+document.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const pathIncludes = (selector: string): boolean =>
+    path.some((node) => node instanceof Element && node.matches(selector)) ||
+    (target !== null && target.closest(selector) !== null);
+  let needsRender = false;
+  if (state.chartOpenPopover !== null && !pathIncludes('.chart-dropdown-wrap')) {
+    state.chartOpenPopover = null;
+    needsRender = true;
+  }
+  if (state.pairDropdownOpen && !pathIncludes('.pair-dropdown-wrap')) {
+    state.pairDropdownOpen = false;
+    needsRender = true;
+  }
+  if (state.walletMenuOpen && !pathIncludes('#walletPopover') && !pathIncludes('#navWalletCta')) {
+    state.walletMenuOpen = false;
+    pendingFocusId = 'navWalletCta';
+    needsRender = true;
+  }
+  if (needsRender) render();
+});
+
+window.addEventListener('hashchange', () => {
+  syncRouteFromHash();
+});
+
+window.addEventListener(
+  'resize',
+  () => {
+    redrawInlineIrmChart(tradeCtx());
+    redrawExchangeChart(tradeCtx());
+    redrawSwapChart(swapCtx());
+  },
+  { passive: true }
+);
+
+walletAdapter.setTonConnectUiLanguage('en');
+subscribeWalletChanges();
+normalizeActiveTradeAction();
+render();
+void reloadData();
+void refreshLivePrices();
+void restoreWalletSessionOnStartup();
+const dataRefreshTimer = window.setInterval(() => {
+  void refreshData();
+}, 12_000);
+const livePricesTimer = window.setInterval(() => {
+  void refreshLivePrices();
+}, 30_000);
+window.addEventListener('pagehide', () => {
+  clearInterval(dataRefreshTimer);
+  clearInterval(livePricesTimer);
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  shaderHandle.destroy();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    void refreshData();
+    void refreshLivePrices();
+    if (state.route === 'trade' && document.getElementById('poolExchangeCanvas')) {
+      redrawExchangeChart(tradeCtx());
+    }
+    if (state.route === 'swap' && document.getElementById('swapChartCanvas')) {
+      redrawSwapChart(swapCtx());
+    }
+  }
+});

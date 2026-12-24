@@ -1,0 +1,27 @@
+[package]
+name = "aegis-sentinel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aegis TON-PQ 24/7 read-only security invariant and anomaly watchdog"
+
+[[bin]]
+name = "aegis-sentinel"
+path = "src/main.rs"
+
+[lib]
+name = "aegis_sentinel"
+path = "src/lib.rs"
+
+[dependencies]
+aegis-core.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,1350 @@
+/**
+ * STON.fi Swap view for the standalone Aegis Exchange App.
+ *
+ * Swiss two-column layout: real TonAPI pair price history on the left
+ * (`drawPoolChart`) and a sticky `.glass-card.order-ticket-card` on the right.
+ * All DOM is built through the CSP-safe helpers in `./dom`: zero markup-string
+ * sinks, zero inline styles, zero external CDNs. Quotes are debounced (300 ms) and
+ * guarded by a generation counter so stale simulations never overwrite a fresh
+ * input/token/slippage change.
+ */
+
+import {
+  buildStonFiSwapTx,
+  simulateStonFiSwap,
+  STONFI_ATTRIBUTION,
+  type StonFiSwapSimulation,
+  type StonFiTokenId,
+} from '../stonfiClient';
+import {
+  drawPoolChart,
+  type PoolChartPoint,
+  type PoolChartTimeframe,
+} from '../poolChart';
+import type {
+  LiveMarketPricesSnapshot,
+  LivePriceHistoryResult,
+  WalletTokenBalances,
+} from '../livePrices';
+import type { TonConnectRequest } from '../walletAdapter';
+import { sanitizeAmountInput } from '../sanitize';
+import { buildTokenIcon } from '../tokenIcons';
+import { el, button, setChildren } from './dom';
+import {
+  displayPairLabel,
+  displayTokenSymbol,
+  fmtPct,
+  fmtPriceUsd,
+  fmtUsd,
+} from './format';
+import type { UiLang } from './i18n';
+import {
+  expectedChainForMode,
+  isWalletChainMismatch,
+  swapNetworkBlockReason,
+} from '../networkGuard';
+
+// ---------------------------------------------------------------------------
+// Constants & types
+// ---------------------------------------------------------------------------
+
+/** Native GRAM kept in the wallet for network gas when selling GRAM. */
+const SWAP_GRAM_GAS_RESERVE = 0.5;
+
+const SWAP_QUOTE_DEBOUNCE_MS = 300;
+const SWAP_SLIPPAGE_OPTIONS = [0.5, 1, 2] as const;
+const SWAP_TOKEN_IDS: readonly StonFiTokenId[] = ['GRAM', 'USDT', 'tsTON'];
+
+export type SwapChartTimeframe = '24h' | '7d' | '30d';
+export type SwapPairId = 'GRAM/USDT' | 'tsTON/USDT' | 'tsTON/GRAM';
+export type SwapUiMode = 'mainnet' | 'testnet' | 'demo';
+
+export interface SwapReceipt {
+  kind: 'ok' | 'error';
+  title: string;
+  detail: string;
+  hash?: string;
+  hashLabel?: string;
+  timeSec: number;
+}
+
+export interface SwapViewState {
+  offerToken: StonFiTokenId;
+  askToken: StonFiTokenId;
+  offerInput: string;
+  slippagePct: number;
+  simulation: StonFiSwapSimulation | null;
+  simulationError: string | null;
+  simulationLoading: boolean;
+  quoteGeneration: number;
+  chartTimeframe: SwapChartTimeframe;
+  receipt: SwapReceipt | null;
+  busy: boolean;
+}
+
+export interface SwapDemoApplyParams {
+  offerToken: StonFiTokenId;
+  offerAmount: number;
+  askToken: StonFiTokenId;
+  askAmount: number;
+}
+
+export interface SwapViewContext {
+  state: SwapViewState;
+  lang(): UiLang;
+  mode(): SwapUiMode;
+  tr(ru: string, en: string): string;
+  livePrices(): LiveMarketPricesSnapshot | null;
+  walletConnected(): boolean;
+  walletAddressRaw(): string | null;
+  walletMode(): 'watch' | 'tonconnect' | null;
+  walletConnectedChain(): string | null;
+  walletSendTransaction(): ((tx: TonConnectRequest) => Promise<{ boc?: string } | void>) | null;
+  walletBalances(): WalletTokenBalances | null;
+  openWalletModal(): void;
+  refreshWalletBalances(): Promise<void>;
+  applyDemoSwap(params: SwapDemoApplyParams): { ok: boolean; error?: string };
+  currentNetworkId(): number;
+  switchNetworkMode?(mode: 'mainnet' | 'testnet' | 'demo'): void;
+  showToast(message: string): void;
+  rerender(): void;
+  fetchPriceHistory(
+    marketId: number,
+    timeframe: SwapChartTimeframe
+  ): Promise<LivePriceHistoryResult | null>;
+}
+
+interface SwapPairMeta {
+  id: SwapPairId;
+  base: StonFiTokenId;
+  quote: StonFiTokenId;
+  marketId: number;
+}
+
+const SWAP_PAIRS: readonly SwapPairMeta[] = [
+  { id: 'GRAM/USDT', base: 'GRAM', quote: 'USDT', marketId: 0 },
+  { id: 'tsTON/USDT', base: 'tsTON', quote: 'USDT', marketId: 1 },
+  { id: 'tsTON/GRAM', base: 'tsTON', quote: 'GRAM', marketId: 2 },
+];
+
+const SWAP_CHART_TIMEFRAMES: ReadonlyArray<{
+  id: SwapChartTimeframe;
+  labelRu: string;
+  labelEn: string;
+}> = [
+  { id: '24h', labelRu: '24Ч', labelEn: '24H' },
+  { id: '7d', labelRu: '7Д', labelEn: '7D' },
+  { id: '30d', labelRu: '1М', labelEn: '1M' },
+];
+
+export function createSwapViewState(): SwapViewState {
+  return {
+    offerToken: 'GRAM',
+    askToken: 'USDT',
+    offerInput: '',
+    slippagePct: 1,
+    simulation: null,
+    simulationError: null,
+    simulationLoading: false,
+    quoteGeneration: 0,
+    chartTimeframe: '7d',
+    receipt: null,
+    busy: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+export function swapPairForTokens(
+  offer: StonFiTokenId,
+  ask: StonFiTokenId
+): SwapPairMeta {
+  const found = SWAP_PAIRS.find(
+    (pair) =>
+      (pair.base === offer && pair.quote === ask) ||
+      (pair.base === ask && pair.quote === offer)
+  );
+  return found ?? SWAP_PAIRS[0]!;
+}
+
+export function resolveSwapPairLiveRate(
+  snapshot: LiveMarketPricesSnapshot | null | undefined,
+  pairId: SwapPairId
+): number | null {
+  if (!snapshot) return null;
+  const valid = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0;
+  const ton = snapshot.TON?.priceUsd;
+  const tston = snapshot.tsTON?.priceUsd;
+  const usdt = snapshot.USDT?.priceUsd ?? 1;
+  if (pairId === 'GRAM/USDT') {
+    return valid(ton) && valid(usdt) ? ton / usdt : null;
+  }
+  if (pairId === 'tsTON/USDT') {
+    return valid(tston) && valid(usdt) ? tston / usdt : null;
+  }
+  return valid(tston) && valid(ton) ? tston / ton : null;
+}
+
+function formatSwapPairRate(pairId: SwapPairId, rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate) || rate <= 0) return '—';
+  if (pairId === 'tsTON/GRAM') return `${rate.toFixed(4)} GRAM`;
+  return fmtPriceUsd(rate);
+}
+
+function tokenUsdPrice(
+  snapshot: LiveMarketPricesSnapshot | null | undefined,
+  token: StonFiTokenId
+): number | null {
+  if (token === 'USDT') {
+    const price = snapshot?.USDT?.priceUsd;
+    return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : 1;
+  }
+  if (!snapshot) return null;
+  const price = token === 'GRAM' ? snapshot.TON?.priceUsd : snapshot.tsTON?.priceUsd;
+  return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
+}
+
+function tokenIconSymbol(token: StonFiTokenId): string {
+  // Self-hosted icon keys stay TON for the native GRAM asset.
+  return token === 'GRAM' ? 'TON' : token;
+}
+
+function walletBalanceKey(token: StonFiTokenId): 'ton' | 'usdt' | 'tston' {
+  if (token === 'GRAM') return 'ton';
+  if (token === 'USDT') return 'usdt';
+  return 'tston';
+}
+
+function balanceForToken(ctx: SwapViewContext, token: StonFiTokenId): number | null {
+  if (!ctx.walletConnected()) return null;
+  const balances = ctx.walletBalances();
+  if (!balances) return null;
+  const value = balances[walletBalanceKey(token)];
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function spendableBalance(ctx: SwapViewContext, token: StonFiTokenId): number | null {
+  const balance = balanceForToken(ctx, token);
+  if (balance === null) return null;
+  const reserve = token === 'GRAM' ? SWAP_GRAM_GAS_RESERVE : 0;
+  return Math.max(0, balance - reserve);
+}
+
+function formatPlainAmount(value: number, decimals = 6): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const fixed = value.toFixed(decimals);
+  return fixed.replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function parseOfferAmount(raw: string): number | null {
+  const sanitized = sanitizeAmountInput(raw);
+  if (!sanitized) return null;
+  const parsed = Number.parseFloat(sanitized);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function formatBalanceText(ctx: SwapViewContext, token: StonFiTokenId): string {
+  const balance = balanceForToken(ctx, token);
+  if (balance === null) return '—';
+  return `${formatPlainAmount(balance, 6)} ${displayTokenSymbol(token)}`;
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err) return err;
+  return fallback;
+}
+
+function sourceDisplay(source: string | undefined): string {
+  if (!source) return 'TonAPI';
+  return source
+    .split('+')
+    .map((part) => {
+      const normalized = part.trim().toLowerCase();
+      if (normalized === 'tonapi') return 'TonAPI';
+      if (normalized === 'defillama') return 'DeFiLlama';
+      return part.trim();
+    })
+    .filter((part) => part.length > 0)
+    .join(' + ');
+}
+
+// ---------------------------------------------------------------------------
+// Chart history cache + drawing
+// ---------------------------------------------------------------------------
+
+interface SwapHistoryCacheEntry {
+  result: LivePriceHistoryResult | null;
+  fetchedAtMs: number;
+}
+
+const SWAP_HISTORY_TTL_MS = 60_000;
+const swapHistoryCache = new Map<string, SwapHistoryCacheEntry>();
+const swapHistoryInFlight = new Set<string>();
+
+function historySeries(result: LivePriceHistoryResult | null): PoolChartPoint[] {
+  if (!result || !Array.isArray(result.points)) return [];
+  const points: PoolChartPoint[] = [];
+  for (const point of result.points) {
+    if (
+      !point ||
+      typeof point.timestampSec !== 'number' ||
+      !Number.isFinite(point.timestampSec) ||
+      typeof point.price !== 'number' ||
+      !Number.isFinite(point.price) ||
+      point.price <= 0
+    ) {
+      continue;
+    }
+    points.push({
+      timestampSec: point.timestampSec,
+      tvlUsd: 0,
+      netFlowUsd: 0,
+      volumeUsd: 0,
+      supplyAprPct: 0,
+      borrowAprPct: 0,
+      priceUsd: point.price,
+      utilizationPct: 0,
+    });
+  }
+  return points;
+}
+
+function setChartOverlay(title: string, sub: string, visible: boolean): void {
+  const overlay = document.getElementById('swapChartOverlay');
+  const titleEl = document.getElementById('swapChartOverlayTitle');
+  const subEl = document.getElementById('swapChartOverlaySub');
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = sub;
+  if (overlay instanceof HTMLElement) overlay.hidden = !visible;
+}
+
+function updateSwapChartHeader(ctx: SwapViewContext, source?: string): void {
+  const pair = swapPairForTokens(ctx.state.offerToken, ctx.state.askToken);
+  const pairLabel = document.getElementById('swapChartPairLabel');
+  if (pairLabel) pairLabel.textContent = displayPairLabel(pair.base, pair.quote);
+  const rateEl = document.getElementById('swapChartLiveRate');
+  if (rateEl) {
+    const rate = resolveSwapPairLiveRate(ctx.livePrices(), pair.id);
+    rateEl.textContent = formatSwapPairRate(pair.id, rate);
+  }
+  const sourceEl = document.getElementById('swapChartSource');
+  if (sourceEl && source !== undefined) sourceEl.textContent = sourceDisplay(source);
+}
+
+function clearSwapCanvas(canvas: HTMLCanvasElement): void {
+  try {
+    const context = canvas.getContext('2d');
+    if (context) {
+      context.clearRect(0, 0, Math.max(1, canvas.width), Math.max(1, canvas.height));
+    }
+  } catch {
+    // Restricted or mock canvas contexts are safe to ignore.
+  }
+}
+
+export function redrawSwapChart(ctx: SwapViewContext): void {
+  if (typeof document === 'undefined') return;
+  const canvas = document.getElementById('swapChartCanvas');
+  if (!(canvas instanceof HTMLCanvasElement)) return;
+  const pair = swapPairForTokens(ctx.state.offerToken, ctx.state.askToken);
+  const timeframe = ctx.state.chartTimeframe;
+  const key = `${pair.id}:${timeframe}`;
+  const cached = swapHistoryCache.get(key);
+  const fresh = Boolean(cached && Date.now() - cached.fetchedAtMs < SWAP_HISTORY_TTL_MS);
+  let result = cached ? cached.result : null;
+
+  updateSwapChartHeader(ctx, result?.source);
+
+  if (!fresh) {
+    if (!cached) {
+      setChartOverlay(
+        ctx.tr('Загрузка истории…', 'Loading history…'),
+        ctx.tr('Реальные цены TonAPI', 'Real TonAPI prices'),
+        true
+      );
+      clearSwapCanvas(canvas);
+    }
+    if (!swapHistoryInFlight.has(key)) {
+      swapHistoryInFlight.add(key);
+      void ctx
+        .fetchPriceHistory(pair.marketId, timeframe)
+        .then((res) => {
+          swapHistoryCache.set(key, { result: res, fetchedAtMs: Date.now() });
+        })
+        .catch(() => {
+          swapHistoryCache.set(key, { result: null, fetchedAtMs: Date.now() });
+        })
+        .finally(() => {
+          swapHistoryInFlight.delete(key);
+          redrawSwapChart(ctx);
+        });
+    }
+  }
+
+  const series = historySeries(result);
+  if (series.length < 2) {
+    updateSwapChartHeader(ctx, result?.source ?? '—');
+    if (fresh) {
+      clearSwapCanvas(canvas);
+      setChartOverlay(
+        ctx.tr('Нет истории цен', 'No price history'),
+        ctx.tr(
+          'TonAPI не вернул точки для выбранной пары',
+          'TonAPI returned no points for this pair'
+        ),
+        true
+      );
+    }
+    return;
+  }
+
+  const wrap = document.getElementById('swapChartWrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : canvas.getBoundingClientRect();
+  const cssW = Math.max(180, Math.round(rect && rect.width > 0 ? rect.width : 720));
+  const cssH = Math.max(160, Math.round(rect && rect.height > 0 ? rect.height : 340));
+  const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+  const targetW = Math.max(1, Math.round(cssW * dpr));
+  const targetH = Math.max(1, Math.round(cssH * dpr));
+  if (canvas.width !== targetW) canvas.width = targetW;
+  if (canvas.height !== targetH) canvas.height = targetH;
+  let context: CanvasRenderingContext2D | null = null;
+  try {
+    context = canvas.getContext('2d');
+  } catch {
+    context = null;
+  }
+  if (!context) {
+    setChartOverlay(
+      ctx.tr('График недоступен', 'Chart unavailable'),
+      '',
+      true
+    );
+    return;
+  }
+  if (typeof context.setTransform === 'function') context.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawPoolChart(context, {
+    width: cssW,
+    height: cssH,
+    series,
+    metric: 'price',
+    timeframe: timeframe as PoolChartTimeframe,
+    lang: ctx.lang(),
+    hoverNormX: null,
+    colSymbol: displayTokenSymbol(pair.base),
+    loanSymbol: displayTokenSymbol(pair.quote),
+    lineStyle: 'area',
+    logScale: false,
+    showVolume: false,
+    showGrid: true,
+    showLastLine: true,
+    showMa7: false,
+    showEma20: false,
+    quoteUnit: pair.quote === 'USDT' ? '$' : displayTokenSymbol(pair.quote),
+  });
+  setChartOverlay('', '', false);
+  updateSwapChartHeader(ctx, result?.source);
+}
+
+// ---------------------------------------------------------------------------
+// Quote simulation (debounced + generation guard)
+// ---------------------------------------------------------------------------
+
+const swapQuoteTimers = new WeakMap<SwapViewState, ReturnType<typeof setTimeout>>();
+
+function cancelSwapQuoteTimer(state: SwapViewState): void {
+  const timer = swapQuoteTimers.get(state);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    swapQuoteTimers.delete(state);
+  }
+}
+
+function invalidateSwapQuote(ctx: SwapViewContext): void {
+  cancelSwapQuoteTimer(ctx.state);
+  ctx.state.quoteGeneration += 1;
+  ctx.state.simulation = null;
+  ctx.state.simulationError = null;
+  ctx.state.simulationLoading = false;
+}
+
+function quoteErrorText(ctx: SwapViewContext, err: unknown): string {
+  return errorMessage(
+    err,
+    ctx.tr('Не удалось получить котировку STON.fi', 'Failed to fetch STON.fi quote')
+  );
+}
+
+async function runSwapSimulation(
+  ctx: SwapViewContext,
+  generation: number,
+  amount: number,
+  offerToken: StonFiTokenId,
+  askToken: StonFiTokenId,
+  slippagePct: number
+): Promise<void> {
+  const state = ctx.state;
+  try {
+    const simulation = await simulateStonFiSwap({
+      offerToken,
+      askToken,
+      offerAmount: amount,
+      slippagePct,
+    });
+    if (state.quoteGeneration !== generation) return;
+    if (state.offerToken !== offerToken || state.askToken !== askToken) return;
+    if (state.slippagePct !== slippagePct) return;
+    if (parseOfferAmount(state.offerInput) !== amount) return;
+    state.simulation = simulation;
+    state.simulationError = null;
+    state.simulationLoading = false;
+  } catch (err) {
+    if (state.quoteGeneration !== generation) return;
+    state.simulation = null;
+    state.simulationError = quoteErrorText(ctx, err);
+    state.simulationLoading = false;
+  }
+  refreshSwapDom(ctx);
+}
+
+export function scheduleSwapSimulation(ctx: SwapViewContext, delayMs = SWAP_QUOTE_DEBOUNCE_MS): void {
+  const state = ctx.state;
+  cancelSwapQuoteTimer(state);
+  const generation = ++state.quoteGeneration;
+  const amount = parseOfferAmount(state.offerInput);
+  const validTokens = state.offerToken !== state.askToken;
+  state.simulation = null;
+  state.simulationError = null;
+  state.simulationLoading = Boolean(amount && validTokens);
+  refreshSwapDom(ctx);
+  if (!amount || !validTokens) return;
+
+  const offerToken = state.offerToken;
+  const askToken = state.askToken;
+  const slippagePct = state.slippagePct;
+  const timer = setTimeout(() => {
+    swapQuoteTimers.delete(state);
+    if (state.quoteGeneration !== generation) return;
+    void runSwapSimulation(ctx, generation, amount, offerToken, askToken, slippagePct);
+  }, Math.max(0, delayMs));
+  swapQuoteTimers.set(state, timer);
+}
+
+/** Schedule a quote only when an amount exists and no quote/error is already present. */
+export function maybeScheduleSwapQuote(ctx: SwapViewContext): void {
+  const state = ctx.state;
+  if (state.simulation || state.simulationLoading || state.simulationError) return;
+  if (swapQuoteTimers.has(state)) return;
+  if (!parseOfferAmount(state.offerInput)) return;
+  if (state.offerToken === state.askToken) return;
+  scheduleSwapSimulation(ctx, SWAP_QUOTE_DEBOUNCE_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Display helpers for the ticket
+// ---------------------------------------------------------------------------
+
+interface QuoteDisplay {
+  rate: string;
+  minAsk: string;
+  fee: string;
+  impact: string;
+  gas: string;
+  route: string;
+}
+
+function quoteDisplay(simulation: StonFiSwapSimulation | null): QuoteDisplay {
+  if (!simulation) {
+    return {
+      rate: '—',
+      minAsk: '—',
+      fee: '—',
+      impact: '—',
+      gas: '—',
+      route: '—',
+    };
+  }
+  const offerSymbol = displayTokenSymbol(simulation.offerToken);
+  const askSymbol = displayTokenSymbol(simulation.askToken);
+  const gasValue = Number.isFinite(simulation.estimatedGasTon)
+    ? Math.max(0, simulation.estimatedGasTon)
+    : 0;
+  return {
+    rate: `1 ${offerSymbol} = ${formatPlainAmount(simulation.swapRate, 6)} ${askSymbol}`,
+    minAsk: `${formatPlainAmount(simulation.minAskAmount, 6)} ${askSymbol}`,
+    fee: fmtPct(simulation.feePct, 2),
+    impact: fmtPct(simulation.priceImpactPct, 2),
+    gas: `~${gasValue.toFixed(2)} GRAM`,
+    route: `Router v${simulation.routerMajorVersion}.${simulation.routerMinorVersion}`,
+  };
+}
+
+function askUsdText(ctx: SwapViewContext): string {
+  const simulation = ctx.state.simulation;
+  if (!simulation) return '≈ —';
+  const price = tokenUsdPrice(ctx.livePrices(), simulation.askToken);
+  if (price === null) return '≈ —';
+  return `≈ ${fmtUsd(simulation.askAmount * price)}`;
+}
+
+function primaryCtaLabel(ctx: SwapViewContext): string {
+  const state = ctx.state;
+  if (state.busy) return ctx.tr('Отправка…', 'Submitting…');
+  if (!ctx.walletConnected()) return ctx.tr('Подключить кошелёк', 'Connect wallet');
+  const simulation = state.simulation;
+  if (!simulation) return ctx.tr('Обменять', 'Swap');
+  const offerText = `${formatPlainAmount(simulation.offerAmount)} ${displayTokenSymbol(simulation.offerToken)}`;
+  const askText = `${formatPlainAmount(simulation.askAmount)} ${displayTokenSymbol(simulation.askToken)}`;
+  return ctx.tr(`Обменять ${offerText} → ${askText}`, `Swap ${offerText} → ${askText}`);
+}
+
+function isPrimaryCtaEnabled(ctx: SwapViewContext): boolean {
+  if (ctx.state.busy) return false;
+  if (ctx.mode() === 'testnet') return false;
+  if (!ctx.walletConnected()) return true;
+  if (isWalletChainMismatch(ctx.mode(), ctx.walletConnectedChain())) return false;
+  return Boolean(ctx.state.simulation) && !ctx.state.simulationLoading;
+}
+
+function buildReceiptNode(receipt: SwapReceipt): HTMLElement {
+  const node = el(
+    'div',
+    receipt.kind === 'error' ? 'banner error swap-receipt' : 'tx-receipt-card swap-receipt'
+  );
+  node.id = 'swapReceipt';
+  node.append(el('div', 'swap-receipt-title', receipt.title));
+  if (receipt.detail) node.append(el('div', 'swap-receipt-detail', receipt.detail));
+  if (receipt.hash) {
+    const row = el('div', 'tx-receipt-row');
+    row.append(
+      el('span', 'muted', receipt.hashLabel ?? 'BOC'),
+      el('span', 'mono', receipt.hash)
+    );
+    node.append(row);
+  }
+  return node;
+}
+
+function receiptDetail(simulation: StonFiSwapSimulation): string {
+  return `${formatPlainAmount(simulation.offerAmount)} ${displayTokenSymbol(
+    simulation.offerToken
+  )} → ${formatPlainAmount(simulation.askAmount)} ${displayTokenSymbol(simulation.askToken)}`;
+}
+
+function updateQuoteDom(ctx: SwapViewContext): void {
+  const state = ctx.state;
+  const simulation = state.simulation;
+  const values = quoteDisplay(simulation);
+  const setText = (id: string, text: string): void => {
+    const node = document.getElementById(id);
+    if (node) node.textContent = text;
+  };
+  const details = document.getElementById('swapQuoteDetails');
+  if (details instanceof HTMLElement) details.hidden = !simulation;
+  setText('swapQuoteRate', values.rate);
+  setText('swapQuoteMinAsk', values.minAsk);
+  setText('swapQuoteFee', values.fee);
+  setText('swapQuoteImpact', values.impact);
+  setText('swapQuoteGas', values.gas);
+  setText('swapQuoteRoute', values.route);
+
+  setText(
+    'swapAskAmount',
+    simulation ? formatPlainAmount(simulation.askAmount) : '—'
+  );
+  setText('swapAskUsd', askUsdText(ctx));
+  setText('swapOfferUnit', displayTokenSymbol(state.offerToken));
+  setText('swapAskUnit', displayTokenSymbol(state.askToken));
+  setText('swapOfferBalance', formatBalanceText(ctx, state.offerToken));
+
+  const status = document.getElementById('swapQuoteStatus');
+  if (status instanceof HTMLElement) {
+    if (state.simulationError) {
+      status.textContent = state.simulationError;
+      status.className = 'status-line error swap-status';
+      status.hidden = false;
+    } else if (state.simulationLoading) {
+      status.textContent = ctx.tr('Расчёт курса…', 'Calculating quote…');
+      status.className = 'status-line swap-status';
+      status.hidden = false;
+    } else {
+      status.textContent = '';
+      status.className = 'status-line swap-status';
+      status.hidden = true;
+    }
+  }
+
+  const cta = document.getElementById('swapPrimaryCta');
+  if (cta instanceof HTMLButtonElement) {
+    cta.textContent = primaryCtaLabel(ctx);
+    cta.disabled = !isPrimaryCtaEnabled(ctx);
+  }
+
+  const receiptHost = document.getElementById('swapReceiptHost');
+  if (receiptHost) {
+    if (state.receipt) setChildren(receiptHost, buildReceiptNode(state.receipt));
+    else setChildren(receiptHost);
+  }
+}
+
+function refreshSwapDom(ctx: SwapViewContext): void {
+  if (typeof document === 'undefined') return;
+  updateQuoteDom(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+function selectSwapToken(
+  ctx: SwapViewContext,
+  side: 'offer' | 'ask',
+  token: StonFiTokenId
+): void {
+  const state = ctx.state;
+  if (side === 'offer') {
+    if (state.offerToken === token) return;
+    if (state.askToken === token) {
+      const previousOffer = state.offerToken;
+      state.offerToken = token;
+      state.askToken = previousOffer;
+    } else {
+      state.offerToken = token;
+    }
+  } else {
+    if (state.askToken === token) return;
+    if (state.offerToken === token) {
+      const previousAsk = state.askToken;
+      state.askToken = token;
+      state.offerToken = previousAsk;
+    } else {
+      state.askToken = token;
+    }
+  }
+  state.receipt = null;
+  invalidateSwapQuote(ctx);
+  ctx.rerender();
+  maybeScheduleSwapQuote(ctx);
+}
+
+function selectSwapPair(ctx: SwapViewContext, pair: SwapPairMeta): void {
+  const state = ctx.state;
+  if (state.offerToken === pair.base && state.askToken === pair.quote) return;
+  state.offerToken = pair.base;
+  state.askToken = pair.quote;
+  state.receipt = null;
+  invalidateSwapQuote(ctx);
+  ctx.rerender();
+  maybeScheduleSwapQuote(ctx);
+}
+
+function flipSwapTokens(ctx: SwapViewContext): void {
+  const state = ctx.state;
+  const previousAskAmount = state.simulation?.askAmount ?? null;
+  const previousOffer = state.offerToken;
+  state.offerToken = state.askToken;
+  state.askToken = previousOffer;
+  if (previousAskAmount !== null && Number.isFinite(previousAskAmount) && previousAskAmount > 0) {
+    state.offerInput = sanitizeAmountInput(formatPlainAmount(previousAskAmount, 6));
+  }
+  state.receipt = null;
+  invalidateSwapQuote(ctx);
+  ctx.rerender();
+  maybeScheduleSwapQuote(ctx);
+}
+
+function handleSwapPreset(ctx: SwapViewContext, preset: number | 'max'): void {
+  const state = ctx.state;
+  const spendable = spendableBalance(ctx, state.offerToken);
+  if (spendable === null || !(spendable > 0)) {
+    ctx.showToast(ctx.tr('Недостаточно средств на балансе', 'Insufficient balance'));
+    return;
+  }
+  const amount = preset === 'max' ? spendable : spendable * (preset / 100);
+  if (!(amount > 0)) return;
+  state.offerInput = sanitizeAmountInput(formatPlainAmount(amount, 6));
+  state.receipt = null;
+  const input = document.getElementById('swapOfferInput');
+  if (input instanceof HTMLInputElement) input.value = state.offerInput;
+  scheduleSwapSimulation(ctx, SWAP_QUOTE_DEBOUNCE_MS);
+}
+
+function handleSlippageSelect(ctx: SwapViewContext, pct: number): void {
+  const state = ctx.state;
+  if (state.slippagePct === pct) return;
+  state.slippagePct = pct;
+  state.receipt = null;
+  invalidateSwapQuote(ctx);
+  ctx.rerender();
+  maybeScheduleSwapQuote(ctx);
+}
+
+export interface ExecuteSwapResult {
+  ok: boolean;
+  error?: string;
+  blocked?: 'busy' | 'testnet' | 'wallet' | 'chain' | 'simulation';
+}
+
+function swapChainMismatchMessage(ctx: SwapViewContext): string {
+  return ctx.tr(
+    'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+    'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+  );
+}
+
+export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResult> {
+  const state = ctx.state;
+  if (state.busy) return { ok: false, error: 'busy', blocked: 'busy' };
+  const mode = ctx.mode();
+  // STON.fi Router transactions are Mainnet-only: never sign or send on Testnet.
+  if (mode === 'testnet') {
+    const message = ctx.tr(
+      'Обмен STON.fi работает только в Mainnet',
+      'STON.fi swaps operate on Mainnet only'
+    );
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Обмен недоступен в Testnet', 'Swap unavailable on Testnet'),
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(message);
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked: 'testnet' };
+  }
+  if (!ctx.walletConnected()) {
+    ctx.openWalletModal();
+    return { ok: false, error: 'wallet', blocked: 'wallet' };
+  }
+  const connectedChain = ctx.walletConnectedChain();
+  if (
+    swapNetworkBlockReason(mode, connectedChain) === 'wallet_chain_mismatch' ||
+    (mode !== 'demo' && isWalletChainMismatch(mode, connectedChain))
+  ) {
+    const message = swapChainMismatchMessage(ctx);
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Неверная сеть кошелька', 'Wrong wallet network'),
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(ctx.tr('Ошибка сети', 'Network mismatch'));
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked: 'chain' };
+  }
+  const simulation = state.simulation;
+  if (!simulation || state.simulationLoading) {
+    return { ok: false, error: 'simulation', blocked: 'simulation' };
+  }
+
+  if (mode === 'demo') {
+    const result = ctx.applyDemoSwap({
+      offerToken: simulation.offerToken,
+      offerAmount: simulation.offerAmount,
+      askToken: simulation.askToken,
+      askAmount: simulation.askAmount,
+    });
+    if (!result.ok) {
+      const message = result.error ?? ctx.tr('Недостаточно средств', 'Insufficient balance');
+      state.receipt = {
+        kind: 'error',
+        title: ctx.tr('Обмен не выполнен', 'Swap failed'),
+        detail: message,
+        timeSec: Math.floor(Date.now() / 1000),
+      };
+      ctx.showToast(message);
+      refreshSwapDom(ctx);
+      return { ok: false, error: message };
+    }
+    const title = ctx.tr('Обмен применён локально (демо)', 'Swap applied locally (demo)');
+    state.receipt = {
+      kind: 'ok',
+      title,
+      detail: receiptDetail(simulation),
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    state.offerInput = '';
+    state.simulation = null;
+    state.simulationError = null;
+    state.simulationLoading = false;
+    state.quoteGeneration += 1;
+    ctx.showToast(title);
+    await ctx.refreshWalletBalances();
+    ctx.rerender();
+    return { ok: true };
+  }
+
+  const expectedChain = expectedChainForMode('mainnet');
+  const liveConnectedChainBeforeSend = ctx.walletConnectedChain();
+  if (!liveConnectedChainBeforeSend || liveConnectedChainBeforeSend !== expectedChain) {
+    const message = swapChainMismatchMessage(ctx);
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Неверная сеть кошелька', 'Wrong wallet network'),
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(ctx.tr('Ошибка сети', 'Network mismatch'));
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked: 'chain' };
+  }
+  const sendTransaction = ctx.walletSendTransaction();
+  if (ctx.walletMode() !== 'tonconnect' || !sendTransaction) {
+    const message = ctx.tr(
+      'Отправка доступна только через подключённый TON Connect кошелёк',
+      'Sending is available only via a connected TON Connect wallet'
+    );
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Кошелёк не готов к отправке', 'Wallet cannot send'),
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(message);
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked: 'wallet' };
+  }
+  const userWalletAddress = ctx.walletAddressRaw();
+  if (!userWalletAddress) {
+    openWalletModalFallback(ctx);
+    return { ok: false, error: 'wallet', blocked: 'wallet' };
+  }
+
+  state.busy = true;
+  state.receipt = null;
+  refreshSwapDom(ctx);
+  try {
+    const tx = await buildStonFiSwapTx({ simulation, userWalletAddress });
+    const request: TonConnectRequest = {
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      messages: [tx],
+    };
+    const liveConnectedChain = ctx.walletConnectedChain();
+    if (!liveConnectedChain || liveConnectedChain !== expectedChain) {
+      const message = swapChainMismatchMessage(ctx);
+      state.receipt = {
+        kind: 'error',
+        title: ctx.tr('Неверная сеть кошелька', 'Wrong wallet network'),
+        detail: message,
+        timeSec: Math.floor(Date.now() / 1000),
+      };
+      ctx.showToast(ctx.tr('Ошибка сети', 'Network mismatch'));
+      return { ok: false, error: message, blocked: 'chain' };
+    }
+    const sent = await sendTransaction(request);
+    const boc =
+      sent && typeof sent === 'object' && typeof sent.boc === 'string' && sent.boc.length > 0
+        ? sent.boc
+        : null;
+    state.receipt = {
+      kind: 'ok',
+      title: ctx.tr('Обмен отправлен', 'Swap submitted'),
+      detail: receiptDetail(simulation),
+      ...(boc ? { hash: `${boc.slice(0, 24)}…`, hashLabel: 'BOC' } : {}),
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    state.offerInput = '';
+    state.simulation = null;
+    state.simulationError = null;
+    state.quoteGeneration += 1;
+    ctx.showToast(ctx.tr('Транзакция отправлена ✓', 'Transaction submitted ✓'));
+    await ctx.refreshWalletBalances();
+    return { ok: true };
+  } catch (err) {
+    const detail = errorMessage(err, ctx.tr('Неизвестная ошибка', 'Unknown error'));
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Обмен не выполнен', 'Swap failed'),
+      detail,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(ctx.tr('Ошибка обмена', 'Swap failed'));
+    return { ok: false, error: detail };
+  } finally {
+    state.busy = false;
+    ctx.rerender();
+  }
+}
+
+async function handleSwapPrimary(ctx: SwapViewContext): Promise<void> {
+  await executeSwap(ctx);
+}
+
+function openWalletModalFallback(ctx: SwapViewContext): void {
+  ctx.openWalletModal();
+}
+
+// ---------------------------------------------------------------------------
+// DOM builders
+// ---------------------------------------------------------------------------
+
+function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
+  const state = ctx.state;
+  const pair = swapPairForTokens(state.offerToken, state.askToken);
+  const liveRate = resolveSwapPairLiveRate(ctx.livePrices(), pair.id);
+  const card = el('section', 'glass-card exchange-chart-card swap-chart-card');
+
+  const head = el('div', 'chart-card-head');
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('div', 'micro-label', 'STON.fi · DEX'),
+    el('h2', 'card-title display', ctx.tr('Курс пары', 'Pair rate'))
+  );
+
+  const tools = el('div', 'swap-chart-tools');
+  const pairPills = el('div', 'swap-pair-pills');
+  for (const option of SWAP_PAIRS) {
+    const active = option.id === pair.id;
+    const pill = button(
+      displayPairLabel(option.base, option.quote),
+      `swap-pair-pill${active ? ' active' : ''}`,
+      `swap-pair-${option.marketId}`
+    );
+    pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+    pill.addEventListener('click', () => selectSwapPair(ctx, option));
+    pairPills.append(pill);
+  }
+
+  const tfPills = el('div', 'chart-tf-pills swap-tf-pills');
+  for (const tf of SWAP_CHART_TIMEFRAMES) {
+    const active = state.chartTimeframe === tf.id;
+    const pill = button(
+      ctx.lang() === 'ru' ? tf.labelRu : tf.labelEn,
+      `chart-tf-pill${active ? ' active' : ''}`,
+      `swap-tf-${tf.id}`
+    );
+    pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+    pill.addEventListener('click', () => {
+      if (state.chartTimeframe === tf.id) return;
+      state.chartTimeframe = tf.id;
+      ctx.rerender();
+    });
+    tfPills.append(pill);
+  }
+  tools.append(pairPills, tfPills);
+  head.append(titleWrap, tools);
+  card.append(head);
+
+  const readout = el('div', 'chart-readout-bar swap-chart-readout');
+  const pairLabel = el('span', 'micro-label swap-chart-pair', displayPairLabel(pair.base, pair.quote));
+  pairLabel.id = 'swapChartPairLabel';
+  const rateEl = el(
+    'span',
+    'chart-readout-primary mono',
+    formatSwapPairRate(pair.id, liveRate)
+  );
+  rateEl.id = 'swapChartLiveRate';
+  const sourceTag = el('span', 'chart-source-tag', 'TonAPI');
+  sourceTag.id = 'swapChartSource';
+  readout.append(pairLabel, rateEl, sourceTag);
+  card.append(readout);
+
+  const wrap = el('div', 'pool-chart-wrap swap-chart-wrap');
+  wrap.id = 'swapChartWrap';
+  const canvas = el('canvas', 'pool-chart-canvas swap-chart-canvas');
+  canvas.id = 'swapChartCanvas';
+  canvas.setAttribute('aria-hidden', 'true');
+  const overlay = el('div', 'chart-state-overlay');
+  overlay.id = 'swapChartOverlay';
+  overlay.hidden = true;
+  const overlayTitle = el('div', 'chart-state-title', '');
+  overlayTitle.id = 'swapChartOverlayTitle';
+  const overlaySub = el('div', 'chart-state-sub', '');
+  overlaySub.id = 'swapChartOverlaySub';
+  overlay.append(overlayTitle, overlaySub);
+  wrap.append(canvas, overlay);
+  card.append(wrap);
+
+  return card;
+}
+
+function buildTokenPill(
+  ctx: SwapViewContext,
+  side: 'offer' | 'ask',
+  token: StonFiTokenId,
+  active: boolean
+): HTMLButtonElement {
+  const pill = button('', `swap-token-pill${active ? ' active' : ''}`);
+  pill.dataset.token = token;
+  pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+  pill.append(
+    buildTokenIcon(tokenIconSymbol(token), 'swap-token-icon', true),
+    el('span', undefined, displayTokenSymbol(token))
+  );
+  pill.addEventListener('click', () => selectSwapToken(ctx, side, token));
+  return pill;
+}
+
+function buildOfferRow(ctx: SwapViewContext): HTMLElement {
+  const state = ctx.state;
+  const row = el('div', 'swap-token-row swap-offer-row');
+  const head = el('div', 'swap-token-head');
+  head.append(el('span', 'micro-label', ctx.tr('Отдаёте', 'You pay')));
+  const balanceWrap = el('span', 'swap-balance');
+  const balanceVal = el('span', 'ticket-balance-val mono', formatBalanceText(ctx, state.offerToken));
+  balanceVal.id = 'swapOfferBalance';
+  balanceWrap.append(el('span', 'micro-label', ctx.tr('Баланс', 'Balance')), balanceVal);
+  head.append(balanceWrap);
+  row.append(head);
+
+  const pills = el('div', 'swap-token-pills');
+  for (const token of SWAP_TOKEN_IDS) {
+    pills.append(buildTokenPill(ctx, 'offer', token, token === state.offerToken));
+  }
+  row.append(pills);
+
+  const amountWrap = el('div', 'amount-wrap has-unit');
+  const input = el('input', 'field-input swap-amount-input');
+  input.id = 'swapOfferInput';
+  input.type = 'text';
+  input.inputMode = 'decimal';
+  input.autocomplete = 'off';
+  input.placeholder = '0.00';
+  input.value = state.offerInput;
+  input.setAttribute(
+    'aria-label',
+    ctx.tr('Сумма к обмену', 'Amount to swap')
+  );
+  input.addEventListener('input', () => {
+    const sanitized = sanitizeAmountInput(input.value);
+    state.offerInput = sanitized;
+    if (input.value !== sanitized) input.value = sanitized;
+    state.receipt = null;
+    scheduleSwapSimulation(ctx, SWAP_QUOTE_DEBOUNCE_MS);
+  });
+  const unit = el('span', 'amount-unit', displayTokenSymbol(state.offerToken));
+  unit.id = 'swapOfferUnit';
+  amountWrap.append(input, unit);
+  row.append(amountWrap);
+
+  const presets = el('div', 'pct-presets swap-presets');
+  const presetDefs: Array<[number | 'max', string, string]> = [
+    [25, '25%', 'swap-preset-25'],
+    [50, '50%', 'swap-preset-50'],
+    [75, '75%', 'swap-preset-75'],
+    ['max', 'MAX', 'swap-preset-max'],
+  ];
+  for (const [preset, label, id] of presetDefs) {
+    const btn = button(label, 'pct-preset-btn swap-preset-btn', id);
+    btn.dataset.preset = String(preset);
+    btn.addEventListener('click', () => handleSwapPreset(ctx, preset));
+    presets.append(btn);
+  }
+  row.append(presets);
+
+  if (state.offerToken === 'GRAM') {
+    row.append(
+      el(
+        'div',
+        'hint swap-gas-note',
+        ctx.tr(
+          'При продаже GRAM резервируется 0.5 GRAM на газ сети',
+          'Selling GRAM reserves 0.5 GRAM for network gas'
+        )
+      )
+    );
+  }
+  return row;
+}
+
+function buildAskRow(ctx: SwapViewContext): HTMLElement {
+  const state = ctx.state;
+  const simulation = state.simulation;
+  const row = el('div', 'swap-token-row swap-ask-row');
+  const head = el('div', 'swap-token-head');
+  head.append(el('span', 'micro-label', ctx.tr('Получаете', 'You receive')));
+  row.append(head);
+
+  const pills = el('div', 'swap-token-pills');
+  for (const token of SWAP_TOKEN_IDS) {
+    pills.append(buildTokenPill(ctx, 'ask', token, token === state.askToken));
+  }
+  row.append(pills);
+
+  const outputWrap = el('div', 'amount-wrap has-unit swap-ask-output');
+  const amount = el(
+    'span',
+    'swap-ask-amount mono',
+    simulation ? formatPlainAmount(simulation.askAmount) : '—'
+  );
+  amount.id = 'swapAskAmount';
+  const unit = el('span', 'amount-unit', displayTokenSymbol(state.askToken));
+  unit.id = 'swapAskUnit';
+  outputWrap.append(amount, unit);
+  row.append(outputWrap);
+
+  const usd = el('div', 'hint swap-ask-usd', askUsdText(ctx));
+  usd.id = 'swapAskUsd';
+  row.append(usd);
+  return row;
+}
+
+function buildQuoteDetails(ctx: SwapViewContext): HTMLElement {
+  const simulation = ctx.state.simulation;
+  const values = quoteDisplay(simulation);
+  const section = el('div', 'swap-quote');
+  section.id = 'swapQuoteDetails';
+  section.hidden = !simulation;
+
+  const addRow = (label: string, valueId: string, value: string): void => {
+    const row = el('div', 'swap-quote-row');
+    row.append(el('span', 'muted', label), el('span', 'mono', value));
+    const valueEl = row.lastElementChild;
+    if (valueEl instanceof HTMLElement) valueEl.id = valueId;
+    section.append(row);
+  };
+  addRow(ctx.tr('Курс', 'Rate'), 'swapQuoteRate', values.rate);
+  addRow(ctx.tr('Мин. к получению', 'Min. received'), 'swapQuoteMinAsk', values.minAsk);
+  addRow(ctx.tr('Комиссия STON.fi', 'STON.fi fee'), 'swapQuoteFee', values.fee);
+  addRow(ctx.tr('Влияние на цену', 'Price impact'), 'swapQuoteImpact', values.impact);
+  addRow(ctx.tr('Газ', 'Gas'), 'swapQuoteGas', values.gas);
+  addRow(ctx.tr('Маршрут', 'Route'), 'swapQuoteRoute', values.route);
+  return section;
+}
+
+function buildSlippageRow(ctx: SwapViewContext): HTMLElement {
+  const state = ctx.state;
+  const row = el('div', 'swap-slippage-row');
+  row.append(el('span', 'micro-label', ctx.tr('Слиппедж', 'Slippage')));
+  const pills = el('div', 'swap-slippage-pills');
+  for (const pct of SWAP_SLIPPAGE_OPTIONS) {
+    const active = state.slippagePct === pct;
+    const btn = button(
+      `${pct}%`,
+      `swap-slip-pill${active ? ' active' : ''}`,
+      `swap-slip-${String(pct).replace('.', '_')}`
+    );
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.addEventListener('click', () => handleSlippageSelect(ctx, pct));
+    pills.append(btn);
+  }
+  row.append(pills);
+  return row;
+}
+
+function buildSwapTestnetNotice(ctx: SwapViewContext): HTMLElement {
+  const notice = el('div', 'banner error swap-network-notice');
+  notice.id = 'swapTestnetNotice';
+  notice.append(
+    el(
+      'div',
+      'banner-title',
+      ctx.tr('Обмен STON.fi работает только в Mainnet', 'STON.fi swaps operate on Mainnet only')
+    ),
+    el(
+      'div',
+      'banner-copy',
+      ctx.tr(
+        'Транзакции STON.fi Router недоступны в Testnet. Переключите сеть приложения на Mainnet, чтобы обменивать токены.',
+        'STON.fi Router transactions are unavailable on Testnet. Switch the app network to Mainnet to swap tokens.'
+      )
+    )
+  );
+  const switchBtn = button(
+    ctx.tr('Переключить на Mainnet', 'Switch to Mainnet'),
+    'btn-glass sm',
+    'swapSwitchMainnetBtn'
+  );
+  switchBtn.addEventListener('click', () => ctx.switchNetworkMode?.('mainnet'));
+  notice.append(switchBtn);
+  return notice;
+}
+
+function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
+  const state = ctx.state;
+  const ticket = el('section', 'glass-card order-ticket-card swap-ticket-card');
+
+  const head = el('div', 'card-head swap-ticket-head');
+  const titleWrap = el('div');
+  const titleRow = el('div', 'row wrap swap-title-row');
+  const stonfiBadge = el('a', 'badge accent swap-stonfi-badge swap-stonfi-link', 'STON.fi ↗');
+  stonfiBadge.href = 'https://ston.fi';
+  stonfiBadge.target = '_blank';
+  stonfiBadge.rel = 'noopener noreferrer';
+  titleRow.append(
+    el('h2', 'card-title display', ctx.tr('Обмен токенов', 'Token Swap')),
+    stonfiBadge
+  );
+  titleWrap.append(
+    titleRow,
+    el(
+      'p',
+      'card-sub',
+      ctx.tr(
+        'Некастодиальный обмен через STON.fi Router',
+        'Non-custodial swap via STON.fi Router'
+      )
+    )
+  );
+  head.append(titleWrap);
+  ticket.append(head);
+  if (ctx.mode() === 'testnet') ticket.append(buildSwapTestnetNotice(ctx));
+
+  ticket.append(buildOfferRow(ctx));
+
+  const flipRow = el('div', 'swap-flip-row');
+  const flipBtn = button('⇅', 'swap-flip-btn btn-glass', 'swapFlipBtn');
+  flipBtn.title = ctx.tr('Поменять токены местами', 'Flip tokens');
+  flipBtn.setAttribute('aria-label', ctx.tr('Поменять токены местами', 'Flip tokens'));
+  flipBtn.addEventListener('click', () => flipSwapTokens(ctx));
+  flipRow.append(flipBtn);
+  ticket.append(flipRow);
+
+  ticket.append(buildAskRow(ctx));
+  ticket.append(buildSlippageRow(ctx));
+  ticket.append(buildQuoteDetails(ctx));
+
+  const status = el(
+    'div',
+    'status-line swap-status',
+    state.simulationError
+      ? state.simulationError
+      : state.simulationLoading
+        ? ctx.tr('Расчёт курса…', 'Calculating quote…')
+        : ''
+  );
+  status.id = 'swapQuoteStatus';
+  status.hidden = !state.simulationError && !state.simulationLoading;
+  if (state.simulationError) status.className = 'status-line error swap-status';
+  ticket.append(status);
+
+  const receiptHost = el('div', 'swap-receipt-host');
+  receiptHost.id = 'swapReceiptHost';
+  if (state.receipt) receiptHost.append(buildReceiptNode(state.receipt));
+  ticket.append(receiptHost);
+
+  const cta = button(
+    primaryCtaLabel(ctx),
+    'btn-ceramic tx-primary-cta btn-block',
+    'swapPrimaryCta'
+  );
+  cta.disabled = !isPrimaryCtaEnabled(ctx);
+  cta.addEventListener('click', () => {
+    void handleSwapPrimary(ctx);
+  });
+  ticket.append(cta);
+
+  const attributionLink = el(
+    'a',
+    'swap-attribution swap-attribution-link hint',
+    STONFI_ATTRIBUTION
+  );
+  attributionLink.href = 'https://ston.fi';
+  attributionLink.target = '_blank';
+  attributionLink.rel = 'noopener noreferrer';
+  ticket.append(attributionLink);
+  return ticket;
+}
+
+export function buildSwapPage(ctx: SwapViewContext): HTMLElement[] {
+  const grid = el('div', 'exchange-grid swap-grid');
+  const mainCol = el('div', 'exchange-main-col');
+  mainCol.append(buildSwapChartCard(ctx));
+  const orderCol = el('aside', 'exchange-order-col');
+  orderCol.append(buildSwapTicket(ctx));
+  grid.append(mainCol, orderCol);
+  return [grid];
+}

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-core",
+    "crates/aegis-oracle-relayer",
+    "crates/aegis-liquidator",
+    "crates/aegis-indexer",
+    "crates/aegis-sentinel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Aegis TON-PQ pure-Rust production backend services"
+
+[workspace.dependencies]
+aegis-core = { path = "crates/aegis-core" }
+aes-gcm = "0.10"
+async-trait = "0.1"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "matched-path", "query"] }
+base64 = "0.22"
+fs2 = "0.4"
+futures = "0.3"
+getrandom = "0.2"
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+percent-encoding = "2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "net", "fs"] }
+tower = { version = "0.5", features = ["util"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2"
+tempfile = "3"

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "notice": "SYNTHETIC DEMO DENYLIST — example only. Contains no real OFAC/SDN, vendor, or on-chain entity data. Replace with a vetted production feed before deployment.",
+  "entries": [
+    {
+      "address": "0:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      "categories": ["sanctions", "exploit"],
+      "riskLevel": "severe",
+      "reason": "Synthetic demo sanctioned/exploit address for KYT gateway and TMA tests (not a real entity)"
+    }
+  ]
+}

@@ -1,0 +1,520 @@
+tolk 1.5
+
+import "common/opcodes"
+import "common/wotsc256"
+
+// ============================================================
+// Aegis TON-PQ: GuardianTimelock
+// k-of-m WOTS+C-256 governance multisig with mandatory 24-48h
+// timelock, instant emergency pause, and canonical market registry.
+// ============================================================
+
+const DOM_GOV: uint64                = 0x4145474953474f56; // "AEGISGOV"
+const MIN_TIMELOCK_DELAY: uint32     = 86400;              // 24 hours
+const DEFAULT_TIMELOCK_DELAY: uint32 = 86400;              // 24 hours
+const MAX_TIMELOCK_DELAY: uint32     = 172800;             // 48 hours
+const TIMELOCK_GRACE_PERIOD: uint32  = 604800;             // 7 days execution grace
+const GOV_EXEC_GAS: coins            = 50000000;           // 0.05 TON default outbound gas
+
+// Internal self-targeted timelocked payload opcodes
+const SELF_OP_REGISTER_MARKET: uint32 = 0xae5f0001;
+const SELF_OP_ROTATE_GUARDIAN: uint32 = 0xae5f0002;
+
+// Rotation sub-actions (executed only via timelocked self-execution)
+const GOV_ROTATE_SET_SIGNER: uint8    = 0;
+const GOV_ROTATE_REMOVE_SIGNER: uint8 = 1;
+const GOV_ROTATE_SET_THRESHOLD: uint8 = 2;
+const GOV_ROTATE_SET_DELAY: uint8     = 3;
+
+struct SignerRecord {
+    xmssRoot: uint256
+    pkSeed: uint256
+    height: uint8
+    slots: Cell<FourSlots>
+}
+
+struct QueuedTx {
+    target: address
+    payload: cell
+    eta: uint32
+    valueCoins: coins
+    executed: bool
+    cancelled: bool
+}
+
+struct GuardianStorage {
+    networkId: int32
+    threshold: uint8
+    signerCount: uint8
+    delaySec: uint32
+    nextTxId: uint64
+    signers: map<uint8, Cell<SignerRecord>>
+    markets: map<uint8, address>
+    queue: map<uint64, Cell<QueuedTx>>
+    retiredRoots: map<uint256, bool>
+    pendingExecTxId: uint64
+    pendingExecTargetHash: uint256
+    pendingExecPayloadHash: uint256
+}
+
+fun GuardianStorage.load(): GuardianStorage {
+    return GuardianStorage.fromCell(contract.getData());
+}
+
+fun GuardianStorage.save(self) {
+    contract.setData(self.toCell());
+}
+
+fun verifyAndConsumeQuorum(
+    mutate st: GuardianStorage,
+    payloadHash: uint256,
+    sigCount: uint8,
+    sigListRef: cell
+) {
+    assert(sigCount <= 32) throw ERR_INVALID_PARAM;
+    assert(st.threshold >= 1 && sigCount >= st.threshold) throw ERR_PQ_QUORUM_INSUFFICIENT;
+
+    val (wc, addrHash) = parseStdAddress(contract.getAddress());
+    val nowTs = blockchain.now();
+    var sigListSlice = sigListRef.beginParse();
+    var seenMask: int = 0;
+    var i: int = 0;
+
+    while (i < (sigCount as int)) {
+        val signerId = sigListSlice.loadUint(8) as uint8;
+        val leafIdx = sigListSlice.loadUint(32) as uint32;
+        val validUntil = sigListSlice.loadUint(32) as uint32;
+        val sigCell = sigListSlice.loadRef();
+        if (i + 1 < (sigCount as int)) {
+            sigListSlice = sigListSlice.loadRef().beginParse();
+        }
+
+        // Distinct signer check (1 << 0..255 fits in signed 257-bit TVM int)
+        val maskBit = 1 << (signerId as int);
+        assert((seenMask & maskBit) == 0) throw ERR_PQ_QUORUM_INSUFFICIENT;
+        seenMask = seenMask | maskBit;
+
+        assert(nowTs <= (validUntil as int)) throw ERR_EXPIRED;
+
+        val found = st.signers.get(signerId);
+        assert(found.isFound) throw ERR_UNAUTHORIZED;
+        var rec = found.loadValue().load();
+
+        // Consume leaf in signer's 4-device sliding window
+        val updatedSlots = consumeFourSlotLeaf(rec.slots.load(), rec.height as int, leafIdx as int);
+
+        val msgHash = computeWotsMsgHash(wc, addrHash, st.networkId, leafIdx, validUntil, payloadHash);
+        val ok = verifyWotsC256(sigCell, msgHash, rec.pkSeed, rec.xmssRoot, leafIdx, rec.height as int);
+        assert(ok) throw ERR_PQ_ROOT_MISMATCH;
+
+        rec.slots = updatedSlots.toCell();
+        st.signers.set(signerId, rec.toCell());
+        i += 1;
+    }
+    sigListSlice.assertEnd();
+}
+
+@inline
+fun enqueueTx(
+    mutate st: GuardianStorage,
+    target: address,
+    payload: cell,
+    valueCoins: coins,
+    delay: uint32
+): uint64 {
+    val txId = st.nextTxId;
+    st.nextTxId += 1;
+    val eta = (blockchain.now() + (delay as int)) as uint32;
+    val q = QueuedTx {
+        target,
+        payload,
+        eta,
+        valueCoins,
+        executed: false,
+        cancelled: false,
+    };
+    st.queue.set(txId, q.toCell());
+    return txId;
+}
+
+@inline
+fun refundExcess(dest: address) {
+    reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+    val excess = createMessage({
+        bounce: BounceMode.NoBounce,
+        value: 0,
+        dest,
+    });
+    excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+}
+
+fun onExternalMessage(inMsg: slice) {
+    // Reject ALL external messages unconditionally before acceptExternalMessage()
+    throw ERR_EXTERNAL_FORBIDDEN;
+}
+
+fun onBouncedMessage(in: InMessageBounced) {
+    // Roll back q.executed if a timelocked external target call bounced (transient target failure)
+    var st = GuardianStorage.load();
+    if (st.pendingExecTxId == 0) { return; }
+    if (in.bouncedBody.remainingBitsCount() < 32) { return; }
+    var bs = in.bouncedBody;
+    val tag = bs.preloadUint(32);
+    if (tag != 0xfffffffe) { return; }
+    if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
+    var rb = bs;
+    rb.loadUint(32);
+    val originalBody = rb.loadRef();
+    val (_, senderHash) = parseStdAddress(in.senderAddress);
+    if (senderHash != st.pendingExecTargetHash) { return; }
+    if (originalBody.hash() != st.pendingExecPayloadHash) { return; }
+    val txId = st.pendingExecTxId;
+    st.pendingExecTxId = 0;
+    st.pendingExecTargetHash = 0;
+    st.pendingExecPayloadHash = 0;
+    val found = st.queue.get(txId);
+    if (found.isFound) {
+        var q = found.loadValue().load();
+        if (q.executed && !q.cancelled) {
+            q.executed = false;
+            st.queue.set(txId, q.toCell());
+        }
+    }
+    st.save();
+    return;
+}
+
+fun onInternalMessage(in: InMessage) {
+    var body = in.body;
+    if (body.isEmpty()) {
+        return; // Allow plain TON funding top-ups
+    }
+
+    val (op, opId) = parseHeader(mutate body);
+    var st = GuardianStorage.load();
+
+    if (op == OP_GOV_PAUSE_NOW) {
+        // Emergency pause: ZERO delay after k-of-m WOTS+C-256 quorum
+        val targetPool = body.loadAddress();
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+        val (tWc, tHash) = parseStdAddress(targetPool);
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_PAUSE_NOW, 32)
+                .storeUint(opId, 64)
+                .storeInt(tWc, 8)
+                .storeUint(tHash, 256)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+        // Commit consumed signer leaves BEFORE outbound pause message
+        st.save();
+
+        val pauseBody = beginCell()
+            .storeUint(OP_POOL_SET_PAUSE, 32)
+            .storeUint(opId, 64)
+            .storeBool(true)
+            .endCell();
+        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        val pauseMsg = createMessage({
+            bounce: BounceMode.NoBounce,
+            value: GOV_EXEC_GAS,
+            dest: targetPool,
+            body: pauseBody,
+        });
+        pauseMsg.send(SEND_MODE_REGULAR);
+        val excess = createMessage({
+            bounce: BounceMode.NoBounce,
+            value: 0,
+            dest: in.senderAddress,
+        });
+        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        return;
+    }
+
+    if (op == OP_GOV_UNPAUSE) {
+        // Unpause MUST pass through the mandatory timelock queue
+        val targetPool = body.loadAddress();
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+        val (tWc, tHash) = parseStdAddress(targetPool);
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_UNPAUSE, 32)
+                .storeUint(opId, 64)
+                .storeInt(tWc, 8)
+                .storeUint(tHash, 256)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+
+        val unpauseBody = beginCell()
+            .storeUint(OP_POOL_SET_PAUSE, 32)
+            .storeUint(opId, 64)
+            .storeBool(false)
+            .endCell();
+        enqueueTx(mutate st, targetPool, unpauseBody, GOV_EXEC_GAS, st.delaySec);
+        st.save();
+        refundExcess(in.senderAddress);
+        return;
+    }
+
+    if (op == OP_GOV_QUEUE) {
+        val target = body.loadAddress();
+        val valueCoins = body.loadCoins();
+        val delayOverride = body.loadUint(32) as uint32;
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+        val opPayloadCell = body.loadRef();
+
+        val delay = delayOverride == 0 ? st.delaySec : delayOverride;
+        assert(delay >= st.delaySec && delay <= MAX_TIMELOCK_DELAY) throw ERR_INVALID_PARAM;
+
+        val (tWc, tHash) = parseStdAddress(target);
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_QUEUE, 32)
+                .storeUint(opId, 64)
+                .storeInt(tWc, 8)
+                .storeUint(tHash, 256)
+                .storeUint(valueCoins as int, 128)
+                .storeUint(delayOverride, 32)
+                .storeUint(opPayloadCell.hash(), 256)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+        enqueueTx(mutate st, target, opPayloadCell, valueCoins, delay);
+        st.save();
+        refundExcess(in.senderAddress);
+        return;
+    }
+
+    if (op == OP_GOV_EXECUTE) {
+        // Permissionless execution once now >= eta
+        val txId = body.loadUint(64) as uint64;
+        val found = st.queue.get(txId);
+        assert(found.isFound) throw ERR_INVALID_PARAM;
+        var q = found.loadValue().load();
+        assert(!q.executed && !q.cancelled) throw ERR_DUPLICATE_OP;
+        val nowTs = blockchain.now();
+        assert(nowTs >= (q.eta as int)) throw ERR_TIMELOCK_NOT_READY;
+        assert(nowTs <= (q.eta as int) + (TIMELOCK_GRACE_PERIOD as int)) throw ERR_EXPIRED;
+
+        // Mark executed BEFORE any outbound call or self-state mutation
+        q.executed = true;
+        st.queue.set(txId, q.toCell());
+
+        if (q.target == contract.getAddress()) {
+            var ps = q.payload.beginParse();
+            val selfOp = ps.loadUint(32);
+            if (selfOp == SELF_OP_REGISTER_MARKET) {
+                val marketId = ps.loadUint(8) as uint8;
+                val poolAddr = ps.loadAddress();
+                st.markets.set(marketId, poolAddr);
+            } else if (selfOp == SELF_OP_ROTATE_GUARDIAN) {
+                val subAction = ps.loadUint(8) as uint8;
+                var actionSlice = ps.loadRef().beginParse();
+                if (subAction == GOV_ROTATE_SET_SIGNER) {
+                    val signerId = actionSlice.loadUint(8) as uint8;
+                    val xmssRoot = actionSlice.loadUint(256);
+                    val pkSeed = actionSlice.loadUint(256);
+                    val height = actionSlice.loadUint(8) as uint8;
+                    assert(height >= 2 && height <= 16) throw ERR_INVALID_PARAM;
+                    assert(!st.retiredRoots.exists(xmssRoot)) throw ERR_INVALID_PARAM;
+                    val existing = st.signers.get(signerId);
+                    if (existing.isFound) {
+                        val prev = existing.loadValue().load();
+                        assert(prev.xmssRoot != xmssRoot || prev.pkSeed != pkSeed) throw ERR_INVALID_PARAM;
+                        st.retiredRoots.set(prev.xmssRoot, true);
+                    } else {
+                        st.signerCount += 1;
+                    }
+                    st.retiredRoots.set(xmssRoot, true);
+                    val rec = SignerRecord {
+                        xmssRoot,
+                        pkSeed,
+                        height,
+                        slots: emptyFourSlots().toCell(),
+                    };
+                    st.signers.set(signerId, rec.toCell());
+                } else if (subAction == GOV_ROTATE_REMOVE_SIGNER) {
+                    val signerId = actionSlice.loadUint(8) as uint8;
+                    val found = st.signers.get(signerId);
+                    assert(found.isFound) throw ERR_INVALID_PARAM;
+                    val prev = found.loadValue().load();
+                    assert(st.signerCount > st.threshold) throw ERR_INVALID_PARAM;
+                    st.retiredRoots.set(prev.xmssRoot, true);
+                    st.signers.delete(signerId);
+                    st.signerCount -= 1;
+                } else if (subAction == GOV_ROTATE_SET_THRESHOLD) {
+                    val newThreshold = actionSlice.loadUint(8) as uint8;
+                    val minAllowed: int = st.signerCount >= 2 ? 2 : 1;
+                    assert((newThreshold as int) >= minAllowed && newThreshold <= st.signerCount) throw ERR_INVALID_PARAM;
+                    st.threshold = newThreshold;
+                } else if (subAction == GOV_ROTATE_SET_DELAY) {
+                    val newDelay = actionSlice.loadUint(32) as uint32;
+                    assert(newDelay >= MIN_TIMELOCK_DELAY && newDelay <= MAX_TIMELOCK_DELAY) throw ERR_INVALID_PARAM;
+                    st.delaySec = newDelay;
+                } else {
+                    throw ERR_INVALID_PARAM;
+                }
+            } else {
+                throw ERR_INVALID_PARAM;
+            }
+            st.save();
+            refundExcess(in.senderAddress);
+            return;
+        }
+
+        val (_, targetHash) = parseStdAddress(q.target);
+        st.pendingExecTxId = txId;
+        st.pendingExecTargetHash = targetHash;
+        st.pendingExecPayloadHash = q.payload.hash();
+        st.save();
+        val sendVal: coins = (q.valueCoins as int) > 0 ? q.valueCoins : GOV_EXEC_GAS;
+        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        val outMsg = createMessage({
+            bounce: BounceMode.RichBounce,
+            value: sendVal,
+            dest: q.target,
+            body: q.payload,
+        });
+        outMsg.send(SEND_MODE_REGULAR);
+        val excess = createMessage({
+            bounce: BounceMode.NoBounce,
+            value: 0,
+            dest: in.senderAddress,
+        });
+        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        return;
+    }
+
+    if (op == OP_GOV_CANCEL) {
+        val txId = body.loadUint(64) as uint64;
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+
+        val found = st.queue.get(txId);
+        assert(found.isFound) throw ERR_INVALID_PARAM;
+        var q = found.loadValue().load();
+        assert(!q.executed && !q.cancelled) throw ERR_DUPLICATE_OP;
+
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_CANCEL, 32)
+                .storeUint(opId, 64)
+                .storeUint(txId, 64)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+
+        q.cancelled = true;
+        st.queue.set(txId, q.toCell());
+        st.save();
+        refundExcess(in.senderAddress);
+        return;
+    }
+
+    if (op == OP_GOV_REGISTER_MARKET) {
+        // Canonical registry for Market 0 (TON/USDT), Market 1 (tsTON/USDT), Market 2 (tsTON/TON) — timelocked
+        val marketId = body.loadUint(8) as uint8;
+        val poolAddr = body.loadAddress();
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+
+        val (pWc, pHash) = parseStdAddress(poolAddr);
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_REGISTER_MARKET, 32)
+                .storeUint(opId, 64)
+                .storeUint(marketId, 8)
+                .storeInt(pWc, 8)
+                .storeUint(pHash, 256)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+
+        val regPayload = beginCell()
+            .storeUint(SELF_OP_REGISTER_MARKET, 32)
+            .storeUint(marketId, 8)
+            .storeAddress(poolAddr)
+            .endCell();
+        enqueueTx(mutate st, contract.getAddress(), regPayload, 0, st.delaySec);
+        st.save();
+        refundExcess(in.senderAddress);
+        return;
+    }
+
+    if (op == OP_GOV_ROTATE_GUARDIAN) {
+        // Signer/threshold/delay rotation — timelocked
+        val subAction = body.loadUint(8) as uint8;
+        val sigCount = body.loadUint(8) as uint8;
+        val sigListRef = body.loadRef();
+        val actionPayload = body.loadRef();
+
+        val payloadHash = sha256_1b_u(
+            beginCell()
+                .storeUint(DOM_GOV, 64)
+                .storeUint(OP_GOV_ROTATE_GUARDIAN, 32)
+                .storeUint(opId, 64)
+                .storeUint(subAction, 8)
+                .storeUint(actionPayload.hash(), 256)
+        );
+        verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
+
+        val rotPayload = beginCell()
+            .storeUint(SELF_OP_ROTATE_GUARDIAN, 32)
+            .storeUint(subAction, 8)
+            .storeRef(actionPayload)
+            .endCell();
+        enqueueTx(mutate st, contract.getAddress(), rotPayload, 0, st.delaySec);
+        st.save();
+        refundExcess(in.senderAddress);
+        return;
+    }
+
+    throw 0xffff;
+}
+
+// ============================================================
+// Get-Methods
+// ============================================================
+
+get fun getGovState(): (uint8, uint8, uint32, uint64) {
+    val st = GuardianStorage.load();
+    return (st.threshold, st.signerCount, st.delaySec, st.nextTxId);
+}
+
+get fun getMarketAddress(marketId: uint8): address? {
+    val st = GuardianStorage.load();
+    val res = st.markets.get(marketId);
+    if (!res.isFound) {
+        return null;
+    }
+    return res.loadValue();
+}
+
+get fun getQueuedTx(txId: uint64): (bool, address?, cell?, uint32, coins, bool, bool) {
+    val st = GuardianStorage.load();
+    val res = st.queue.get(txId);
+    if (!res.isFound) {
+        return (false, null, null, 0, 0, false, false);
+    }
+    val q = res.loadValue().load();
+    return (true, q.target, q.payload, q.eta, q.valueCoins, q.executed, q.cancelled);
+}
+
+get fun getSignerInfo(signerId: uint8): (bool, uint256, uint256, uint8, Cell<FourSlots>?) {
+    val st = GuardianStorage.load();
+    val res = st.signers.get(signerId);
+    if (!res.isFound) {
+        return (false, 0, 0, 0, null);
+    }
+    val rec = res.loadValue().load();
+    return (true, rec.xmssRoot, rec.pkSeed, rec.height, rec.slots);
+}
+
+get fun getTimelockDelay(): uint32 {
+    return GuardianStorage.load().delaySec;
+}

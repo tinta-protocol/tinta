@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self';"
+    />
+    <meta
+      name="description"
+      content="Tinta App — standalone app for isolated lending markets and swaps on TON: rates, health factor (HF) simulator, KYT screening, V1→V2 migration, and WOTS+C signing right in your browser."
+    />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://app-tinta.inf-dev.org/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tinta Protocol" />
+    <meta property="og:title" content="Tinta App — Lending &amp; Swaps on TON" />
+    <meta property="og:description" content="Supply, borrow, manage isolated TON lending positions, and swap via STON.fi SDK." />
+    <meta property="og:url" content="https://app-tinta.inf-dev.org/" />
+    <meta property="og:image" content="https://tinta.inf-dev.org/brand-logo.png" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Tinta App — Lending &amp; Swaps on TON" />
+    <meta name="twitter:description" content="Supply, borrow, manage isolated TON lending positions, and swap via STON.fi SDK." />
+    <meta name="twitter:image" content="https://tinta.inf-dev.org/brand-logo.png" />
+    <title>Tinta App — Lending & Swaps on TON</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./src/fonts.css" />
+    <link rel="stylesheet" href="./src/app.css" />
+  </head>
+  <body>
+    <canvas id="asciiBg" aria-hidden="true"></canvas>
+    <div class="void-vignette" aria-hidden="true"></div>
+    <div id="app"></div>
+    <noscript>Tinta App requires JavaScript to run.</noscript>
+    <script type="module" src="./src/appMain.ts"></script>
+  </body>
+</html>

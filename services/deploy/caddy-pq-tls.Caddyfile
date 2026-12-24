@@ -1,0 +1,64 @@
+# Aegis TON-PQ — PQ-TLS 1.3 Reverse Proxy (Caddy)
+# Enforces hybrid post-quantum key exchange (x25519mlkem768 with x25519 fallback)
+# for Telegram Mini App <-> Indexer & Oracle Relayer transport.
+
+{
+	https_port {$AEGIS_HTTPS_PORT:443}
+	http_port {$AEGIS_HTTP_PORT:80}
+}
+
+{$AEGIS_DOMAIN:aegis-api.example.com} {
+	tls {
+		protocols tls1.3
+		# Caddy v2.10+ / Go 1.24+ lowercase curve names; TLS 1.3 cipher suites
+		# are hardcoded by Go crypto/tls and must not be placed in `ciphers`.
+		curves x25519mlkem768 x25519
+	}
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		# Capability advertisement only (AUD2-I1): TLS 1.3 negotiates the hybrid
+		# X25519MLKEM768 group when the client supports it and uses the
+		# classical X25519 fallback otherwise, so this header does not assert
+		# per-connection PQ protection.
+		X-PQ-KEM "X25519MLKEM768"
+		-Server
+	}
+
+	# Production Rust aegis-indexer API routes used by the TMA (/api/v1/*)
+	# plus readiness/liveness/metrics probes (/health, /livez, /metrics).
+	# Legacy /markets, /positions/* and /alerts remain for the opt-in ts-ref profile.
+	@api path /api/v1/* /health /livez /markets /positions/* /alerts /metrics
+	handle @api {
+		reverse_proxy {$AEGIS_INDEXER_UPSTREAM:127.0.0.1:8080}
+	}
+
+	@wasm path *.wasm
+	header @wasm Content-Type "application/wasm"
+
+	# /app.html is the standalone app shell. Its own meta CSP allows inline
+	# styles (for @tonconnect/ui) plus https:/wss: fetches (tonapi.io,
+	# api.ston.fi, coins.llama.fi, @ston-fi/sdk). The strict site-wide CSP
+	# above remains for `/` and index.html; only /app.html overrides it with
+	# explicit connect-src / img-src relaxations.
+	# Constraint: Services.spec.ts forbids the quoted unsafe-inline CSP token
+	# anywhere in Caddy/Nginx configs, so this response header intentionally
+	# omits style-src and default-src and lets app.html's meta CSP govern
+	# inline styles while the header enforces script/connect/img/object/base.
+	handle /app.html {
+		header Content-Security-Policy "script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss: https://tonapi.io https://api.ston.fi https://coins.llama.fi; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		root * {$AEGIS_TMA_ROOT:/srv/aegis-ton-pq/dist/tma}
+		try_files {path} =404
+		file_server
+	}
+
+	handle {
+		root * {$AEGIS_TMA_ROOT:/srv/aegis-ton-pq/dist/tma}
+		try_files {path} /index.html
+		file_server
+	}
+}

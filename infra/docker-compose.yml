@@ -1,0 +1,447 @@
+# Aegis TON-PQ — production compose stack (Pure Rust default + TypeScript reference profile)
+# Usage (from repo root):
+#   cp infra/.env.example infra/.env   # replace every placeholder
+#   npm --prefix services ci && npm --prefix services run build
+#   docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
+#
+# Profiles:
+#   (default)  Pure Rust services: aegis-indexer, aegis-oracle-relayer, aegis-liquidator, aegis-sentinel
+#   ts-ref     TypeScript reference daemons (node dist/runtime/*Daemon.js)
+#
+# Security posture:
+#   - Application containers run read-only, non-root (uid/gid 10001), cap_drop ALL
+#   - Caddy runs non-root on unprivileged 8080/8443 (mapped to host 80/443)
+#     and serves services/dist/tma (including aegis_pq_wasm.wasm as application/wasm)
+#   - Secrets are env-driven and never baked into images or compose
+name: aegis-ton-pq
+
+x-rust-services-common: &rust-services-common
+  build:
+    context: ..
+    dockerfile: infra/Dockerfile.rust-services
+  image: ${AEGIS_RUST_SERVICES_IMAGE:-aegis-ton-pq-rust-services:local}
+  restart: unless-stopped
+  user: "10001:10001"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+
+x-ts-ref-common: &ts-ref-common
+  build:
+    context: ..
+    dockerfile: infra/Dockerfile.services
+  image: ${AEGIS_SERVICES_IMAGE:-aegis-ton-pq-services:local}
+  profiles: ["ts-ref"]
+  restart: unless-stopped
+  user: "10001:10001"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+
+x-alert-env: &alert-env
+  ALERT_COOLDOWN_SEC: "${ALERT_COOLDOWN_SEC:-300}"
+  ALERT_TIMEOUT_MS: "${ALERT_TIMEOUT_MS:-5000}"
+  TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+  TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+  TELEGRAM_API_BASE_URL: "${TELEGRAM_API_BASE_URL:-https://api.telegram.org}"
+  ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
+  ALERT_WEBHOOK_BEARER_TOKEN: "${ALERT_WEBHOOK_BEARER_TOKEN:-}"
+
+x-oracle-env: &oracle-env
+  <<: *alert-env
+  PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
+  RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
+  RPC_API_KEY: "${RPC_API_KEY:-}"
+  CHECKPOINT_PATH: "/app/data/oracle-state.json"
+  HEALTHCHECK_PATH: "/tmp/aegis-oracle.healthy"
+  ORACLE_POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
+  POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
+  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_SOURCE_AGE_SEC: "${MAX_SOURCE_AGE_SEC:-60}"
+  SOURCE_FUTURE_SKEW_SEC: "${SOURCE_FUTURE_SKEW_SEC:-5}"
+  SOURCE_TIMEOUT_MS: "${SOURCE_TIMEOUT_MS:-5000}"
+  MIN_SOURCES: "${MIN_SOURCES:-3}"
+  ORACLE_START_EPOCH_ID: "${ORACLE_START_EPOCH_ID:-1}"
+  ORACLE_EPOCH_ADDRESS: "${ORACLE_EPOCH_ADDRESS:-}"
+  ORACLE_KEYSTORE_PATH: "${ORACLE_KEYSTORE_PATH:-}"
+  ORACLE_KEYSTORE_SLOT: "${ORACLE_KEYSTORE_SLOT:-0}"
+  ORACLE_KEYSTORE_PASSPHRASE_FILE: "${ORACLE_KEYSTORE_PASSPHRASE_FILE:-}"
+  AEGIS_PASSPHRASE: "${AEGIS_PASSPHRASE:-}"
+  ORACLE_SIGNER_ID: "${ORACLE_SIGNER_ID:-1}"
+  ORACLE_NETWORK_ID: "${ORACLE_NETWORK_ID:--239}"
+  ORACLE_VALID_UNTIL_SEC: "${ORACLE_VALID_UNTIL_SEC:-300}"
+  ORACLE_INLINE_POOLS: "${ORACLE_INLINE_POOLS:-}"
+  ORACLE_SIGNER_HOOK_PATH: "${ORACLE_SIGNER_HOOK_PATH:-}"
+  ORACLE_SIGNER_HOOK_TIMEOUT_MS: "${ORACLE_SIGNER_HOOK_TIMEOUT_MS:-10000}"
+  ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.05}"
+  ORACLE_BUNDLE_OUT_PATH: "${ORACLE_BUNDLE_OUT_PATH:-}"
+  ORACLE_QUORUM_SIGNERS_JSON: "${ORACLE_QUORUM_SIGNERS_JSON:-}"
+  ORACLE_COSIGNER_SIGNATURES_DIR: "${ORACLE_COSIGNER_SIGNATURES_DIR:-}"
+  ORACLE_MIN_QUORUM_SIGNATURES: "${ORACLE_MIN_QUORUM_SIGNATURES:-2}"
+  ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
+  PYTH_HERMES_URL: "${PYTH_HERMES_URL:-https://hermes.pyth.network}"
+  PYTH_HERMES_API_KEY: "${PYTH_HERMES_API_KEY:-}"
+  PYTH_TON_PRICE_ID: "${PYTH_TON_PRICE_ID:-0x8963217838ab4cf5cadc172203c1f0b763fbaa45f346d8ee50ba994bbcac3026}"
+  PYTH_USDT_PRICE_ID: "${PYTH_USDT_PRICE_ID:-0x2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b}"
+  BINANCE_BASE_URL: "${BINANCE_BASE_URL:-https://api.binance.com}"
+  BINANCE_TON_SYMBOL: "${BINANCE_TON_SYMBOL:-TONUSDT}"
+  BINANCE_USDT_SYMBOL: "${BINANCE_USDT_SYMBOL:-USDCUSDT}"
+  OKX_BASE_URL: "${OKX_BASE_URL:-https://www.okx.com}"
+  OKX_TON_INST_ID: "${OKX_TON_INST_ID:-TON-USDT}"
+  OKX_USDT_INST_ID: "${OKX_USDT_INST_ID:-USDT-USDC}"
+  STONFI_BASE_URL: "${STONFI_BASE_URL:-https://api.ston.fi}"
+  STONFI_TON_ASSET: "${STONFI_TON_ASSET:-EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c}"
+  STONFI_USDT_ASSET: "${STONFI_USDT_ASSET:-EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs}"
+  STONFI_TSTON_ASSET: "${STONFI_TSTON_ASSET:-EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav}"
+  DEDUST_BASE_URL: "${DEDUST_BASE_URL:-https://api.dedust.io}"
+  DEDUST_TON_USDT_POOL: "${DEDUST_TON_USDT_POOL:-}"
+  DEDUST_TSTON_TON_POOL: "${DEDUST_TSTON_TON_POOL:-}"
+  TONSTAKERS_BASE_URL: "${TONSTAKERS_BASE_URL:-https://api.tonstakers.com}"
+
+x-liquidator-env: &liquidator-env
+  <<: *alert-env
+  PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
+  LIQUIDATOR_DRY_RUN: "${LIQUIDATOR_DRY_RUN:-true}"
+  CHECKPOINT_PATH: "/app/data/liquidator-state.json"
+  HEALTHCHECK_PATH: "/tmp/aegis-liquidator.healthy"
+  LIQUIDATOR_POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
+  POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
+  MAX_CONSECUTIVE_ERRORS: "10"
+  POLICY_COOLDOWN_SEC: "${POLICY_COOLDOWN_SEC:-30}"
+  POLICY_MIN_MARGIN_USD: "${POLICY_MIN_MARGIN_USD:-1.0}"
+  POLICY_MAX_GLOBAL_TX_PER_MINUTE: "${POLICY_MAX_GLOBAL_TX_PER_MINUTE:-20}"
+  POLICY_IN_FLIGHT_TTL_SEC: "${POLICY_IN_FLIGHT_TTL_SEC:-180}"
+  POLICY_LAST_ATTEMPT_TTL_SEC: "${POLICY_LAST_ATTEMPT_TTL_SEC:-3600}"
+  POLICY_MAX_ENTRIES: "${POLICY_MAX_ENTRIES:-4096}"
+  POLICY_MAX_RELATIVE_SPREAD: "${POLICY_MAX_RELATIVE_SPREAD:-0.05}"
+  POLICY_GAS_COST_USD: "${POLICY_GAS_COST_USD:-0.05}"
+  MAX_ORACLE_AGE_SEC: "${MAX_ORACLE_AGE_SEC:-120}"
+  MIN_GAS_RESERVE_TON: "${MIN_GAS_RESERVE_TON:-0.5}"
+  RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
+  RPC_API_KEY: "${RPC_API_KEY:-}"
+  POOL_ADDRESS: "${POOL_ADDRESS:-}"
+  POOL_ADDRESS_MARKET_0: "${POOL_ADDRESS_MARKET_0:-}"
+  POOL_ADDRESS_MARKET_1: "${POOL_ADDRESS_MARKET_1:-}"
+  POOL_ADDRESS_MARKET_2: "${POOL_ADDRESS_MARKET_2:-}"
+  LIQUIDATOR_WALLET_ADDRESS: "${LIQUIDATOR_WALLET_ADDRESS:-}"
+  # Legacy alias for LIQUIDATOR_WALLET_ADDRESS (parsed by aegis-liquidator).
+  LIQUIDATOR_SENDER_ADDRESS: "${LIQUIDATOR_SENDER_ADDRESS:-}"
+  LIQUIDATOR_JETTON_WALLET_ADDRESS: "${LIQUIDATOR_JETTON_WALLET_ADDRESS:-}"
+  LIQUIDATOR_JETTON_WALLET_MARKET_0: "${LIQUIDATOR_JETTON_WALLET_MARKET_0:-}"
+  LIQUIDATOR_JETTON_WALLET_MARKET_1: "${LIQUIDATOR_JETTON_WALLET_MARKET_1:-}"
+  LIQUIDATOR_JETTON_WALLET_MARKET_2: "${LIQUIDATOR_JETTON_WALLET_MARKET_2:-}"
+  LIQUIDATOR_SIGNER_HOOK_PATH: "${LIQUIDATOR_SIGNER_HOOK_PATH:-}"
+  # Legacy alias for LIQUIDATOR_SIGNER_HOOK_PATH (parsed by aegis-liquidator).
+  LIQUIDATOR_SIGNER_HOOK: "${LIQUIDATOR_SIGNER_HOOK:-}"
+  LIQUIDATOR_SIGNER_HOOK_TIMEOUT_MS: "${LIQUIDATOR_SIGNER_HOOK_TIMEOUT_MS:-10000}"
+  LIQUIDATOR_FORWARD_TON_AMOUNT_TON: "${LIQUIDATOR_FORWARD_TON_AMOUNT_TON:-0.25}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
+  LIQUIDATOR_WATCHLIST_PATH: "${LIQUIDATOR_WATCHLIST_PATH:-}"
+  DISCOVERY_PAGE_SIZE: "${DISCOVERY_PAGE_SIZE:-100}"
+  DISCOVERY_MAX_PAGES_PER_POLL: "${DISCOVERY_MAX_PAGES_PER_POLL:-4}"
+  MAX_TRACKED_POSITIONS: "${MAX_TRACKED_POSITIONS:-10000}"
+
+x-indexer-env: &indexer-env
+  <<: *alert-env
+  PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
+  HOST: "0.0.0.0"
+  PORT: "8080"
+  CORS_ORIGIN: "https://${AEGIS_DOMAIN:-aegis-api.example.com}"
+  CORS_ORIGINS: "${CORS_ORIGINS:-}"
+  CORS_ALLOW_CREDENTIALS: "${CORS_ALLOW_CREDENTIALS:-true}"
+  RATE_LIMIT_PER_SEC: "${RATE_LIMIT_PER_SEC:-10}"
+  RATE_LIMIT_BURST: "${RATE_LIMIT_BURST:-60}"
+  RATE_LIMIT_MAX_IPS: "${RATE_LIMIT_MAX_IPS:-10000}"
+  TRUST_PROXY: "${TRUST_PROXY:-false}"
+  TRUSTED_PROXY_HOPS: "${TRUSTED_PROXY_HOPS:-1}"
+  MAX_URL_LENGTH: "${MAX_URL_LENGTH:-2048}"
+  CHECKPOINT_PATH: "/app/data/indexer-state.json"
+  INDEXER_POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
+  POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
+  MAX_CONSECUTIVE_ERRORS: "10"
+  HEALTHCHECK_PATH: "/tmp/aegis-indexer.healthy"
+  EPOCH_MAX_AGE_SEC: "${EPOCH_MAX_AGE_SEC:-120}"
+  MIN_GAS_RESERVE_TON: "${MIN_GAS_RESERVE_TON:-0.5}"
+  RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
+  RPC_API_KEY: "${RPC_API_KEY:-}"
+  POOL_ADDRESS_MARKET_0: "${POOL_ADDRESS_MARKET_0:-}"
+  POOL_ADDRESS_MARKET_1: "${POOL_ADDRESS_MARKET_1:-}"
+  POOL_ADDRESS_MARKET_2: "${POOL_ADDRESS_MARKET_2:-}"
+  ORACLE_EPOCH_ADDRESS: "${ORACLE_EPOCH_ADDRESS:-}"
+  # Legacy alias for ORACLE_EPOCH_ADDRESS (parsed by aegis-indexer).
+  ORACLE_ADDRESS: "${ORACLE_ADDRESS:-}"
+  GUARDIAN_TIMELOCK_ADDRESS: "${GUARDIAN_TIMELOCK_ADDRESS:-}"
+  # Legacy alias for GUARDIAN_TIMELOCK_ADDRESS (parsed by aegis-indexer).
+  GUARDIAN_ADDRESS: "${GUARDIAN_ADDRESS:-}"
+  LIQUIDATOR_ADDRESS: "${LIQUIDATOR_ADDRESS:-}"
+  # Legacy alias for LIQUIDATOR_ADDRESS (parsed by aegis-indexer).
+  LIQUIDATOR_WALLET_ADDRESS: "${LIQUIDATOR_WALLET_ADDRESS:-}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
+  # Legacy alias for ORACLE_BUNDLE_PATH (parsed by aegis-indexer).
+  ORACLE_FEEDS_PATH: "${ORACLE_FEEDS_PATH:-}"
+  INDEXER_DEMO_SEED: "${INDEXER_DEMO_SEED:-false}"
+  WTON_MASTER_ADDRESS: "${WTON_MASTER_ADDRESS:-}"
+  USDT_JETTON_MASTER: "${USDT_JETTON_MASTER:-}"
+  USDT_JETTON_WALLET_CODE_BOC: "${USDT_JETTON_WALLET_CODE_BOC:-}"
+  USDT_JETTON_LAYOUT: "${USDT_JETTON_LAYOUT:-1}"
+  TSTON_JETTON_MASTER: "${TSTON_JETTON_MASTER:-}"
+  TSTON_JETTON_WALLET_CODE_BOC: "${TSTON_JETTON_WALLET_CODE_BOC:-}"
+  TSTON_JETTON_LAYOUT: "${TSTON_JETTON_LAYOUT:-0}"
+  TSTON_HAS_SILENT_BOUNCE_FLAG: "${TSTON_HAS_SILENT_BOUNCE_FLAG:-false}"
+  WTON_JETTON_WALLET_CODE_BOC: "${WTON_JETTON_WALLET_CODE_BOC:-}"
+  WTON_JETTON_LAYOUT: "${WTON_JETTON_LAYOUT:-0}"
+  WTON_HAS_SILENT_BOUNCE_FLAG: "${WTON_HAS_SILENT_BOUNCE_FLAG:-true}"
+  DISCOVERY_PAGE_SIZE: "${DISCOVERY_PAGE_SIZE:-100}"
+  DISCOVERY_MAX_PAGES_PER_POLL: "${DISCOVERY_MAX_PAGES_PER_POLL:-4}"
+  MAX_TRACKED_POSITIONS: "${MAX_TRACKED_POSITIONS:-10000}"
+  # KYT address screening gateway (offline local denylist by default)
+  KYT_ENABLED: "${KYT_ENABLED:-true}"
+  KYT_PROVIDER: "${KYT_PROVIDER:-local_denylist}"
+  KYT_API_KEY: "${KYT_API_KEY:-}"
+  KYT_ENDPOINT_URL: "${KYT_ENDPOINT_URL:-}"
+  KYT_DENYLIST_PATH: "${KYT_DENYLIST_PATH:-}"
+  KYT_FAIL_MODE: "${KYT_FAIL_MODE:-closed}"
+  KYT_BLOCK_SEVERITY: "${KYT_BLOCK_SEVERITY:-severe}"
+  KYT_CACHE_TTL_SEC: "${KYT_CACHE_TTL_SEC:-300}"
+  KYT_TIMEOUT_MS: "${KYT_TIMEOUT_MS:-5000}"
+  # Fail startup when local_denylist loads 0 entries (API-M-04).
+  KYT_REQUIRE_NONEMPTY_DENYLIST: "${KYT_REQUIRE_NONEMPTY_DENYLIST:-false}"
+
+x-sentinel-env: &sentinel-env
+  <<: *alert-env
+  PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
+  WTON_MASTER_ADDRESS: "${WTON_MASTER_ADDRESS:-}"
+  GUARDIAN_TIMELOCK_ADDRESS: "${GUARDIAN_TIMELOCK_ADDRESS:-}"
+  # Legacy alias for GUARDIAN_TIMELOCK_ADDRESS (parsed by aegis-sentinel).
+  GUARDIAN_ADDRESS: "${GUARDIAN_ADDRESS:-}"
+  SENTINEL_INCIDENT_DIR: "${SENTINEL_INCIDENT_DIR:-/app/sentinel}"
+  CHECKPOINT_PATH: "/app/sentinel/sentinel-state.json"
+  SENTINEL_PRICE_MODE: "${SENTINEL_PRICE_MODE:-}"
+  SENTINEL_PRICE_FEEDS_FILE: "${SENTINEL_PRICE_FEEDS_FILE:-}"
+  SENTINEL_FEED_SNAPSHOTS_PATH: "${SENTINEL_FEED_SNAPSHOTS_PATH:-}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
+  TSTON_TON_ANCHOR: "${TSTON_TON_ANCHOR:-auto}"
+  USDT_USD_ANCHOR: "${USDT_USD_ANCHOR:-1.0}"
+  MIN_WTON_RESERVE_TON: "${MIN_WTON_RESERVE_TON:-0.05}"
+  MAX_ESCROW_IN: "${MAX_ESCROW_IN:-32}"
+  MAX_ESCROW_OUT: "${MAX_ESCROW_OUT:-32}"
+  MAX_S_TOTAL_DROP_BPS: "${MAX_S_TOTAL_DROP_BPS:-500}"
+  SENTINEL_GOV_PAGE_SIZE: "${SENTINEL_GOV_PAGE_SIZE:-50}"
+  SENTINEL_GOV_MAX_PAGES_PER_POLL: "${SENTINEL_GOV_MAX_PAGES_PER_POLL:-4}"
+  SENTINEL_NETWORK_ID: "${SENTINEL_NETWORK_ID:--239}"
+  SENTINEL_MAX_LST_DEPEG_BPS: "${SENTINEL_MAX_LST_DEPEG_BPS:-200}"
+  SENTINEL_MAX_STABLE_DEPEG_BPS: "${SENTINEL_MAX_STABLE_DEPEG_BPS:-100}"
+  SENTINEL_MAX_PRICE_JUMP_BPS: "${SENTINEL_MAX_PRICE_JUMP_BPS:-1500}"
+  # aegis-sentinel reads these canonical guard names; keep them mapped to the
+  # documented SENTINEL_MAX_* placeholders above.
+  MAX_LST_DEPEG_BPS: "${SENTINEL_MAX_LST_DEPEG_BPS:-200}"
+  MAX_STABLE_DEPEG_BPS: "${SENTINEL_MAX_STABLE_DEPEG_BPS:-100}"
+  MAX_PRICE_JUMP_BPS: "${SENTINEL_MAX_PRICE_JUMP_BPS:-1500}"
+  SENTINEL_POLL_INTERVAL_MS: "${SENTINEL_POLL_INTERVAL_MS:-30000}"
+  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-}"
+  HEALTHCHECK_PATH: "/tmp/aegis-sentinel.healthy"
+  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_ORACLE_AGE_SEC: "${MAX_ORACLE_AGE_SEC:-120}"
+  RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
+  RPC_API_KEY: "${RPC_API_KEY:-}"
+  POOL_ADDRESS: "${POOL_ADDRESS:-}"
+  POOL_ADDRESS_MARKET_0: "${POOL_ADDRESS_MARKET_0:-}"
+  POOL_ADDRESS_MARKET_1: "${POOL_ADDRESS_MARKET_1:-}"
+  POOL_ADDRESS_MARKET_2: "${POOL_ADDRESS_MARKET_2:-}"
+
+services:
+  # ------------------------------------------------------------
+  # Default production profile — Pure Rust binaries
+  # ------------------------------------------------------------
+  indexer:
+    <<: *rust-services-common
+    command: ["aegis-indexer"]
+    environment: *indexer-env
+    volumes:
+      - indexer-data:/app/data
+    expose:
+      - "8080"
+    healthcheck:
+      # Readiness probe: `/health` returns 503 until the indexer completes a
+      # tick (API-H-01). Use `/livez` for process liveness only.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  oracle-relayer:
+    <<: *rust-services-common
+    command: ["aegis-oracle-relayer"]
+    environment: *oracle-env
+    volumes:
+      - oracle-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /tmp/aegis-oracle.healthy && [ $(( $(date +%s) - $(stat -c %Y /tmp/aegis-oracle.healthy) )) -lt 120 ]",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  liquidator:
+    <<: *rust-services-common
+    command: ["aegis-liquidator"]
+    environment: *liquidator-env
+    volumes:
+      - liquidator-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /tmp/aegis-liquidator.healthy && [ $(( $(date +%s) - $(stat -c %Y /tmp/aegis-liquidator.healthy) )) -lt 120 ]",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  sentinel:
+    <<: *rust-services-common
+    command: ["aegis-sentinel"]
+    environment: *sentinel-env
+    volumes:
+      # Writable volume for atomic 0600 incident bundles; rootfs stays read-only.
+      - sentinel-incidents:/app/sentinel
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /tmp/aegis-sentinel.healthy && [ $(( $(date +%s) - $(stat -c %Y /tmp/aegis-sentinel.healthy) )) -lt 120 ]",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------
+  # TypeScript reference daemons (opt-in profile: ts-ref)
+  # ------------------------------------------------------------
+  indexer-ts-ref:
+    <<: *ts-ref-common
+    command: ["node", "dist/runtime/indexerDaemon.js"]
+    environment: *indexer-env
+    volumes:
+      - indexer-ts-data:/app/data
+    expose:
+      - "8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  oracle-relayer-ts-ref:
+    <<: *ts-ref-common
+    command: ["node", "dist/runtime/oracleDaemon.js"]
+    environment: *oracle-env
+    volumes:
+      - oracle-ts-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs');const p=process.env.HEALTHCHECK_PATH;process.exit(fs.existsSync(p)&&Date.now()-fs.statSync(p).mtimeMs<120000?0:1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  liquidator-ts-ref:
+    <<: *ts-ref-common
+    command: ["node", "dist/runtime/liquidatorDaemon.js"]
+    environment: *liquidator-env
+    volumes:
+      - liquidator-ts-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs');const p=process.env.HEALTHCHECK_PATH;process.exit(fs.existsSync(p)&&Date.now()-fs.statSync(p).mtimeMs<120000?0:1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------
+  # PQ-TLS 1.3 reverse proxy + TMA static host (incl. WASM MIME)
+  # ------------------------------------------------------------
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    restart: unless-stopped
+    # Alpine `nobody`; /config/caddy and /data/caddy are 1777 in the image
+    user: "65534:65534"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    depends_on:
+      indexer:
+        condition: service_healthy
+    environment:
+      AEGIS_DOMAIN: "${AEGIS_DOMAIN:-aegis-api.example.com}"
+      AEGIS_INDEXER_UPSTREAM: "indexer:8080"
+      AEGIS_TMA_ROOT: "/srv/tma"
+      AEGIS_HTTPS_PORT: "8443"
+      AEGIS_HTTP_PORT: "8080"
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "443:8443/udp"
+    volumes:
+      - ../services/deploy/caddy-pq-tls.Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../services/dist/tma:/srv/tma:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  indexer-data:
+  oracle-data:
+  liquidator-data:
+  sentinel-incidents:
+  indexer-ts-data:
+  oracle-ts-data:
+  liquidator-ts-data:
+  caddy-data:
+  caddy-config:
