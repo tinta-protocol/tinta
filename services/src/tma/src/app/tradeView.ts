@@ -4997,9 +4997,11 @@ function formatOnchainEventTime(timestampSec: number): string {
   if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
   const d = new Date(timestampSec * 1000);
   if (!Number.isFinite(d.getTime())) return '—';
+  const shortLabel = formatTimeShort(timestampSec, 'en');
+  if (shortLabel.includes(':')) return shortLabel;
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${formatTimeShort(timestampSec, 'en')} ${hh}:${mm}`;
+  return `${shortLabel} ${hh}:${mm}`;
 }
 
 function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry | null): HTMLElement {
