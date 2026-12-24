@@ -490,8 +490,9 @@ export async function run(provider: NetworkProvider) {
       `market ${entry.marketId} getPoolState/ getOracleState/ getIrmState/ getCircuitBreakerState/ getEscrowCounts/ getCapState/ getJettonLayouts OK ` +
         `(sTotal=${poolState.sTotal} bTotal=${poolState.bTotal} caps=${capState.maxSupplyCap}/${capState.maxColCap} sunset=${capState.sunsetMode} layouts=${layouts.loanLayout}/${layouts.colLayout} lltv=${risk.lltvWad})`
     );
+    const jsonSafe = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
     checks.push(
-      `market ${entry.marketId} extras: escrowCounts=${JSON.stringify(escrowCounts)} irm=${JSON.stringify(irmState)} cb=${JSON.stringify(cbState)}`
+      `market ${entry.marketId} extras: escrowCounts=${jsonSafe(escrowCounts)} irm=${jsonSafe(irmState)} cb=${jsonSafe(cbState)}`
     );
     checks.push(
       `market ${entry.marketId} getLatestMarketVersion/getMarketVersion OK (activeVersion=${latest.activeVersion} sunsetVersion=${latest.sunsetVersion} migrationDeadline=${latest.migrationDeadline})`
