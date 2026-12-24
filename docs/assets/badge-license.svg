@@ -1,8 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="98" height="24" viewBox="0 0 98 24" role="img" aria-label="license: MIT">
-  <rect x="0.5" y="0.5" width="97" height="23" rx="5" fill="#161b22" stroke="#30363d"/>
-  <path d="M56 1H93a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4H56z" fill="#2c5f94"/>
-  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" text-anchor="middle">
-    <text x="28" y="16" fill="#c9d1d9" font-weight="500">license</text>
-    <text x="76.5" y="16" fill="#f0f6fc" font-weight="600">MIT</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="111" height="20" viewBox="0 0 111 20" role="img" aria-label="license: MIT">
+  <rect width="111" height="20" rx="3" fill="#555555"/>
+  <path d="M71 0h37a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H71z" fill="#007ec6"/>
+  <g transform="translate(7 4)"><path d="M3.2 1.2h5.6l2.9 2.9V10.8a.9.9 0 0 1-.9.9H3.2a.9.9 0 0 1-.9-.9V2.1a.9.9 0 0 1 .9-.9z" fill="none" stroke="#fff" stroke-width="1.15" stroke-linejoin="round"/><path d="M8.7 1.4v3h3" fill="none" stroke="#fff" stroke-width="1.1" stroke-linejoin="round"/><path d="M4.3 7.4l1.3 1.3 2.2-2.5" fill="none" stroke="#fff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <g font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="24" y="14" fill="#ffffff">license</text>
+    <text x="91.0" y="14" fill="#ffffff" font-weight="700" text-anchor="middle">MIT</text>
   </g>
 </svg>
