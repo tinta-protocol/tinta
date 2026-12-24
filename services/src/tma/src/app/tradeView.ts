@@ -88,10 +88,16 @@ import {
   fmtCompactUsd,
   fmtPriceUsd,
   fmtSignedPct,
+  formatTimeShort,
   parseIndexedUnits,
   shortAddr,
   unitsToNumber,
 } from './format';
+import {
+  fetchTonApiMarketHistory,
+  type OnchainHistoryEntry,
+  type OnchainNetwork,
+} from './onchainHistory';
 import type { UiLang } from './i18n';
 import {
   buildPoolSeries,
@@ -2285,6 +2291,120 @@ export function setPoolChartResizeObserver(observer: ResizeObserver | null): voi
 const priceHistoryInFlight = new Set<string>();
 const priceHistoryFailed = new Set<string>();
 const priceHistoryLastAttempt = new Map<string, number>();
+
+interface CachedOnchainHistory {
+  entries: OnchainHistoryEntry[];
+  network: OnchainNetwork;
+  fetchedAtMs: number;
+}
+
+const onchainHistoryCache = new Map<string, CachedOnchainHistory>();
+const onchainHistoryInFlight = new Set<string>();
+const onchainHistoryFailedAt = new Map<string, number>();
+const onchainHistoryLastAttempt = new Map<string, number>();
+const ONCHAIN_HISTORY_TTL_MS = 30_000;
+const ONCHAIN_HISTORY_RETRY_MS = 15_000;
+
+function onchainHistoryKey(ctx: TradeViewContext, market: MarketTelemetry, poolAddress: string): string {
+  return `${ctx.state.mode}:${market.marketId}:${poolAddress}`;
+}
+
+function onchainNetworkOrder(ctx: TradeViewContext): [OnchainNetwork, OnchainNetwork] {
+  return ctx.state.mode === 'testnet' ? ['testnet', 'mainnet'] : ['mainnet', 'testnet'];
+}
+
+export type OnchainHistoryUiState =
+  | { status: 'ready'; entries: OnchainHistoryEntry[]; network: OnchainNetwork }
+  | { status: 'loading' | 'error' | 'unavailable'; entries: [] };
+
+export function getOnchainMarketHistoryState(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): OnchainHistoryUiState {
+  if (ctx.state.mode === 'demo') return { status: 'unavailable', entries: [] };
+  const poolAddress = ctx.resolveSelectedPoolAddress(market.marketId);
+  if (!poolAddress) return { status: 'unavailable', entries: [] };
+  const key = onchainHistoryKey(ctx, market, poolAddress);
+  const cached = onchainHistoryCache.get(key);
+  if (cached) {
+    return { status: 'ready', entries: cached.entries, network: cached.network };
+  }
+  const failedAt = onchainHistoryFailedAt.get(key);
+  if (failedAt !== undefined && Date.now() - failedAt < 60_000) {
+    return { status: 'error', entries: [] };
+  }
+  return { status: 'loading', entries: [] };
+}
+
+export function ensureOnchainMarketHistory(
+  ctx: TradeViewContext,
+  market: MarketTelemetry,
+  force = false
+): void {
+  if (ctx.state.mode === 'demo') return;
+  const poolAddress = ctx.resolveSelectedPoolAddress(market.marketId);
+  if (!poolAddress) return;
+  const key = onchainHistoryKey(ctx, market, poolAddress);
+  const cached = onchainHistoryCache.get(key);
+  if (!force && cached && Date.now() - cached.fetchedAtMs < ONCHAIN_HISTORY_TTL_MS) return;
+  if (onchainHistoryInFlight.has(key)) return;
+  const now = Date.now();
+  const lastAttempt = onchainHistoryLastAttempt.get(key) ?? 0;
+  if (!force && now - lastAttempt < ONCHAIN_HISTORY_RETRY_MS) return;
+  onchainHistoryLastAttempt.set(key, now);
+  onchainHistoryFailedAt.delete(key);
+  onchainHistoryInFlight.add(key);
+  const meta = {
+    colSymbol: displayTokenSymbol(market.colSymbol),
+    loanSymbol: displayTokenSymbol(market.loanSymbol),
+    colJettonMaster: market.colJettonMaster,
+    loanJettonMaster: market.loanJettonMaster,
+  };
+  const [primary, secondary] = onchainNetworkOrder(ctx);
+  void (async () => {
+    let entries: OnchainHistoryEntry[] | null = null;
+    let network: OnchainNetwork = primary;
+    try {
+      entries = await fetchTonApiMarketHistory({
+        network: primary,
+        poolAddress,
+        market: meta,
+        limit: 12,
+      });
+      if (!entries || entries.length === 0) {
+        const other = await fetchTonApiMarketHistory({
+          network: secondary,
+          poolAddress,
+          market: meta,
+          limit: 12,
+        });
+        if (other && other.length > 0) {
+          entries = other;
+          network = secondary;
+        } else if (entries === null && other !== null) {
+          entries = other;
+          network = secondary;
+        }
+      }
+      if (entries !== null) {
+        onchainHistoryCache.set(key, { entries, network, fetchedAtMs: Date.now() });
+        onchainHistoryFailedAt.delete(key);
+      } else {
+        onchainHistoryFailedAt.set(key, Date.now());
+      }
+    } catch {
+      onchainHistoryFailedAt.set(key, Date.now());
+    } finally {
+      onchainHistoryInFlight.delete(key);
+      const stillRelevant =
+        ctx.state.route === 'trade' &&
+        ctx.state.tradeBottomTab === 'history' &&
+        ctx.state.selectedMarketId === market.marketId &&
+        ctx.resolveSelectedPoolAddress(market.marketId) === poolAddress;
+      if (stillRelevant) ctx.rerender();
+    }
+  })();
+}
 
 let poolChartPulseRaf: number | null = null;
 let poolChartPulseCtx: TradeViewContext | null = null;
@@ -4818,16 +4938,32 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
       `${formatUsd(metrics.tvlUsd)} / ${formatUsd(metrics.guardedTvlCapUsd)} · ${metrics.guardedTvlCapProgressPct.toFixed(0)}%`
     );
   }
+  const borrowCap = guards?.maxSingleBorrow;
+  const withdrawCap = guards?.maxSingleWithdraw;
+  // On-chain a zero cap disables the per-tx guard (unlimited), so rendering
+  // "Borrow 0 · Withdraw 0" would be misleading.
+  const capDisabled = (value: string | undefined): boolean =>
+    value === undefined || /^0+$/.test(value.trim());
   const capParts: string[] = [];
-  if (guards?.maxSingleBorrow !== undefined) {
-    capParts.push(
-      `${ctx.tr('Займ', 'Borrow')} ${formatGuardAmount(guards.maxSingleBorrow)}`
-    );
-  }
-  if (guards?.maxSingleWithdraw !== undefined) {
-    capParts.push(
-      `${ctx.tr('Вывод', 'Withdraw')} ${formatGuardAmount(guards.maxSingleWithdraw)}`
-    );
+  if (borrowCap !== undefined || withdrawCap !== undefined) {
+    if (capDisabled(borrowCap) && capDisabled(withdrawCap)) {
+      capParts.push(ctx.tr('Без лимита на транзакцию', 'No per-tx cap'));
+    } else {
+      if (borrowCap !== undefined) {
+        capParts.push(
+          `${ctx.tr('Займ', 'Borrow')} ${
+            capDisabled(borrowCap) ? ctx.tr('без лимита', 'no limit') : formatGuardAmount(borrowCap)
+          }`
+        );
+      }
+      if (withdrawCap !== undefined) {
+        capParts.push(
+          `${ctx.tr('Вывод', 'Withdraw')} ${
+            capDisabled(withdrawCap) ? ctx.tr('без лимита', 'no limit') : formatGuardAmount(withdrawCap)
+          }`
+        );
+      }
+    }
   }
   if (capParts.length > 0) {
     addDepth(ctx.tr('Капы за 1 транзакцию', 'Per-tx caps'), capParts.join(' · '));
@@ -4855,6 +4991,15 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   );
   wrap.append(grid);
   return wrap;
+}
+
+function formatOnchainEventTime(timestampSec: number): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
+  const d = new Date(timestampSec * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${formatTimeShort(timestampSec, 'en')} ${hh}:${mm}`;
 }
 
 function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry | null): HTMLElement {
@@ -4891,6 +5036,78 @@ function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry |
       list.append(row);
     }
     wrap.append(list);
+  }
+  if (market && ctx.state.mode !== 'demo' && ctx.resolveSelectedPoolAddress(market.marketId)) {
+    ensureOnchainMarketHistory(ctx, market);
+    const onchainState = getOnchainMarketHistoryState(ctx, market);
+    wrap.append(
+      el(
+        'div',
+        'micro-label',
+        onchainState.status === 'ready'
+          ? ctx.tr(`Активность рынка on-chain (${onchainState.network})`, `On-chain market activity (${onchainState.network})`)
+          : ctx.tr('Активность рынка on-chain', 'On-chain market activity')
+      )
+    );
+    if (onchainState.status === 'ready') {
+      if (onchainState.entries.length === 0) {
+        wrap.append(
+          el(
+            'div',
+            'hint',
+            ctx.tr(
+              'Пока нет on-chain активности по этому рынку.',
+              'No on-chain activity for this market yet.'
+            )
+          )
+        );
+      } else {
+        const list = el('div', 'tx-history-list');
+        for (const item of onchainState.entries) {
+          const row = el('div', 'tx-history-row');
+          const summary = item.amountText
+            ? `${item.actionLabel} · ${item.amountText}`
+            : item.actionLabel;
+          row.append(
+            el('span', 'mono', formatOnchainEventTime(item.timestampSec)),
+            el('span', undefined, summary)
+          );
+          if (!item.success) row.append(badge(ctx.tr('ошибка', 'failed'), 'danger'));
+          const link = el('a', 'tx-history-link', ctx.tr('Транзакция ↗', 'Tx ↗')) as HTMLAnchorElement;
+          link.href = item.explorerUrl;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          row.append(link);
+          list.append(row);
+        }
+        wrap.append(list);
+      }
+    } else if (onchainState.status === 'error') {
+      wrap.append(
+        el(
+          'div',
+          'hint',
+          ctx.tr(
+            'On-chain история временно недоступна.',
+            'On-chain history temporarily unavailable.'
+          )
+        )
+      );
+      const retry = button(ctx.tr('Повторить', 'Retry'), 'tx-tech-toggle', 'onchainHistoryRetry');
+      retry.addEventListener('click', () => {
+        ensureOnchainMarketHistory(ctx, market, true);
+        ctx.rerender();
+      });
+      wrap.append(retry);
+    } else {
+      wrap.append(
+        el(
+          'div',
+          'hint',
+          ctx.tr('Загрузка on-chain активности…', 'Loading on-chain activity…')
+        )
+      );
+    }
   }
   if (market && ctx.state.lastSign) {
     const sigRow = el('div', 'badge-row');

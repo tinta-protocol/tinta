@@ -822,6 +822,12 @@ progress.bar.danger::-moz-progress-bar { background: var(--danger); }
 }
 .tx-history-row:last-child { border-bottom: 0; }
 .tx-history-row > * { min-width: 0; overflow-wrap: anywhere; }
+.tx-history-link {
+  color: var(--fg-soft); text-decoration: none; font-family: var(--mono); font-size: 10.5px;
+  white-space: nowrap; border-bottom: 1px solid rgba(255, 255, 255, 0.18);
+  transition: color 0.14s, border-color 0.14s;
+}
+.tx-history-link:hover { color: #ffffff; border-color: rgba(255, 255, 255, 0.5); }
 
 .order-ticket-card, .glass-card.order-ticket-card {
   padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0;

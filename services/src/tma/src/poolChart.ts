@@ -776,8 +776,8 @@ export function formatPoolMetricValue(
  * Localized bucket timestamp:
  * - `'24h'`, `'1m'`, `'5m'`, `'15m'`, `'30m'`, `'1h'`, `'1d'` -> `HH:MM`
  * - `'4h'` -> `DD mon` / `mon DD` (or `HH:MM` if span <= 48h)
- * - `'1w'`, `'7d'`, `'30d'`, `'90d'` -> `DD mon` / `mon DD`
- * - `'1M'`, `'1y'` -> `mon YY` in both locales
+ * - `'1w'`, `'7d'`, `'30d'`, `'90d'`, `'1M'` -> `DD mon` / `mon DD`
+ * - `'1y'` -> `mon YY` in both locales
  */
 export function formatPoolTimestampLabel(
   timestampSec: number,
@@ -809,10 +809,25 @@ export function formatPoolTimestampLabel(
       ? `${d.getDate()} ${month}`
       : `${month} ${d.getDate()}`;
   }
-  if (timeframe === '1M' || timeframe === '1y') {
+  if (timeframe === '1y') {
     const yy = String(d.getFullYear()).slice(-2);
     return `${month} ${yy}`;
   }
+  return lang === 'ru'
+    ? `${d.getDate()} ${month}`
+    : `${month} ${d.getDate()}`;
+}
+
+/** Short calendar-date label for boundary ticks on intraday windows. */
+export function formatPoolDateLabel(
+  timestampSec: number,
+  lang: 'ru' | 'en' = 'en'
+): string {
+  const sec = finiteOr(timestampSec, 0);
+  const d = new Date(sec * 1000);
+  if (!Number.isFinite(d.getTime())) return '';
+  const months = lang === 'ru' ? MONTHS_RU : MONTHS_EN;
+  const month = months[d.getMonth()] ?? '';
   return lang === 'ru'
     ? `${d.getDate()} ${month}`
     : `${month} ${d.getDate()}`;
@@ -1836,9 +1851,26 @@ export function drawPoolChart(
     1,
     Math.min(h - 5, flowBottom + Math.max(4, axisH * 0.5))
   );
+  const intradayDuplicateFix =
+    timeframe === '24h' || timeframe === '1d' || timeframe === '30m';
+  const lastXTickIdx = xTickVisibleIdx[xTickVisibleIdx.length - 1];
+  const lastXTickLabel =
+    xTickVisibleIdx.length > 1 && intradayDuplicateFix
+      ? formatPoolTimestampLabel(visibleTime[lastXTickIdx], timeframe, lang)
+      : '';
   for (let k = 0; k < xTickVisibleIdx.length; k++) {
     const idx = xTickVisibleIdx[k];
-    const label = formatPoolTimestampLabel(visibleTime[idx], timeframe, lang);
+    let label = formatPoolTimestampLabel(visibleTime[idx], timeframe, lang);
+    // A wall-clock window starting exactly 24h ago repeats the first HH:MM at
+    // the right edge; show the calendar date on the left edge instead.
+    if (
+      k === 0 &&
+      intradayDuplicateFix &&
+      xTickVisibleIdx.length > 1 &&
+      label === lastXTickLabel
+    ) {
+      label = formatPoolDateLabel(visibleTime[idx], lang);
+    }
     const tx = xFor(idx);
     if (xTickCount === 1) {
       ctx.textAlign = 'center';

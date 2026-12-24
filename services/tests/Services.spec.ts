@@ -278,6 +278,12 @@ import {
   type PoolChartPoint,
 } from '../src/tma/src/poolChart';
 import {
+  fetchTonApiMarketHistory,
+  onchainMarketEventsUrl,
+  parseTonApiHistoryEvents,
+  tonviewerTxUrl,
+} from '../src/tma/src/app/onchainHistory';
+import {
   displayPairLabel,
   displayTokenSubtitle,
   displayTokenSymbol,
@@ -9683,6 +9689,84 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('onchainHistory: decodes user actions, maps jetton symbols, skips oracle/system events and links to explorer', async () => {
+    const market = {
+      colSymbol: 'GRAM',
+      loanSymbol: 'USDT',
+      colJettonMaster: '0:aaaa',
+      loanJettonMaster: '0:bbbb',
+    };
+    const raw = {
+      events: [
+        {
+          event_id: '1'.repeat(64),
+          timestamp: 100,
+          actions: [
+            {
+              type: 'SmartContractExec',
+              status: 'ok',
+              SmartContractExec: { operation: '0xae200001' },
+              base_transactions: ['a'.repeat(64)],
+            },
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: { amount: '200000000', jetton: { address: '0:bbbb', decimals: 9, symbol: 'UKN' } },
+            },
+          ],
+        },
+        {
+          event_id: '2'.repeat(64),
+          timestamp: 200,
+          actions: [
+            {
+              type: 'SmartContractExec',
+              status: 'ok',
+              SmartContractExec: { operation: '0xae300006' },
+              base_transactions: ['b'.repeat(64)],
+            },
+          ],
+        },
+        {
+          event_id: '3'.repeat(64),
+          timestamp: 300,
+          actions: [
+            {
+              type: 'SmartContractExec',
+              status: 'ok',
+              SmartContractExec: { operation: '0xae200002' },
+              base_transactions: ['c'.repeat(64)],
+            },
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: { amount: '50000000', jetton: { address: '0:aaaa', decimals: 9, symbol: 'UKN' } },
+            },
+          ],
+        },
+      ],
+    };
+    const entries = parseTonApiHistoryEvents(raw, market, 'testnet');
+    expect(entries.map((e) => e.actionLabel)).toEqual(['Deposit collateral', 'Supply']);
+    expect(entries[0]!.amountText).toBe('0.05 GRAM');
+    expect(entries[1]!.amountText).toBe('0.2 USDT');
+    expect(entries[0]!.explorerUrl).toBe(`https://testnet.tonviewer.com/transaction/${'c'.repeat(64)}`);
+    expect(tonviewerTxUrl('mainnet', 'd'.repeat(64))).toBe(`https://tonviewer.com/transaction/${'d'.repeat(64)}`);
+    expect(onchainMarketEventsUrl('testnet', '0:abc', 12)).toBe(
+      'https://testnet.tonapi.io/v2/accounts/0%3Aabc/events?limit=12'
+    );
+
+    const fetchImpl = (async () => jsonResponse(raw)) as unknown as typeof fetch;
+    const res = await fetchTonApiMarketHistory({
+      network: 'testnet',
+      poolAddress: '0:abc',
+      market,
+      fetchImpl,
+    });
+    expect(res).toHaveLength(2);
+    expect(res![0]!.actionLabel).toBe('Deposit collateral');
+  });
+
   it('livePrices: fetchWalletTokenBalances parses TON + USDT/tsTON jettons with correct decimals', async () => {
     const address = `0:${'a'.repeat(64)}`;
     const calls: string[] = [];
@@ -11278,7 +11362,8 @@ describe('English-only UI lock (no RU/EN switcher, zero Cyrillic in default Engl
     expect(formatTimeShort(past)).toBe('Dec 24');
     expect(formatTimeShort(past)).not.toMatch(cyrillic);
     expect(formatPoolTimestampLabel(past, '7d')).toBe('Dec 24');
-    expect(formatPoolTimestampLabel(past, '1M')).toBe('Dec 20');
+    expect(formatPoolTimestampLabel(past, '1M')).toBe('Dec 24');
+    expect(formatPoolTimestampLabel(past, '1y')).toBe('Dec 20');
     expect(formatPoolTimestampLabel(past, '7d')).not.toMatch(cyrillic);
     expect(formatMigrationDeadlineRemaining(past + 7500, past * 1000)).toBe('2h 5m remaining');
     const recoverySrc = fs.readFileSync(
