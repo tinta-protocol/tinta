@@ -3579,6 +3579,8 @@ const I18N: Record<UiLang, Record<string, string>> = {
     footer_api: 'API',
     footer_docs: 'Документация',
     footer_about: 'О протоколе',
+    footer_terms: 'Условия использования',
+    footer_privacy: 'Политика конфиденциальности',
     footer_risk: 'Данные и симуляции не являются инвестиционной рекомендацией.',
     term_title: 'ДОХОДНОСТЬ',
     term_sub: 'Простая годовая доходность (APR) по загрузке пула',
@@ -3907,6 +3909,8 @@ const I18N: Record<UiLang, Record<string, string>> = {
     footer_api: 'API',
     footer_docs: 'Documentation',
     footer_about: 'About',
+    footer_terms: 'Terms of Use',
+    footer_privacy: 'Privacy Policy',
     footer_risk: 'Data and simulations are not investment advice.',
     term_title: 'YIELD',
     term_sub: 'Simple annual yield (APR) at live pool utilization',
@@ -5269,8 +5273,18 @@ function buildFooter(): HTMLElement {
   footer.append(grid);
 
   const bottom = el('div', 'footer-bottom');
-  bottom.append(
+  const bottomMeta = el('div', 'footer-bottom-meta');
+  const termsLink = el('a', 'footer-legal-link', t('footer_terms'));
+  termsLink.href = './terms-of-use.html';
+  const privacyLink = el('a', 'footer-legal-link', t('footer_privacy'));
+  privacyLink.href = './privacy-policy.html';
+  bottomMeta.append(
     el('span', undefined, '© 2026 Tinta Protocol'),
+    termsLink,
+    privacyLink
+  );
+  bottom.append(
+    bottomMeta,
     el('span', 'footer-bottom-note', t('footer_risk'))
   );
   footer.append(bottom);

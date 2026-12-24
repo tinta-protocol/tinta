@@ -2083,8 +2083,15 @@ function buildBottomBar(): HTMLElement {
     settingsBtn.addEventListener('click', () => openSettings());
     right.append(settingsBtn);
   }
+  const legalBase = resolveCanonicalSiteHref();
+  const termsLink = el('a', 'bottom-bar-link bottom-legal-link', 'Terms');
+  termsLink.href = `${legalBase}terms-of-use.html`;
+  const privacyLink = el('a', 'bottom-bar-link bottom-legal-link', 'Privacy');
+  privacyLink.href = `${legalBase}privacy-policy.html`;
+  right.append(termsLink, privacyLink);
+
   const siteLink = el('a', 'bottom-bar-link', t('bottom_site_link'));
-  siteLink.href = resolveCanonicalSiteHref();
+  siteLink.href = legalBase;
   right.append(siteLink);
 
   bar.append(left, right);
