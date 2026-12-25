@@ -205,6 +205,7 @@ import {
   DEMO_REGISTRY,
   DEMO_REGISTRY_UPGRADE,
   parseHealthResponse,
+  parseMarketHistoryResponse,
   parseMarketTelemetry,
   parseMarketsResponse,
   parseOracleDualProofResponse,
@@ -213,7 +214,9 @@ import {
   parseSecurityGuardsTelemetry,
   parseUserAccountResponse,
   parseUserPositionRecord,
+  getConfiguredDefaultNetwork,
   resolveDefaultApiBaseUrl,
+  resolveDefaultNetworkMode,
   resolveTestnetApiBaseUrl,
   validateApiBaseUrl,
 } from '../src/tma/src/apiClient';
@@ -268,15 +271,31 @@ import {
   fetchLivePairPriceHistory,
   fetchWalletTokenBalances,
   getCachedLivePrices,
+  resolveWalletJettonMasters,
+  type LiveMarketPricesSnapshot,
+  type LivePriceHistoryResult,
 } from '../src/tma/src/livePrices';
 import {
   buildPoolSeries,
   drawMiniSparkline,
   drawPoolChart,
+  formatPoolHoverTimestampLabel,
   formatPoolTimestampLabel,
+  poolChartClientDxToPlotFraction,
+  poolChartClientXToPlotNormX,
   type PoolChartDrawOptions,
   type PoolChartPoint,
 } from '../src/tma/src/poolChart';
+import {
+  ensureLivePriceHistory,
+  formatExchangeChartTime,
+  normalizeMarketHistoryPoints,
+  poolChartPointsFromRealHistory,
+  priceSeriesForChart,
+  priceSeriesFromHistory,
+  redrawExchangeChart,
+  type TradeViewContext,
+} from '../src/tma/src/app/tradeView';
 import {
   fetchTonApiMarketHistory,
   onchainMarketEventsUrl,
@@ -314,6 +333,7 @@ import {
 import {
   createSwapViewState,
   executeSwap,
+  redrawSwapChart,
   type SwapViewContext,
 } from '../src/tma/src/app/swapView';
 import {
@@ -364,6 +384,7 @@ import {
   computeWithdrawPayloadHash,
   convertAssetsToShares,
   deriveUserJettonWalletAddress,
+  expectedNetworkIdForMode,
   generateRandomOpId,
   getDefaultPoolAddress,
   getDefaultUserPositionAddress,
@@ -8609,11 +8630,26 @@ describe('SIM E2E remediation regressions', () => {
   });
 
   it('SIM-M5 resolves testnet networkId -3 through builder/signing/TON Connect', () => {
+    expect(expectedNetworkIdForMode('testnet')).toBe(-3);
+    expect(expectedNetworkIdForMode('mainnet')).toBe(-239);
+    expect(expectedNetworkIdForMode('local')).toBe(-239);
+    expect(expectedNetworkIdForMode('demo')).toBe(-239);
     expect(resolveNetworkId({ mode: 'testnet' })).toBe(-3);
     expect(resolveNetworkId({ mode: 'local' })).toBe(-239);
-    expect(resolveNetworkId({ mode: 'testnet', onChainNetworkId: -239 })).toBe(-239);
+    // On-chain metadata matching the active mode is accepted...
+    expect(resolveNetworkId({ mode: 'testnet', onChainNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ mode: 'local', onChainNetworkId: -239 })).toBe(-239);
+    // ...but a stale/wrong-chain indexer networkId is ignored in favor of the
+    // active mode's chain id (never sign -239 for a Testnet session).
+    expect(resolveNetworkId({ mode: 'testnet', onChainNetworkId: -239 })).toBe(-3);
+    // Legacy local/custom modes keep accepting valid on-chain/configured ids
+    // (e.g. root index.html against a testnet indexer with -3).
     expect(resolveNetworkId({ mode: 'local', onChainNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ mode: 'custom', configuredNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ mode: 'custom', onChainNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ mode: 'testnet', configuredNetworkId: -239 })).toBe(-3);
     expect(resolveNetworkId({ configuredNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ onChainNetworkId: -3 })).toBe(-3);
     const built = buildBorrowTx({
       marketId: 0,
       opId: 11n,
@@ -9357,6 +9393,177 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     return { ctx: ctx as unknown as CanvasRenderingContext2D, calls };
   }
 
+  interface FakeCanvasDom {
+    canvas: any;
+    elements: Map<string, any>;
+    recording: RecordingContext;
+    restore(): void;
+  }
+
+  function installFakeCanvasDom(
+    canvasId: string,
+    extraIds: string[] = []
+  ): FakeCanvasDom {
+    const recording = createRecordingContext();
+    const elements = new Map<string, any>();
+    class FakeElement {
+      id = '';
+      hidden = false;
+      textContent = '';
+      className = '';
+      disabled = false;
+      classList = { add: () => undefined, remove: () => undefined };
+      append() {
+        return undefined;
+      }
+      replaceChildren() {
+        return undefined;
+      }
+      setAttribute() {
+        return undefined;
+      }
+      addEventListener() {
+        return undefined;
+      }
+      getBoundingClientRect() {
+        return {
+          width: 400,
+          height: 220,
+          left: 0,
+          top: 0,
+          right: 400,
+          bottom: 220,
+        };
+      }
+    }
+    class FakeCanvasElement extends FakeElement {
+      width = 0;
+      height = 0;
+      getContext() {
+        return recording.ctx;
+      }
+    }
+    const canvas = new FakeCanvasElement();
+    canvas.id = canvasId;
+    elements.set(canvasId, canvas);
+    for (const id of extraIds) {
+      const node = new FakeElement();
+      node.id = id;
+      elements.set(id, node);
+    }
+    const g = globalThis as any;
+    const previous = {
+      document: g.document,
+      window: g.window,
+      HTMLCanvasElement: g.HTMLCanvasElement,
+      HTMLElement: g.HTMLElement,
+      HTMLButtonElement: g.HTMLButtonElement,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+    };
+    g.HTMLElement = FakeElement;
+    g.HTMLCanvasElement = FakeCanvasElement;
+    g.HTMLButtonElement = class extends FakeElement {};
+    g.document = {
+      hidden: true,
+      getElementById(id: string) {
+        return elements.get(id) ?? null;
+      },
+      querySelector() {
+        return null;
+      },
+      addEventListener() {
+        return undefined;
+      },
+    };
+    return {
+      canvas,
+      elements,
+      recording,
+      restore() {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete g[key];
+          else g[key] = value;
+        }
+      },
+    };
+  }
+
+  function makeLiveHistory(
+    timeframe: LivePriceHistoryResult['timeframe'],
+    points: Array<[number, number]>,
+    source = 'tonapi'
+  ): LivePriceHistoryResult {
+    return {
+      timeframe,
+      source,
+      points: points.map(([timestampSec, price]) => ({ timestampSec, price })),
+    };
+  }
+
+  function makeLiveSnapshot(
+    ton: number,
+    tston: number,
+    usdt: number,
+    fetchedAtSec: number
+  ): LiveMarketPricesSnapshot {
+    const entry = (symbol: string, priceUsd: number) => ({
+      symbol,
+      priceUsd,
+      diff24hPct: null,
+      diff7dPct: null,
+      diff30dPct: null,
+      sources: ['tonapi'],
+      updatedAtSec: fetchedAtSec,
+    });
+    return {
+      TON: entry('TON', ton),
+      tsTON: entry('tsTON', tston),
+      USDT: entry('USDT', usdt),
+      tstonPerTon: tston / ton,
+      sourcesUsed: ['tonapi'],
+      fetchedAtSec,
+    } as unknown as LiveMarketPricesSnapshot;
+  }
+
+  function makeTradeChartCtx(
+    overrides: Record<string, unknown> = {},
+    market: any = DEMO_MARKETS[0]!
+  ): TradeViewContext {
+    const state: any = {
+      lang: 'en',
+      mode: 'mainnet',
+      route: 'trade',
+      selectedMarketId: market.marketId,
+      chartMetric: 'price',
+      chartTimeframe: '7d',
+      chartLineStyle: 'line',
+      chartLogScale: false,
+      chartShowVolume: true,
+      chartShowGrid: true,
+      chartShowLastLine: true,
+      chartShowMa7: false,
+      chartShowEma20: false,
+      chartViewStart: null,
+      chartViewEnd: null,
+      chartHoverNormX: null,
+      livePrices: null,
+      livePriceHistory: {},
+      realPoolHistory: {},
+      sessionFlowsUsd: {},
+      ...overrides,
+    };
+    const ctx: any = {
+      state,
+      currentMarket: () => market,
+      currentMetrics: (m: any) => computeMarketMetrics(m),
+      resolveActivePositionRecord: () => null,
+      tr: (_ru: string, en: string) => en,
+      t: (key: string) => key,
+    };
+    return ctx as TradeViewContext;
+  }
+
   function makeLiveSnapshotFetch(calls: string[]): typeof fetch {
     return (async (input: unknown) => {
       const url = String(input);
@@ -9710,6 +9917,134 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       expect(llamaCalls.filter((u) => u.includes(`ton:${TSTON_MASTER}`))).toHaveLength(2);
       expect(llamaCalls.filter((u) => u.includes('coingecko:the-open-network'))).toHaveLength(1);
     }
+  });
+
+  it('livePrices: normalizes duplicate chart timestamps and rejects ratio points without leg coverage', async () => {
+    const dedupeCalls: string[] = [];
+    const dedupeFetch = (async (input: unknown) => {
+      const url = String(input);
+      dedupeCalls.push(url);
+      if (url.startsWith(TONAPI_CHART_PREFIX)) {
+        return jsonResponse({
+          points: [
+            [1_000, '5.0'],
+            [1_000, '5.2'],
+            [2_000, '5.1'],
+          ],
+        });
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+    const deduped = await fetchLivePairPriceHistory(0, '1h', {
+      fetchImpl: dedupeFetch,
+      forceRefresh: true,
+    });
+    expect(deduped!.points.map((p) => p.timestampSec)).toEqual([1_000, 2_000]);
+    expect(deduped!.points.map((p) => p.price)).toEqual([5.2, 5.1]);
+
+    const gapCalls: string[] = [];
+    const gapFetch = (async (input: unknown) => {
+      const url = String(input);
+      gapCalls.push(url);
+      if (url.startsWith(LLAMA_CHART_PREFIX)) {
+        if (url.includes(`ton:${TSTON_MASTER}`)) {
+          return jsonResponse({
+            coins: {
+              [`ton:${TSTON_MASTER}`]: {
+                prices: [
+                  { timestamp: 1_000, price: 5.4 },
+                  { timestamp: 2_000, price: 5.5 },
+                  { timestamp: 10_000, price: 5.6 },
+                ],
+              },
+            },
+          });
+        }
+        if (url.includes('coingecko:the-open-network')) {
+          return jsonResponse({
+            coins: {
+              'coingecko:the-open-network': {
+                prices: [
+                  { timestamp: 1_000, price: 5.0 },
+                  { timestamp: 2_000, price: 5.0 },
+                ],
+              },
+            },
+          });
+        }
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+    const covered = await fetchLivePairPriceHistory(2, '1h', {
+      fetchImpl: gapFetch,
+      forceRefresh: true,
+    });
+    expect(covered!.source).toBe('defillama');
+    // The 10_000 point has no denominator within the cadence tolerance.
+    expect(covered!.points.map((p) => p.timestampSec)).toEqual([1_000, 2_000]);
+    expect(covered!.points[0]!.price).toBeCloseTo(1.08, 9);
+    expect(covered!.points[1]!.price).toBeCloseTo(1.1, 9);
+    expect(gapCalls.every((u) => u.startsWith(LLAMA_CHART_PREFIX))).toBe(true);
+
+    // No overlapping coverage at all -> DeFiLlama ratio yields no points and
+    // the market falls back to same-provider TonAPI legs.
+    const fallbackCalls: string[] = [];
+    const fallbackFetch = (async (input: unknown) => {
+      const url = String(input);
+      fallbackCalls.push(url);
+      if (url.startsWith(LLAMA_CHART_PREFIX)) {
+        if (url.includes(`ton:${TSTON_MASTER}`)) {
+          return jsonResponse({
+            coins: {
+              [`ton:${TSTON_MASTER}`]: {
+                prices: [
+                  { timestamp: 1_000, price: 5.4 },
+                  { timestamp: 2_000, price: 5.5 },
+                ],
+              },
+            },
+          });
+        }
+        if (url.includes('coingecko:the-open-network')) {
+          return jsonResponse({
+            coins: {
+              'coingecko:the-open-network': {
+                prices: [
+                  { timestamp: 100_000, price: 5.0 },
+                  { timestamp: 101_000, price: 5.0 },
+                ],
+              },
+            },
+          });
+        }
+      }
+      if (url.startsWith(TONAPI_CHART_PREFIX)) {
+        if (url.includes('token=ton&')) {
+          return jsonResponse({
+            points: [
+              [1_000, '5.0'],
+              [2_000, '5.0'],
+            ],
+          });
+        }
+        if (url.includes(`token=${TSTON_MASTER}`)) {
+          return jsonResponse({
+            points: [
+              [1_000, '5.4'],
+              [2_000, '5.5'],
+            ],
+          });
+        }
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+    const fallback = await fetchLivePairPriceHistory(2, '1h', {
+      fetchImpl: fallbackFetch,
+      forceRefresh: true,
+    });
+    expect(fallback!.source).toBe('tonapi');
+    expect(fallback!.points.map((p) => p.timestampSec)).toEqual([1_000, 2_000]);
+    expect(fallbackCalls.some((u) => u.startsWith(TONAPI_CHART_PREFIX))).toBe(true);
   });
 
   it('livePrices: retries TonAPI once on a transient failure before falling back for markets 0/1', async () => {
@@ -10114,6 +10449,72 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     });
     expect(calls).toHaveLength(2);
     expect(calls.some((u) => u.includes(encodeURIComponent(address)))).toBe(true);
+    expect(calls.every((u) => u.startsWith('https://tonapi.io/v2/accounts/'))).toBe(true);
+  });
+
+  it('livePrices: fetchWalletTokenBalances uses testnet.tonapi.io and testnet jetton masters from options/telemetry', async () => {
+    const address = `0:${'d'.repeat(64)}`;
+    const testUsdtMaster = new Address(0, Buffer.from('e1'.repeat(32), 'hex'));
+    const testTstonMasterRaw = `0:${'e2'.repeat(32)}`;
+    const calls: string[] = [];
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/jettons')) {
+        return jsonResponse({
+          balances: [
+            // Mainnet master must not match on Testnet.
+            { balance: '999000000', jetton: { address: USDT_RAW, decimals: 6 } },
+            {
+              balance: '2500000',
+              jetton: { address: testUsdtMaster.toString(), decimals: 6 },
+            },
+            {
+              balance: '3000000000',
+              jetton: { address: testTstonMasterRaw, decimals: 9 },
+            },
+          ],
+        });
+      }
+      if (url.includes('/v2/accounts/')) {
+        return jsonResponse({ balance: '5000000000' });
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const balances = await fetchWalletTokenBalances(address, {
+      fetchImpl,
+      forceRefresh: true,
+      network: 'testnet',
+      usdtMaster: testUsdtMaster.toRawString(),
+      tstonMaster: testTstonMasterRaw,
+    });
+    expect(balances).toMatchObject({
+      address,
+      ton: 5,
+      usdt: 2.5,
+      tston: 3,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((u) => u.startsWith('https://testnet.tonapi.io/v2/accounts/'))).toBe(true);
+
+    const extracted = resolveWalletJettonMasters([
+      {
+        colSymbol: 'tsTON',
+        loanSymbol: 'USDT',
+        colJettonMaster: testTstonMasterRaw,
+        loanJettonMaster: testUsdtMaster.toRawString(),
+      },
+    ]);
+    expect(extracted).toEqual({
+      usdtMaster: testUsdtMaster.toRawString(),
+      tstonMaster: testTstonMasterRaw,
+    });
+    expect(resolveWalletJettonMasters(DEMO_MARKETS)).toEqual({
+      usdtMaster: DEMO_MARKETS[0]!.loanJettonMaster,
+      tstonMaster: DEMO_MARKETS[1]!.colJettonMaster,
+    });
+    expect(resolveWalletJettonMasters(null)).toEqual({ usdtMaster: null, tstonMaster: null });
   });
 
   it('livePrices: fetchWalletTokenBalances falls back to zero jettons when jettons request fails', async () => {
@@ -10319,7 +10720,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
   it('poolChart: 1M/1y labels and 24h boundary duplicate tick disambiguation', () => {
     const daySec = Math.floor(new Date(2020, 11, 24, 12, 0, 0).getTime() / 1000);
     expect(formatPoolTimestampLabel(daySec, '1M')).toBe('Dec 24');
-    expect(formatPoolTimestampLabel(daySec, '1y')).toBe('Dec 20');
+    expect(formatPoolTimestampLabel(daySec, '1y')).toBe('Dec 2020');
     const endSec = Math.floor(new Date(2020, 11, 25, 12, 0, 0).getTime() / 1000);
     const series: PoolChartPoint[] = Array.from({ length: 25 }, (_, i) => ({
       timestampSec: endSec - (24 - i) * 3600,
@@ -10658,6 +11059,524 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     for (const entry of flatPath) {
       expect(Number.isFinite(entry.x)).toBe(true);
       expect(Number.isFinite(entry.y)).toBe(true);
+    }
+  });
+
+  it('poolChart: exports plot geometry and maps pointer coordinates over the plot area only', () => {
+    const series = makeSeries(10);
+    const base: PoolChartDrawOptions = {
+      width: 140,
+      height: 180,
+      series,
+      metric: 'price',
+      timeframe: '1h',
+      lang: 'en',
+      lineStyle: 'line',
+      showVolume: false,
+      showGrid: false,
+      showLastLine: false,
+      quoteUnit: 'GRAM',
+    };
+    const rec = createRecordingContext();
+    const result = drawPoolChart(rec.ctx, base);
+    const plot = result.plot;
+    expect(plot.width).toBe(140);
+    expect(plot.plotRight).toBeCloseTo(plot.plotLeft + plot.plotW, 9);
+    expect(plot.plotW).toBeLessThan(140 * 0.6);
+    const pointX = (i: number) =>
+      plot.plotLeft + (i / (series.length - 1)) * plot.plotW;
+    const norm = poolChartClientXToPlotNormX(plot, pointX(7), 0, plot.width);
+    expect(norm).toBeCloseTo(7 / 9, 9);
+    const hovered = drawPoolChart(createRecordingContext().ctx, {
+      ...base,
+      hoverNormX: norm,
+    });
+    expect(hovered.hovered?.index).toBe(7);
+    expect(poolChartClientXToPlotNormX(plot, 139, 0, plot.width)).toBe(1);
+    expect(poolChartClientDxToPlotFraction(plot, plot.plotW, plot.width)).toBeCloseTo(
+      1,
+      9
+    );
+    expect(
+      poolChartClientXToPlotNormX(plot, pointX(3) * 2, 0, plot.width * 2)
+    ).toBeCloseTo(3 / 9, 9);
+  });
+
+  it('poolChart: x axis is time-proportional for irregular data and falls back to index', () => {
+    const baseSec = 1_766_260_000;
+    const times = [baseSec, baseSec + 10, baseSec + 100, baseSec + 110];
+    const series = makeSeries(4).map((point, i) => ({
+      ...point,
+      timestampSec: times[i]!,
+      priceUsd: 5 + i * 0.1,
+    }));
+    const opts: PoolChartDrawOptions = {
+      width: 420,
+      height: 200,
+      series,
+      metric: 'price',
+      timeframe: '24h',
+      lang: 'en',
+      lineStyle: 'line',
+      showVolume: false,
+      showGrid: false,
+      showLastLine: false,
+    };
+    const rec = createRecordingContext();
+    const result = drawPoolChart(rec.ctx, opts);
+    const plot = result.plot;
+    const stroke = rec.calls.strokes.find((s) => s.lineWidth === 2)!;
+    const points = stroke.path.filter((p) => p.type === 'move' || p.type === 'line');
+    expect(points).toHaveLength(4);
+    expect(points[0]!.x).toBeCloseTo(plot.plotLeft, 6);
+    expect(points[1]!.x).toBeCloseTo(plot.plotLeft + plot.plotW * (10 / 110), 6);
+    expect(points[2]!.x).toBeCloseTo(plot.plotLeft + plot.plotW * (100 / 110), 6);
+    expect(points[3]!.x).toBeCloseTo(plot.plotRight, 6);
+
+    const hoverFirst = drawPoolChart(createRecordingContext().ctx, {
+      ...opts,
+      hoverNormX: 10 / 110,
+    });
+    expect(hoverFirst.hovered?.index).toBe(1);
+    const hoverSecond = drawPoolChart(createRecordingContext().ctx, {
+      ...opts,
+      hoverNormX: 100 / 110,
+    });
+    expect(hoverSecond.hovered?.index).toBe(2);
+
+    const invalidSeries = series.map((point) => ({ ...point, timestampSec: 0 }));
+    const invalidRec = createRecordingContext();
+    const invalidResult = drawPoolChart(invalidRec.ctx, {
+      ...opts,
+      series: invalidSeries,
+    });
+    const invalidPoints = invalidRec.calls.strokes
+      .find((s) => s.lineWidth === 2)!
+      .path.filter((p) => p.type === 'move' || p.type === 'line');
+    expect(invalidPoints).toHaveLength(4);
+    expect(invalidPoints[1]!.x).toBeCloseTo(
+      invalidResult.plot.plotLeft + invalidResult.plot.plotW / 3,
+      6
+    );
+  });
+
+  it('poolChart: axis labels adapt to visible zoom span, dedupe, and hover readouts keep HH:MM', () => {
+    const endSec = Math.floor(new Date(2025, 11, 25, 14, 30, 0).getTime() / 1000);
+    expect(formatPoolTimestampLabel(endSec, '1y')).toBe('Dec 2025');
+    expect(formatPoolHoverTimestampLabel(endSec, '24h')).toBe('14:30');
+    for (const tf of ['7d', '30d', '90d'] as const) {
+      expect(formatPoolHoverTimestampLabel(endSec, tf)).toContain('14:30');
+    }
+    expect(formatExchangeChartTime('en', endSec, '7d')).toContain('14:30');
+    expect(formatPoolHoverTimestampLabel(endSec, '7d', 'en', 20 * 3600)).toBe(
+      '14:30'
+    );
+
+    const yearSeries: PoolChartPoint[] = makeSeries(60).map((point, i) => ({
+      ...point,
+      timestampSec: endSec - Math.round(((59 - i) * 365 * 86400) / 59),
+      priceUsd: 5 + Math.sin(i / 5) * 0.1,
+    }));
+    const baseOpts: PoolChartDrawOptions = {
+      width: 420,
+      height: 200,
+      series: yearSeries,
+      metric: 'price',
+      timeframe: '1y',
+      lang: 'en',
+      lineStyle: 'line',
+      showVolume: false,
+      showGrid: false,
+      showLastLine: false,
+    };
+    const zoomRec = createRecordingContext();
+    drawPoolChart(zoomRec.ctx, { ...baseOpts, viewStart: 54, viewEnd: 59 });
+    const zoomLabels = zoomRec.calls.fillTexts.filter((t) =>
+      /^[A-Z][a-z]{2} \d{1,2}$/.test(t)
+    );
+    expect(zoomLabels.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(zoomLabels).size).toBeGreaterThan(1);
+
+    const weekSeries: PoolChartPoint[] = makeSeries(42).map((point, i) => ({
+      ...point,
+      timestampSec: endSec - Math.round(((41 - i) * 7 * 86400) / 41),
+      priceUsd: 5 + Math.sin(i / 4) * 0.05,
+    }));
+    const weekRec = createRecordingContext();
+    drawPoolChart(weekRec.ctx, {
+      ...baseOpts,
+      series: weekSeries,
+      timeframe: '7d',
+      viewStart: 36,
+      viewEnd: 41,
+    });
+    const weekTimeLabels = weekRec.calls.fillTexts.filter((t) =>
+      /^\d{2}:\d{2}$/.test(t)
+    );
+    expect(weekTimeLabels.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(weekTimeLabels).size).toBeGreaterThan(1);
+
+    const collisionSeries: PoolChartPoint[] = makeSeries(5).map((point, i) => {
+      const hourOffset = [0, 1, 4, 48, 72][i]!;
+      return {
+        ...point,
+        timestampSec: endSec - 72 * 3600 + hourOffset * 3600,
+        priceUsd: 5 + i * 0.01,
+      };
+    });
+    const collisionRec = createRecordingContext();
+    drawPoolChart(collisionRec.ctx, {
+      ...baseOpts,
+      series: collisionSeries,
+      timeframe: '7d',
+    });
+    const dateLabels = collisionRec.calls.fillTexts.filter((t) =>
+      /^[A-Z][a-z]{2} \d{1,2}(?: \d{2}:\d{2})?$/.test(t)
+    );
+    expect(new Set(dateLabels).size).toBe(dateLabels.length);
+    expect(dateLabels.filter((t) => t === 'Dec 22')).toHaveLength(1);
+  });
+
+  it('poolChart: zero-flow series draws no fake 1px bars', () => {
+    const series = makeSeries(5).map((point) => ({ ...point, netFlowUsd: 0 }));
+    const rec = createRecordingContext();
+    const result = drawPoolChart(rec.ctx, {
+      width: 320,
+      height: 180,
+      series,
+      metric: 'tvl',
+      timeframe: '24h',
+      lang: 'en',
+      lineStyle: 'line',
+      showVolume: true,
+      showGrid: false,
+      showLastLine: false,
+    });
+    expect(result.periodNetFlowUsd).toBe(0);
+    expect(rec.calls.fillRects).toHaveLength(0);
+  });
+
+  it('tradeView: history normalization filters windows, ignores invalid timestamps, dedupes and derives real net flow', () => {
+    const end = 1_766_260_000;
+    const history: LivePriceHistoryResult = makeLiveHistory('24h', [
+      [end - 3 * 86400, 1],
+      [0, 2],
+      [end - 86400, 5],
+      [end - 43200, 5.5],
+      [end - 43200, 5.6],
+    ]);
+    const series = priceSeriesFromHistory(history);
+    expect(series.map((p) => p.timestampSec)).toEqual([
+      end - 86400,
+      end - 43200,
+    ]);
+    expect(series[0]!.priceUsd).toBe(5);
+    expect(series[1]!.priceUsd).toBe(5.6);
+
+    const rawPoints = normalizeMarketHistoryPoints([
+      {
+        timestampSec: 100,
+        tvlUsd: 1000,
+        supplyAprPct: 1,
+        borrowAprPct: 2,
+        utilizationPct: 3,
+        volumeUsd: 77,
+      },
+      {
+        timestampSec: 0,
+        tvlUsd: 999,
+        supplyAprPct: 1,
+        borrowAprPct: 2,
+        utilizationPct: 3,
+      },
+      {
+        timestampSec: 200,
+        tvlUsd: 1250,
+        supplyAprPct: 1,
+        borrowAprPct: 2,
+        utilizationPct: 3,
+        volumeUsd: 11,
+      },
+      {
+        timestampSec: 200,
+        tvlUsd: 1300,
+        supplyAprPct: 1,
+        borrowAprPct: 2,
+        utilizationPct: 3,
+        volumeUsd: 88,
+      },
+    ]);
+    expect(rawPoints).toHaveLength(2);
+    expect((rawPoints[1] as any).volumeUsd).toBe(88);
+    expect(
+      normalizeMarketHistoryPoints(rawPoints, { startSec: 150, endSec: 250 }).map(
+        (p) => p.timestampSec
+      )
+    ).toEqual([200]);
+    const chartPoints = poolChartPointsFromRealHistory(rawPoints);
+    expect(chartPoints.map((p) => p.netFlowUsd)).toEqual([0, 300]);
+    expect(chartPoints.map((p) => p.volumeUsd)).toEqual([77, 88]);
+  });
+
+  it('tradeView: priceSeriesForChart drops stale pre-window history after a large live gap', () => {
+    const market = DEMO_MARKETS[0]!;
+    const fetchedAt = 2_000_000;
+    const history = makeLiveHistory('24h', [
+      [fetchedAt - 5 * 86400, 4],
+      [fetchedAt - 4 * 86400, 4.1],
+    ]);
+    const ctx = makeTradeChartCtx({
+      livePrices: makeLiveSnapshot(5, 5.5, 1, fetchedAt),
+    });
+    const series = priceSeriesForChart(ctx, market, history);
+    expect(series).toHaveLength(1);
+    expect(series[0]!.timestampSec).toBe(fetchedAt);
+    expect(series[0]!.priceUsd).toBe(5);
+  });
+
+  it('tradeView: priceSeriesForChart appends live point in the same currency as USDT-pair history', () => {
+    const market = DEMO_MARKETS[0]!;
+    const market2 = DEMO_MARKETS[2]!;
+    const fetchedAt = 1_766_265_000;
+    const ctx = makeTradeChartCtx({
+      livePrices: makeLiveSnapshot(5.6, 5.7, 1.01, fetchedAt),
+    });
+    const usdHistory = makeLiveHistory('24h', [
+      [fetchedAt - 7200, 5.0],
+      [fetchedAt - 3600, 5.0],
+    ]);
+    const series = priceSeriesForChart(ctx, market, usdHistory);
+    expect(series[series.length - 1]!.timestampSec).toBe(fetchedAt);
+    expect(series[series.length - 1]!.priceUsd).toBeCloseTo(5.6, 9);
+    const ratioHistory = makeLiveHistory('24h', [
+      [fetchedAt - 7200, 1.01],
+      [fetchedAt - 3600, 1.01],
+    ]);
+    const series2 = priceSeriesForChart(ctx, market2, ratioHistory);
+    expect(series2[series2.length - 1]!.priceUsd).toBeCloseTo(5.7 / 5.6, 9);
+  });
+
+  it('tradeView: demo chart ignores cached real history and never fetches price history', async () => {
+    const livePricesModule = require('../src/tma/src/livePrices');
+    const fetchSpy = jest
+      .spyOn(livePricesModule, 'fetchLivePairPriceHistory')
+      .mockRejectedValue(new Error('demo must not fetch'));
+    const dom = installFakeCanvasDom('poolExchangeCanvas');
+    try {
+      const market = DEMO_MARKETS[0]!;
+      const realHistory = makeLiveHistory('7d', [
+        [1_766_260_000, 1],
+        [1_766_260_600, 2],
+      ]);
+      const ctx = makeTradeChartCtx(
+        { mode: 'demo', livePriceHistory: { '0:7d': realHistory } },
+        market
+      );
+      await ensureLivePriceHistory(ctx, market, '7d', true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      redrawExchangeChart(ctx);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const lineStrokes = dom.recording.calls.strokes.filter(
+        (s) => s.lineWidth === 2 && s.strokeStyle === '#f5f5f6'
+      );
+      expect(lineStrokes.length).toBeGreaterThan(0);
+      const maxLinePoints = Math.max(
+        ...lineStrokes.map(
+          (s) => s.path.filter((p) => p.type === 'line').length
+        )
+      );
+      expect(maxLinePoints).toBeGreaterThan(10);
+      expect(ctx.state.livePriceHistory['0:7d']).toBe(realHistory);
+    } finally {
+      dom.restore();
+    }
+  });
+
+  it('tradeView: in-flight real history fetch does not leak into demo mode', async () => {
+    const livePricesModule = require('../src/tma/src/livePrices');
+    let resolveFetch!: (value: LivePriceHistoryResult | null) => void;
+    const pending = new Promise<LivePriceHistoryResult | null>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const fetchSpy = jest
+      .spyOn(livePricesModule, 'fetchLivePairPriceHistory')
+      .mockReturnValue(pending);
+    const market = DEMO_MARKETS[0]!;
+    const ctx = makeTradeChartCtx({ mode: 'mainnet', livePriceHistory: {} }, market);
+    const task = ensureLivePriceHistory(ctx, market, '1h', true);
+    ctx.state.mode = 'demo';
+    resolveFetch(
+      makeLiveHistory('1h', [
+        [1_766_260_000, 5],
+        [1_766_260_600, 5.1],
+      ])
+    );
+    await task;
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(ctx.state.livePriceHistory['0:1h']).toBeUndefined();
+  });
+
+  it('tradeView: ensureLivePriceHistory refreshes after TTL/force and redraws', async () => {
+    const livePricesModule = require('../src/tma/src/livePrices');
+    const dom = installFakeCanvasDom('poolExchangeCanvas');
+    let nowMs = 1_800_000_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    const historyA = makeLiveHistory('30d', [
+      [1_760_000_000, 5],
+      [1_760_003_600, 5.1],
+    ]);
+    const historyB = makeLiveHistory('30d', [
+      [1_760_000_000, 6],
+      [1_760_003_600, 6.1],
+    ]);
+    const historyC = makeLiveHistory('30d', [
+      [1_760_000_000, 7],
+      [1_760_003_600, 7.1],
+    ]);
+    const fetchSpy = jest
+      .spyOn(livePricesModule, 'fetchLivePairPriceHistory')
+      .mockResolvedValueOnce(historyA)
+      .mockResolvedValueOnce(historyB)
+      .mockResolvedValueOnce(historyC);
+    try {
+      const market = DEMO_MARKETS[1]!;
+      const ctx = makeTradeChartCtx(
+        {
+          mode: 'mainnet',
+          selectedMarketId: 1,
+          chartTimeframe: '30d',
+          livePriceHistory: {},
+        },
+        market
+      );
+      await ensureLivePriceHistory(ctx, market, '30d');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(ctx.state.livePriceHistory['1:30d']).toBe(historyA);
+      const drawsAfterFirst = dom.recording.calls.clearRect.length;
+      expect(drawsAfterFirst).toBeGreaterThan(0);
+      await ensureLivePriceHistory(ctx, market, '30d');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      nowMs += 61_000;
+      await ensureLivePriceHistory(ctx, market, '30d');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(ctx.state.livePriceHistory['1:30d']).toBe(historyB);
+      expect(dom.recording.calls.clearRect.length).toBeGreaterThan(drawsAfterFirst);
+      const drawsBeforeForce = dom.recording.calls.clearRect.length;
+      await ensureLivePriceHistory(ctx, market, '30d', true);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(ctx.state.livePriceHistory['1:30d']).toBe(historyC);
+      expect(dom.recording.calls.clearRect.length).toBeGreaterThan(drawsBeforeForce);
+    } finally {
+      nowSpy.mockRestore();
+      dom.restore();
+    }
+  });
+
+  it('swapView: keeps last valid history on refresh error and shows loading while stale request is in flight', async () => {
+    const dom = installFakeCanvasDom('swapChartCanvas', [
+      'swapChartWrap',
+      'swapChartOverlay',
+      'swapChartOverlayTitle',
+      'swapChartOverlaySub',
+      'swapChartPairLabel',
+      'swapChartLiveRate',
+      'swapChartSource',
+    ]);
+    const nowSpy = jest.spyOn(Date, 'now');
+    let nowMs = 1_800_000_000_000;
+    nowSpy.mockImplementation(() => nowMs);
+    try {
+      const flush = async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      const state = createSwapViewState();
+      state.offerToken = 'tsTON';
+      state.askToken = 'USDT';
+      state.chartTimeframe = '7d';
+      const fetchMock = jest.fn();
+      const ctx = {
+        state,
+        lang: () => 'en',
+        mode: () => 'mainnet',
+        tr: (_ru: string, en: string) => en,
+        livePrices: () => null,
+        walletConnected: () => false,
+        walletAddressRaw: () => null,
+        walletMode: () => null,
+        walletConnectedChain: () => null,
+        walletSendTransaction: () => null,
+        walletBalances: () => null,
+        openWalletModal: () => undefined,
+        refreshWalletBalances: async () => undefined,
+        applyDemoSwap: () => ({ ok: true }),
+        currentNetworkId: () => 1,
+        showToast: () => undefined,
+        rerender: () => undefined,
+        fetchPriceHistory: fetchMock,
+      } as unknown as SwapViewContext;
+      const valid = makeLiveHistory('7d', [
+        [1_760_000_000, 5],
+        [1_760_003_600, 5.1],
+      ]);
+      fetchMock.mockResolvedValueOnce(valid);
+      redrawSwapChart(ctx);
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+      const drawsAfterSuccess = dom.recording.calls.clearRect.length;
+
+      nowMs += 61_000;
+      fetchMock.mockRejectedValueOnce(new Error('network down'));
+      redrawSwapChart(ctx);
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+      expect(dom.elements.get('swapChartOverlayTitle')!.textContent).not.toBe(
+        'No price history'
+      );
+      redrawSwapChart(ctx);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+      expect(dom.recording.calls.clearRect.length).toBeGreaterThan(drawsAfterSuccess);
+
+      const state2 = createSwapViewState();
+      state2.offerToken = 'GRAM';
+      state2.askToken = 'USDT';
+      state2.chartTimeframe = '30d';
+      const fetchMock2 = jest.fn();
+      const ctx2 = {
+        ...ctx,
+        state: state2,
+        fetchPriceHistory: fetchMock2,
+      } as unknown as SwapViewContext;
+      fetchMock2.mockRejectedValueOnce(new Error('fail'));
+      redrawSwapChart(ctx2);
+      await flush();
+      expect(fetchMock2).toHaveBeenCalledTimes(1);
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(false);
+      expect(dom.elements.get('swapChartOverlayTitle')!.textContent).toBe(
+        'No price history'
+      );
+      nowMs += 61_000;
+      let resolveSecond!: (value: LivePriceHistoryResult | null) => void;
+      const pending = new Promise<LivePriceHistoryResult | null>((resolve) => {
+        resolveSecond = resolve;
+      });
+      fetchMock2.mockReturnValueOnce(pending);
+      redrawSwapChart(ctx2);
+      expect(fetchMock2).toHaveBeenCalledTimes(2);
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(false);
+      expect(dom.elements.get('swapChartOverlayTitle')!.textContent).toContain(
+        'Loading history'
+      );
+      resolveSecond(valid);
+      await flush();
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+      dom.restore();
     }
   });
 
@@ -11615,6 +12534,50 @@ describe('Network mismatch guards, pending collateral conversion & production de
     ).toBe(150_000_000_000n);
   });
 
+  it('apiClient: resolves default network mode from __VITE_DEFAULT_NETWORK__ with safe Testnet fallback', () => {
+    const holder = globalThis as { __VITE_DEFAULT_NETWORK__?: unknown };
+    const had = Object.prototype.hasOwnProperty.call(holder, '__VITE_DEFAULT_NETWORK__');
+    const previous = holder.__VITE_DEFAULT_NETWORK__;
+    try {
+      delete holder.__VITE_DEFAULT_NETWORK__;
+      expect(getConfiguredDefaultNetwork()).toBeNull();
+      expect(resolveDefaultNetworkMode()).toBe('testnet');
+
+      holder.__VITE_DEFAULT_NETWORK__ = ' Testnet ';
+      expect(getConfiguredDefaultNetwork()).toBe('testnet');
+      expect(resolveDefaultNetworkMode()).toBe('testnet');
+
+      holder.__VITE_DEFAULT_NETWORK__ = 'mainnet';
+      expect(getConfiguredDefaultNetwork()).toBe('mainnet');
+      expect(resolveDefaultNetworkMode()).toBe('mainnet');
+
+      holder.__VITE_DEFAULT_NETWORK__ = 'bogus';
+      expect(getConfiguredDefaultNetwork()).toBeNull();
+      expect(resolveDefaultNetworkMode()).toBe('testnet');
+
+      holder.__VITE_DEFAULT_NETWORK__ = 42;
+      expect(resolveDefaultNetworkMode()).toBe('testnet');
+    } finally {
+      if (had) holder.__VITE_DEFAULT_NETWORK__ = previous;
+      else delete holder.__VITE_DEFAULT_NETWORK__;
+    }
+  });
+
+  it('apiClient: parseMarketHistoryResponse converts millisecond timestamps only above 1e12', () => {
+    const base = { tvlUsd: 100, supplyAprPct: 1, borrowAprPct: 2, utilizationPct: 3 };
+    const parsed = parseMarketHistoryResponse([
+      { ...base, timestampSec: 1_700_000_000 },
+      { ...base, timestampSec: 1_700_000_001_234 },
+      // Seconds value in (1e11, 1e12] must not be divided by 1000.
+      { ...base, timestampSec: 500_000_000_000 },
+    ]);
+    expect(parsed!.map((p) => p.timestampSec)).toEqual([
+      1_700_000_000,
+      1_700_000_001,
+      500_000_000_000,
+    ]);
+  });
+
   it('apiClient resolveDefaultApiBaseUrl uses same-origin in production browsers and keeps local default for localhost/Node', () => {
     const originalEnv = process.env.NODE_ENV;
     const originalWindow = (globalThis as { window?: unknown }).window;
@@ -11712,7 +12675,7 @@ describe('English-only UI lock (no RU/EN switcher, zero Cyrillic in default Engl
     expect(formatTimeShort(past)).not.toMatch(cyrillic);
     expect(formatPoolTimestampLabel(past, '7d')).toBe('Dec 24');
     expect(formatPoolTimestampLabel(past, '1M')).toBe('Dec 24');
-    expect(formatPoolTimestampLabel(past, '1y')).toBe('Dec 20');
+    expect(formatPoolTimestampLabel(past, '1y')).toBe('Dec 2020');
     expect(formatPoolTimestampLabel(past, '7d')).not.toMatch(cyrillic);
     expect(formatMigrationDeadlineRemaining(past + 7500, past * 1000)).toBe('2h 5m remaining');
     const recoverySrc = fs.readFileSync(

@@ -283,6 +283,10 @@ interface SwapHistoryCacheEntry {
 
 const SWAP_HISTORY_TTL_MS = 60_000;
 const swapHistoryCache = new Map<string, SwapHistoryCacheEntry>();
+
+export function resetSwapHistoryCache(): void {
+  swapHistoryCache.clear();
+}
 const swapHistoryInFlight = new Set<string>();
 
 function historySeries(result: LivePriceHistoryResult | null): PoolChartPoint[] {
@@ -355,41 +359,55 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   const key = `${pair.id}:${timeframe}`;
   const cached = swapHistoryCache.get(key);
   const fresh = Boolean(cached && Date.now() - cached.fetchedAtMs < SWAP_HISTORY_TTL_MS);
-  let result = cached ? cached.result : null;
+  const result = cached ? cached.result : null;
 
   updateSwapChartHeader(ctx, result?.source);
 
-  if (!fresh) {
-    if (!cached) {
-      setChartOverlay(
-        ctx.tr('Загрузка истории…', 'Loading history…'),
-        ctx.tr('Реальные цены TonAPI', 'Real TonAPI prices'),
-        true
-      );
-      clearSwapCanvas(canvas);
-    }
-    if (!swapHistoryInFlight.has(key)) {
-      swapHistoryInFlight.add(key);
-      void ctx
-        .fetchPriceHistory(pair.marketId, timeframe)
-        .then((res) => {
-          swapHistoryCache.set(key, { result: res, fetchedAtMs: Date.now() });
-        })
-        .catch(() => {
-          swapHistoryCache.set(key, { result: null, fetchedAtMs: Date.now() });
-        })
-        .finally(() => {
-          swapHistoryInFlight.delete(key);
-          redrawSwapChart(ctx);
+  if (!fresh && !swapHistoryInFlight.has(key)) {
+    swapHistoryInFlight.add(key);
+    void ctx
+      .fetchPriceHistory(pair.marketId, timeframe)
+      .then((res) => {
+        const previous = swapHistoryCache.get(key);
+        const previousResult =
+          previous && historySeries(previous.result).length >= 2
+            ? previous.result
+            : null;
+        const nextResult =
+          res && historySeries(res).length >= 2 ? res : previousResult;
+        swapHistoryCache.set(key, {
+          result: nextResult,
+          fetchedAtMs: Date.now(),
         });
-    }
+      })
+      .catch(() => {
+        const previous = swapHistoryCache.get(key);
+        const previousResult =
+          previous && historySeries(previous.result).length >= 2
+            ? previous.result
+            : null;
+        swapHistoryCache.set(key, {
+          result: previousResult,
+          fetchedAtMs: Date.now(),
+        });
+      })
+      .finally(() => {
+        swapHistoryInFlight.delete(key);
+        redrawSwapChart(ctx);
+      });
   }
 
   const series = historySeries(result);
   if (series.length < 2) {
     updateSwapChartHeader(ctx, result?.source ?? '—');
-    if (fresh) {
-      clearSwapCanvas(canvas);
+    clearSwapCanvas(canvas);
+    if (!fresh || swapHistoryInFlight.has(key)) {
+      setChartOverlay(
+        ctx.tr('Загрузка истории…', 'Loading history…'),
+        ctx.tr('Реальные цены TonAPI', 'Real TonAPI prices'),
+        true
+      );
+    } else {
       setChartOverlay(
         ctx.tr('Нет истории цен', 'No price history'),
         ctx.tr(

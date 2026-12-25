@@ -20,7 +20,10 @@
  *   - Pure data module (Node-safe, no DOM dependencies, no API keys).
  */
 
+import { canonicalizeTonAddress } from './walletAdapter';
+
 export type LiveTokenSymbol = 'TON' | 'tsTON' | 'USDT';
+export type WalletBalancesNetwork = 'mainnet' | 'testnet';
 export type PriceTimeframe =
   | '1m'
   | '5m'
@@ -97,6 +100,8 @@ const USDT_RAW_ADDRESS =
   '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe';
 const TSTON_RAW_ADDRESS =
   '0:bdf3fa8098d129b54b4f73b5bac5d1e1fd91eb054169c3916dfc8ccd536d1000';
+const TONAPI_MAINNET_BASE = 'https://tonapi.io';
+const TONAPI_TESTNET_BASE = 'https://testnet.tonapi.io';
 const WALLET_DEFAULT_DECIMALS = 9;
 const USDT_FALLBACK_DECIMALS = 6;
 const TSTON_FALLBACK_DECIMALS = 9;
@@ -258,8 +263,9 @@ function parseTimestampSecValue(raw: unknown): number | null {
     return null;
   }
   if (!Number.isFinite(value) || value <= 0) return null;
-  // Tolerate millisecond timestamps from chart providers.
-  if (value > 1e11) value = value / 1000;
+  // Tolerate millisecond timestamps from chart providers; seconds timestamps
+  // stay well below 1e12 until the year 33658 (matches tradeView history).
+  if (value > 1e12) value = Math.floor(value / 1000);
   return value;
 }
 
@@ -320,20 +326,57 @@ function readJettonDecimals(jetton: Record<string, unknown>, fallback: number): 
   return fallback;
 }
 
-function matchWalletJettonToken(address: string): 'usdt' | 'tston' | null {
-  const normalized = address.trim().toLowerCase();
-  if (
-    normalized === USDT_RAW_ADDRESS ||
-    normalized === USDT_MASTER.toLowerCase()
-  ) {
-    return 'usdt';
+interface WalletJettonMasterMatcher {
+  usdt: Set<string>;
+  tston: Set<string>;
+}
+
+function normalizeJettonAddressKey(address: string): string {
+  const trimmed = address.trim();
+  if (!trimmed) return '';
+  try {
+    return canonicalizeTonAddress(trimmed).raw.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
   }
-  if (
-    normalized === TSTON_RAW_ADDRESS ||
-    normalized === TSTON_MASTER.toLowerCase()
-  ) {
-    return 'tston';
+}
+
+function addJettonMaster(target: Set<string>, master: string | null | undefined): void {
+  if (typeof master !== 'string') return;
+  const key = normalizeJettonAddressKey(master);
+  if (key) target.add(key);
+}
+
+function buildWalletJettonMasterMatcher(
+  network: WalletBalancesNetwork,
+  usdtMaster?: string | null,
+  tstonMaster?: string | null
+): WalletJettonMasterMatcher {
+  const matcher: WalletJettonMasterMatcher = {
+    usdt: new Set<string>(),
+    tston: new Set<string>(),
+  };
+  // Built-in masters are Mainnet-only; Testnet jettons must come from the
+  // caller / indexer market telemetry so Mainnet balances are never matched.
+  if (network === 'mainnet') {
+    addJettonMaster(matcher.usdt, USDT_RAW_ADDRESS);
+    addJettonMaster(matcher.usdt, USDT_MASTER);
+    addJettonMaster(matcher.tston, TSTON_RAW_ADDRESS);
+    addJettonMaster(matcher.tston, TSTON_MASTER);
   }
+  addJettonMaster(matcher.usdt, usdtMaster);
+  addJettonMaster(matcher.tston, tstonMaster);
+  return matcher;
+}
+
+function matchWalletJettonToken(
+  address: string,
+  matcher: WalletJettonMasterMatcher
+): 'usdt' | 'tston' | null {
+  const normalized = normalizeJettonAddressKey(address);
+  if (!normalized) return null;
+  if (matcher.usdt.has(normalized)) return 'usdt';
+  if (matcher.tston.has(normalized)) return 'tston';
   return null;
 }
 
@@ -344,7 +387,10 @@ function parseTonApiAccountTonBalance(json: unknown): number | null {
   return rawAmountToUnits(raw, 9);
 }
 
-function parseTonApiJettonBalances(json: unknown): { usdt: number; tston: number } | null {
+function parseTonApiJettonBalances(
+  json: unknown,
+  matcher: WalletJettonMasterMatcher
+): { usdt: number; tston: number } | null {
   if (!isRecord(json)) return null;
   const rawBalances = getField(json, 'balances');
   if (!Array.isArray(rawBalances)) return null;
@@ -356,7 +402,7 @@ function parseTonApiJettonBalances(json: unknown): { usdt: number; tston: number
     if (!isRecord(jetton)) continue;
     const address = getField(jetton, 'address');
     if (typeof address !== 'string') continue;
-    const token = matchWalletJettonToken(address);
+    const token = matchWalletJettonToken(address, matcher);
     if (!token) continue;
     const raw = parseNonNegativeRawAmount(getField(entry, 'balance'));
     if (raw === null) continue;
@@ -726,7 +772,7 @@ async function performFetchLiveMarketPrices(options?: {
 // ---------------------------------------------------------------------------
 
 function normalizePoints(points: readonly HistoricalPricePoint[]): HistoricalPricePoint[] {
-  return points
+  const sorted = points
     .filter(
       (point) =>
         Number.isFinite(point.timestampSec) &&
@@ -736,6 +782,18 @@ function normalizePoints(points: readonly HistoricalPricePoint[]): HistoricalPri
     )
     .map((point) => ({ timestampSec: point.timestampSec, price: point.price }))
     .sort((a, b) => a.timestampSec - b.timestampSec);
+  // Deduplicate equal provider timestamps (keep the last reading for that
+  // second) so charts never receive duplicate x values.
+  const deduped: HistoricalPricePoint[] = [];
+  for (const point of sorted) {
+    const last = deduped[deduped.length - 1];
+    if (last && last.timestampSec === point.timestampSec) {
+      deduped[deduped.length - 1] = point;
+    } else {
+      deduped.push(point);
+    }
+  }
+  return deduped;
 }
 
 function parseTonApiChart(json: unknown): HistoricalPricePoint[] {
@@ -999,7 +1057,9 @@ async function fetchPairRatioChart(
     fetchTokenChartWithRetry('defillama', 'TON', timeframe, spec, startSec, endSec, options),
   ]);
   if (hasMinimumChartPoints(defiTston, 2) && hasMinimumChartPoints(defiTon, 2)) {
-    const points = buildRatioSeries(defiTston.points, defiTon.points);
+    const points = buildRatioSeries(defiTston.points, defiTon.points, {
+      periodSec: spec.durationSec / spec.llamaSpan,
+    });
     if (points.length > 0) {
       return { points, source: SOURCE_DEFILLAMA };
     }
@@ -1012,7 +1072,9 @@ async function fetchPairRatioChart(
   if (!hasMinimumChartPoints(tonApiTston, 1) || !hasMinimumChartPoints(tonApiTon, 1)) {
     return null;
   }
-  const points = buildRatioSeries(tonApiTston.points, tonApiTon.points);
+  const points = buildRatioSeries(tonApiTston.points, tonApiTon.points, {
+    periodSec: spec.durationSec / spec.llamaSpan,
+  });
   if (points.length === 0) return null;
   return { points, source: SOURCE_TONAPI };
 }
@@ -1041,20 +1103,55 @@ function findNearestPoint(
   return afterDelta < beforeDelta ? after : before;
 }
 
-function buildRatioSeries(
+function estimateMedianChartSpacing(
   numeratorPoints: readonly HistoricalPricePoint[],
   denominatorPoints: readonly HistoricalPricePoint[]
+): number | null {
+  const gaps: number[] = [];
+  for (const series of [numeratorPoints, denominatorPoints]) {
+    for (let i = 1; i < series.length; i += 1) {
+      const gap = series[i].timestampSec - series[i - 1].timestampSec;
+      if (Number.isFinite(gap) && gap > 0) gaps.push(gap);
+    }
+  }
+  if (gaps.length === 0) return null;
+  gaps.sort((a, b) => a - b);
+  // Lower median: robust to a single large provider hole while staying
+  // anchored to the leg's real sampling cadence.
+  return gaps[Math.floor((gaps.length - 1) / 2)] ?? null;
+}
+
+function buildRatioSeries(
+  numeratorPoints: readonly HistoricalPricePoint[],
+  denominatorPoints: readonly HistoricalPricePoint[],
+  options?: { periodSec?: number }
 ): HistoricalPricePoint[] {
-  if (numeratorPoints.length === 0 || denominatorPoints.length === 0) return [];
+  const numerator = normalizePoints(numeratorPoints);
+  const denominator = normalizePoints(denominatorPoints);
+  if (numerator.length === 0 || denominator.length === 0) return [];
+  const periodSec =
+    typeof options?.periodSec === 'number' && Number.isFinite(options.periodSec) && options.periodSec > 0
+      ? options.periodSec
+      : 0;
+  const medianSpacing = estimateMedianChartSpacing(numerator, denominator);
+  // Reject nearest-leg alignments that are multiple sampling periods away
+  // (e.g. a numerator tail beyond the denominator's coverage) so the ratio
+  // series never silently carries stale endpoints.
+  const maxGapSec = Math.max(
+    medianSpacing !== null ? 3 * medianSpacing : 0,
+    periodSec * 2
+  );
   const points: HistoricalPricePoint[] = [];
-  for (const numeratorPoint of numeratorPoints) {
+  for (const numeratorPoint of numerator) {
     const denominatorPoint = findNearestPoint(
-      denominatorPoints,
+      denominator,
       numeratorPoint.timestampSec
     );
     if (!denominatorPoint || !Number.isFinite(denominatorPoint.price) || denominatorPoint.price <= 0) {
       continue;
     }
+    const gapSec = Math.abs(numeratorPoint.timestampSec - denominatorPoint.timestampSec);
+    if (maxGapSec > 0 && gapSec >= maxGapSec) continue;
     const ratio = numeratorPoint.price / denominatorPoint.price;
     if (!Number.isFinite(ratio) || ratio <= 0) continue;
     points.push({ timestampSec: numeratorPoint.timestampSec, price: ratio });
@@ -1257,9 +1354,62 @@ export async function fetchLivePairPriceHistory(
   return task;
 }
 
+export interface WalletJettonMasters {
+  usdtMaster: string | null;
+  tstonMaster: string | null;
+}
+
+/**
+ * Extracts USDT / tsTON jetton master addresses from live indexer market
+ * telemetry so Testnet wallet-balance lookups match the deployed jettons
+ * instead of hardcoded Mainnet masters.
+ */
+export function resolveWalletJettonMasters(
+  markets: ReadonlyArray<{
+    colSymbol?: string | null;
+    loanSymbol?: string | null;
+    colJettonMaster?: string | null;
+    loanJettonMaster?: string | null;
+  }> | null | undefined
+): WalletJettonMasters {
+  let usdtMaster: string | null = null;
+  let tstonMaster: string | null = null;
+  for (const market of markets ?? []) {
+    if (!market) continue;
+    const colSymbol =
+      typeof market.colSymbol === 'string' ? market.colSymbol.trim().toUpperCase() : '';
+    const loanSymbol =
+      typeof market.loanSymbol === 'string' ? market.loanSymbol.trim().toUpperCase() : '';
+    if (
+      usdtMaster === null &&
+      loanSymbol === 'USDT' &&
+      typeof market.loanJettonMaster === 'string' &&
+      market.loanJettonMaster.trim().length > 0
+    ) {
+      usdtMaster = market.loanJettonMaster.trim();
+    }
+    if (
+      tstonMaster === null &&
+      colSymbol === 'TSTON' &&
+      typeof market.colJettonMaster === 'string' &&
+      market.colJettonMaster.trim().length > 0
+    ) {
+      tstonMaster = market.colJettonMaster.trim();
+    }
+  }
+  return { usdtMaster, tstonMaster };
+}
+
 export async function fetchWalletTokenBalances(
   address: string,
-  options?: { timeoutMs?: number; fetchImpl?: typeof fetch; forceRefresh?: boolean }
+  options?: {
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+    forceRefresh?: boolean;
+    network?: WalletBalancesNetwork;
+    usdtMaster?: string | null;
+    tstonMaster?: string | null;
+  }
 ): Promise<WalletTokenBalances | null> {
   if (typeof address !== 'string') return null;
   const trimmed = address.trim();
@@ -1271,7 +1421,15 @@ export async function fetchWalletTokenBalances(
     return null;
   }
 
-  const key = trimmed;
+  const network: WalletBalancesNetwork = options?.network === 'testnet' ? 'testnet' : 'mainnet';
+  const matcher = buildWalletJettonMasterMatcher(
+    network,
+    options?.usdtMaster,
+    options?.tstonMaster
+  );
+  const key =
+    `${network}|${Array.from(matcher.usdt).sort().join(',')}|` +
+    `${Array.from(matcher.tston).sort().join(',')}|${trimmed}`;
   const forceRefresh = options?.forceRefresh === true;
 
   if (!forceRefresh) {
@@ -1296,8 +1454,9 @@ export async function fetchWalletTokenBalances(
     try {
       const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
       const encoded = encodeURIComponent(trimmed);
-      const accountUrl = `https://tonapi.io/v2/accounts/${encoded}`;
-      const jettonsUrl = `https://tonapi.io/v2/accounts/${encoded}/jettons`;
+      const apiBase = network === 'testnet' ? TONAPI_TESTNET_BASE : TONAPI_MAINNET_BASE;
+      const accountUrl = `${apiBase}/v2/accounts/${encoded}`;
+      const jettonsUrl = `${apiBase}/v2/accounts/${encoded}/jettons`;
 
       const results = await Promise.allSettled([
         fetchJsonWithTimeout(accountUrl, timeoutMs, options?.fetchImpl),
@@ -1313,7 +1472,7 @@ export async function fetchWalletTokenBalances(
       let usdt = 0;
       let tston = 0;
       if (jettonsRes.status === 'fulfilled') {
-        const parsedJettons = parseTonApiJettonBalances(jettonsRes.value);
+        const parsedJettons = parseTonApiJettonBalances(jettonsRes.value, matcher);
         if (parsedJettons !== null) {
           usdt = parsedJettons.usdt;
           tston = parsedJettons.tston;

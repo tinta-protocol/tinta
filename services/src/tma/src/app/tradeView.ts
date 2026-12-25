@@ -102,8 +102,12 @@ import type { UiLang } from './i18n';
 import {
   buildPoolSeries,
   drawPoolChart,
+  formatPoolHoverTimestampLabel,
+  poolChartClientDxToPlotFraction,
+  poolChartClientXToPlotNormX,
   type PoolChartLineStyle,
   type PoolChartMetric,
+  type PoolChartPlotGeometry,
   type PoolChartPoint,
   type PoolChartTimeframe,
 } from '../poolChart';
@@ -2354,6 +2358,35 @@ export function setPoolChartResizeObserver(observer: ResizeObserver | null): voi
 const priceHistoryInFlight = new Set<string>();
 const priceHistoryFailed = new Set<string>();
 const priceHistoryLastAttempt = new Map<string, number>();
+const priceHistoryFetchedAt = new Map<string, number>();
+
+export function resetTradePriceHistoryCaches(): void {
+  priceHistoryFailed.clear();
+  priceHistoryLastAttempt.clear();
+  priceHistoryFetchedAt.clear();
+}
+const LIVE_PRICE_HISTORY_TTL_MS = 60_000;
+const CHART_HISTORY_WINDOW_SEC: Readonly<Record<PoolChartTimeframe, number>> = {
+  '1m': 3_600,
+  '5m': 5 * 3_600,
+  '15m': 16 * 3_600,
+  '30m': 24 * 3_600,
+  '1h': 3_600,
+  '4h': 4 * 3_600,
+  '1d': 86_400,
+  '1w': 7 * 86_400,
+  '1M': 30 * 86_400,
+  '24h': 86_400,
+  '7d': 7 * 86_400,
+  '30d': 30 * 86_400,
+  '90d': 90 * 86_400,
+  '1y': 365 * 86_400,
+};
+
+function chartHistoryWindowSec(timeframe: LineChartTimeframe): number {
+  const seconds = CHART_HISTORY_WINDOW_SEC[timeframe as PoolChartTimeframe];
+  return typeof seconds === 'number' && seconds > 0 ? seconds : 86_400;
+}
 
 interface CachedOnchainHistory {
   entries: OnchainHistoryEntry[];
@@ -2474,6 +2507,9 @@ let poolChartPulseCanvas: HTMLCanvasElement | null = null;
 let poolChartPulsePhase = 0;
 let poolChartPulseLastTick = 0;
 let poolChartLastSeriesLength = 0;
+let poolChartLastSeries: PoolChartPoint[] = [];
+let poolChartLastGeometry: PoolChartPlotGeometry | null = null;
+let poolChartLastVisibleSpanSec: number | null = null;
 
 function prefersReducedMotion(): boolean {
   try {
@@ -2543,7 +2579,10 @@ function finiteHistoryNumber(record: Record<string, unknown>, keys: string[]): n
  * `{ points: [...] }`) into typed points. Returns [] for malformed payloads
  * so callers can keep TVL/APY tabs hidden until at least 2 valid points exist.
  */
-export function normalizeMarketHistoryPoints(raw: unknown): MarketHistoryPoint[] {
+export function normalizeMarketHistoryPoints(
+  raw: unknown,
+  bounds?: { startSec?: number; endSec?: number }
+): MarketHistoryPoint[] {
   let rows: unknown[] = [];
   if (Array.isArray(raw)) {
     rows = raw;
@@ -2554,6 +2593,14 @@ export function normalizeMarketHistoryPoints(raw: unknown): MarketHistoryPoint[]
     else if (Array.isArray(record.items)) rows = record.items;
     else if (Array.isArray(record.data)) rows = record.data;
   }
+  const startBound =
+    bounds && typeof bounds.startSec === 'number' && Number.isFinite(bounds.startSec)
+      ? bounds.startSec
+      : null;
+  const endBound =
+    bounds && typeof bounds.endSec === 'number' && Number.isFinite(bounds.endSec)
+      ? bounds.endSec
+      : null;
   const points: MarketHistoryPoint[] = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
@@ -2568,6 +2615,9 @@ export function normalizeMarketHistoryPoints(raw: unknown): MarketHistoryPoint[]
     ]);
     if (rawTs === undefined || rawTs <= 0) continue;
     const timestampSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+    if (!Number.isFinite(timestampSec) || timestampSec <= 0) continue;
+    if (startBound !== null && timestampSec < startBound) continue;
+    if (endBound !== null && timestampSec > endBound) continue;
     const tvlUsd = finiteHistoryNumber(record, ['tvlUsd', 'tvl_usd', 'tvl']);
     const supplyAprPct = finiteHistoryNumber(record, [
       'supplyAprPct',
@@ -2603,16 +2653,21 @@ export function normalizeMarketHistoryPoints(raw: unknown): MarketHistoryPoint[]
     ) {
       continue;
     }
-    points.push({
+    const point: MarketHistoryPoint & { volumeUsd?: number } = {
       timestampSec,
       tvlUsd,
       supplyAprPct,
       borrowAprPct,
       utilizationPct,
-    });
+    };
+    const volumeUsd = finiteHistoryNumber(record, ['volumeUsd', 'volume_usd', 'volume']);
+    if (volumeUsd !== undefined && volumeUsd >= 0) point.volumeUsd = volumeUsd;
+    points.push(point);
   }
   points.sort((a, b) => a.timestampSec - b.timestampSec);
-  return points;
+  const deduped = new Map<number, MarketHistoryPoint>();
+  for (const point of points) deduped.set(point.timestampSec, point);
+  return Array.from(deduped.values());
 }
 
 function realPoolHistoryPoints(
@@ -2638,24 +2693,54 @@ export function hasRealPoolHistory(
   return realPoolHistoryPoints(ctx, market, timeframe).length >= 2;
 }
 
-function poolChartPointsFromRealHistory(
-  points: readonly MarketHistoryPoint[]
+export function poolChartPointsFromRealHistory(
+  points: readonly MarketHistoryPoint[],
+  timeframe?: LineChartTimeframe
 ): PoolChartPoint[] {
   const num = (value: number | undefined): number =>
     typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  const out: PoolChartPoint[] = [];
+  const sortedByTime = new Map<number, MarketHistoryPoint>();
   for (const point of points) {
-    if (!point || !Number.isFinite(point.timestampSec) || point.timestampSec <= 0) continue;
+    if (
+      !point ||
+      !Number.isFinite(point.timestampSec) ||
+      point.timestampSec <= 0
+    ) {
+      continue;
+    }
+    sortedByTime.set(point.timestampSec, point);
+  }
+  let sorted = Array.from(sortedByTime.values()).sort(
+    (a, b) => a.timestampSec - b.timestampSec
+  );
+  if (timeframe && sorted.length > 0) {
+    const endSec = sorted[sorted.length - 1].timestampSec;
+    const startSec = endSec - chartHistoryWindowSec(timeframe);
+    sorted = sorted.filter(
+      (point) => point.timestampSec >= startSec && point.timestampSec <= endSec
+    );
+  }
+  const out: PoolChartPoint[] = [];
+  let prevTvl: number | null = null;
+  for (const point of sorted) {
+    const tvlUsd = num(point.tvlUsd);
+    const netFlowUsd = prevTvl === null ? 0 : tvlUsd - prevTvl;
+    const volumeRaw = (point as MarketHistoryPoint & { volumeUsd?: number }).volumeUsd;
+    const volumeUsd =
+      typeof volumeRaw === 'number' && Number.isFinite(volumeRaw) && volumeRaw > 0
+        ? volumeRaw
+        : 0;
     out.push({
       timestampSec: point.timestampSec,
-      tvlUsd: num(point.tvlUsd),
-      netFlowUsd: 0,
-      volumeUsd: 0,
+      tvlUsd,
+      netFlowUsd,
+      volumeUsd,
       supplyAprPct: num(point.supplyAprPct),
       borrowAprPct: num(point.borrowAprPct),
       priceUsd: 0,
       utilizationPct: num(point.utilizationPct),
     });
+    prevTvl = tvlUsd;
   }
   return out;
 }
@@ -2677,6 +2762,7 @@ function describePriceHistorySource(source: string): string {
 
 function poolChartSourceText(ctx: TradeViewContext, market: MarketTelemetry | null): string {
   if (ctx.state.chartMetric === 'price') {
+    if (ctx.state.mode === 'demo') return ctx.tr('Демо-модель', 'Demo model');
     if (market) {
       const history = ctx.state.livePriceHistory[
         livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe)
@@ -2684,7 +2770,6 @@ function poolChartSourceText(ctx: TradeViewContext, market: MarketTelemetry | nu
       if (history && priceSeriesFromHistory(history).length > 0) {
         return describePriceHistorySource(history.source);
       }
-      if (ctx.state.mode === 'demo') return ctx.tr('Демо-модель', 'Demo model');
       if (priceHistoryFailed.has(livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe))) {
         return ctx.tr('Недоступно', 'Unavailable');
       }
@@ -2709,26 +2794,48 @@ function priceHistoryUiState(
   market: MarketTelemetry | null
 ): PriceHistoryUiState {
   if (!market) return 'loading';
-  if (hasLoadedPriceHistory(ctx, market)) return 'ready';
   if (ctx.state.mode === 'demo') return 'demo-model';
+  if (hasLoadedPriceHistory(ctx, market)) return 'ready';
   const key = livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe);
   return priceHistoryFailed.has(key) ? 'error' : 'loading';
 }
 
-function priceSeriesFromHistory(history: LivePriceHistoryResult): PoolChartPoint[] {
-  const points: PoolChartPoint[] = [];
+export function priceSeriesFromHistory(
+  history: LivePriceHistoryResult,
+  endSecOverride?: number
+): PoolChartPoint[] {
+  if (!history || !Array.isArray(history.points)) return [];
+  const validRaw: Array<{ timestampSec: number; price: number }> = [];
+  let maxTimestampSec = 0;
   for (const point of history.points) {
     if (
       !point ||
       typeof point.timestampSec !== 'number' ||
       !Number.isFinite(point.timestampSec) ||
+      point.timestampSec <= 0 ||
       typeof point.price !== 'number' ||
       !Number.isFinite(point.price) ||
       point.price <= 0
     ) {
       continue;
     }
-    points.push({
+    validRaw.push({ timestampSec: point.timestampSec, price: point.price });
+    if (point.timestampSec > maxTimestampSec) maxTimestampSec = point.timestampSec;
+  }
+  if (validRaw.length === 0) return [];
+  let endSec = maxTimestampSec;
+  if (
+    typeof endSecOverride === 'number' &&
+    Number.isFinite(endSecOverride) &&
+    endSecOverride > endSec
+  ) {
+    endSec = endSecOverride;
+  }
+  const startSec = endSec - chartHistoryWindowSec(history.timeframe);
+  const byTimestamp = new Map<number, PoolChartPoint>();
+  for (const point of validRaw) {
+    if (point.timestampSec < startSec || point.timestampSec > endSec) continue;
+    byTimestamp.set(point.timestampSec, {
       timestampSec: point.timestampSec,
       tvlUsd: 0,
       netFlowUsd: 0,
@@ -2739,53 +2846,64 @@ function priceSeriesFromHistory(history: LivePriceHistoryResult): PoolChartPoint
       utilizationPct: 0,
     });
   }
-  return points;
+  return Array.from(byTimestamp.values()).sort(
+    (a, b) => a.timestampSec - b.timestampSec
+  );
 }
 
-function livePairPriceUsd(ctx: TradeViewContext, market: MarketTelemetry): number | null {
+function liveChartPrice(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): number | null {
   if (ctx.state.mode === 'demo') return null;
   const snapshot = ctx.state.livePrices;
   if (!snapshot) return null;
   const colPriceUsd = resolveLiveTokenPriceUsd(snapshot, market.colSymbol);
+  if (colPriceUsd === null) return null;
+  // Markets 0/1 history is token/USD; market 2 history is tsTON/TON ratio.
+  if (market.loanSymbol.toUpperCase() === 'USDT') return colPriceUsd;
   const loanPriceUsd = resolveLiveTokenPriceUsd(snapshot, market.loanSymbol);
-  if (colPriceUsd === null || loanPriceUsd === null || !(loanPriceUsd > 0)) return null;
+  if (loanPriceUsd === null || !(loanPriceUsd > 0)) return null;
   const ratio = colPriceUsd / loanPriceUsd;
   return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
 }
 
-function priceSeriesForChart(
+export function priceSeriesForChart(
   ctx: TradeViewContext,
   market: MarketTelemetry,
   history: LivePriceHistoryResult
 ): PoolChartPoint[] {
-  const points = priceSeriesFromHistory(history);
-  if (points.length === 0 || ctx.state.mode === 'demo') return points;
+  if (!history || !Array.isArray(history.points)) return [];
+  const livePrice = ctx.state.mode === 'demo' ? null : liveChartPrice(ctx, market);
   const snapshot = ctx.state.livePrices;
-  if (!snapshot) return points;
-  const livePrice = livePairPriceUsd(ctx, market);
-  const fetchedAtSec = snapshot.fetchedAtSec;
-  if (
-    livePrice === null ||
-    typeof fetchedAtSec !== 'number' ||
-    !Number.isFinite(fetchedAtSec) ||
-    fetchedAtSec <= 0
-  ) {
-    return points;
+  const fetchedAtRaw = snapshot?.fetchedAtSec;
+  const fetchedAtSec =
+    typeof fetchedAtRaw === 'number' && Number.isFinite(fetchedAtRaw) && fetchedAtRaw > 0
+      ? fetchedAtRaw
+      : null;
+  if (livePrice === null || fetchedAtSec === null) {
+    return priceSeriesFromHistory(history);
   }
-  const lastPoint = points[points.length - 1];
-  if (fetchedAtSec > lastPoint.timestampSec) {
-    points.push({
-      timestampSec: fetchedAtSec,
-      tvlUsd: 0,
-      netFlowUsd: 0,
-      volumeUsd: 0,
-      supplyAprPct: 0,
-      borrowAprPct: 0,
-      priceUsd: livePrice,
-      utilizationPct: 0,
-    });
-  }
+  const points = priceSeriesFromHistory(history, fetchedAtSec);
+  const lastPoint = points.length > 0 ? points[points.length - 1] : null;
+  if (lastPoint && fetchedAtSec <= lastPoint.timestampSec) return points;
+  const rawHistoryValid = priceSeriesFromHistory(history).length > 0;
+  if (!lastPoint && !rawHistoryValid) return points;
+  points.push({
+    timestampSec: fetchedAtSec,
+    tvlUsd: 0,
+    netFlowUsd: 0,
+    volumeUsd: 0,
+    supplyAprPct: 0,
+    borrowAprPct: 0,
+    priceUsd: livePrice,
+    utilizationPct: 0,
+  });
   return points;
+}
+
+function isDemoChartMode(ctx: TradeViewContext): boolean {
+  return ctx.state.mode === 'demo';
 }
 
 export async function ensureLivePriceHistory(
@@ -2794,24 +2912,38 @@ export async function ensureLivePriceHistory(
   timeframe: LineChartTimeframe,
   force = false
 ): Promise<void> {
+  if (isDemoChartMode(ctx)) return;
   const key = livePriceHistoryKey(market.marketId, timeframe);
   const cached = ctx.state.livePriceHistory[key];
-  if (cached && priceSeriesFromHistory(cached).length > 0) {
+  const hasUsableCache = !!cached && priceSeriesFromHistory(cached).length > 0;
+  const now = Date.now();
+  const fetchedAt = priceHistoryFetchedAt.get(key) ?? 0;
+  if (
+    hasUsableCache &&
+    !force &&
+    now - fetchedAt < LIVE_PRICE_HISTORY_TTL_MS
+  ) {
     priceHistoryFailed.delete(key);
     return;
   }
   if (priceHistoryInFlight.has(key)) return;
-  const now = Date.now();
   const lastAttempt = priceHistoryLastAttempt.get(key) ?? 0;
-  if (!force && now - lastAttempt < 15_000) return;
+  if (!force && now - lastAttempt < 15_000) {
+    if (hasUsableCache) priceHistoryFailed.delete(key);
+    return;
+  }
   priceHistoryLastAttempt.set(key, now);
   priceHistoryFailed.delete(key);
   priceHistoryInFlight.add(key);
+  const requestMode = ctx.state.mode;
   const stillRelevant = (): boolean =>
+    ctx.state.mode === requestMode &&
+    !isDemoChartMode(ctx) &&
     ctx.state.route === 'trade' &&
     ctx.state.chartMetric === 'price' &&
     ctx.state.selectedMarketId === market.marketId &&
     ctx.state.chartTimeframe === timeframe &&
+    typeof document !== 'undefined' &&
     document.getElementById('poolExchangeCanvas') !== null;
   let loaded = false;
   let failed = false;
@@ -2820,18 +2952,24 @@ export async function ensureLivePriceHistory(
       market.marketId,
       timeframe as Parameters<typeof fetchLivePairPriceHistory>[1]
     );
-    if (!result || priceSeriesFromHistory(result).length === 0) {
+    if (ctx.state.mode !== requestMode || isDemoChartMode(ctx)) {
+      // Mode changed while the request was in flight: never leak real history
+      // into demo mode or another network's cache.
+    } else if (!result || priceSeriesFromHistory(result).length === 0) {
       failed = true;
     } else {
       ctx.state.livePriceHistory[key] = result;
+      priceHistoryFetchedAt.set(key, Date.now());
       loaded = true;
       priceHistoryFailed.delete(key);
     }
   } catch {
-    failed = true;
+    if (ctx.state.mode === requestMode && !isDemoChartMode(ctx)) {
+      failed = true;
+    }
   } finally {
     priceHistoryInFlight.delete(key);
-    if (!loaded && failed) priceHistoryFailed.add(key);
+    if (!loaded && failed && !hasUsableCache) priceHistoryFailed.add(key);
     if (stillRelevant()) {
       redrawExchangeChart(ctx);
     }
@@ -2902,6 +3040,7 @@ function market24hDiffPct(ctx: TradeViewContext, market: MarketTelemetry): numbe
       if (colDiff !== null) return colDiff;
     }
   }
+  if (ctx.state.mode === 'demo') return null;
   const history = ctx.state.livePriceHistory[livePriceHistoryKey(market.marketId, '24h')];
   if (history && history.points.length >= 2) {
     const first = history.points[0];
@@ -2937,28 +3076,18 @@ function poolSeriesForMarket(
   });
 }
 
-function formatExchangeChartTime(
+export function formatExchangeChartTime(
   lang: UiLang,
   timestampSec: number,
-  timeframe: LineChartTimeframe
+  timeframe: LineChartTimeframe,
+  visibleSpanSec?: number
 ): string {
-  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
-  const d = new Date(timestampSec * 1000);
-  if (!Number.isFinite(d.getTime())) return '—';
-  if (timeframe === '24h' || timeframe === '1h' || timeframe === '4h') {
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${hh}:${mm}`;
-  }
-  const monthsRu = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
-  const monthsEn = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const months = lang === 'ru' ? monthsRu : monthsEn;
-  const month = months[d.getMonth()] ?? '';
-  if (timeframe === '1y') {
-    const yy = String(d.getFullYear()).slice(-2);
-    return lang === 'ru' ? `${month} ${yy}` : `${month} ${yy}`;
-  }
-  return lang === 'ru' ? `${d.getDate()} ${month}` : `${month} ${d.getDate()}`;
+  return formatPoolHoverTimestampLabel(
+    timestampSec,
+    timeframe as PoolChartTimeframe,
+    lang,
+    visibleSpanSec
+  );
 }
 
 function formatQuotePriceValue(market: MarketTelemetry | null, value: number): string {
@@ -2986,6 +3115,7 @@ function formatExchangeReadoutValue(
 }
 
 function hasLoadedPriceHistory(ctx: TradeViewContext, market: MarketTelemetry): boolean {
+  if (ctx.state.mode === 'demo') return false;
   const history =
     ctx.state.livePriceHistory[livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe)];
   return !!history && priceSeriesFromHistory(history).length > 0;
@@ -3115,7 +3245,12 @@ function updateExchangeChartReadout(
   if (timeNode) {
     timeNode.textContent =
       !priceMissing && point
-        ? formatExchangeChartTime(ctx.state.lang, point.timestampSec, ctx.state.chartTimeframe)
+        ? formatExchangeChartTime(
+            ctx.state.lang,
+            point.timestampSec,
+            ctx.state.chartTimeframe,
+            poolChartLastVisibleSpanSec ?? undefined
+          )
         : '—';
   }
   const sourceNode = document.getElementById('chartSourceTag');
@@ -3166,10 +3301,57 @@ function setChartView(ctx: TradeViewContext, start: number, end: number, length:
       ctx.state.chartViewEnd = e;
     }
   }
-  const resetBtn = document.getElementById('chartResetZoomBtn');
+  const resetBtn =
+    typeof document !== 'undefined' ? document.getElementById('chartResetZoomBtn') : null;
   if (resetBtn instanceof HTMLButtonElement) {
     resetBtn.disabled = ctx.state.chartViewStart === null && ctx.state.chartViewEnd === null;
   }
+}
+
+function chartSeriesTimeBounds(
+  series: readonly PoolChartPoint[],
+  start: number,
+  end: number
+): { startSec: number; endSec: number } | null {
+  if (!Array.isArray(series) || start < 0 || end >= series.length || end <= start) {
+    return null;
+  }
+  let prev = -Infinity;
+  let first = 0;
+  let last = 0;
+  for (let i = start; i <= end; i++) {
+    const t = series[i]?.timestampSec;
+    if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0 || t < prev) {
+      return null;
+    }
+    if (i === start) first = t;
+    last = t;
+    prev = t;
+  }
+  return last > first ? { startSec: first, endSec: last } : null;
+}
+
+function chartVisibleSpanSecFor(
+  series: readonly PoolChartPoint[],
+  start: number,
+  end: number
+): number | null {
+  const bounds = chartSeriesTimeBounds(series, start, end);
+  return bounds ? bounds.endSec - bounds.startSec : null;
+}
+
+function chartPointerNormX(canvas: HTMLCanvasElement, clientX: number): number | null {
+  const rect = canvas.getBoundingClientRect();
+  if (!rect || !(rect.width > 0)) return null;
+  if (poolChartLastGeometry) {
+    return poolChartClientXToPlotNormX(
+      poolChartLastGeometry,
+      clientX,
+      rect.left,
+      rect.width
+    );
+  }
+  return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
 }
 
 function zoomChartAt(ctx: TradeViewContext, normX: number, zoomIn: boolean): void {
@@ -3183,6 +3365,34 @@ function zoomChartAt(ctx: TradeViewContext, normX: number, zoomIn: boolean): voi
   const nextSpan = Math.max(minSpan, Math.min(length - 1, Math.round(span * factor)));
   if (nextSpan === span && zoomIn) return;
   const clampedX = Math.max(0, Math.min(1, normX));
+  const timeBounds = chartSeriesTimeBounds(poolChartLastSeries, start, end);
+  if (timeBounds) {
+    const anchorTime =
+      timeBounds.startSec +
+      clampedX * (timeBounds.endSec - timeBounds.startSec);
+    const maxStart = Math.max(0, length - 1 - nextSpan);
+    let bestStart = 0;
+    let bestScore = Infinity;
+    for (let s = 0; s <= maxStart; s++) {
+      const candidate = chartSeriesTimeBounds(poolChartLastSeries, s, s + nextSpan);
+      if (!candidate) continue;
+      const candidateSpan = candidate.endSec - candidate.startSec;
+      const frac =
+        candidateSpan > 0
+          ? (anchorTime - candidate.startSec) / candidateSpan
+          : clampedX;
+      const score = Math.abs(frac - clampedX);
+      if (score < bestScore) {
+        bestScore = score;
+        bestStart = s;
+      }
+    }
+    if (Number.isFinite(bestScore)) {
+      setChartView(ctx, bestStart, bestStart + nextSpan, length);
+      redrawExchangeChart(ctx);
+      return;
+    }
+  }
   const anchor = start + clampedX * span;
   let nextStart = Math.round(anchor - clampedX * nextSpan);
   let nextEnd = nextStart + nextSpan;
@@ -3211,18 +3421,21 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
   const priceHistory = ctx.state.livePriceHistory[historyKey];
   let series: PoolChartPoint[] = [];
   if (metric === 'price') {
-    if (priceHistory && priceSeriesFromHistory(priceHistory).length > 0) {
-      series = priceSeriesForChart(ctx, market, priceHistory);
-    } else if (demoMode) {
+    if (demoMode) {
+      // Demo mode is always synthetic; never reuse or fetch real history.
       series = poolSeriesForMarket(ctx, market, ctx.state.chartTimeframe);
+    } else {
+      if (priceHistory && priceSeriesFromHistory(priceHistory).length > 0) {
+        series = priceSeriesForChart(ctx, market, priceHistory);
+      }
+      void ensureLivePriceHistory(ctx, market, ctx.state.chartTimeframe);
     }
-    void ensureLivePriceHistory(ctx, market, ctx.state.chartTimeframe);
   } else if (demoMode) {
     series = poolSeriesForMarket(ctx, market, ctx.state.chartTimeframe);
   } else {
     const realPoints = realPoolHistoryPoints(ctx, market, ctx.state.chartTimeframe);
     if (realPoints.length >= 2) {
-      series = poolChartPointsFromRealHistory(realPoints);
+      series = poolChartPointsFromRealHistory(realPoints, ctx.state.chartTimeframe);
     }
   }
   const loanIsUsd = market.loanSymbol.toUpperCase() === 'USDT';
@@ -3254,9 +3467,21 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
       liquidationOptions = {};
     }
   }
-  if (series.length === 0) stopPoolChartPulse();
+  if (series.length === 0) {
+    stopPoolChartPulse();
+    poolChartLastGeometry = null;
+  }
+  poolChartLastSeries = series;
   poolChartLastSeriesLength = series.length;
   const view = normalizeChartView(ctx, series.length);
+  const visibleViewStart = view.start ?? 0;
+  const visibleViewEnd =
+    view.end ?? Math.max(0, series.length - 1);
+  poolChartLastVisibleSpanSec = chartVisibleSpanSecFor(
+    series,
+    visibleViewStart,
+    visibleViewEnd
+  );
   const wrap = document.getElementById('poolChartWrap');
   const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
   const wrapRect = wrap ? wrap.getBoundingClientRect() : null;
@@ -3292,6 +3517,7 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
     const changePct =
       first && latest && Math.abs(baseVal) > 1e-12 ? ((lastVal - baseVal) / Math.abs(baseVal)) * 100 : 0;
     const periodNetFlowUsd = series.reduce((sum, p) => sum + p.netFlowUsd, 0);
+    poolChartLastGeometry = null;
     updateExchangeChartReadout(ctx, {
       hovered: null,
       latest,
@@ -3299,6 +3525,19 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
       periodNetFlowUsd,
       minVal: 0,
       maxVal: 0,
+      plot: {
+        width: cssW,
+        height: cssH,
+        plotLeft: 0,
+        plotRight: cssW,
+        plotW: cssW,
+        mainTop: 0,
+        mainBottom: cssH,
+        flowTop: cssH,
+        flowBottom: cssH,
+        viewStart: visibleViewStart,
+        viewEnd: visibleViewEnd,
+      },
     });
     return;
   }
@@ -3328,6 +3567,7 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
     quoteUnit,
     ...liquidationOptions,
   });
+  poolChartLastGeometry = result.plot;
   updateExchangeChartReadout(ctx, result);
   if (!skipPulse && series.length > 0) ensurePoolChartPulse(ctx, canvas);
 }
@@ -4774,16 +5014,46 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
       const span = dragState.end - dragState.start;
       if (span > 0 && span < length - 1) {
         const dx = event.clientX - dragState.startX;
-        const shift = -(dx / rect.width) * span;
-        let nextStart = Math.round(dragState.start + shift);
-        nextStart = Math.max(0, Math.min(length - 1 - span, nextStart));
+        const dxFraction = poolChartLastGeometry
+          ? poolChartClientDxToPlotFraction(poolChartLastGeometry, dx, rect.width)
+          : dx / rect.width;
+        let nextStart: number | null = null;
+        const timeBounds = chartSeriesTimeBounds(
+          poolChartLastSeries,
+          dragState.start,
+          dragState.end
+        );
+        if (timeBounds) {
+          const desiredStartSec =
+            timeBounds.startSec -
+            dxFraction * (timeBounds.endSec - timeBounds.startSec);
+          const maxStart = Math.max(0, length - 1 - span);
+          let bestStart: number | null = null;
+          let bestDist = Infinity;
+          for (let s = 0; s <= maxStart; s++) {
+            const t = poolChartLastSeries[s]?.timestampSec;
+            if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) continue;
+            const dist = Math.abs(t - desiredStartSec);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestStart = s;
+            }
+          }
+          if (bestStart !== null) nextStart = bestStart;
+        }
+        if (nextStart === null) {
+          const shift = -dxFraction * span;
+          nextStart = Math.round(dragState.start + shift);
+          nextStart = Math.max(0, Math.min(length - 1 - span, nextStart));
+        }
         setChartView(ctx, nextStart, nextStart + span, length);
         ctx.state.chartHoverNormX = null;
         redrawExchangeChart(ctx);
       }
       return;
     }
-    const normX = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const normX = chartPointerNormX(canvas, event.clientX);
+    if (normX === null) return;
     ctx.state.chartHoverNormX = normX;
     redrawExchangeChart(ctx);
   });
@@ -4813,7 +5083,8 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0) return;
       event.preventDefault();
-      const normX = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      const normX = chartPointerNormX(canvas, event.clientX);
+      if (normX === null) return;
       zoomChartAt(ctx, normX, event.deltaY < 0);
     },
     { passive: false }

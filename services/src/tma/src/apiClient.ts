@@ -82,6 +82,27 @@ function getConfiguredTestnetApiBaseUrl(): string {
   return raw.trim();
 }
 
+export type DefaultNetworkMode = 'mainnet' | 'testnet';
+
+/**
+ * Build-time `VITE_DEFAULT_NETWORK` selector (`mainnet` | `testnet`). When
+ * unset or invalid the hosted app defaults to Testnet so a Testnet indexer
+ * deployment never starts in Mainnet mode (or signs Mainnet chain id -239).
+ */
+export function getConfiguredDefaultNetwork(): DefaultNetworkMode | null {
+  const raw =
+    typeof __VITE_DEFAULT_NETWORK__ === 'string'
+      ? __VITE_DEFAULT_NETWORK__
+      : readGlobalStringConstant('__VITE_DEFAULT_NETWORK__');
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'mainnet' || normalized === 'testnet') return normalized;
+  return null;
+}
+
+export function resolveDefaultNetworkMode(): DefaultNetworkMode {
+  return getConfiguredDefaultNetwork() ?? 'testnet';
+}
+
 export function validateApiBaseUrl(raw: string): string {
   if (typeof raw !== 'string') {
     throw new IndexerApiError('API base URL must be a string', 'invalid_url');
@@ -1571,7 +1592,9 @@ export function parseMarketHistoryResponse(raw: unknown): MarketHistoryPoint[] |
       entry.timestampSec ?? entry.timestamp ?? entry.ts ?? entry.time ?? entry.t
     );
     if (timestampSec === null || timestampSec <= 0) continue;
-    if (timestampSec > 1e11) timestampSec /= 1000;
+    // Consistent with tradeView.normalizeMarketHistoryPoints: current
+    // Unix-seconds timestamps are ~1.7e9, millisecond ones ~1.7e12.
+    if (timestampSec > 1e12) timestampSec = Math.floor(timestampSec / 1000);
     const tvlUsd = parseHistoryNumber(
       entry.tvlUsd ?? entry.tvlUSD ?? entry.tvl ?? entry.tvl_usd
     );

@@ -223,18 +223,44 @@ export function actionRequiresPqSignature(action: TxAction): boolean {
   );
 }
 
-/** Resolves the off-chain PQ network id: on-chain getPqState > config > UI mode. */
+/** Expected off-chain PQ network id for the active UI/API network mode. */
+export function expectedNetworkIdForMode(
+  mode?: 'demo' | 'local' | 'mainnet' | 'testnet' | 'custom'
+): number {
+  return mode === 'testnet' ? TON_TESTNET_NETWORK_ID : TON_MAINNET_NETWORK_ID;
+}
+
+/**
+ * Resolves the off-chain PQ network id. On-chain getPqState metadata is
+ * authoritative only when it matches the active UI/network mode (testnet -3 /
+ * mainnet -239); a stale or wrong-chain indexer value is ignored so the
+ * transaction is built for the network selected in the app. Configured
+ * values are likewise only accepted when consistent with the mode, or when
+ * no mode is supplied (legacy callers).
+ */
 export function resolveNetworkId(opts: {
-  mode?: 'demo' | 'local' | 'testnet' | 'custom';
+  mode?: 'demo' | 'local' | 'mainnet' | 'testnet' | 'custom';
   onChainNetworkId?: number | null;
   configuredNetworkId?: number | null;
 } = {}): number {
   const valid = (v: unknown): v is number =>
     typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
-  if (valid(opts.onChainNetworkId)) return opts.onChainNetworkId;
-  if (valid(opts.configuredNetworkId)) return opts.configuredNetworkId;
-  if (opts.mode === 'testnet') return TON_TESTNET_NETWORK_ID;
-  return TON_MAINNET_NETWORK_ID;
+  const expected = expectedNetworkIdForMode(opts.mode);
+  // Strict chain guard only for explicit mainnet/testnet modes. Legacy
+  // local/custom/demo modes keep accepting valid on-chain/configured ids
+  // (e.g. testnet -3) so root index.html works against a testnet indexer.
+  const strictMode = opts.mode === 'mainnet' || opts.mode === 'testnet';
+  if (valid(opts.onChainNetworkId)) {
+    if (!strictMode || opts.onChainNetworkId === expected) {
+      return opts.onChainNetworkId;
+    }
+  }
+  if (valid(opts.configuredNetworkId)) {
+    if (!strictMode || opts.configuredNetworkId === expected) {
+      return opts.configuredNetworkId;
+    }
+  }
+  return expected;
 }
 
 /** CSPRNG 64-bit opId (never timestamp-derived); caller can exclude used ids. */

@@ -19,6 +19,8 @@ export default defineConfig(({ mode }) => {
       __VITE_API_BASE_URL__: JSON.stringify(apiBaseUrl),
       __VITE_MAINNET_API_BASE_URL__: JSON.stringify(readEnv('VITE_MAINNET_API_BASE_URL')),
       __VITE_TESTNET_API_BASE_URL__: JSON.stringify(readEnv('VITE_TESTNET_API_BASE_URL')),
+      // VITE_DEFAULT_NETWORK: "mainnet" | "testnet" (unset/invalid -> "testnet"
+      // in apiClient.resolveDefaultNetworkMode()).
       __VITE_DEFAULT_NETWORK__: JSON.stringify(readEnv('VITE_DEFAULT_NETWORK')),
       __VITE_ENABLE_DEV_MODE__: JSON.stringify(readEnv('VITE_ENABLE_DEV_MODE')),
       __VITE_TONCONNECT_MANIFEST_URL__: JSON.stringify(

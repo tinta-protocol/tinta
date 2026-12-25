@@ -112,6 +112,20 @@ export interface PoolChartDrawOptions {
   quoteUnit?: string;
 }
 
+export interface PoolChartPlotGeometry {
+  width: number;
+  height: number;
+  plotLeft: number;
+  plotRight: number;
+  plotW: number;
+  mainTop: number;
+  mainBottom: number;
+  flowTop: number;
+  flowBottom: number;
+  viewStart: number;
+  viewEnd: number;
+}
+
 export interface PoolChartDrawResult {
   hovered: PoolChartHoverInfo | null;
   latest: PoolChartPoint | null;
@@ -119,6 +133,38 @@ export interface PoolChartDrawResult {
   periodNetFlowUsd: number;
   minVal: number;
   maxVal: number;
+  plot: PoolChartPlotGeometry;
+}
+
+/**
+ * Maps a pointer clientX onto the chart's plot fraction (0 = plotLeft,
+ * 1 = plotRight), accounting for the right-side Y-axis/pill padding. The
+ * canvas may be CSS-scaled, so `rectWidth` converts client px to chart px.
+ */
+export function poolChartClientXToPlotNormX(
+  geometry: Pick<PoolChartPlotGeometry, 'width' | 'plotLeft' | 'plotW'>,
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number
+): number {
+  if (!(rectWidth > 0) || !(geometry.width > 0) || !(geometry.plotW > 0)) return 0;
+  const canvasX = ((clientX - rectLeft) / rectWidth) * geometry.width;
+  const norm = (canvasX - geometry.plotLeft) / geometry.plotW;
+  return norm <= 0 ? 0 : norm >= 1 ? 1 : norm;
+}
+
+/**
+ * Converts a client-space drag delta into a fraction of the plot width
+ * (positive = pointer moved right). Used to pan by the visible plot span.
+ */
+export function poolChartClientDxToPlotFraction(
+  geometry: Pick<PoolChartPlotGeometry, 'width' | 'plotW'>,
+  clientDx: number,
+  rectWidth: number
+): number {
+  if (!(rectWidth > 0) || !(geometry.width > 0) || !(geometry.plotW > 0)) return 0;
+  const canvasDx = (clientDx / rectWidth) * geometry.width;
+  return canvasDx / geometry.plotW;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -426,6 +472,27 @@ function normalizeTimeframe(tf: unknown): PoolChartTimeframe {
     Object.prototype.hasOwnProperty.call(TIMEFRAME_SHAPES, tf)
     ? (tf as PoolChartTimeframe)
     : '24h';
+}
+
+function resolveVisibleTimeAxis(visibleTime: readonly number[]): {
+  valid: boolean;
+  min: number;
+  max: number;
+} {
+  const len = visibleTime.length;
+  if (len < 2) return { valid: false, min: 0, max: 0 };
+  let prev = -Infinity;
+  for (let i = 0; i < len; i++) {
+    const t = visibleTime[i];
+    if (!Number.isFinite(t) || t <= 0 || t < prev) {
+      return { valid: false, min: 0, max: 0 };
+    }
+    prev = t;
+  }
+  const min = visibleTime[0];
+  const max = visibleTime[len - 1];
+  if (!(max > min)) return { valid: false, min: 0, max: 0 };
+  return { valid: true, min, max };
 }
 
 function resolveViewWindow(
@@ -772,50 +839,88 @@ export function formatPoolMetricValue(
   return formatUsdWithStep(value);
 }
 
+const LABEL_TWO_DAY_SEC = 2 * 86_400;
+const LABEL_SIXTY_DAY_SEC = 60 * 86_400;
+
+function defaultTimeframeSpanSec(timeframe: PoolChartTimeframe): number {
+  const shape = TIMEFRAME_SHAPES[timeframe];
+  return shape ? shape.spanSec : TIMEFRAME_SHAPES['24h'].spanSec;
+}
+
+function resolveLabelSpanSec(
+  timeframe: PoolChartTimeframe,
+  visibleSpanSec?: number
+): number {
+  if (
+    typeof visibleSpanSec === 'number' &&
+    Number.isFinite(visibleSpanSec) &&
+    visibleSpanSec > 0
+  ) {
+    return visibleSpanSec;
+  }
+  return defaultTimeframeSpanSec(timeframe);
+}
+
+function formatClock(d: Date): string {
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function formatShortDate(d: Date, lang: 'ru' | 'en'): string {
+  const months = lang === 'ru' ? MONTHS_RU : MONTHS_EN;
+  const month = months[d.getMonth()] ?? '';
+  return lang === 'ru' ? `${d.getDate()} ${month}` : `${month} ${d.getDate()}`;
+}
+
+function formatMonthYear(d: Date, lang: 'ru' | 'en'): string {
+  const months = lang === 'ru' ? MONTHS_RU : MONTHS_EN;
+  const month = months[d.getMonth()] ?? '';
+  return `${month} ${d.getFullYear()}`;
+}
+
 /**
- * Localized bucket timestamp:
- * - `'24h'`, `'1m'`, `'5m'`, `'15m'`, `'30m'`, `'1h'`, `'1d'` -> `HH:MM`
- * - `'4h'` -> `DD mon` / `mon DD` (or `HH:MM` if span <= 48h)
- * - `'1w'`, `'7d'`, `'30d'`, `'90d'`, `'1M'` -> `DD mon` / `mon DD`
- * - `'1y'` -> `mon YY` in both locales
+ * Localized bucket timestamp chosen from the effective visible span (the
+ * visible window when zoomed, otherwise the timeframe span):
+ * - span <= ~2 days -> `HH:MM`
+ * - span <= ~60 days -> `DD mon` / `mon DD`
+ * - longer spans -> `mon YYYY` (unambiguous full year)
  */
 export function formatPoolTimestampLabel(
   timestampSec: number,
   timeframe: PoolChartTimeframe,
-  lang: 'ru' | 'en' = 'en'
+  lang: 'ru' | 'en' = 'en',
+  visibleSpanSec?: number
 ): string {
-  const sec = finiteOr(timestampSec, 0);
-  const d = new Date(sec * 1000);
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '';
+  const d = new Date(timestampSec * 1000);
   if (!Number.isFinite(d.getTime())) return '';
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  if (
-    timeframe === '24h' ||
-    timeframe === '1m' ||
-    timeframe === '5m' ||
-    timeframe === '15m' ||
-    timeframe === '30m' ||
-    timeframe === '1h' ||
-    timeframe === '1d'
-  ) {
-    return `${hh}:${mm}`;
-  }
-  const months = lang === 'ru' ? MONTHS_RU : MONTHS_EN;
-  const month = months[d.getMonth()] ?? '';
-  if (timeframe === '4h') {
-    const shape = TIMEFRAME_SHAPES[timeframe];
-    if (shape && shape.spanSec <= 48 * 3600) return `${hh}:${mm}`;
-    return lang === 'ru'
-      ? `${d.getDate()} ${month}`
-      : `${month} ${d.getDate()}`;
-  }
-  if (timeframe === '1y') {
-    const yy = String(d.getFullYear()).slice(-2);
-    return `${month} ${yy}`;
-  }
-  return lang === 'ru'
-    ? `${d.getDate()} ${month}`
-    : `${month} ${d.getDate()}`;
+  const span = resolveLabelSpanSec(timeframe, visibleSpanSec);
+  if (span <= LABEL_TWO_DAY_SEC) return formatClock(d);
+  if (span <= LABEL_SIXTY_DAY_SEC) return formatShortDate(d, lang);
+  return formatMonthYear(d, lang);
+}
+
+/**
+ * Hover/readout timestamp aligned with the axis format. Multi-point day
+ * windows keep `HH:MM` (so hovering 7d/30d/90d points is unambiguous), while
+ * longer spans add a localized date (and year for >60-day windows).
+ */
+export function formatPoolHoverTimestampLabel(
+  timestampSec: number,
+  timeframe: PoolChartTimeframe,
+  lang: 'ru' | 'en' = 'en',
+  visibleSpanSec?: number
+): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
+  const d = new Date(timestampSec * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const clock = formatClock(d);
+  const span = resolveLabelSpanSec(timeframe, visibleSpanSec);
+  if (span <= LABEL_TWO_DAY_SEC) return clock;
+  const date = formatShortDate(d, lang);
+  if (span <= LABEL_SIXTY_DAY_SEC) return `${date} ${clock}`;
+  return `${date} ${d.getFullYear()} ${clock}`;
 }
 
 /** Short calendar-date label for boundary ticks on intraday windows. */
@@ -1231,6 +1336,9 @@ export function drawPoolChart(
 
   ctx.clearRect(0, 0, w, h);
   if (n === 0) {
+    const emptyPlotLeft = Math.max(2, Math.min(10, w * 0.03));
+    const emptyPadRight = Math.min(40, Math.max(20, w * 0.46));
+    const emptyPlotRight = Math.max(emptyPlotLeft + 1, w - emptyPadRight);
     return {
       hovered: null,
       latest: null,
@@ -1238,6 +1346,19 @@ export function drawPoolChart(
       periodNetFlowUsd: 0,
       minVal: 0,
       maxVal: 0,
+      plot: {
+        width: w,
+        height: h,
+        plotLeft: emptyPlotLeft,
+        plotRight: emptyPlotRight,
+        plotW: Math.max(1, emptyPlotRight - emptyPlotLeft),
+        mainTop: 0,
+        mainBottom: h,
+        flowTop: h,
+        flowBottom: h,
+        viewStart: 0,
+        viewEnd: -1,
+      },
     };
   }
 
@@ -1289,6 +1410,8 @@ export function drawPoolChart(
   const visiblePrice = priceVals.slice(viewStart, viewEnd + 1);
   const visibleFlow = flowVals.slice(viewStart, viewEnd + 1);
   const visibleTime = timeVals.slice(viewStart, viewEnd + 1);
+  const timeAxis = resolveVisibleTimeAxis(visibleTime);
+  const visibleSpanSec = timeAxis.valid ? timeAxis.max - timeAxis.min : undefined;
 
   const primaryVals =
     metric === 'tvl' ? tvlVals : metric === 'apy' ? supplyVals : priceVals;
@@ -1449,10 +1572,15 @@ export function drawPoolChart(
     flowH = 0;
   }
 
-  const xFor = (index: number): number =>
-    vn <= 1
-      ? plotLeft + plotW * 0.5
-      : plotLeft + (index / (vn - 1)) * plotW;
+  const xFor = (index: number): number => {
+    if (vn <= 1) return plotLeft + plotW * 0.5;
+    if (timeAxis.valid) {
+      const t = visibleTime[index];
+      const frac = (t - timeAxis.min) / (timeAxis.max - timeAxis.min);
+      return plotLeft + clamp(frac, 0, 1) * plotW;
+    }
+    return plotLeft + (index / (vn - 1)) * plotW;
+  };
   const yFor = (value: number): number => {
     if (useLog) {
       if (!(value > 0) || !Number.isFinite(value)) return mainBottom;
@@ -1470,9 +1598,22 @@ export function drawPoolChart(
   let hoverOrigIdx = -1;
   if (hasHover) {
     const norm = clamp(options.hoverNormX as number, 0, 1);
-    const targetX = padLeft + norm * Math.max(1, w - padRight - padLeft);
-    const rawVisIdx = vn <= 1 ? 0 : ((targetX - plotLeft) / plotW) * (vn - 1);
-    hoverVisIdx = clamp(Math.round(rawVisIdx), 0, vn - 1);
+    const targetX = plotLeft + norm * plotW;
+    if (vn <= 1) {
+      hoverVisIdx = 0;
+    } else {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < vn; i++) {
+        const dist = Math.abs(xFor(i) - targetX);
+        // Ties resolve to the later point, matching Math.round on uniform data.
+        if (dist <= bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      hoverVisIdx = bestIdx;
+    }
     hoverOrigIdx = viewStart + hoverVisIdx;
   }
   const hovered: PoolChartHoverInfo | null =
@@ -1498,13 +1639,37 @@ export function drawPoolChart(
   const maxXTicks = plotW >= 250 ? 5 : plotW >= 165 ? 4 : plotW >= 96 ? 3 : 2;
   const xTickCount = Math.max(1, Math.min(vn, maxXTicks));
   const xTickVisibleIdx: number[] = [];
-  for (let k = 0; k < xTickCount; k++) {
-    const idx =
-      xTickCount === 1
-        ? vn - 1
-        : Math.round((k * (vn - 1)) / (xTickCount - 1));
-    if (xTickVisibleIdx.indexOf(idx) >= 0) continue;
-    xTickVisibleIdx.push(idx);
+  if (xTickCount === 1) {
+    xTickVisibleIdx.push(vn - 1);
+  } else if (timeAxis.valid) {
+    for (let k = 0; k < xTickCount; k++) {
+      let idx: number;
+      if (k === 0) {
+        idx = 0;
+      } else if (k === xTickCount - 1) {
+        idx = vn - 1;
+      } else {
+        const targetTime =
+          timeAxis.min + ((timeAxis.max - timeAxis.min) * k) / (xTickCount - 1);
+        idx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < vn; i++) {
+          const dist = Math.abs(visibleTime[i] - targetTime);
+          if (dist <= bestDist) {
+            bestDist = dist;
+            idx = i;
+          }
+        }
+      }
+      if (xTickVisibleIdx.indexOf(idx) >= 0) continue;
+      xTickVisibleIdx.push(idx);
+    }
+  } else {
+    for (let k = 0; k < xTickCount; k++) {
+      const idx = Math.round((k * (vn - 1)) / (xTickCount - 1));
+      if (xTickVisibleIdx.indexOf(idx) >= 0) continue;
+      xTickVisibleIdx.push(idx);
+    }
   }
 
   // Right-axis current-value pill geometry (TVL / price) --------------------
@@ -1808,38 +1973,48 @@ export function drawPoolChart(
         1,
         []
       );
-    }
-
-    const slotW = plotW / vn;
-    const barW = Math.max(1, Math.min(14, slotW * 0.62));
-    for (let i = 0; i < vn; i++) {
-      const f = visibleFlow[i];
-      const isHovered = i === hoverVisIdx;
-      let bt: number;
-      let bh: number;
-      if (f > 0) {
-        bh = Math.min(sideUp, Math.max(0.75, f * flowScale));
-        bt = clamp(zeroY - bh, barsTop, zeroY);
-      } else if (f < 0) {
-        bh = Math.min(sideDown, Math.max(0.75, -f * flowScale));
-        bt = clamp(zeroY, zeroY, Math.max(zeroY, barsBottom - bh));
-      } else {
-        bh = Math.min(1, barsH);
-        if (sideUp >= 1) bt = zeroY - bh;
-        else if (sideDown >= 1) bt = zeroY;
-        else bt = barsBottom - bh;
-        bt = clamp(bt, barsTop, Math.max(barsTop, barsBottom - bh));
+      const slotW = plotW / vn;
+      for (let i = 0; i < vn; i++) {
+        const f = visibleFlow[i];
+        if (f === 0) continue;
+        const prevX = i > 0 ? xFor(i - 1) : null;
+        const nextX = i < vn - 1 ? xFor(i + 1) : null;
+        let localSlot = slotW;
+        if (prevX !== null && nextX !== null) {
+          localSlot = Math.min(xFor(i) - prevX, nextX - xFor(i)) * 2;
+        } else if (prevX !== null) {
+          localSlot = (xFor(i) - prevX) * 2;
+        } else if (nextX !== null) {
+          localSlot = (nextX - xFor(i)) * 2;
+        }
+        const barW = Math.max(1, Math.min(14, localSlot * 0.62));
+        const isHovered = i === hoverVisIdx;
+        let bt: number;
+        let bh: number;
+        if (f > 0) {
+          bh = Math.min(sideUp, Math.max(0.75, f * flowScale));
+          bt = clamp(zeroY - bh, barsTop, zeroY);
+        } else {
+          bh = Math.min(sideDown, Math.max(0.75, -f * flowScale));
+          bt = clamp(zeroY, zeroY, Math.max(zeroY, barsBottom - bh));
+        }
+        ctx.fillStyle =
+          f < 0
+            ? isHovered
+              ? 'rgba(217, 135, 145, 0.85)'
+              : 'rgba(217, 135, 145, 0.45)'
+            : isHovered
+              ? 'rgba(95, 212, 162, 0.90)'
+              : 'rgba(95, 212, 162, 0.54)';
+        // Center the flow bar on the time-scaled bucket position used by the
+        // main line (clamped inside the plot so edge bars stay visible).
+        const bx = clamp(
+          xFor(i) - barW / 2,
+          plotLeft,
+          Math.max(plotLeft, plotRight - barW)
+        );
+        ctx.fillRect(bx, bt, barW, bh);
       }
-      ctx.fillStyle =
-        f < 0
-          ? isHovered
-            ? 'rgba(217, 135, 145, 0.85)'
-            : 'rgba(217, 135, 145, 0.45)'
-          : isHovered
-            ? 'rgba(95, 212, 162, 0.90)'
-            : 'rgba(95, 212, 162, 0.54)';
-      const bx = plotLeft + (i + 0.5) * slotW - barW / 2;
-      ctx.fillRect(bx, bt, barW, bh);
     }
   }
 
@@ -1851,28 +2026,47 @@ export function drawPoolChart(
     1,
     Math.min(h - 5, flowBottom + Math.max(4, axisH * 0.5))
   );
-  const intradayDuplicateFix =
-    timeframe === '24h' || timeframe === '1d' || timeframe === '30m';
-  const lastXTickIdx = xTickVisibleIdx[xTickVisibleIdx.length - 1];
-  const lastXTickLabel =
-    xTickVisibleIdx.length > 1 && intradayDuplicateFix
-      ? formatPoolTimestampLabel(visibleTime[lastXTickIdx], timeframe, lang)
-      : '';
+  const xTickLabels = new Array<string>(xTickVisibleIdx.length);
   for (let k = 0; k < xTickVisibleIdx.length; k++) {
     const idx = xTickVisibleIdx[k];
-    let label = formatPoolTimestampLabel(visibleTime[idx], timeframe, lang);
+    xTickLabels[k] = formatPoolTimestampLabel(
+      visibleTime[idx],
+      timeframe,
+      lang,
+      visibleSpanSec
+    );
+  }
+  if (
+    xTickLabels.length > 1 &&
+    xTickLabels[0] &&
+    xTickLabels[0] === xTickLabels[xTickLabels.length - 1]
+  ) {
     // A wall-clock window starting exactly 24h ago repeats the first HH:MM at
     // the right edge; show the calendar date on the left edge instead.
-    if (
-      k === 0 &&
-      intradayDuplicateFix &&
-      xTickVisibleIdx.length > 1 &&
-      label === lastXTickLabel
-    ) {
-      label = formatPoolDateLabel(visibleTime[idx], lang);
+    const dateLabel = formatPoolDateLabel(visibleTime[xTickVisibleIdx[0]], lang);
+    if (dateLabel && dateLabel !== xTickLabels[0]) xTickLabels[0] = dateLabel;
+  }
+  const seenXLabels = new Set<string>();
+  const drawnXLabels = new Array<string>(xTickVisibleIdx.length).fill('');
+  for (let k = 0; k < xTickVisibleIdx.length; k++) {
+    const idx = xTickVisibleIdx[k];
+    let label = xTickLabels[k];
+    if (label && seenXLabels.has(label)) {
+      const dateLabel = formatPoolDateLabel(visibleTime[idx], lang);
+      const clockLabel = formatPoolTimestampLabel(visibleTime[idx], '24h', lang);
+      const refined = dateLabel && clockLabel ? `${dateLabel} ${clockLabel}` : '';
+      if (refined && !seenXLabels.has(refined)) label = refined;
     }
+    if (!label || seenXLabels.has(label)) continue;
+    seenXLabels.add(label);
+    drawnXLabels[k] = label;
+  }
+  for (let k = 0; k < xTickVisibleIdx.length; k++) {
+    const label = drawnXLabels[k];
+    if (!label) continue;
+    const idx = xTickVisibleIdx[k];
     const tx = xFor(idx);
-    if (xTickCount === 1) {
+    if (xTickVisibleIdx.length === 1) {
       ctx.textAlign = 'center';
       drawText(ctx, label, tx, xLabelY);
     } else if (idx === 0) {
@@ -1955,6 +2149,19 @@ export function drawPoolChart(
     periodNetFlowUsd,
     minVal,
     maxVal,
+    plot: {
+      width: w,
+      height: h,
+      plotLeft,
+      plotRight,
+      plotW,
+      mainTop,
+      mainBottom,
+      flowTop,
+      flowBottom,
+      viewStart,
+      viewEnd,
+    },
   };
 }
 

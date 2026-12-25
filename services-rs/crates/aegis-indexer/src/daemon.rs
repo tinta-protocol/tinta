@@ -1384,7 +1384,7 @@ fn pq_state_to_metadata(pq: &aegis_core::ton::stack::PqState) -> Option<PqAccoun
     Some(PqAccountMetadata {
         xmss_height: pq.xmss_height,
         xmss_root_hex: hex::encode(pq.xmss_root.to_be_bytes()),
-        network_id: pq.network_id,
+        network_id: Some(pq.network_id),
         tep911_backup_hash: backup,
         slots,
     })
@@ -1408,7 +1408,7 @@ fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) 
             address: owner_addr.to_friendly(false, false),
             xmss_height: 0,
             xmss_root_hex: String::new(),
-            network_id: -239,
+            network_id: None,
             tep911_backup_hash: None,
             slots: Vec::new(),
             positions: Vec::new(),
@@ -1547,7 +1547,7 @@ fn merge_discovered_minimal_positions(
                 address: owner_addr.to_friendly(false, false),
                 xmss_height: 0,
                 xmss_root_hex: String::new(),
-                network_id: -239,
+                network_id: None,
                 tep911_backup_hash: None,
                 slots: Vec::new(),
                 positions: Vec::new(),
@@ -3178,7 +3178,7 @@ mod tests {
         assert_eq!(pq.slots[0].next_leaf, 7);
         assert_eq!(pq.slots[0].capacity, 1024);
         assert_eq!(pq.slots[0].remaining, 1017);
-        assert_eq!(pq.network_id, -239);
+        assert_eq!(pq.network_id, Some(-239));
         assert_eq!(tp.pool_address, sunset.to_raw_string());
         assert!(tp.is_sunset);
         assert_eq!(tp.refund_l, "0");
@@ -3501,7 +3501,7 @@ mod tests {
                     address: addr.to_friendly(false, false),
                     xmss_height: 0,
                     xmss_root_hex: String::new(),
-                    network_id: -239,
+                    network_id: None,
                     tep911_backup_hash: None,
                     slots: Vec::new(),
                     positions: Vec::new(),

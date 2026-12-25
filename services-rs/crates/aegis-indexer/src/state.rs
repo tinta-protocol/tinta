@@ -266,14 +266,10 @@ pub struct UserPositionRecord {
 pub struct PqAccountMetadata {
     pub xmss_height: u8,
     pub xmss_root_hex: String,
-    #[serde(default = "default_network_id")]
-    pub network_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i32>,
     pub tep911_backup_hash: Option<String>,
     pub slots: Vec<DeviceSlotTelemetry>,
-}
-
-fn default_network_id() -> i32 {
-    -239
 }
 
 /// Live resolved position telemetry emitted by the RPC fetcher and merged
@@ -357,8 +353,10 @@ pub struct UserAccountRecord {
     pub address: String,
     pub xmss_height: u8,
     pub xmss_root_hex: String,
-    #[serde(default = "default_network_id")]
-    pub network_id: i32,
+    /// On-chain getPqState network id; omitted when no PQ metadata was resolved
+    /// so a Testnet indexer never fabricates a Mainnet -239 value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i32>,
     pub tep911_backup_hash: Option<String>,
     pub slots: Vec<DeviceSlotTelemetry>,
     pub positions: Vec<UserPositionRecord>,
@@ -597,7 +595,7 @@ pub fn create_default_indexer_state(now_ts: u64) -> IndexerState {
             xmss_height: 12,
             xmss_root_hex: "996995601a9fdca32e4097bee79311f6a3d09093cb20041141ae4c86c7923d35"
                 .to_string(),
-            network_id: -239,
+            network_id: Some(-239),
             tep911_backup_hash: Some(
                 "a3b9c8d7e6f50123456789abcdef0123456789abcdef0123456789abcdef0123".to_string(),
             ),
@@ -842,6 +840,18 @@ mod tests {
         assert!(state.epoch_root_hex.chars().all(|c| c == '0'));
         assert!(state.accounts.is_empty());
         validate_indexer_state(&state).unwrap();
+    }
+
+    #[test]
+    fn missing_pq_network_id_is_omitted_not_defaulted_to_mainnet() {
+        let state = create_default_indexer_state(1_700_000_000);
+        let mut account = state.accounts.values().next().unwrap().clone();
+        assert_eq!(account.network_id, Some(-239));
+        account.network_id = None;
+        let json = serde_json::to_value(&account).unwrap();
+        assert!(json.get("networkId").is_none());
+        let roundtrip: UserAccountRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip.network_id, None);
     }
 
     #[test]

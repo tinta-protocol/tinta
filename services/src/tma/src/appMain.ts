@@ -10,13 +10,13 @@ import {
 } from './pqKeystore';
 import { loadAegisWasm } from './wasm/aegisWasm';
 import {
-  createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError, getConfiguredApiBaseUrl,
-  resolveDefaultApiBaseUrl, resolveTestnetApiBaseUrl,
+  createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError,
+  resolveDefaultNetworkMode, resolveMainnetApiBaseUrl, resolveTestnetApiBaseUrl,
   type HealthResponse, type IndexerClient, type MarketHistoryPoint, type MarketsResponse,
   type ProtocolRegistryResponse, type UserAccountRecord,
 } from './apiClient';
 import {
-  fetchLivePairPriceHistory, fetchWalletTokenBalances,
+  clearLivePricesCache, fetchLivePairPriceHistory, fetchWalletTokenBalances, resolveWalletJettonMasters,
   type LiveMarketPricesSnapshot, type LivePriceHistoryResult, type WalletTokenBalances,
 } from './livePrices';
 import {
@@ -60,7 +60,7 @@ import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
 } from './app/marketsView';
 import {
-  buildSwapPage, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart,
+  buildSwapPage, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart, resetSwapHistoryCache,
   type SwapViewContext,
 } from './app/swapView';
 import {
@@ -69,6 +69,7 @@ import {
   modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
   realPoolHistoryKey,
   redrawExchangeChart, redrawInlineIrmChart, refreshOrderTicketLiveState, refreshOutputPanel,
+  resetTradePriceHistoryCaches,
   resolveLiveHf, resolveLiveHfForContext, resolveTonConnectDestinationFor, stopPoolChartPulse,
   type LineChartTimeframe, type TradeActionsController, type TradeChartMode,
   type TradeSessionTx, type TradeViewContext,
@@ -336,14 +337,8 @@ function initDevModeUnlocked(): boolean {
   return false;
 }
 
-function isLocalDevHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    const host = (window.location?.hostname ?? '').toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  } catch {
-    return false;
-  }
+function resolveTestnetModeBaseUrl(): string {
+  return resolveTestnetApiBaseUrl();
 }
 
 function buildDemoFallbackPrices(): LiveMarketPricesSnapshot {
@@ -370,16 +365,18 @@ function buildDemoFallbackPrices(): LiveMarketPricesSnapshot {
   };
 }
 
-function resolveTestnetModeBaseUrl(): string {
-  const configured = getConfiguredApiBaseUrl();
-  if (configured) return configured;
-  if (isLocalDevHost()) return 'http://127.0.0.1:8080';
-  return resolveTestnetApiBaseUrl();
+function resolveModeBaseUrl(mode: 'mainnet' | 'testnet'): string {
+  return mode === 'testnet'
+    ? resolveTestnetModeBaseUrl()
+    : resolveMainnetApiBaseUrl();
 }
 
+const initialNetworkMode = resolveDefaultNetworkMode();
+const initialBaseUrl = resolveModeBaseUrl(initialNetworkMode);
+
 const state: AppState = {
-  mode: 'mainnet', customUrl: resolveDefaultApiBaseUrl(),
-  client: createIndexerClient({ mode: 'live', baseUrl: resolveDefaultApiBaseUrl() }), health: null,
+  mode: initialNetworkMode, customUrl: initialBaseUrl,
+  client: createIndexerClient({ mode: 'live', baseUrl: initialBaseUrl }), health: null,
   healthState: 'loading', healthError: null, marketsResp: null, registry: null, registryConfigured: null,
   registryError: null, dataError: null, loading: true, demoSimulateUpgrade: false, migrationMarketId: null,
   migrationStep1Asset: 'col', migrationStep1Amount: '100', migrationStep2Asset: 'col',
@@ -623,6 +620,17 @@ function syncLocalTestAccountState(): void {
   state.walletBalances = deriveLocalTestWalletBalances(watched.raw);
 }
 
+function fetchWalletBalancesForAddress(raw: string, forceRefresh = false): Promise<WalletTokenBalances | null> {
+  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+  const masters = resolveWalletJettonMasters(state.marketsResp?.markets);
+  return fetchWalletTokenBalances(raw, {
+    network,
+    usdtMaster: masters.usdtMaster,
+    tstonMaster: masters.tstonMaster,
+    ...(forceRefresh ? { forceRefresh: true } : {}),
+  });
+}
+
 async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
   const gen = walletRequestGen;
   const watched = walletAdapter.address;
@@ -648,10 +656,7 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
     return changed;
   }
   const previous = state.walletBalances;
-  const balances = await fetchWalletTokenBalances(
-    watched.raw,
-    forceRefresh ? { forceRefresh: true } : undefined
-  );
+  const balances = await fetchWalletBalancesForAddress(watched.raw, forceRefresh);
   if (gen !== walletRequestGen) return false;
   if (!walletAdapter.address || walletAdapter.address.raw !== watched.raw) return false;
   state.walletBalances = balances;
@@ -985,7 +990,7 @@ function readConfiguredNetworkId(): number | null {
 
 function currentNetworkId(): number {
   return resolveNetworkId({
-    mode: state.mode === 'testnet' ? 'testnet' : state.mode === 'demo' ? 'demo' : 'local',
+    mode: state.mode,
     onChainNetworkId: state.account?.networkId ?? null,
     configuredNetworkId: readConfiguredNetworkId(),
   });
@@ -1450,6 +1455,10 @@ function selectMode(mode: UiMode): void {
   state.swap.receipt = null;
   state.swap.busy = false;
   resetRealPoolHistoryCache();
+  clearLivePricesCache();
+  state.livePriceHistory = {};
+  resetTradePriceHistoryCaches();
+  resetSwapHistoryCache();
   normalizeChartMetricForMode();
   if (mode !== 'demo') {
     state.localLedger = { ton: 0, usdt: 0, tston: 0, positions: {} };
@@ -1498,8 +1507,7 @@ function selectMode(mode: UiMode): void {
   if (isDefaultTestWalletAddress(walletAdapter.address?.raw)) {
     walletAdapter.disconnect();
   }
-  const baseUrl =
-    mode === 'testnet' ? resolveTestnetModeBaseUrl() : resolveDefaultApiBaseUrl();
+  const baseUrl = resolveModeBaseUrl(mode);
   state.client = createIndexerClient({ mode: 'live', baseUrl });
   state.customUrl = baseUrl;
   normalizeActiveTradeAction();
@@ -2235,7 +2243,7 @@ function tradeCtx(): TradeViewContext {
       const raw = walletAdapter.address?.raw ?? null;
       await refreshData();
       if (gen !== walletRequestGen || !raw) return;
-      const balances = await fetchWalletTokenBalances(raw, { forceRefresh: true });
+      const balances = await fetchWalletBalancesForAddress(raw, true);
       if (gen === walletRequestGen && walletAdapter.address?.raw === raw) {
         state.walletBalances = balances;
       }

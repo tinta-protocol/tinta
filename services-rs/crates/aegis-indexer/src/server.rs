@@ -1037,7 +1037,7 @@ async fn position_handler(
             address: addr.to_friendly(false, false),
             xmss_height: 0,
             xmss_root_hex: String::new(),
-            network_id: -239,
+            network_id: None,
             tep911_backup_hash: None,
             slots: Vec::new(),
             positions: Vec::new(),
@@ -2224,7 +2224,7 @@ mod tests {
                         address: addr.to_friendly(false, false),
                         xmss_height: 0,
                         xmss_root_hex: String::new(),
-                        network_id: -239,
+                        network_id: None,
                         tep911_backup_hash: None,
                         slots: Vec::new(),
                         positions: vec![market_position_record(
@@ -2919,7 +2919,7 @@ mod tests {
                         address: addr.to_friendly(false, false),
                         xmss_height: 0,
                         xmss_root_hex: String::new(),
-                        network_id: -239,
+                        network_id: None,
                         tep911_backup_hash: None,
                         slots: Vec::new(),
                         positions: vec![market_position_record(
