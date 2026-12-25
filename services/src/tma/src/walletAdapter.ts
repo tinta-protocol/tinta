@@ -19,6 +19,7 @@ import type {
   Wallet as TonConnectWallet,
 } from '@tonconnect/sdk';
 import type {
+  ActionConfiguration,
   ConnectedWallet as TonConnectUiConnectedWallet,
   PartialColorsSet,
   TonConnectUI,
@@ -29,6 +30,22 @@ import type {
 
 type TonConnectUiModule = typeof import('@tonconnect/ui');
 let tonConnectUiModulePromise: Promise<TonConnectUiModule> | null = null;
+
+const TONCONNECT_STORAGE_BRIDGE_CONNECTION_KEY = 'ton-connect-storage_bridge-connection';
+const TONCONNECT_ACTIONS_CONFIG = {
+  modals: 'all',
+  notifications: 'all',
+} as const satisfies ActionConfiguration;
+
+function hasStoredTonConnectBridgeConnection(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    const stored = window.localStorage.getItem(TONCONNECT_STORAGE_BRIDGE_CONNECTION_KEY);
+    return typeof stored === 'string' && stored.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
 
 declare const __VITE_TONCONNECT_MANIFEST_URL__: string | undefined;
 
@@ -746,7 +763,10 @@ export class AegisWalletAdapter implements WalletAdapter {
     ui: TonConnectUI,
     language: TonConnectUiLanguage
   ): void {
-    const options: TonConnectUiOptions = { language };
+    const options: TonConnectUiOptions = {
+      language,
+      actionsConfiguration: TONCONNECT_ACTIONS_CONFIG,
+    };
     try {
       ui.uiOptions = options;
     } catch {
@@ -774,13 +794,23 @@ export class AegisWalletAdapter implements WalletAdapter {
       borderRadius: TONCONNECT_UI_THEME_OPTIONS.borderRadius,
       colorsSet: TONCONNECT_UI_THEME_OPTIONS.colorsSet,
     } as UIPreferences;
-    const createOptions: TonConnectUiCreateOptions = {
-      manifestUrl: this.resolveManifestUrl(),
-      language,
-      restoreConnection: true,
-      analytics: { mode: 'off' },
-      uiPreferences,
-    };
+    const existingSdk = this.sdk;
+    const createOptions: TonConnectUiCreateOptions = existingSdk
+      ? {
+          connector: existingSdk,
+          language,
+          restoreConnection: false,
+          uiPreferences,
+          actionsConfiguration: TONCONNECT_ACTIONS_CONFIG,
+        }
+      : {
+          manifestUrl: this.resolveManifestUrl(),
+          language,
+          restoreConnection: true,
+          analytics: { mode: 'off' },
+          uiPreferences,
+          actionsConfiguration: TONCONNECT_ACTIONS_CONFIG,
+        };
     let ui: TonConnectUI;
     try {
       ui = new mod.TonConnectUI(createOptions);
@@ -1322,6 +1352,18 @@ export class AegisWalletAdapter implements WalletAdapter {
   }
 
   async restoreTonConnectSession(): Promise<CanonicalTonAddress | null> {
+    if (
+      !this.tonConnectUi &&
+      typeof window !== 'undefined' &&
+      typeof document !== 'undefined' &&
+      hasStoredTonConnectBridgeConnection()
+    ) {
+      try {
+        await this.ensureTonConnectUi(this.tonConnectUiLanguage);
+      } catch {
+        // Fall back to headless SDK restoration if the official UI cannot initialize.
+      }
+    }
     const ui = this.tonConnectUi;
     if (ui) {
       try {
@@ -1467,9 +1509,26 @@ export class AegisWalletAdapter implements WalletAdapter {
   }
 
   async sendTransaction(tx: TonConnectRequest): Promise<{ boc?: string } | void> {
+    if (
+      !this.tonConnectUi &&
+      this.sdkConnected &&
+      this.sdk &&
+      this.tonAddr &&
+      typeof window !== 'undefined' &&
+      typeof document !== 'undefined'
+    ) {
+      try {
+        await this.ensureTonConnectUi(this.tonConnectUiLanguage);
+      } catch {
+        // Fall back to headless SDK sending if the official UI cannot initialize.
+      }
+    }
     if (this.tonConnectUi?.connected) {
       try {
-        const result = await this.tonConnectUi.sendTransaction(tx as SendTransactionRequest);
+        const result = await this.tonConnectUi.sendTransaction(
+          tx as SendTransactionRequest,
+          TONCONNECT_ACTIONS_CONFIG
+        );
         if (isRecord(result) && typeof result.boc === 'string') {
           return { boc: result.boc };
         }

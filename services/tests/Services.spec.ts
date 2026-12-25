@@ -432,6 +432,27 @@ import {
   type SimPrices,
 } from '../src/tma/src/txBuilder';
 
+const mockTonConnectUiConstructorOptions: unknown[] = [];
+jest.mock('@tonconnect/ui', () => ({
+  THEME: { DARK: 'DARK' },
+  TonConnectUI: class {
+    connected = false;
+    account = null;
+    wallet = null;
+    uiOptions: unknown = null;
+    constructor(options: unknown) {
+      mockTonConnectUiConstructorOptions.push(options);
+    }
+    onStatusChange(): () => void {
+      return () => undefined;
+    }
+    openModal = jest.fn(async () => undefined);
+    closeModal = jest.fn();
+    disconnect = jest.fn(async () => undefined);
+    sendTransaction = jest.fn(async () => ({ boc: 'mock-boc' }));
+  },
+}));
+
 const wad = (v: number): bigint => BigInt(Math.round(v * 1e6)) * 1_000_000_000_000n;
 
 function httpGetJson(url: string): Promise<{ status: number; body: any }> {
@@ -14989,5 +15010,100 @@ describe('Wave 6 #46a frontend regression fixes', () => {
     expect(state.sessionTxHistory[0].actionLabel).toBe(localizeActionLabel('en', 'deposit_col'));
     expect(state.sessionTxHistory[0].actionLabel).not.toBe(localizeActionLabel('en', 'wton_wrap'));
     expect(state.sessionFlowsUsd[0]).toBeGreaterThan(0);
+  });
+});
+
+describe('Official TON Connect UI transaction confirmation modals', () => {
+  const callPrivate = <T>(target: unknown, method: string, ...args: unknown[]): T =>
+    (target as unknown as Record<string, (...a: unknown[]) => T>)[method]!(...args);
+
+  afterEach(() => {
+    mockTonConnectUiConstructorOptions.length = 0;
+  });
+
+  it('sendTransaction forwards { modals: all, notifications: all } to tonConnectUi.sendTransaction', async () => {
+    const tx = {
+      validUntil: Math.floor(Date.now() / 1000) + 300,
+      messages: [
+        {
+          address: DEFAULT_TEST_WALLET_ADDRESS,
+          amount: '100000000',
+          payload: 'te6cc',
+        },
+      ],
+    };
+    const sendTransaction = jest.fn(async () => ({ boc: 'te6cc' }));
+    const adapter = createWalletAdapter({ win: {} });
+    (adapter as unknown as Record<string, unknown>).tonConnectUi = {
+      connected: true,
+      account: { address: DEFAULT_TEST_WALLET_ADDRESS, chain: '-239' },
+      sendTransaction,
+    };
+
+    await expect(adapter.sendTransaction(tx)).resolves.toEqual({ boc: 'te6cc' });
+    expect(sendTransaction).toHaveBeenCalledWith(tx, {
+      modals: 'all',
+      notifications: 'all',
+    });
+  });
+
+  it('createTonConnectUi configures actionsConfiguration and wraps an existing sdk via connector', async () => {
+    const previousWindow = (globalThis as { window?: unknown }).window;
+    const previousDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { window?: unknown }).window = {
+      location: { href: 'https://app-tinta.inf-dev.org/app.html' },
+    };
+    (globalThis as { document?: unknown }).document = {};
+    try {
+      const adapter = createWalletAdapter({ win: {} });
+      const fakeSdk = { connected: true };
+      (adapter as unknown as Record<string, unknown>).sdk = fakeSdk;
+
+      const ui = await callPrivate<unknown>(adapter, 'createTonConnectUi', 'en');
+      expect(ui).toBeTruthy();
+      expect(mockTonConnectUiConstructorOptions).toHaveLength(1);
+      expect(mockTonConnectUiConstructorOptions[0]).toEqual(
+        expect.objectContaining({
+          connector: fakeSdk,
+          language: 'en',
+          restoreConnection: false,
+          actionsConfiguration: { modals: 'all', notifications: 'all' },
+        })
+      );
+      expect(mockTonConnectUiConstructorOptions[0]).not.toHaveProperty('manifestUrl');
+
+      const freshAdapter = createWalletAdapter({ win: {} });
+      await callPrivate<unknown>(freshAdapter, 'createTonConnectUi', 'en');
+      expect(mockTonConnectUiConstructorOptions[1]).toEqual(
+        expect.objectContaining({
+          manifestUrl: 'https://app-tinta.inf-dev.org/tonconnect-manifest.json',
+          language: 'en',
+          restoreConnection: true,
+          actionsConfiguration: { modals: 'all', notifications: 'all' },
+        })
+      );
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = previousWindow;
+      }
+      if (previousDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = previousDocument;
+      }
+    }
+  });
+
+  it('applyTonConnectUiOptions applies actionsConfiguration with all modals and notifications', () => {
+    const adapter = createWalletAdapter({ win: {} });
+    const fakeUi = { uiOptions: null as unknown };
+
+    callPrivate<void>(adapter, 'applyTonConnectUiOptions', fakeUi, 'en');
+    expect(fakeUi.uiOptions).toEqual({
+      language: 'en',
+      actionsConfiguration: { modals: 'all', notifications: 'all' },
+    });
   });
 });
