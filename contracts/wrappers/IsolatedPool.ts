@@ -98,6 +98,7 @@ export const CAP_SUPPLY_KEY =
   0xc0de000000000000000000000000000000000000000000000000000000000001n;
 export const CAP_COL_KEY =
   0xc0de000000000000000000000000000000000000000000000000000000000002n;
+export const OP_POOL_WITHDRAW_RESERVE = Opcodes.POOL_WITHDRAW_RESERVE;
 
 export const ZERO_ADDR = new Address(0, Buffer.alloc(32, 0));
 
@@ -603,6 +604,19 @@ export function packPoolRecoverSilentBounce(opId: bigint, tag: bigint): Cell {
     .endCell();
 }
 
+export function packPoolWithdrawReserve(
+  opId: bigint,
+  recipient: Address,
+  amount: bigint
+): Cell {
+  return beginCell()
+    .storeUint(OP_POOL_WITHDRAW_RESERVE, 32)
+    .storeUint(opId, 64)
+    .storeAddress(recipient)
+    .storeCoins(amount)
+    .endCell();
+}
+
 // Forward payload builders for TEP-74 OP_JETTON_TRANSFER
 export function packSupplyForwardPayload(opId: bigint, onBehalfOf: Address): Cell {
   return beginCell()
@@ -823,6 +837,21 @@ export class IsolatedPool implements Contract {
       value,
       sendMode: SendMode.PAY_GAS_SEPARATELY,
       body: packPoolRecoverSilentBounce(opId, tag),
+    });
+  }
+
+  async sendWithdrawReserve(
+    provider: ContractProvider,
+    via: Sender,
+    value: bigint,
+    opId: bigint,
+    recipient: Address,
+    amount: bigint
+  ) {
+    await provider.internal(via, {
+      value,
+      sendMode: SendMode.PAY_GAS_SEPARATELY,
+      body: packPoolWithdrawReserve(opId, recipient, amount),
     });
   }
 
@@ -1061,6 +1090,16 @@ export class IsolatedPool implements Contract {
       maxSingleBorrow: res.stack.readBigNumber(),
       maxSingleWithdraw: res.stack.readBigNumber(),
       badDebtAutoPauseBps: res.stack.readNumber(),
+    };
+  }
+
+  async getWithdrawableReserve(
+    provider: ContractProvider
+  ): Promise<{ withdrawable: bigint; minCushion: bigint }> {
+    const res = await provider.get('getWithdrawableReserve', []);
+    return {
+      withdrawable: res.stack.readBigNumber(),
+      minCushion: res.stack.readBigNumber(),
     };
   }
 }

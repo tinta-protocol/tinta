@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -26,7 +26,9 @@ use url::Url;
 use aegis_core::address::canonicalize_basechain;
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::kyt::KytGateway;
+use aegis_ohlcv::Timeframe;
 
+use crate::ohlcv::OhlcvRuntime;
 use crate::state::{
     IndexerState, MarketHistoryPoint, OracleProofTelemetry, UserPositionRecord,
 };
@@ -38,6 +40,10 @@ pub const MAX_URL_LENGTH: usize = 2048;
 pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024;
 /// Accurate `Allow` header advertised on every 405 response (API-M-01).
 pub const ALLOW_METHODS_HEADER: &str = "GET, HEAD, OPTIONS";
+/// Public cache policy for `/api/v1/ohlcv/:market_id` success/304 responses.
+pub const OHLCV_CACHE_CONTROL: &str = "public, max-age=30, stale-while-revalidate=60";
+const DEFAULT_OHLCV_LIMIT: usize = 256;
+const MAX_OHLCV_LIMIT: usize = 1_000;
 
 // ============================================================================
 // CORS allowlist
@@ -337,6 +343,7 @@ pub struct IndexerServerState {
     pub oracle_proofs: Arc<RwLock<std::collections::BTreeMap<u16, OracleProofTelemetry>>>,
     pub ticks_completed: Arc<AtomicU64>,
     pub ready: Arc<AtomicBool>,
+    pub ohlcv: Option<Arc<OhlcvRuntime>>,
 }
 
 impl IndexerServerState {
@@ -363,6 +370,7 @@ impl IndexerServerState {
             // shared counters starting at 0 / ready=false (SIM-H6).
             ticks_completed: Arc::new(AtomicU64::new(1)),
             ready: Arc::new(AtomicBool::new(true)),
+            ohlcv: None,
         }
     }
 
@@ -384,6 +392,12 @@ impl IndexerServerState {
     pub fn with_live_health(mut self, ticks: Arc<AtomicU64>, ready: Arc<AtomicBool>) -> Self {
         self.ticks_completed = ticks;
         self.ready = ready;
+        self
+    }
+
+    /// Attaches the OHLCV runtime used by `/api/v1/ohlcv/:market_id`.
+    pub fn with_ohlcv(mut self, ohlcv: impl Into<Option<Arc<OhlcvRuntime>>>) -> Self {
+        self.ohlcv = ohlcv.into();
         self
     }
 }
@@ -420,7 +434,7 @@ fn attach_security_headers(resp: &mut Response) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     headers.insert(
         HeaderName::from_static("strict-transport-security"),
         HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -1545,6 +1559,163 @@ async fn kyt_screen_handler(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OhlcvQuery {
+    timeframe: Timeframe,
+    limit: usize,
+}
+
+fn parse_ohlcv_timeframe(raw: &str) -> Option<Timeframe> {
+    match raw {
+        "1m" => Some(Timeframe::M1),
+        "5m" => Some(Timeframe::M5),
+        "15m" => Some(Timeframe::M15),
+        "30m" => Some(Timeframe::M30),
+        "1h" => Some(Timeframe::H1),
+        "4h" => Some(Timeframe::H4),
+        "1d" => Some(Timeframe::D1),
+        _ => None,
+    }
+}
+
+/// Strict query parser for `/api/v1/ohlcv/:market_id`:
+/// `tf` in `{1m,5m,15m,30m,1h,4h,1d}` (default `15m`), `limit` in
+/// `1..=1000` (default `256`). Unknown/duplicate/malformed keys are rejected
+/// with `invalid_query`.
+fn parse_ohlcv_query(raw_query: &str) -> Result<OhlcvQuery, &'static str> {
+    if raw_query.is_empty() {
+        return Ok(OhlcvQuery {
+            timeframe: Timeframe::M15,
+            limit: DEFAULT_OHLCV_LIMIT,
+        });
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key).ok_or("invalid_query")?;
+        if key.is_empty() || !matches!(key.as_str(), "tf" | "limit") {
+            return Err("invalid_query");
+        }
+        if seen_keys.iter().any(|existing| existing == &key) {
+            return Err("invalid_query");
+        }
+        seen_keys.push(key.clone());
+        pairs.push((key, raw_value.to_string()));
+    }
+    let mut timeframe: Option<Timeframe> = None;
+    let mut limit: Option<usize> = None;
+    for (key, raw_value) in pairs {
+        match key.as_str() {
+            "tf" => {
+                let value = decode_query_component(&raw_value).ok_or("invalid_tf")?;
+                timeframe = Some(parse_ohlcv_timeframe(&value).ok_or("invalid_tf")?);
+            }
+            "limit" => {
+                let value = decode_query_component(&raw_value).ok_or("invalid_limit")?;
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid_limit");
+                }
+                let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
+                if !(1..=MAX_OHLCV_LIMIT).contains(&parsed) {
+                    return Err("invalid_limit");
+                }
+                limit = Some(parsed);
+            }
+            _ => return Err("invalid_query"),
+        }
+    }
+    Ok(OhlcvQuery {
+        timeframe: timeframe.unwrap_or(Timeframe::M15),
+        limit: limit.unwrap_or(DEFAULT_OHLCV_LIMIT),
+    })
+}
+
+fn strip_etag_weak_prefix(tag: &str) -> &str {
+    tag.strip_prefix("W/")
+        .or_else(|| tag.strip_prefix("w/"))
+        .unwrap_or(tag)
+        .trim()
+}
+
+/// Weak comparison per RFC 7232 `If-None-Match`: supports exact strong tags,
+/// `W/`-prefixed weak tags, comma-separated lists, and `*`.
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_etag_weak_prefix(etag.trim());
+    for value in headers.get_all(header::IF_NONE_MATCH).iter() {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let candidate = candidate.trim();
+            if candidate == "*" {
+                return true;
+            }
+            if strip_etag_weak_prefix(candidate) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request) -> Response {
+    let raw_id = match decode_path_param(req.uri(), "/api/v1/ohlcv/", "") {
+        Some(id) => id,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let market_id = match parse_market_id(&raw_id) {
+        Some(v) => v,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let query = match parse_ohlcv_query(req.uri().query().unwrap_or("")) {
+        Ok(q) => q,
+        Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
+    };
+    let Some(runtime) = app.ohlcv.as_ref() else {
+        return error_json(StatusCode::NOT_FOUND, "ohlcv_unavailable");
+    };
+    // All five canonical pools (0..=4) are served from the OHLCV runtime even
+    // though the lending IndexerState only tracks markets 0..=2.
+    let Some(data) = runtime.query_candles(market_id, query.timeframe, query.limit) else {
+        return error_json(StatusCode::NOT_FOUND, "ohlcv_unavailable");
+    };
+    let etag = data.etag.clone();
+    let etag_header = match HeaderValue::from_str(&etag) {
+        Ok(value) => value,
+        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "ohlcv_unavailable"),
+    };
+    if if_none_match_matches(req.headers(), &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().insert(header::ETAG, etag_header);
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(OHLCV_CACHE_CONTROL),
+        );
+        return resp;
+    }
+    let body = match data.to_json_bytes() {
+        Ok(body) => body,
+        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "ohlcv_unavailable"),
+    };
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp.headers_mut().insert(header::ETAG, etag_header);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(OHLCV_CACHE_CONTROL),
+    );
+    resp
+}
+
 async fn not_found_handler() -> Response {
     error_json(StatusCode::NOT_FOUND, "not_found")
 }
@@ -1562,6 +1733,7 @@ pub fn build_router(state: Arc<IndexerServerState>) -> Router {
         .route("/api/v1/positions/:owner", get(position_handler))
         .route("/api/v1/oracle/proof/:marketId", get(oracle_proof_handler))
         .route("/api/v1/kyt/screen/:address", get(kyt_screen_handler))
+        .route("/api/v1/ohlcv/:market_id", get(ohlcv_handler))
         .fallback(not_found_handler)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1575,6 +1747,8 @@ pub fn build_router(state: Arc<IndexerServerState>) -> Router {
 mod tests {
     use super::*;
     use crate::state::{create_default_indexer_state, UserAccountRecord};
+    use aegis_ohlcv::{pool_by_market_id, DecodedSwap, IngestOutcome, OhlcvAggregator};
+    use crate::ohlcv::{OhlcvRuntime, OhlcvRuntimeConfig};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
@@ -1979,6 +2153,7 @@ mod tests {
             oracle_proofs: state.oracle_proofs.clone(),
             ticks_completed: state.ticks_completed.clone(),
             ready: state.ready.clone(),
+            ohlcv: state.ohlcv.clone(),
         });
         (build_router(new_state.clone()), new_state)
     }
@@ -3905,6 +4080,422 @@ mod tests {
         for pos in positions {
             let expected = pos["poolAddress"] == sunset_pool.to_raw_string();
             assert_eq!(pos["isSunset"], expected, "{pos}");
+        }
+    }
+
+    fn ohlcv_test_swap(
+        market: &aegis_ohlcv::OhlcvPoolConfig,
+        utime: u64,
+        lt: u64,
+        tx_hash: &str,
+        price: f64,
+    ) -> DecodedSwap {
+        let base_units = 1_000_000_000u128;
+        let quote_units = (price * market.quote_scale() as f64).round() as u128;
+        DecodedSwap {
+            market_id: market.market_id,
+            lt,
+            tx_hash: tx_hash.to_string(),
+            utime,
+            base_units,
+            quote_units,
+            price,
+            volume_quote: market.quote_units_to_f64(quote_units),
+            is_buy: true,
+        }
+    }
+
+    fn ohlcv_runtime_with_markets(market_ids: &[u8]) -> Arc<OhlcvRuntime> {
+        let dir = tempfile::tempdir().unwrap();
+        for &market_id in market_ids {
+            let market = pool_by_market_id(market_id).unwrap();
+            let mut aggregator = OhlcvAggregator::new(market.clone());
+            let base = 1_700_000_040u64;
+            for swap in [
+                ohlcv_test_swap(&market, base + 5, 100, "aa", 1.5),
+                ohlcv_test_swap(&market, base + 20, 110, "bb", 1.8),
+                ohlcv_test_swap(&market, base + 185, 200, "cc", 1.2),
+            ] {
+                assert_eq!(
+                    aggregator.ingest_swap(&swap).unwrap(),
+                    IngestOutcome::Inserted
+                );
+            }
+            aggregator
+                .save_checkpoint(&dir.path().join(format!("market-{market_id}.json")))
+                .unwrap();
+        }
+        Arc::new(OhlcvRuntime::new(OhlcvRuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            sync_interval_sec: 60,
+            checkpoint_interval_sec: 300,
+            backfill_days: 7,
+            api_key: None,
+            min_spacing_ms: 0,
+        }))
+    }
+
+    fn test_app_with_ohlcv(
+        cors: Vec<&str>,
+        burst: f64,
+        max_ips: usize,
+        ohlcv: Option<Arc<OhlcvRuntime>>,
+    ) -> Router {
+        // Default lending state tracks only markets 0..=2.
+        let state = create_default_indexer_state(1_700_000_000);
+        assert_eq!(state.markets.len(), 3);
+        let shared = Arc::new(RwLock::new(state));
+        let cors = Arc::new(CorsConfig::new(cors, true).unwrap());
+        let limiter = Arc::new(RateLimiter::new(1.0, burst, max_ips).unwrap());
+        let mut app_state = IndexerServerState::new(
+            shared,
+            cors,
+            limiter,
+            true,
+            1,
+            MAX_URL_LENGTH,
+        );
+        if let Some(runtime) = ohlcv {
+            app_state = app_state.with_ohlcv(runtime);
+        }
+        build_router(Arc::new(app_state))
+    }
+
+    async fn send_test_request(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ohlcv_serves_all_five_pools_with_public_cache_and_other_endpoints_no_store() {
+        let runtime = ohlcv_runtime_with_markets(&[3, 4]);
+        let app = test_app_with_ohlcv(
+            vec!["https://app.example.com"],
+            100.0,
+            100,
+            Some(runtime),
+        );
+
+        // Market 3 and 4 are served from the OHLCV runtime even though the
+        // lending IndexerState only contains markets 0..=2.
+        let resp = send_test_request(
+            &app,
+            Method::GET,
+            "/api/v1/ohlcv/3",
+            &[("origin", "https://app.example.com")],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            OHLCV_CACHE_CONTROL
+        );
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            "https://app.example.com"
+        );
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let etag3 = resp.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert!(etag3.starts_with('"') && etag3.ends_with('"'));
+        assert_eq!(etag3.len(), 66);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["marketId"], 3);
+        assert_eq!(body["timeframe"], "15m");
+        let points = body["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        assert!(
+            points[0]["timestampSec"].as_u64().unwrap()
+                < points[1]["timestampSec"].as_u64().unwrap()
+        );
+        assert_eq!(points[0]["price"].as_f64().unwrap(), 1.8);
+        assert!(points[0].get("volumeUsd").is_some());
+        assert!(points[0].get("timestamp_sec").is_none());
+
+        let resp = send_test_request(&app, Method::GET, "/api/v1/ohlcv/4?tf=1h&limit=1", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            OHLCV_CACHE_CONTROL
+        );
+        let etag4 = resp.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert_ne!(etag4, etag3);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["marketId"], 4);
+        assert_eq!(body["timeframe"], "1h");
+        assert_eq!(body["points"].as_array().unwrap().len(), 1);
+
+        // Cold start market with no candles yet: 200 with an empty sparse list.
+        let resp = send_test_request(&app, Method::GET, "/api/v1/ohlcv/0", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            OHLCV_CACHE_CONTROL
+        );
+        assert!(resp.headers().contains_key("etag"));
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"marketId": 0, "timeframe": "15m", "points": []})
+        );
+
+        // Boundary query limits accepted.
+        for limit in ["1", "1000"] {
+            let resp = send_test_request(
+                &app,
+                Method::GET,
+                &format!("/api/v1/ohlcv/3?limit={limit}"),
+                &[],
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "limit {limit}");
+        }
+
+        // Out-of-range canonical market id -> 404 ohlcv_unavailable.
+        for market in ["5", "99"] {
+            let resp =
+                send_test_request(&app, Method::GET, &format!("/api/v1/ohlcv/{market}"), &[])
+                    .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "market {market}");
+            assert_eq!(
+                resp.headers().get("cache-control").unwrap(),
+                "no-store"
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({"error": "ohlcv_unavailable"}));
+        }
+
+        // Every existing endpoint keeps Cache-Control: no-store.
+        for uri in ["/api/v1/markets", "/api/v1/markets/0", "/health"] {
+            let resp = send_test_request(&app, Method::GET, uri, &[]).await;
+            assert!(
+                resp.status().is_success() || resp.status() == StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}"
+            );
+            assert_eq!(
+                resp.headers().get("cache-control").unwrap(),
+                "no-store",
+                "{uri}"
+            );
+            assert!(resp.headers().get("etag").is_none(), "{uri}");
+        }
+
+        // Disabled runtime -> 404 ohlcv_unavailable for valid market ids.
+        let disabled = test_app_with_ohlcv(vec!["https://app.example.com"], 100.0, 100, None);
+        let resp = send_test_request(&disabled, Method::GET, "/api/v1/ohlcv/0", &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body, serde_json::json!({"error": "ohlcv_unavailable"}));
+    }
+
+    #[tokio::test]
+    async fn ohlcv_if_none_match_returns_304_with_strong_etag_cache_and_cors() {
+        let runtime = ohlcv_runtime_with_markets(&[3]);
+        let app = test_app_with_ohlcv(
+            vec!["https://app.example.com"],
+            100.0,
+            100,
+            Some(runtime),
+        );
+
+        let base_resp =
+            send_test_request(&app, Method::GET, "/api/v1/ohlcv/3?tf=1m&limit=10", &[]).await;
+        assert_eq!(base_resp.status(), StatusCode::OK);
+        let etag = base_resp
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = body_string(base_resp).await;
+        assert!(body.contains("\"marketId\":3"));
+
+        let weak = format!("W/{etag}");
+        let list = format!("\"deadbeef\", {etag}");
+        let list_first = format!("{etag}, \"deadbeef\"");
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![
+                ("origin", "https://app.example.com"),
+                ("if-none-match", etag.as_str()),
+            ],
+            vec![
+                ("origin", "https://app.example.com"),
+                ("if-none-match", weak.as_str()),
+            ],
+            vec![
+                ("origin", "https://app.example.com"),
+                ("if-none-match", list.as_str()),
+            ],
+            vec![
+                ("origin", "https://app.example.com"),
+                ("if-none-match", list_first.as_str()),
+            ],
+            vec![
+                ("origin", "https://app.example.com"),
+                ("if-none-match", "*"),
+            ],
+        ];
+        for headers in cases {
+            let resp = send_test_request(
+                &app,
+                Method::GET,
+                "/api/v1/ohlcv/3?tf=1m&limit=10",
+                &headers,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "headers {headers:?}");
+            assert_eq!(resp.headers().get("etag").unwrap(), etag.as_str());
+            assert_eq!(
+                resp.headers().get("cache-control").unwrap(),
+                OHLCV_CACHE_CONTROL
+            );
+            assert!(resp.headers().contains_key("content-security-policy"));
+            assert_eq!(
+                resp.headers().get("x-content-type-options").unwrap(),
+                "nosniff"
+            );
+            assert_eq!(
+                resp.headers().get("access-control-allow-origin").unwrap(),
+                "https://app.example.com"
+            );
+            assert_eq!(resp.headers().get("vary").unwrap(), "Origin");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert!(bytes.is_empty());
+        }
+
+        // Non-matching If-None-Match serves the full 200 body.
+        let resp = send_test_request(
+            &app,
+            Method::GET,
+            "/api/v1/ohlcv/3?tf=1m&limit=10",
+            &[("if-none-match", "\"0000000000000000000000000000000000000000000000000000000000000000\"")],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("etag").unwrap(), etag.as_str());
+        assert_eq!(body_string(resp).await, body);
+
+        // Different query parameters produce a different strong ETag, so the
+        // previous validator no longer matches.
+        let resp = send_test_request(&app, Method::GET, "/api/v1/ohlcv/3?tf=1m&limit=1", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag_limited = resp.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert_ne!(etag_limited, etag);
+        let limited_body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(limited_body["points"].as_array().unwrap().len(), 1);
+
+        let resp = send_test_request(
+            &app,
+            Method::GET,
+            "/api/v1/ohlcv/3?tf=1m&limit=10",
+            &[("if-none-match", etag_limited.as_str())],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Timeframe change also changes the ETag.
+        let resp = send_test_request(&app, Method::GET, "/api/v1/ohlcv/3?tf=5m&limit=10", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag_5m = resp.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert_ne!(etag_5m, etag);
+    }
+
+    #[tokio::test]
+    async fn ohlcv_rejects_invalid_market_ids_queries_and_limits() {
+        let runtime = ohlcv_runtime_with_markets(&[3]);
+        let app = test_app_with_ohlcv(
+            vec!["https://app.example.com"],
+            100.0,
+            100,
+            Some(runtime),
+        );
+
+        for uri in [
+            "/api/v1/ohlcv/abc",
+            "/api/v1/ohlcv/03",
+            "/api/v1/ohlcv/-1",
+            "/api/v1/ohlcv/%FF",
+            "/api/v1/ohlcv/3/extra",
+        ] {
+            let resp = send_test_request(&app, Method::GET, uri, &[]).await;
+            if uri.ends_with("/extra") {
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({"error": "invalid_market_id"}), "{uri}");
+        }
+
+        for uri in [
+            "/api/v1/ohlcv/3?tf=2m",
+            "/api/v1/ohlcv/3?tf=15M",
+            "/api/v1/ohlcv/3?tf=",
+            "/api/v1/ohlcv/3?tf=15m%20",
+            "/api/v1/ohlcv/3?tf=%ZZ",
+        ] {
+            let resp = send_test_request(&app, Method::GET, uri, &[]).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({"error": "invalid_tf"}), "{uri}");
+        }
+
+        for uri in [
+            "/api/v1/ohlcv/3?limit=0",
+            "/api/v1/ohlcv/3?limit=1001",
+            "/api/v1/ohlcv/3?limit=abc",
+            "/api/v1/ohlcv/3?limit=-1",
+            "/api/v1/ohlcv/3?limit=+5",
+            "/api/v1/ohlcv/3?limit=1.5",
+            "/api/v1/ohlcv/3?limit=",
+        ] {
+            let resp = send_test_request(&app, Method::GET, uri, &[]).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({"error": "invalid_limit"}), "{uri}");
+        }
+
+        for uri in [
+            "/api/v1/ohlcv/3?foo=bar",
+            "/api/v1/ohlcv/3?tf=15m&tf=1m",
+            "/api/v1/ohlcv/3?limit=10&limit=20",
+            "/api/v1/ohlcv/3?tf=15m&unknown=1",
+            "/api/v1/ohlcv/3?&",
+            "/api/v1/ohlcv/3?%ZZ=1",
+            "/api/v1/ohlcv/3?=1",
+        ] {
+            let resp = send_test_request(&app, Method::GET, uri, &[]).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({"error": "invalid_query"}), "{uri}");
         }
     }
 }

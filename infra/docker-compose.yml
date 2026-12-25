@@ -223,6 +223,14 @@ x-indexer-env: &indexer-env
   # Fail startup when local_denylist loads 0 entries (API-M-04); production
   # default is true so an empty denylist can never run silently (P1-5).
   KYT_REQUIRE_NONEMPTY_DENYLIST: "${KYT_REQUIRE_NONEMPTY_DENYLIST:-true}"
+  # Clean-room on-chain STON.fi OHLCV candles (aegis-ohlcv, disabled by default)
+  INDEXER_OHLCV_ENABLED: "${INDEXER_OHLCV_ENABLED:-false}"
+  INDEXER_OHLCV_DIR: "${INDEXER_OHLCV_DIR:-/app/data/ohlcv}"
+  INDEXER_OHLCV_SYNC_INTERVAL_SEC: "${INDEXER_OHLCV_SYNC_INTERVAL_SEC:-60}"
+  INDEXER_OHLCV_CHECKPOINT_INTERVAL_SEC: "${INDEXER_OHLCV_CHECKPOINT_INTERVAL_SEC:-300}"
+  INDEXER_OHLCV_BACKFILL_DAYS: "${INDEXER_OHLCV_BACKFILL_DAYS:-7}"
+  INDEXER_OHLCV_TONAPI_MIN_SPACING_MS: "${INDEXER_OHLCV_TONAPI_MIN_SPACING_MS:-}"
+  TONAPI_API_KEY: "${TONAPI_API_KEY:-}"
 
 x-sentinel-env: &sentinel-env
   <<: *alert-env

@@ -2,6 +2,7 @@
 //! atomic checkpointing and alert dispatch.
 
 pub mod daemon;
+pub mod ohlcv;
 pub mod server;
 pub mod state;
 
@@ -10,6 +11,7 @@ pub use daemon::{
     FileFeedProvider, IndexerConfig, IndexerDaemon, IndexerDaemonDeps, MarketPatch,
     OracleFeedProvider, RpcTelemetryFetcher, StaticFeedProvider, TelemetryBatch, TelemetryFetcher,
 };
+pub use ohlcv::{OhlcvPoint, OhlcvResponse, OhlcvRuntime, OhlcvRuntimeConfig};
 pub use server::{
     build_router, CorsConfig, IndexerServerState, Metrics, RateLimitDecision, RateLimiter,
     CSP_HEADER, MAX_URL_LENGTH,

@@ -339,8 +339,10 @@ import {
 } from '../src/tma/src/app/format';
 import {
   buildStonFiSwapTx,
+  MAX_STONFI_REFERRAL_BPS,
   OFFICIAL_STONFI_PTON_ALLOWLIST,
   OFFICIAL_STONFI_ROUTER_ALLOWLIST,
+  resolveStonFiReferralConfig,
   simulateStonFiSwap,
   STONFI_ATTRIBUTION,
   STONFI_TOKENS,
@@ -9924,7 +9926,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       if (url.startsWith(LLAMA_CURRENT_PREFIX)) {
         return jsonResponse({
           coins: {
-            'coingecko:the-open-network': { price: 5.2 },
+            [`ton:${TON_MASTER}`]: { price: 5.2 },
             [`ton:${TSTON_MASTER}`]: { price: 5.6 },
           },
         });
@@ -9970,7 +9972,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       if (url.startsWith(LLAMA_CURRENT_PREFIX)) {
         return jsonResponse({
           coins: {
-            'coingecko:the-open-network': { price: 5.2 },
+            [`ton:${TON_MASTER}`]: { price: 5.2 },
             [`ton:${TSTON_MASTER}`]: { price: '5.6' },
           },
         });
@@ -10030,7 +10032,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       if (url.startsWith(LLAMA_CURRENT_PREFIX)) {
         return jsonResponse({
           coins: {
-            'coingecko:the-open-network': { price: 5.2 },
+            [`ton:${TON_MASTER}`]: { price: 5.2 },
             [`ton:${TSTON_MASTER}`]: { price: 5.6 },
           },
         });
@@ -10098,49 +10100,34 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     { tf: '1y', durationSec: 365 * 86_400, buckets: 60 },
   ] as const;
 
-  const GECKO_API_BASE = 'https://api.geckoterminal.com/api/v2';
-  const GECKO_POOLS = [
-    'EQCGScrZe1xbyWqWDvdI6mzP-GAcAWFv6ZXuaJOuSqemxku4',
-    'EQAFtMZmka_ki1em2CeWcYKZiia5IHeHzs2c9ll4cmSAePdX',
-    'EQBjiBVhFLQVCMS8mKMA3gS823m9Xeu9aXiZUYD4TP8GDvui',
-    'EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO',
-    'EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt',
-  ] as const;
-  const GECKO_ORIENTATIONS = [
-    { currency: 'usd', token: 'quote' },
-    { currency: 'usd', token: 'quote' },
-    { currency: 'token', token: 'base' },
-    { currency: 'usd', token: 'quote' },
-    { currency: 'token', token: 'base' },
-  ] as const;
+  const INDEXER_ORIGIN = 'https://indexer.tinta.test';
 
-  function geckoOhlcvResponse(rows: Array<Array<number | string>>) {
-    return {
-      data: {
-        id: 'pool-ohlcv',
-        type: 'ohlcv_request_response',
-        attributes: { ohlcv_list: rows },
-      },
-      meta: {
-        base: { symbol: 'BASE' },
-        quote: { symbol: 'QUOTE' },
-      },
-    };
+  function indexerOhlcvResponse(
+    points: Array<{
+      timestampSec: number | string;
+      open?: number | string;
+      high?: number | string;
+      low?: number | string;
+      price: number | string;
+      volumeUsd?: number | string;
+    }>
+  ) {
+    return { points };
   }
 
-  it('livePrices: maps canonical markets 0..2 and swap pairs to unified GeckoTerminal OHLCV URLs with verified orientation', async () => {
+  it('livePrices: maps canonical markets 0..2 and swap pairs 0..4 to self-hosted indexer OHLCV URLs', async () => {
     for (let marketId = 0; marketId < 3; marketId += 1) {
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         const url = String(input);
         calls.push(url);
-        if (!url.startsWith(`${GECKO_API_BASE}/networks/ton/pools/`)) {
-          throw new Error(`unexpected non-GeckoTerminal chart URL: ${url}`);
+        if (!url.includes(`/api/v1/ohlcv/${marketId}`)) {
+          throw new Error(`unexpected non-indexer chart URL: ${url}`);
         }
         return jsonResponse(
-          geckoOhlcvResponse([
-            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 100],
-            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 120],
+          indexerOhlcvResponse([
+            { timestampSec: 1_766_260_000, open: 0.7, high: 0.8, low: 0.6, price: 0.75, volumeUsd: 100 },
+            { timestampSec: 1_766_260_060, open: 0.75, high: 0.85, low: 0.7, price: 0.8, volumeUsd: 120 },
           ])
         );
       }) as unknown as typeof fetch;
@@ -10148,9 +10135,10 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       const result = await fetchLivePairPriceHistory(marketId, '1h', {
         fetchImpl,
         forceRefresh: true,
+        indexerBaseUrl: `${INDEXER_ORIGIN}/`,
       });
       expect(result).not.toBeNull();
-      expect(result!.source).toBe('geckoterminal');
+      expect(result!.source).toBe('indexer');
       expect(result!.timeframe).toBe('1h');
       expect(result!.points.map((p) => p.price)).toEqual([0.75, 0.8]);
       expect(result!.points.map((p) => p.open)).toEqual([0.7, 0.75]);
@@ -10158,103 +10146,115 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       expect(result!.points.map((p) => p.low)).toEqual([0.6, 0.7]);
       expect(result!.points.map((p) => p.volumeUsd)).toEqual([100, 120]);
       expect(calls).toHaveLength(1);
-      const url = new URL(calls[0]!);
-      expect(`${url.origin}${url.pathname}`).toBe(
-        `${GECKO_API_BASE}/networks/ton/pools/${GECKO_POOLS[marketId]}/ohlcv/minute`
-      );
-      expect(url.searchParams.get('aggregate')).toBe('1');
-      expect(url.searchParams.get('limit')).toBe('60');
-      expect(url.searchParams.get('currency')).toBe(GECKO_ORIENTATIONS[marketId]!.currency);
-      expect(url.searchParams.get('token')).toBe(GECKO_ORIENTATIONS[marketId]!.token);
-      expect(url.href).not.toContain('llama');
-      expect(url.href).not.toContain('rates/chart');
+      expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/${marketId}?tf=1m&limit=60`);
+      expect(calls[0]).not.toContain('llama');
     }
+
+    const sameOriginCalls: string[] = [];
+    const sameOriginFetch = (async (input: unknown) => {
+      sameOriginCalls.push(String(input));
+      return jsonResponse(
+        indexerOhlcvResponse([{ timestampSec: 1_766_260_000, price: 1.5 }])
+      );
+    }) as unknown as typeof fetch;
+    clearLivePricesCache();
+    const sameOrigin = await fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl: sameOriginFetch,
+      forceRefresh: true,
+    });
+    expect(sameOrigin).not.toBeNull();
+    expect(sameOriginCalls).toEqual(['/api/v1/ohlcv/0?tf=1h&limit=168']);
+
     const swapPairs: Array<[string, number]> = [
+      ['GRAM/USDT', 0],
+      ['tsTON/USDT', 1],
+      ['tsTON/GRAM', 2],
       ['STON/USDT', 3],
       ['STON/GRAM', 4],
     ];
-    for (const [pairId, poolIdx] of swapPairs) {
+    for (const [pairId, poolId] of swapPairs) {
+      clearLivePricesCache();
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
         return jsonResponse(
-          geckoOhlcvResponse([
-            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 100],
-            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 120],
+          indexerOhlcvResponse([
+            { timestampSec: 1_766_260_000, open: 0.7, high: 0.8, low: 0.6, price: 0.75, volumeUsd: 100 },
+            { timestampSec: 1_766_260_060, open: 0.75, high: 0.85, low: 0.7, price: 0.8, volumeUsd: 120 },
           ])
         );
       }) as unknown as typeof fetch;
-      const result = await fetchSwapPairPriceHistory(pairId, '1h', {
+      const result = await fetchSwapPairPriceHistory(pairId, '7d', {
         fetchImpl,
         forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
       });
       expect(result).not.toBeNull();
       expect(calls).toHaveLength(1);
-      const url = new URL(calls[0]!);
-      expect(`${url.origin}${url.pathname}`).toBe(
-        `${GECKO_API_BASE}/networks/ton/pools/${GECKO_POOLS[poolIdx]}/ohlcv/minute`
-      );
-      expect(url.searchParams.get('currency')).toBe(GECKO_ORIENTATIONS[poolIdx]!.currency);
-      expect(url.searchParams.get('token')).toBe(GECKO_ORIENTATIONS[poolIdx]!.token);
+      expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/${poolId}?tf=1h&limit=168`);
     }
   });
 
-  it('livePrices: maps every timeframe to GeckoTerminal resolution, aggregate and limit', async () => {
-    const cases: Array<[PriceTimeframe, string, string, string]> = [
-      ['1m', 'minute', '1', '60'],
-      ['5m', 'minute', '5', '60'],
-      ['15m', 'minute', '15', '64'],
-      ['30m', 'minute', '15', '96'],
-      ['1h', 'minute', '1', '60'],
-      ['4h', 'minute', '5', '48'],
-      ['24h', 'minute', '15', '96'],
-      ['1d', 'minute', '15', '96'],
-      ['7d', 'hour', '1', '168'],
-      ['1w', 'hour', '1', '168'],
-      ['30d', 'hour', '4', '180'],
-      ['1M', 'hour', '4', '180'],
-      ['90d', 'day', '1', '90'],
-      ['1y', 'day', '1', '365'],
+  it('livePrices: maps every timeframe to self-hosted indexer tf and limit', async () => {
+    const cases: Array<[PriceTimeframe, string, string]> = [
+      ['1m', '1m', '60'],
+      ['5m', '5m', '60'],
+      ['15m', '15m', '64'],
+      ['30m', '30m', '64'],
+      ['1h', '1m', '60'],
+      ['4h', '5m', '48'],
+      ['24h', '15m', '96'],
+      ['1d', '15m', '96'],
+      ['7d', '1h', '168'],
+      ['1w', '1h', '168'],
+      ['30d', '4h', '180'],
+      ['1M', '4h', '180'],
+      ['90d', '1d', '90'],
+      ['1y', '1d', '365'],
     ];
-    for (const [tf, resolution, aggregate, limit] of cases) {
+    for (const [tf, expectedTf, limit] of cases) {
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
-        return jsonResponse(geckoOhlcvResponse([[1_766_260_000, 1, 2, 0.5, 1.5, 10]]));
+        return jsonResponse(
+          indexerOhlcvResponse([
+            { timestampSec: 1_766_260_000, open: 1, high: 2, low: 0.5, price: 1.5, volumeUsd: 10 },
+          ])
+        );
       }) as unknown as typeof fetch;
-      const result = await fetchLivePairPriceHistory(0, tf, { fetchImpl });
+      const result = await fetchLivePairPriceHistory(0, tf, {
+        fetchImpl,
+        forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(result).not.toBeNull();
       expect(result!.timeframe).toBe(tf);
-      expect(result!.source).toBe('geckoterminal');
+      expect(result!.source).toBe('indexer');
       expect(calls).toHaveLength(1);
-      const url = new URL(calls[0]!);
-      expect(url.pathname.endsWith(`/ohlcv/${resolution}`)).toBe(true);
-      expect(url.searchParams.get('aggregate')).toBe(aggregate);
-      expect(url.searchParams.get('limit')).toBe(limit);
-      expect(url.searchParams.get('currency')).toBe('usd');
-      expect(url.searchParams.get('token')).toBe('quote');
+      expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/0?tf=${expectedTf}&limit=${limit}`);
     }
   });
 
-  it('livePrices: parses GeckoTerminal OHLCV, sorts ascending, dedupes and drops invalid rows', async () => {
+  it('livePrices: parses indexer OHLCV points, sorts ascending, dedupes and drops invalid rows', async () => {
     const fetchImpl = (async () =>
       jsonResponse(
-        geckoOhlcvResponse([
-          ['1766260200', '5.4', '5.5', '5.3', '5.45', '100'],
-          [1766260000, 5.1, 5.2, 5.0, 5.15, 50],
-          [1766260000, 5.11, 5.21, 5.01, 5.16, 55],
-          [1766260100, 'bad', 5.3, 5.2, '0', 10],
-          [1766260150, 1, 5, 0.5, '0', 3],
-          [1766260300, 5.5, 5.6, 5.4, 5.55, 0],
-          [1766260250, 5.45, 5.55, 5.35, 5.55],
+        indexerOhlcvResponse([
+          { timestampSec: '1766260200', open: '5.4', high: '5.5', low: '5.3', price: '5.45', volumeUsd: '100' },
+          { timestampSec: 1766260000, open: 5.1, high: 5.2, low: 5.0, price: 5.15, volumeUsd: 50 },
+          { timestampSec: 1766260000, open: 5.11, high: 5.21, low: 5.01, price: 5.16, volumeUsd: 55 },
+          { timestampSec: 1766260100, open: 'bad', high: 5.3, low: 5.2, price: '0', volumeUsd: 10 },
+          { timestampSec: 1766260150, open: 1, high: 5, low: 0.5, price: '0', volumeUsd: 3 },
+          { timestampSec: 1766260300, open: 5.5, high: 5.6, low: 5.4, price: 5.55, volumeUsd: 0 },
+          { timestampSec: 1766260250, open: 5.45, high: 5.55, low: 5.35, price: 5.55 },
         ])
       )) as unknown as typeof fetch;
     const result = await fetchLivePairPriceHistory(2, '1h', {
       fetchImpl,
       forceRefresh: true,
+      indexerBaseUrl: INDEXER_ORIGIN,
     });
     expect(result).not.toBeNull();
-    expect(result!.source).toBe('geckoterminal');
+    expect(result!.source).toBe('indexer');
     expect(result!.points.map((p) => p.timestampSec)).toEqual([
       1766260000,
       1766260200,
@@ -10287,26 +10287,38 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
         return jsonResponse(
-          geckoOhlcvResponse([
-            [1_766_260_000, 5, 5.2, 4.9, 5.1, 10],
-            [1_766_263_600, 5.1, 5.3, 5.0, 5.2, 12],
+          indexerOhlcvResponse([
+            { timestampSec: 1_766_260_000, open: 5, high: 5.2, low: 4.9, price: 5.1, volumeUsd: 10 },
+            { timestampSec: 1_766_263_600, open: 5.1, high: 5.3, low: 5.0, price: 5.2, volumeUsd: 12 },
           ])
         );
       }) as unknown as typeof fetch;
 
-      const sparkline = await fetchLivePairPriceHistory(1, '7d', { fetchImpl });
-      const trade = await fetchLivePairPriceHistory(1, '7d', { fetchImpl });
+      const sparkline = await fetchLivePairPriceHistory(1, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
+      const trade = await fetchLivePairPriceHistory(1, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(sparkline).not.toBeNull();
       expect(trade).toBe(sparkline);
       expect(calls).toHaveLength(1);
 
       nowSpy.mockReturnValue(startMs + 5 * 60_000 - 1);
-      const beforeExpiry = await fetchLivePairPriceHistory(1, '7d', { fetchImpl });
+      const beforeExpiry = await fetchLivePairPriceHistory(1, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(beforeExpiry).toBe(sparkline);
       expect(calls).toHaveLength(1);
 
       nowSpy.mockReturnValue(startMs + 5 * 60_000);
-      const afterExpiry = await fetchLivePairPriceHistory(1, '7d', { fetchImpl });
+      const afterExpiry = await fetchLivePairPriceHistory(1, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(afterExpiry).not.toBe(sparkline);
       expect(calls).toHaveLength(2);
     } finally {
@@ -10323,47 +10335,44 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       dedupeCalls.push(String(input));
       return pending;
     }) as unknown as typeof fetch;
-    const first = fetchLivePairPriceHistory(2, '7d', { fetchImpl: slowFetch });
-    const second = fetchLivePairPriceHistory(2, '7d', { fetchImpl: slowFetch });
+    const first = fetchLivePairPriceHistory(2, '7d', {
+      fetchImpl: slowFetch,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    const second = fetchLivePairPriceHistory(2, '7d', {
+      fetchImpl: slowFetch,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
     expect(dedupeCalls).toHaveLength(1);
     resolveFetch(
       jsonResponse(
-        geckoOhlcvResponse([
-          [1_766_260_000, 1.19, 1.2, 1.18, 1.195, 10],
-          [1_766_263_600, 1.195, 1.21, 1.19, 1.2, 11],
+        indexerOhlcvResponse([
+          { timestampSec: 1_766_260_000, open: 1.19, high: 1.2, low: 1.18, price: 1.195, volumeUsd: 10 },
+          { timestampSec: 1_766_263_600, open: 1.195, high: 1.21, low: 1.19, price: 1.2, volumeUsd: 11 },
         ])
       )
     );
     const [a, b] = await Promise.all([first, second]);
     expect(a).not.toBeNull();
     expect(b).toBe(a);
-    expect(a!.source).toBe('geckoterminal');
+    expect(a!.source).toBe('indexer');
     expect(dedupeCalls).toHaveLength(1);
   });
 
-  it('livePrices: retries GeckoTerminal once on HTTP 429 and fails cleanly otherwise', async () => {
+  it('livePrices: fails cleanly once on HTTP errors and throwOnError propagates them', async () => {
     let attempts = 0;
-    const calls: string[] = [];
-    const retryFetch = (async (input: unknown) => {
-      calls.push(String(input));
+    const rateLimitedFetch = (async () => {
       attempts += 1;
-      if (attempts === 1) return jsonResponse({}, { ok: false, status: 429 });
-      return jsonResponse(
-        geckoOhlcvResponse([
-          [1_766_260_000, 5, 5.2, 4.9, 5.1, 10],
-          [1_766_260_060, 5.1, 5.3, 5.0, 5.2, 12],
-        ])
-      );
+      return jsonResponse({}, { ok: false, status: 429 });
     }) as unknown as typeof fetch;
-    const recovered = await fetchLivePairPriceHistory(0, '1h', {
-      fetchImpl: retryFetch,
-      forceRefresh: true,
-    });
-    expect(recovered).not.toBeNull();
-    expect(recovered!.source).toBe('geckoterminal');
-    expect(recovered!.points.map((p) => p.price)).toEqual([5.1, 5.2]);
-    expect(attempts).toBe(2);
-    expect(new Set(calls).size).toBe(1);
+    await expect(
+      fetchLivePairPriceHistory(0, '1h', {
+        fetchImpl: rateLimitedFetch,
+        forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).resolves.toBeNull();
+    expect(attempts).toBe(1);
 
     clearLivePricesCache();
     let persistentAttempts = 0;
@@ -10372,9 +10381,14 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       return jsonResponse({}, { ok: false, status: 429 });
     }) as unknown as typeof fetch;
     await expect(
-      fetchLivePairPriceHistory(0, '1h', { fetchImpl: persistentFetch, forceRefresh: true })
-    ).resolves.toBeNull();
-    expect(persistentAttempts).toBe(2);
+      fetchLivePairPriceHistory(0, '1h', {
+        fetchImpl: persistentFetch,
+        forceRefresh: true,
+        throwOnError: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).rejects.toThrow(/HTTP 429/);
+    expect(persistentAttempts).toBe(1);
 
     clearLivePricesCache();
     let serverErrorAttempts = 0;
@@ -10383,7 +10397,11 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       return jsonResponse({}, { ok: false, status: 500 });
     }) as unknown as typeof fetch;
     await expect(
-      fetchLivePairPriceHistory(0, '1h', { fetchImpl: serverErrorFetch, forceRefresh: true })
+      fetchLivePairPriceHistory(0, '1h', {
+        fetchImpl: serverErrorFetch,
+        forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
     ).resolves.toBeNull();
     expect(serverErrorAttempts).toBe(1);
   });
@@ -10392,26 +10410,101 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     const calls: string[] = [];
     const fetchImpl = (async (input: unknown) => {
       calls.push(String(input));
-      return jsonResponse(geckoOhlcvResponse([[1_766_260_000, 1, 2, 0.5, 1.5, 10]]));
+      return jsonResponse(
+        indexerOhlcvResponse([{ timestampSec: 1_766_260_000, price: 1.5 }])
+      );
     }) as unknown as typeof fetch;
     const badTimeframes = ['2h', '2m', '', '__proto__', 'constructor'];
     for (const tf of badTimeframes) {
       await expect(
-        fetchLivePairPriceHistory(0, tf as any, { fetchImpl, forceRefresh: true })
+        fetchLivePairPriceHistory(0, tf as any, {
+          fetchImpl,
+          forceRefresh: true,
+          indexerBaseUrl: INDEXER_ORIGIN,
+        })
       ).resolves.toBeNull();
     }
     for (const marketId of [-1, 3, 4, 5, 6, 99, 1.5, Number.NaN]) {
       await expect(
-        fetchLivePairPriceHistory(marketId as any, '1h', { fetchImpl, forceRefresh: true })
+        fetchLivePairPriceHistory(marketId as any, '1h', {
+          fetchImpl,
+          forceRefresh: true,
+          indexerBaseUrl: INDEXER_ORIGIN,
+        })
       ).resolves.toBeNull();
     }
+    await expect(
+      fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl,
+        throwOnError: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).resolves.toBeNull();
     expect(calls).toHaveLength(0);
   });
 
-  it('tradeView: priceSeriesFromHistory carries GeckoTerminal OHLC and volume fields', () => {
+  it('livePrices: swap and market cache keys stay decoupled even for shared pool ids', async () => {
+    const calls: string[] = [];
+    let counter = 0;
+    const fetchImpl = (async (input: unknown) => {
+      calls.push(String(input));
+      counter += 1;
+      return jsonResponse(
+        indexerOhlcvResponse([
+          {
+            timestampSec: 1_766_260_000,
+            open: counter,
+            high: counter + 0.2,
+            low: counter - 0.2,
+            price: counter + 0.1,
+            volumeUsd: 10,
+          },
+          {
+            timestampSec: 1_766_263_600,
+            open: counter,
+            high: counter + 0.3,
+            low: counter - 0.1,
+            price: counter + 0.2,
+            volumeUsd: 12,
+          },
+        ])
+      );
+    }) as unknown as typeof fetch;
+
+    const market = await fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl,
+      forceRefresh: true,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    const swap = await fetchSwapPairPriceHistory('GRAM/USDT', '7d', {
+      fetchImpl,
+      forceRefresh: true,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(market).not.toBeNull();
+    expect(swap).not.toBeNull();
+    expect(swap).not.toBe(market);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/0?tf=1h&limit=168`);
+    expect(calls[1]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/0?tf=1h&limit=168`);
+
+    const swapAgain = await fetchSwapPairPriceHistory('GRAM/USDT', '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    const marketAgain = await fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(swapAgain).toBe(swap);
+    expect(marketAgain).toBe(market);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('tradeView: priceSeriesFromHistory carries indexer OHLC and volume fields', () => {
     const history: LivePriceHistoryResult = {
       timeframe: '1h',
-      source: 'geckoterminal',
+      source: 'indexer',
       points: [
         {
           timestampSec: 1_766_260_000,
@@ -12182,6 +12275,74 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     );
   });
 
+  it('stonfiClient: resolveStonFiReferralConfig defaults off and enforces basechain + 1..100 bps cap', () => {
+    const valid = STONFI_TOKENS.USDT.address;
+    const canonical = Address.parse(valid).toString({ bounceable: true, urlSafe: true });
+    expect(MAX_STONFI_REFERRAL_BPS).toBe(100);
+
+    expect(resolveStonFiReferralConfig({})).toBeUndefined();
+    expect(
+      resolveStonFiReferralConfig({ VITE_STONFI_REFERRAL_ADDRESS: valid })
+    ).toBeUndefined();
+    expect(
+      resolveStonFiReferralConfig({
+        VITE_STONFI_REFERRAL_ADDRESS: valid,
+        VITE_STONFI_REFERRAL_BPS: '0',
+      })
+    ).toBeUndefined();
+    expect(
+      resolveStonFiReferralConfig({ VITE_STONFI_REFERRAL_BPS: '50' })
+    ).toBeUndefined();
+
+    for (const bps of ['1', '25', '100']) {
+      const cfg = resolveStonFiReferralConfig({
+        VITE_STONFI_REFERRAL_ADDRESS: valid,
+        VITE_STONFI_REFERRAL_BPS: bps,
+      });
+      expect(cfg).toEqual({ address: canonical, bps: Number(bps) });
+      expect(cfg!.referralAddress).toBe(canonical);
+      expect(cfg!.referralBps).toBe(Number(bps));
+    }
+
+    const invalidAddresses = [
+      '',
+      '   ',
+      'not-an-address',
+      ` ${valid}`,
+      new Address(-1, Buffer.alloc(32, 1)).toString({ bounceable: true, urlSafe: true }),
+    ];
+    for (const address of invalidAddresses) {
+      expect(
+        resolveStonFiReferralConfig({
+          VITE_STONFI_REFERRAL_ADDRESS: address,
+          VITE_STONFI_REFERRAL_BPS: '25',
+        })
+      ).toBeUndefined();
+    }
+
+    const invalidBps = ['101', '1000', '-1', '1.5', 'abc', '', '0'];
+    for (const bps of invalidBps) {
+      expect(
+        resolveStonFiReferralConfig({
+          VITE_STONFI_REFERRAL_ADDRESS: valid,
+          VITE_STONFI_REFERRAL_BPS: bps,
+        })
+      ).toBeUndefined();
+    }
+
+    const clientSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/stonfiClient.ts'),
+      'utf8'
+    );
+    expect(clientSrc).toContain('referralValue');
+    expect(clientSrc).not.toContain('referralValue: referralValue ??');
+    const swapViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/swapView.ts'),
+      'utf8'
+    );
+    expect(swapViewSrc).toContain('resolveStonFiReferralConfig');
+  });
+
   it('stonfiClient: simulateStonFiSwap parses a mock quote, validates payloads and clamps slippage', async () => {
     const OFFICIAL_V21_ROUTER = 'EQBjM7B2PKa82IPKrUFbMFaKeQDFGTMRnrvY1TmptC7Kxz7B';
     const OFFICIAL_V21_PTON = 'EQBnGWMCf3-FZZq1W4IWcWiGAc3PHuZ0_H-7sad2oY00o83S';
@@ -12236,6 +12397,8 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(calls[0]).toContain('offer_address=');
     expect(calls[0]).toContain('units=10000000000');
     expect(calls[0]).toContain('slippage_tolerance=0.01');
+    expect(new URL(calls[0]!).searchParams.has('referral_address')).toBe(false);
+    expect(new URL(calls[0]!).searchParams.has('referral_fee_bps')).toBe(false);
     expect(sim).toMatchObject({
       offerToken: 'GRAM',
       askToken: 'USDT',
@@ -12259,6 +12422,20 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(sim.routerAddress).toMatch(/^EQ/);
     expect(sim.poolAddress).toMatch(/^EQ/);
     expect(sim.simulatedAtSec).toBeGreaterThan(0);
+
+    const withReferral = await simulateStonFiSwap({
+      offerToken: 'GRAM',
+      askToken: 'USDT',
+      offerAmount: 10,
+      slippagePct: 1,
+      referralAddress: STONFI_TOKENS.USDT.address,
+      referralBps: 100,
+      fetchImpl,
+    });
+    const referralUrl = new URL(calls[calls.length - 1]!);
+    expect(referralUrl.searchParams.get('referral_address')).toBe(STONFI_TOKENS.USDT.address);
+    expect(referralUrl.searchParams.get('referral_fee_bps')).toBe('100');
+    expect(withReferral.askAmount).toBe(7.4);
 
     const clampFetch = makeFetch((url) => {
       const body = makeBody({ offer_units: undefined });
@@ -16046,7 +16223,9 @@ describe('Wave 8 consumer UX, wallet pending state & production network switcher
       for (const cssPath of ['src/app.css', 'src/styles.css']) {
         const css = fs.readFileSync(path.join(tmaRoot, cssPath), 'utf8');
         expect(css).toMatch(/\.ink-arrow\s*\{[^}]*width:\s*11px/s);
-        expect(css).toMatch(/\.ink-arrow\.ink-arrow-right\s*\{[^}]*transform:\s*rotate\(45deg\)/s);
+        expect(css).toMatch(/\.ink-arrow\s*\{[^}]*vertical-align:\s*-0\.1em/s);
+        expect(css).toMatch(/\.ink-arrow\.ink-arrow-right\s*\{[^}]*transform:\s*rotate\(40deg\)/s);
+        expect(css).not.toMatch(/\.ink-arrow\.ink-arrow-right\s*\{[^}]*transform:\s*rotate\(45deg\)/s);
         let depth = 0;
         for (const ch of css) {
           if (ch === '{') depth += 1;
@@ -16057,6 +16236,10 @@ describe('Wave 8 consumer UX, wallet pending state & production network switcher
         const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
         expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
       }
+      const stylesCss = fs.readFileSync(path.join(tmaRoot, 'src/styles.css'), 'utf8');
+      expect(stylesCss).toMatch(
+        /\.module-link\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*gap:\s*6px/s
+      );
     });
   });
 

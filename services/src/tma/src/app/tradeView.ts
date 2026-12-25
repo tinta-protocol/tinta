@@ -803,6 +803,8 @@ export interface PendingTradeTx {
 export interface TradeState {
   lang: UiLang;
   mode: 'mainnet' | 'testnet' | 'demo';
+  /** Optional indexer client (or base URL carrier) for same-host OHLCV requests. */
+  client?: { baseUrl?: string | null } | null;
   route: 'markets' | 'trade' | 'swap';
   selectedMarketId: number;
   selectedSlot: number;
@@ -3556,7 +3558,7 @@ function describePriceHistorySource(
     ? normalized
         .split('+')
         .map((part) => {
-          if (part === 'geckoterminal') return 'STON.fi · Live';
+          if (part === 'indexer') return 'STON.fi · Live';
           if (part === 'stonfi') return 'STON.fi';
           if (part === 'demo') return 'Demo model';
           return part;
@@ -3808,7 +3810,8 @@ export async function ensureLivePriceHistory(
   try {
     const result = await fetchLivePairPriceHistory(
       market.marketId,
-      timeframe as Parameters<typeof fetchLivePairPriceHistory>[1]
+      timeframe as Parameters<typeof fetchLivePairPriceHistory>[1],
+      { indexerBaseUrl: ctx.state.client?.baseUrl ?? null }
     );
     if (ctx.state.mode !== requestMode || isDemoChartMode(ctx)) {
       // Mode changed while the request was in flight: never leak real history

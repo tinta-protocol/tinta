@@ -526,6 +526,16 @@ fun processedOpKey(ownerHash: uint256, opId: uint64): uint256 {
     return sha256_1b_u(beginCell().storeUint(ownerHash, 256).storeUint(opId, 64));
 }
 
+@inline
+fun calcReserveCushion(rReserve: int, bTotal: int): (int, int) {
+    // Ceiling 20% of rReserve and ceiling 0.50% of bTotal; larger cushion always remains.
+    val pctReserve = (rReserve * 2000 + 9999) / 10000;
+    val pctBorrow = (bTotal * 50 + 9999) / 10000;
+    val minCushion = pctReserve >= pctBorrow ? pctReserve : pctBorrow;
+    val withdrawable = rReserve > minCushion ? (rReserve - minCushion) : 0;
+    return (withdrawable, minCushion);
+}
+
 // Hash-derived, non-sequential transfer tag bound to (counter, actor-scoped key, amount, lt).
 // Skips 0 and any tag already live in transferTags or awaiting bounce recovery in recentSettled.
 @inline
@@ -1474,6 +1484,45 @@ fun onBouncedMessage(in: InMessageBounced) {
     }
 }
 
+fun handleWithdrawReserve(
+    mutate body: slice,
+    sender: address,
+    opId: uint64
+) {
+    var st = PoolStorage.load();
+    val cfg = loadPoolConfig(st.config);
+    val addrs = cfg.addresses.load();
+    val jettons = cfg.jettons.load();
+    assert(sender == addrs.guardianAddr) throw ERR_UNAUTHORIZED;
+    assert(jettons.walletsLocked) throw ERR_UNAUTHORIZED;
+    assert(!st.haltedInsolvent) throw ERR_PAUSED;
+    var esc = st.escrows.load();
+    assert(esc.quarantine.isEmpty()) throw ERR_QUARANTINE_NOT_EMPTY;
+    val recipient = body.loadAddress();
+    val amount = body.loadCoins() as int;
+    body.assertEnd();
+    val (recWc, recHash) = parseStdAddress(recipient);
+    assert(recWc == 0) throw ERR_INVALID_PARAM;
+    assert(amount > 0) throw ERR_ZERO_AMOUNT;
+    var aux = st.aux.load();
+    val opKey = processedOpKey(recHash, opId);
+    assert(!aux.processedOps.exists(opKey)) throw ERR_DUPLICATE_OP;
+    var sGrp = st.state.load();
+    var ledgers = sGrp.ledgers.load();
+    var extra = sGrp.extraLedgers.load();
+    val dyn = sGrp.dynamic.load();
+    val (withdrawable, _minCushion) = calcReserveCushion(
+        ledgers.rReserve as int,
+        ledgers.bTotal as int
+    );
+    assert(amount <= withdrawable) throw ERR_INSUFFICIENT_LIQUIDITY;
+    ledgers.rReserve = ((ledgers.rReserve as int) - amount) as uint128;
+    addRefund(mutate aux, mutate extra, false, recHash, amount);
+    aux.processedOps.set(opKey, 1);
+    aux.processedCount = ((aux.processedCount as int) + 1) as uint32;
+    saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
+}
+
 // ============================================================
 // Main Internal Message Dispatcher
 // ============================================================
@@ -1499,14 +1548,14 @@ fun onInternalMessage(in: InMessage) {
         assert(in.valueCoins >= MIN_OP_GAS_LOCK_NOTIFY) throw ERR_INSUFFICIENT_GAS;
     } else if (
         (opPre as int) >= (OP_POOL_CLAIM_REFUND as int) &&
-        (opPre as int) <= (OP_POOL_RECOVER_SILENT_BOUNCE as int)
+        (opPre as int) <= (OP_POOL_WITHDRAW_RESERVE as int)
     ) {
         if (opPre == OP_POOL_CLAIM_REFUND) {
             assert(in.valueCoins >= MIN_OP_GAS_CLAIM) throw ERR_INSUFFICIENT_GAS;
         } else if (opPre == OP_POOL_UPDATE_ORACLE_ROOT) {
             assert(in.valueCoins >= MIN_OP_GAS_POOL_ORACLE) throw ERR_INSUFFICIENT_GAS;
         } else {
-            assert(in.valueCoins >= MIN_OP_GAS_POOL_ADMIN) throw ERR_INSUFFICIENT_GAS;
+            assert(in.valueCoins >= MIN_OP_GAS_ADMIN) throw ERR_INSUFFICIENT_GAS;
         }
     } else if (opPre == OP_BRW_RELEASE) {
         assert(in.valueCoins >= MIN_OP_GAS_REP) throw ERR_INSUFFICIENT_GAS;
@@ -1525,6 +1574,11 @@ fun onInternalMessage(in: InMessage) {
 
     var st = PoolStorage.load();
     val (op, opId) = parseHeader(mutate body);
+
+    if (op == OP_POOL_WITHDRAW_RESERVE) {
+        handleWithdrawReserve(mutate body, in.senderAddress, opId);
+        return;
+    }
 
     var cfg = loadPoolConfig(st.config);
     val addrs = cfg.addresses.load();
@@ -2908,14 +2962,16 @@ fun onInternalMessage(in: InMessage) {
             assert(seizeCs <= cSharesNow) throw ERR_OVERFLOW_GUARD;
             assert(seizeAmt <= cTotalNow) throw ERR_OVERFLOW_GUARD;
             assert(feeCol <= seizeAmt) throw ERR_OVERFLOW_GUARD;
-            assert((extra.accountedLExtra as int) >= liqAmt) throw ERR_OVERFLOW_GUARD;
+            val accountedLNow = extra.accountedLExtra as int;
+            assert(accountedLNow >= liqAmt) throw ERR_OVERFLOW_GUARD;
 
-            extra.accountedLExtra = ((extra.accountedLExtra as int) - (liqEntry.amount as int)) as uint128;
+            extra.accountedLExtra = (accountedLNow - liqAmt) as uint128;
 
             // Loan repayment accounting
-            ledgers.bShares = ((ledgers.bShares as int) - dsb) as uint128;
-            val bDrop = minInt(ledgers.bTotal as int, actualRepay);
-            ledgers.bTotal = ((ledgers.bTotal as int) - bDrop) as uint128;
+            ledgers.bShares = (bSharesNow - dsb) as uint128;
+            val bTotalNow = ledgers.bTotal as int;
+            val bDrop = minInt(bTotalNow, actualRepay);
+            ledgers.bTotal = (bTotalNow - bDrop) as uint128;
             ledgers.rReserve = ((ledgers.rReserve as int) + (actualRepay - bDrop)) as uint128;
             addRefund(mutate aux, mutate extra, false, liqEntry.payerHash, refundAmt);
 
@@ -3334,4 +3390,10 @@ get fun getSecurityGuards(): (int, int, int, int, int, int) {
         g.maxSingleWithdraw as int,
         g.badDebtAutoPauseBps as int
     );
+}
+
+get fun getWithdrawableReserve(): (int, int) {
+    val st = PoolStorage.load();
+    val l = st.state.load().ledgers.load();
+    return calcReserveCushion(l.rReserve as int, l.bTotal as int);
 }

@@ -149,6 +149,113 @@ export const MAX_FORWARD_GAS_NANO = 1_500_000_000n;
 /** Maximum age of a simulated quote accepted by `buildStonFiSwapTx` (seconds). */
 export const MAX_STONFI_QUOTE_AGE_SEC = 90;
 
+/** Hard cap for STON.fi v2 referral fee in basis points (100 bps = 1.0%). */
+export const MAX_STONFI_REFERRAL_BPS = 100;
+
+declare const __VITE_STONFI_REFERRAL_ADDRESS__: string | undefined;
+declare const __VITE_STONFI_REFERRAL_BPS__: string | undefined;
+
+export type StonFiReferralEnv = Readonly<
+  Record<string, string | number | undefined>
+>;
+
+export interface StonFiReferralConfig {
+  /** Canonical Basechain (wc=0) bounceable URL-safe referral address. */
+  readonly address: string;
+  /** Referral fee in basis points (integer in 1..=100). */
+  readonly bps: number;
+  /** Non-enumerable alias for callers using SDK-style naming. */
+  readonly referralAddress?: string;
+  /** Non-enumerable alias for callers using SDK-style naming. */
+  readonly referralBps?: number;
+}
+
+function readStonFiReferralEnvValue(
+  key: 'VITE_STONFI_REFERRAL_ADDRESS' | 'VITE_STONFI_REFERRAL_BPS'
+): unknown {
+  try {
+    const defined =
+      key === 'VITE_STONFI_REFERRAL_ADDRESS'
+        ? typeof __VITE_STONFI_REFERRAL_ADDRESS__ === 'string'
+          ? __VITE_STONFI_REFERRAL_ADDRESS__
+          : undefined
+        : typeof __VITE_STONFI_REFERRAL_BPS__ === 'string'
+          ? __VITE_STONFI_REFERRAL_BPS__
+          : undefined;
+    if (typeof defined === 'string' && defined.length > 0) return defined;
+  } catch {
+    // Ignore unresolved build-time constants outside Vite.
+  }
+  const globals = globalThis as unknown as Record<string, unknown>;
+  for (const globalKey of [key, `__${key}__`]) {
+    const value = globals[globalKey];
+    if (typeof value === 'string' || typeof value === 'number') return value;
+  }
+  if (typeof process !== 'undefined' && process.env) {
+    const value = process.env[key];
+    if (typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+function parseStonFiReferralBps(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw)) return null;
+    return raw;
+  }
+  if (typeof raw !== 'string') return null;
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return null;
+  return parsed;
+}
+
+/**
+ * Resolves optional STON.fi swap referral configuration from environment
+ * values (`VITE_STONFI_REFERRAL_ADDRESS`, `VITE_STONFI_REFERRAL_BPS`).
+ * Returns `undefined` when unset, explicitly disabled (`bps === 0`), or when
+ * either value is malformed/out of range — never throws, so swaps stay usable.
+ */
+export function resolveStonFiReferralConfig(
+  env?: StonFiReferralEnv | null
+): StonFiReferralConfig | undefined {
+  if (env !== undefined && (env === null || typeof env !== 'object')) return undefined;
+  const rawAddress =
+    env !== undefined ? env.VITE_STONFI_REFERRAL_ADDRESS : readStonFiReferralEnvValue('VITE_STONFI_REFERRAL_ADDRESS');
+  const rawBps =
+    env !== undefined ? env.VITE_STONFI_REFERRAL_BPS : readStonFiReferralEnvValue('VITE_STONFI_REFERRAL_BPS');
+
+  if (
+    typeof rawAddress !== 'string' ||
+    rawAddress.length === 0 ||
+    rawAddress.trim() !== rawAddress
+  ) {
+    return undefined;
+  }
+
+  const bps = parseStonFiReferralBps(rawBps);
+  if (bps === null || bps === 0) return undefined;
+  if (bps < 1 || bps > MAX_STONFI_REFERRAL_BPS) return undefined;
+
+  let normalizedAddress: string;
+  try {
+    const parsed = parseBasechainAddress(rawAddress, 'referralAddress');
+    normalizedAddress = parsed.toString({ bounceable: true, urlSafe: true });
+  } catch {
+    return undefined;
+  }
+
+  const config: StonFiReferralConfig = {
+    address: normalizedAddress,
+    bps,
+  };
+  Object.defineProperties(config, {
+    referralAddress: { value: normalizedAddress, enumerable: false },
+    referralBps: { value: bps, enumerable: false },
+  });
+  return config;
+}
+
 export interface StonFiSwapSimulation {
   offerToken: StonFiTokenId;
   askToken: StonFiTokenId;
@@ -445,6 +552,7 @@ interface StonFiRouterLike {
       offerAmount: bigint;
       minAskAmount: bigint;
       referralAddress?: string;
+      referralValue?: number;
       forwardGasAmount: bigint;
     }
   ): Promise<SenderArguments>;
@@ -457,6 +565,7 @@ interface StonFiRouterLike {
       offerAmount: bigint;
       minAskAmount: bigint;
       referralAddress?: string;
+      referralValue?: number;
       forwardGasAmount: bigint;
     }
   ): Promise<SenderArguments>;
@@ -469,6 +578,7 @@ interface StonFiRouterLike {
       offerAmount: bigint;
       minAskAmount: bigint;
       referralAddress?: string;
+      referralValue?: number;
       forwardGasAmount: bigint;
     }
   ): Promise<SenderArguments>;
@@ -584,6 +694,9 @@ export async function simulateStonFiSwap(params: {
   slippagePct?: number;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  referralAddress?: string;
+  referralBps?: number;
+  referral?: StonFiReferralConfig | null;
 }): Promise<StonFiSwapSimulation> {
   if (!isRecord(params)) throw new Error('simulateStonFiSwap params are required');
   const offer = lookupToken(params.offerToken, 'offerToken');
@@ -624,11 +737,48 @@ export async function simulateStonFiSwap(params: {
   const offerUnits = offerUnitsBig.toString();
   const slippageTolerance = shiftDecimalLeft(numberToPlainDecimalString(slippagePct), 2);
 
+  const hasExplicitReferral =
+    params.referralAddress !== undefined ||
+    params.referralBps !== undefined ||
+    (params.referral !== undefined && params.referral !== null);
+  const envReferral = hasExplicitReferral ? undefined : resolveStonFiReferralConfig();
+  const rawReferralAddress =
+    params.referralAddress ?? params.referral?.address ?? envReferral?.address;
+  const rawReferralBps =
+    params.referralBps ?? params.referral?.bps ?? envReferral?.bps;
+
+  let referralAddress: string | undefined;
+  let referralFeeBps: number | undefined;
+  if (rawReferralAddress !== undefined) {
+    const referral = parseBasechainAddress(rawReferralAddress, 'referralAddress');
+    referralAddress = referral.toString({ bounceable: true, urlSafe: true });
+  }
+  if (rawReferralBps !== undefined) {
+    if (
+      typeof rawReferralBps !== 'number' ||
+      !Number.isInteger(rawReferralBps) ||
+      rawReferralBps < 1 ||
+      rawReferralBps > MAX_STONFI_REFERRAL_BPS
+    ) {
+      throw new Error(
+        `Invalid referralBps: expected an integer in 1..${MAX_STONFI_REFERRAL_BPS}`
+      );
+    }
+    referralFeeBps = rawReferralBps;
+  }
+  if (!referralAddress) referralFeeBps = undefined;
+
   const url = new URL(`${STONFI_API_BASE}${SIMULATE_PATH}`);
   url.searchParams.set('offer_address', offer.address);
   url.searchParams.set('ask_address', ask.address);
   url.searchParams.set('units', offerUnits);
   url.searchParams.set('slippage_tolerance', slippageTolerance);
+  if (referralAddress) {
+    url.searchParams.set('referral_address', referralAddress);
+    if (referralFeeBps !== undefined) {
+      url.searchParams.set('referral_fee_bps', String(referralFeeBps));
+    }
+  }
 
   const controller = new AbortController();
   let timedOut = false;
@@ -832,6 +982,10 @@ export async function buildStonFiSwapTx(params: {
   simulation: StonFiSwapSimulation;
   userWalletAddress: string;
   referralAddress?: string;
+  referralBps?: number;
+  /** SDK v2 naming alias for `referralBps` (0..100 BPS). */
+  referralValue?: number;
+  referral?: StonFiReferralConfig | null;
 }): Promise<StonFiTonConnectMessage> {
   if (!isRecord(params)) throw new Error('buildStonFiSwapTx params are required');
   const simulation = params.simulation;
@@ -909,11 +1063,40 @@ export async function buildStonFiSwapTx(params: {
     throw new Error('Invalid simulation.simulatedAtSec: timestamp is in the future');
   }
 
+  const hasExplicitReferral =
+    params.referralAddress !== undefined ||
+    params.referralBps !== undefined ||
+    params.referralValue !== undefined ||
+    (params.referral !== undefined && params.referral !== null);
+  const envReferral = hasExplicitReferral ? undefined : resolveStonFiReferralConfig();
+  const rawReferralAddress =
+    params.referralAddress ?? params.referral?.address ?? envReferral?.address;
+  const rawReferralBps =
+    params.referralBps ??
+    params.referralValue ??
+    params.referral?.bps ??
+    envReferral?.bps;
+
   let referralAddress: string | undefined;
-  if (params.referralAddress !== undefined) {
-    const referral = parseAddress(params.referralAddress, 'referralAddress');
+  let referralValue: number | undefined;
+  if (rawReferralAddress !== undefined) {
+    const referral = parseBasechainAddress(rawReferralAddress, 'referralAddress');
     referralAddress = referral.toString({ bounceable: true, urlSafe: true });
   }
+  if (rawReferralBps !== undefined) {
+    if (
+      typeof rawReferralBps !== 'number' ||
+      !Number.isInteger(rawReferralBps) ||
+      rawReferralBps < 1 ||
+      rawReferralBps > MAX_STONFI_REFERRAL_BPS
+    ) {
+      throw new Error(
+        `Invalid referralBps: expected an integer in 1..${MAX_STONFI_REFERRAL_BPS}`
+      );
+    }
+    referralValue = rawReferralBps;
+  }
+  if (!referralAddress) referralValue = undefined;
 
   const routerType = await resolveRouterType(simulation);
   const contracts = dexFactory({
@@ -933,6 +1116,7 @@ export async function buildStonFiSwapTx(params: {
     minAskAmount: minAskUnits,
     forwardGasAmount: forwardGas,
     ...(referralAddress ? { referralAddress } : {}),
+    ...(referralAddress && referralValue !== undefined ? { referralValue } : {}),
   };
 
   let tx: SenderArguments;

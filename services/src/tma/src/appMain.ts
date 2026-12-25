@@ -3467,10 +3467,14 @@ function swapCtx(): SwapViewContext {
     switchNetworkMode: (mode) => selectMode(mode),
     showToast,
     rerender: render,
+    client: state.client,
     fetchPriceHistory: (pairId, timeframe, options) =>
       state.mode === 'demo'
         ? Promise.resolve(null)
-        : fetchSwapPairPriceHistory(pairId, timeframe, options),
+        : fetchSwapPairPriceHistory(pairId, timeframe, {
+            ...(options ?? {}),
+            indexerBaseUrl: state.client.baseUrl,
+          }),
   };
 }
 
@@ -3567,7 +3571,7 @@ function ensureMarketSparklineHistory(marketId: number, force = false): void {
   sparklineHistoryLastAttempt.set(marketId, now);
   sparklineHistoryInFlight.add(marketId);
   const requestMode = state.mode;
-  void fetchLivePairPriceHistory(marketId, '7d')
+  void fetchLivePairPriceHistory(marketId, '7d', { indexerBaseUrl: state.client.baseUrl })
     .then((result) => {
       if (state.mode === 'demo' || state.mode !== requestMode) return;
       if (!result || result.points.length === 0) return;

@@ -42,6 +42,11 @@ use aegis_core::WAD;
 use async_trait::async_trait;
 use tokio::net::TcpListener;
 
+use crate::ohlcv::{
+    OhlcvRuntime, OhlcvRuntimeConfig, DEFAULT_ANONYMOUS_MIN_SPACING_MS,
+    DEFAULT_API_KEY_MIN_SPACING_MS, DEFAULT_BACKFILL_DAYS, DEFAULT_CHECKPOINT_INTERVAL_SEC,
+    DEFAULT_SYNC_INTERVAL_SEC, MAX_BACKFILL_DAYS, MIN_BACKFILL_DAYS,
+};
 use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
 use crate::state::{
     create_default_indexer_state, create_empty_live_indexer_state, create_empty_market_telemetry,
@@ -86,6 +91,14 @@ pub struct IndexerConfig {
     pub kyt: KytConfig,
     pub demo_seed: bool,
     pub jetton_metadata: JettonMetadataConfig,
+    /// Clean-room on-chain STON.fi OHLCV candle sync/API (disabled by default).
+    pub ohlcv_enabled: bool,
+    pub ohlcv_data_dir: Option<PathBuf>,
+    pub ohlcv_sync_interval_sec: u64,
+    pub ohlcv_checkpoint_interval_sec: u64,
+    pub ohlcv_backfill_days: u32,
+    pub ohlcv_tonapi_api_key: Option<String>,
+    pub ohlcv_tonapi_min_spacing_ms: u64,
 }
 
 /// Optional live jetton derivation metadata exposed on `/api/v1/markets/:id`
@@ -121,6 +134,22 @@ impl std::fmt::Debug for IndexerConfig {
                 &self.rpc_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("kyt", &self.kyt)
+            .field("ohlcv_enabled", &self.ohlcv_enabled)
+            .field("ohlcv_data_dir", &self.ohlcv_data_dir)
+            .field("ohlcv_sync_interval_sec", &self.ohlcv_sync_interval_sec)
+            .field(
+                "ohlcv_checkpoint_interval_sec",
+                &self.ohlcv_checkpoint_interval_sec,
+            )
+            .field("ohlcv_backfill_days", &self.ohlcv_backfill_days)
+            .field(
+                "ohlcv_tonapi_api_key",
+                &self.ohlcv_tonapi_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "ohlcv_tonapi_min_spacing_ms",
+                &self.ohlcv_tonapi_min_spacing_ms,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -363,6 +392,57 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         )? as usize,
     };
 
+    let ohlcv_enabled = parse_boolean_env(env, "INDEXER_OHLCV_ENABLED", false)?;
+    let ohlcv_data_dir = optional_path_env_alias_indexer(
+        env,
+        &["INDEXER_OHLCV_DIR"],
+        "INDEXER_OHLCV_DIR",
+    )?;
+    let ohlcv_sync_interval_sec = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_SYNC_INTERVAL_SEC",
+        DEFAULT_SYNC_INTERVAL_SEC,
+        1,
+        86_400,
+    )?;
+    let ohlcv_checkpoint_interval_sec = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_CHECKPOINT_INTERVAL_SEC",
+        DEFAULT_CHECKPOINT_INTERVAL_SEC,
+        1,
+        86_400,
+    )?;
+    let ohlcv_backfill_days = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_BACKFILL_DAYS",
+        u64::from(DEFAULT_BACKFILL_DAYS),
+        u64::from(MIN_BACKFILL_DAYS),
+        u64::from(MAX_BACKFILL_DAYS),
+    )? as u32;
+    let ohlcv_tonapi_api_key = env
+        .get("TONAPI_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(key) = &ohlcv_tonapi_api_key {
+        if key.len() > 512 || key.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "TONAPI_API_KEY is too long or invalid".to_string(),
+            ));
+        }
+    }
+    let default_ohlcv_spacing_ms = if ohlcv_tonapi_api_key.is_some() {
+        DEFAULT_API_KEY_MIN_SPACING_MS
+    } else {
+        DEFAULT_ANONYMOUS_MIN_SPACING_MS
+    };
+    let ohlcv_tonapi_min_spacing_ms = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_TONAPI_MIN_SPACING_MS",
+        default_ohlcv_spacing_ms,
+        0,
+        60_000,
+    )?;
+
     Ok(IndexerConfig {
         host,
         port,
@@ -392,7 +472,21 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         kyt,
         demo_seed,
         jetton_metadata,
+        ohlcv_enabled,
+        ohlcv_data_dir,
+        ohlcv_sync_interval_sec,
+        ohlcv_checkpoint_interval_sec,
+        ohlcv_backfill_days,
+        ohlcv_tonapi_api_key,
+        ohlcv_tonapi_min_spacing_ms,
     })
+}
+
+fn default_ohlcv_data_dir(checkpoint_path: &std::path::Path) -> PathBuf {
+    match checkpoint_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join("ohlcv"),
+        None => PathBuf::from("data/ohlcv"),
+    }
 }
 
 fn load_jetton_metadata_config(env: &EnvMap) -> CoreResult<JettonMetadataConfig> {
@@ -2071,6 +2165,7 @@ pub struct IndexerDaemon {
     oracle_proofs: Arc<RwLock<std::collections::BTreeMap<u16, OracleProofTelemetry>>>,
     ticks_completed: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
+    ohlcv: Option<Arc<OhlcvRuntime>>,
 }
 
 impl IndexerDaemon {
@@ -2139,6 +2234,24 @@ impl IndexerDaemon {
                 ),
             );
         }
+        // Clean-room OHLCV runtime is loaded independently of IndexerState so
+        // candle checkpoints never pollute the lending state checkpoint.
+        let ohlcv = if config.ohlcv_enabled {
+            let data_dir = config
+                .ohlcv_data_dir
+                .clone()
+                .unwrap_or_else(|| default_ohlcv_data_dir(&config.checkpoint_path));
+            Some(Arc::new(OhlcvRuntime::new(OhlcvRuntimeConfig {
+                data_dir,
+                sync_interval_sec: config.ohlcv_sync_interval_sec,
+                checkpoint_interval_sec: config.ohlcv_checkpoint_interval_sec,
+                backfill_days: config.ohlcv_backfill_days,
+                api_key: config.ohlcv_tonapi_api_key.clone(),
+                min_spacing_ms: config.ohlcv_tonapi_min_spacing_ms,
+            })))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             store,
@@ -2154,6 +2267,7 @@ impl IndexerDaemon {
             oracle_proofs: Arc::new(RwLock::new(std::collections::BTreeMap::new())),
             ticks_completed: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
+            ohlcv,
         })
     }
 
@@ -2171,20 +2285,32 @@ impl IndexerDaemon {
         self
     }
 
+    /// Attaches an already constructed OHLCV runtime (tests / custom lifecycle).
+    pub fn with_ohlcv(mut self, ohlcv: Arc<OhlcvRuntime>) -> Self {
+        self.ohlcv = Some(ohlcv);
+        self
+    }
+
+    pub fn ohlcv(&self) -> Option<&Arc<OhlcvRuntime>> {
+        self.ohlcv.as_ref()
+    }
+
     pub fn server_state(&self) -> Arc<IndexerServerState> {
-        Arc::new(
-            IndexerServerState::new(
-                self.state.clone(),
-                self.cors.clone(),
-                self.rate_limiter.clone(),
-                self.config.trust_proxy,
-                self.config.trusted_proxy_hops,
-                self.config.max_url_length,
-            )
-            .with_kyt(self.kyt.clone())
-            .with_oracle_proofs(self.oracle_proofs.clone())
-            .with_live_health(self.ticks_completed.clone(), self.ready.clone()),
+        let mut server_state = IndexerServerState::new(
+            self.state.clone(),
+            self.cors.clone(),
+            self.rate_limiter.clone(),
+            self.config.trust_proxy,
+            self.config.trusted_proxy_hops,
+            self.config.max_url_length,
         )
+        .with_kyt(self.kyt.clone())
+        .with_oracle_proofs(self.oracle_proofs.clone())
+        .with_live_health(self.ticks_completed.clone(), self.ready.clone());
+        if let Some(ohlcv) = &self.ohlcv {
+            server_state = server_state.with_ohlcv(ohlcv.clone());
+        }
+        Arc::new(server_state)
     }
 
     pub fn state_snapshot(&self) -> IndexerState {
@@ -2440,6 +2566,7 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], config.port)));
     log_info("aegis-indexer", &format!("listening on {}", local_addr));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let ohlcv_shutdown_rx = shutdown_tx.subscribe();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -2449,6 +2576,11 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
             let _ = shutdown_rx.changed().await;
         })
         .await
+    });
+    let ohlcv_task = daemon.ohlcv().cloned().map(|runtime| {
+        tokio::spawn(async move {
+            runtime.run_sync_loop(ohlcv_shutdown_rx).await;
+        })
     });
     let poll_interval_ms = config.poll_interval_ms;
     let max_errors = config.max_consecutive_errors;
@@ -2469,6 +2601,12 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
         Ok(Ok(())) => {}
         Ok(Err(e)) => log_error("aegis-indexer", &format!("server error: {e}")),
         Err(e) => log_error("aegis-indexer", &format!("server join error: {e}")),
+    }
+    if let Some(task) = ohlcv_task {
+        match task.await {
+            Ok(()) => {}
+            Err(e) => log_error("aegis-indexer", &format!("ohlcv sync join error: {e}")),
+        }
     }
     loop_result
 }
@@ -2600,7 +2738,43 @@ mod tests {
             kyt: KytConfig::default(),
             demo_seed: false,
             jetton_metadata: JettonMetadataConfig::default(),
+            ohlcv_enabled: false,
+            ohlcv_data_dir: None,
+            ohlcv_sync_interval_sec: DEFAULT_SYNC_INTERVAL_SEC,
+            ohlcv_checkpoint_interval_sec: DEFAULT_CHECKPOINT_INTERVAL_SEC,
+            ohlcv_backfill_days: DEFAULT_BACKFILL_DAYS,
+            ohlcv_tonapi_api_key: None,
+            ohlcv_tonapi_min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
         }
+    }
+
+    #[tokio::test]
+    async fn ohlcv_runtime_attaches_without_touching_lending_checkpoint() {
+        let dir = tempdir().unwrap();
+        let mut config = base_config(dir.path());
+        config.ohlcv_enabled = true;
+        config.ohlcv_data_dir = Some(dir.path().join("ohlcv-candles"));
+        config.ohlcv_tonapi_api_key = Some("secret-tonapi-key".to_string());
+        let daemon = IndexerDaemon::new(config, None, None).unwrap();
+        assert!(daemon.ohlcv().is_some());
+        let state = daemon.server_state();
+        assert!(state.ohlcv.is_some());
+        daemon.run_tick(1_700_000_000).await.unwrap();
+        daemon.save_checkpoint().await.unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("indexer-state.json")).unwrap();
+        assert!(!saved.contains("ohlcv"));
+        assert!(!saved.contains("secret-tonapi-key"));
+        assert!(!dir
+            .path()
+            .join("ohlcv-candles")
+            .join("market-0.json")
+            .exists());
+
+        let mut disabled_config = base_config(dir.path());
+        disabled_config.checkpoint_path = dir.path().join("disabled-state.json");
+        let disabled = IndexerDaemon::new(disabled_config, None, None).unwrap();
+        assert!(disabled.ohlcv().is_none());
+        assert!(disabled.server_state().ohlcv.is_none());
     }
 
     #[test]

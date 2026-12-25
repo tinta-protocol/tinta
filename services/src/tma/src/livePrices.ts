@@ -1,5 +1,5 @@
 /**
- * Aegis TON-PQ — Live spot prices & unified GeckoTerminal OHLCV chart history.
+ * Aegis TON-PQ — Live spot prices & unified self-hosted indexer OHLCV history.
  *
  * Current spot prices (CORS-enabled, key-free):
  *   - TonAPI rates (TON, USDT, tsTON, STON)
@@ -8,15 +8,13 @@
  *   - TonAPI account/jetton balances (wallet balances)
  *
  * Historical charts (ONE source for Trade, Swap and Markets sparklines):
- *   - GeckoTerminal STON.fi v2 OHLCV `/networks/ton/pools/{address}/ohlcv/...`
- *     for canonical lending markets 0..2 and dedicated swap pair pools.
+ *   - Self-hosted Tinta Indexer OHLCV `GET /api/v1/ohlcv/{market_id}?tf=...&limit=...`
+ *     for canonical lending markets 0..2 and dedicated swap pool IDs 0..4.
  *     `price` is the candle close; OHLC + volume are carried through when present.
  *   - 5-minute TTL cache keyed by `(marketId, timeframe)` for lending markets
  *     and `swap:${pairId}:${timeframe}` for swap pairs + in-flight dedupe so
  *     Markets 7d sparklines are reused directly by Trade 7D without colliding
  *     with real multi-market IDs >= 3.
- *   - Serial 350ms-paced request queue with one 1200ms HTTP 429 retry for
- *     default browser fetches; bypassed when a custom `fetchImpl` is injected.
  *   - Pure data module (Node-safe, no DOM dependencies, no API keys).
  */
 
@@ -99,10 +97,8 @@ const MAX_TIMEOUT_MS = 120_000;
 const MAX_RESPONSE_TEXT_LENGTH = 8_000_000;
 
 const SNAPSHOT_TTL_MS = 25_000;
-const GECKOTERMINAL_HISTORY_TTL_MS = 5 * 60_000;
+const INDEXER_HISTORY_TTL_MS = 5 * 60_000;
 const WALLET_BALANCES_TTL_MS = 20_000;
-const GECKOTERMINAL_MIN_REQUEST_SPACING_MS = 350;
-const GECKOTERMINAL_RETRY_DELAY_MS = 1_200;
 
 const TON_MASTER = 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c';
 const USDT_MASTER = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs';
@@ -128,7 +124,7 @@ const STONFI_TON_URL = `https://api.ston.fi/v1/assets/${TON_MASTER}`;
 const STONFI_TSTON_URL = `https://api.ston.fi/v1/assets/${TSTON_MASTER}`;
 const STONFI_STON_URL = `https://api.ston.fi/v1/assets/${STON_MASTER}`;
 
-const DEFILLAMA_TON_COIN = 'coingecko:the-open-network';
+const DEFILLAMA_TON_COIN = `ton:${TON_MASTER}`;
 const DEFILLAMA_TSTON_COIN = `ton:${TSTON_MASTER}`;
 const DEFILLAMA_CURRENT_URL =
   `https://coins.llama.fi/prices/current/${DEFILLAMA_TON_COIN},${DEFILLAMA_TSTON_COIN}`;
@@ -137,7 +133,7 @@ const SOURCE_TONAPI = 'tonapi';
 const SOURCE_STONFI = 'stonfi';
 const SOURCE_DEFILLAMA = 'defillama';
 const SOURCE_PEG_FALLBACK = 'peg-fallback';
-const SOURCE_GECKOTERMINAL = 'geckoterminal';
+const SOURCE_INDEXER = 'indexer';
 
 const SOURCE_ORDER: readonly string[] = [
   SOURCE_TONAPI,
@@ -146,82 +142,44 @@ const SOURCE_ORDER: readonly string[] = [
   SOURCE_PEG_FALLBACK,
 ];
 
-interface GeckoTerminalPoolSpec {
-  /** STON.fi v2 pool address on TON mainnet. */
-  address: string;
-  /** `usd` for USD-quoted pairs, `token` for GRAM-quoted pairs. */
-  currency: 'usd' | 'token';
-  /** `quote`/`base` orientation verified live against GeckoTerminal meta+close. */
-  token: 'base' | 'quote';
-}
-
-interface GeckoTerminalTimeframeSpec {
-  resolution: 'minute' | 'hour' | 'day';
-  aggregate: number;
+interface IndexerTimeframeSpec {
+  tf: '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d';
   limit: number;
 }
 
 // Canonical lending markets 0..2 ONLY (so real multi-market IDs >= 3 never
 // silently inherit STON/USDT or STON/GRAM swap pool history):
-//   0 GRAM/USDT  -> USD price (pool base TON)        currency=usd&token=quote
-//   1 tsTON/USDT -> USD price (pool base tsTON)      currency=usd&token=quote
-//   2 tsTON/GRAM -> ratio in GRAM (pool TON/tsTON)   currency=token&token=base
-const GECKOTERMINAL_MARKET_POOLS: readonly GeckoTerminalPoolSpec[] = [
-  {
-    address: 'EQCGScrZe1xbyWqWDvdI6mzP-GAcAWFv6ZXuaJOuSqemxku4',
-    currency: 'usd',
-    token: 'quote',
-  },
-  {
-    address: 'EQAFtMZmka_ki1em2CeWcYKZiia5IHeHzs2c9ll4cmSAePdX',
-    currency: 'usd',
-    token: 'quote',
-  },
-  {
-    address: 'EQBjiBVhFLQVCMS8mKMA3gS823m9Xeu9aXiZUYD4TP8GDvui',
-    currency: 'token',
-    token: 'base',
-  },
-];
+//   0 GRAM/USDT  -> pool 0
+//   1 tsTON/USDT -> pool 1
+//   2 tsTON/GRAM -> pool 2
+const INDEXER_CANONICAL_MARKET_COUNT = 3;
 
-// Dedicated STON.fi v2 swap pair pools, namespaced separately from lending
-// market IDs (`swap:${pairId}:${timeframe}`). `tsTON/STON` has no direct pool
-// and intentionally returns null.
-const GECKOTERMINAL_SWAP_POOLS: Readonly<Record<string, GeckoTerminalPoolSpec>> = {
-  'GRAM/USDT': GECKOTERMINAL_MARKET_POOLS[0]!,
-  'tsTON/USDT': GECKOTERMINAL_MARKET_POOLS[1]!,
-  'tsTON/GRAM': GECKOTERMINAL_MARKET_POOLS[2]!,
-  'STON/USDT': {
-    address: 'EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO',
-    currency: 'usd',
-    token: 'quote',
-  },
-  'STON/GRAM': {
-    address: 'EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt',
-    currency: 'token',
-    token: 'base',
-  },
+// Dedicated self-hosted indexer swap pool IDs, namespaced separately from
+// lending market IDs (`swap:${pairId}:${timeframe}`). `tsTON/STON` has no
+// direct pool and intentionally returns null.
+const INDEXER_SWAP_POOL_IDS: Readonly<Record<string, number>> = {
+  'GRAM/USDT': 0,
+  'tsTON/USDT': 1,
+  'tsTON/GRAM': 2,
+  'STON/USDT': 3,
+  'STON/GRAM': 4,
 };
 
-const GECKOTERMINAL_API_BASE = 'https://api.geckoterminal.com/api/v2';
-
-const GECKOTERMINAL_TIMEFRAME_SPECS: Readonly<
-  Record<PriceTimeframe, GeckoTerminalTimeframeSpec>
-> = {
-  '1m': { resolution: 'minute', aggregate: 1, limit: 60 },
-  '5m': { resolution: 'minute', aggregate: 5, limit: 60 },
-  '15m': { resolution: 'minute', aggregate: 15, limit: 64 },
-  '30m': { resolution: 'minute', aggregate: 15, limit: 96 },
-  '1h': { resolution: 'minute', aggregate: 1, limit: 60 },
-  '4h': { resolution: 'minute', aggregate: 5, limit: 48 },
-  '24h': { resolution: 'minute', aggregate: 15, limit: 96 },
-  '1d': { resolution: 'minute', aggregate: 15, limit: 96 },
-  '7d': { resolution: 'hour', aggregate: 1, limit: 168 },
-  '1w': { resolution: 'hour', aggregate: 1, limit: 168 },
-  '30d': { resolution: 'hour', aggregate: 4, limit: 180 },
-  '1M': { resolution: 'hour', aggregate: 4, limit: 180 },
-  '90d': { resolution: 'day', aggregate: 1, limit: 90 },
-  '1y': { resolution: 'day', aggregate: 1, limit: 365 },
+const INDEXER_TIMEFRAME_SPECS: Readonly<Record<PriceTimeframe, IndexerTimeframeSpec>> = {
+  '1m': { tf: '1m', limit: 60 },
+  '5m': { tf: '5m', limit: 60 },
+  '15m': { tf: '15m', limit: 64 },
+  '30m': { tf: '30m', limit: 64 },
+  '1h': { tf: '1m', limit: 60 },
+  '4h': { tf: '5m', limit: 48 },
+  '24h': { tf: '15m', limit: 96 },
+  '1d': { tf: '15m', limit: 96 },
+  '7d': { tf: '1h', limit: 168 },
+  '1w': { tf: '1h', limit: 168 },
+  '30d': { tf: '4h', limit: 180 },
+  '1M': { tf: '4h', limit: 180 },
+  '90d': { tf: '1d', limit: 90 },
+  '1y': { tf: '1d', limit: 365 },
 };
 
 // ---------------------------------------------------------------------------
@@ -243,8 +201,6 @@ let snapshotInFlight: Promise<LiveMarketPricesSnapshot | null> | null = null;
 const historyCache = new Map<string, CachedHistory>();
 const historyInFlight = new Map<string, Promise<LivePriceHistoryResult | null>>();
 const historyRequestSeq = new Map<string, number>();
-let geckoTerminalPacingTail: Promise<void> = Promise.resolve();
-let geckoTerminalLastRequestAtMs = 0;
 interface CachedWalletBalances {
   balances: WalletTokenBalances;
   cachedAtMs: number;
@@ -913,7 +869,7 @@ export async function fetchStonUsdPrice(options?: {
 }
 
 // ---------------------------------------------------------------------------
-// Historical chart helpers — unified GeckoTerminal (STON.fi v2) OHLCV
+// Historical chart helpers — self-hosted Tinta Indexer OHLCV
 // ---------------------------------------------------------------------------
 
 function isFinitePositiveNumber(raw: unknown): raw is number {
@@ -957,25 +913,20 @@ function normalizePoints(points: readonly HistoricalPricePoint[]): HistoricalPri
   return deduped;
 }
 
-function parseGeckoTerminalOhlcv(json: unknown): HistoricalPricePoint[] {
+function parseIndexerOhlcv(json: unknown): HistoricalPricePoint[] {
   if (!isRecord(json)) return [];
-  const data = getField(json, 'data');
-  if (!isRecord(data)) return [];
-  const attributes = getField(data, 'attributes');
-  if (!isRecord(attributes)) return [];
-  const rawList = getField(attributes, 'ohlcv_list');
-  if (!Array.isArray(rawList)) return [];
+  const rawPoints = getField(json, 'points');
+  if (!Array.isArray(rawPoints)) return [];
   const points: HistoricalPricePoint[] = [];
-  for (const rawRow of rawList) {
-    if (!Array.isArray(rawRow) || rawRow.length < 5) continue;
-    const tuple = rawRow as unknown[];
-    const timestampSec = parseTimestampSecValue(tuple[0]);
-    const open = parsePositiveNumber(tuple[1]);
-    const high = parsePositiveNumber(tuple[2]);
-    const low = parsePositiveNumber(tuple[3]);
-    const close = parsePositiveNumber(tuple[4]);
-    const volumeUsd = tuple.length >= 6 ? parseNonNegativeNumber(tuple[5]) : null;
+  for (const rawPoint of rawPoints) {
+    if (!isRecord(rawPoint)) continue;
+    const timestampSec = parseTimestampSecValue(getField(rawPoint, 'timestampSec'));
+    const close = parsePositiveNumber(getField(rawPoint, 'price'));
     if (timestampSec === null || close === null) continue;
+    const open = parsePositiveNumber(getField(rawPoint, 'open'));
+    const high = parsePositiveNumber(getField(rawPoint, 'high'));
+    const low = parsePositiveNumber(getField(rawPoint, 'low'));
+    const volumeUsd = parseNonNegativeNumber(getField(rawPoint, 'volumeUsd'));
     const point: HistoricalPricePoint = { timestampSec, price: close };
     if (open !== null) point.open = open;
     if (high !== null) point.high = high;
@@ -986,40 +937,40 @@ function parseGeckoTerminalOhlcv(json: unknown): HistoricalPricePoint[] {
   return normalizePoints(points);
 }
 
-function getGeckoTerminalPoolSpec(marketId: number): GeckoTerminalPoolSpec | null {
+function getIndexerMarketPoolId(marketId: number): number | null {
   if (
     !Number.isInteger(marketId) ||
     marketId < 0 ||
-    marketId >= GECKOTERMINAL_MARKET_POOLS.length
+    marketId >= INDEXER_CANONICAL_MARKET_COUNT
   ) {
     return null;
   }
-  return GECKOTERMINAL_MARKET_POOLS[marketId] ?? null;
+  return marketId;
 }
 
-function getGeckoTerminalSwapPoolSpec(pairId: string): GeckoTerminalPoolSpec | null {
+function getIndexerSwapPoolId(pairId: string): number | null {
   if (typeof pairId !== 'string') return null;
   const trimmed = pairId.trim();
-  if (!Object.prototype.hasOwnProperty.call(GECKOTERMINAL_SWAP_POOLS, trimmed)) {
+  if (!Object.prototype.hasOwnProperty.call(INDEXER_SWAP_POOL_IDS, trimmed)) {
     return null;
   }
-  return GECKOTERMINAL_SWAP_POOLS[trimmed] ?? null;
+  return INDEXER_SWAP_POOL_IDS[trimmed] ?? null;
 }
 
-function buildGeckoTerminalOhlcvUrl(
-  pool: GeckoTerminalPoolSpec,
-  spec: GeckoTerminalTimeframeSpec
+function normalizeIndexerBaseUrl(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  return trimmed.replace(/\/+$/, '');
+}
+
+function buildIndexerOhlcvUrl(
+  baseUrl: string | null | undefined,
+  poolId: number,
+  spec: IndexerTimeframeSpec
 ): string {
-  const address = encodeURIComponent(pool.address);
-  return (
-    `${GECKOTERMINAL_API_BASE}/networks/ton/pools/${address}/ohlcv/${spec.resolution}` +
-    `?aggregate=${spec.aggregate}&limit=${spec.limit}` +
-    `&currency=${pool.currency}&token=${pool.token}`
-  );
-}
-
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const base = normalizeIndexerBaseUrl(baseUrl);
+  return `${base}/api/v1/ohlcv/${poolId}?tf=${spec.tf}&limit=${spec.limit}`;
 }
 
 class CacheClearedError extends Error {
@@ -1029,87 +980,23 @@ class CacheClearedError extends Error {
   }
 }
 
-function enqueueGeckoTerminalFetch<T>(
-  task: () => Promise<T>,
-  generation: number
-): Promise<T> {
-  const run = async (): Promise<T> => {
-    if (generation !== cacheGeneration) {
-      throw new CacheClearedError();
-    }
-    const now = Date.now();
-    const waitMs = Math.max(
-      0,
-      geckoTerminalLastRequestAtMs + GECKOTERMINAL_MIN_REQUEST_SPACING_MS - now
-    );
-    if (waitMs > 0) await delayMs(waitMs);
-    // Re-check immediately BEFORE calling fetch so queued requests are aborted
-    // without touching the network if clearLivePricesCache() ran while waiting.
-    if (generation !== cacheGeneration) {
-      throw new CacheClearedError();
-    }
-    geckoTerminalLastRequestAtMs = Date.now();
-    return task();
-  };
-  const result = geckoTerminalPacingTail.then(run, run);
-  geckoTerminalPacingTail = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
-}
-
-function isHttp429Error(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const status = (error as { status?: unknown }).status;
-  if (status === 429) return true;
-  const message = (error as { message?: unknown }).message;
-  return typeof message === 'string' && /^HTTP 429\b/.test(message);
-}
-
-async function fetchGeckoTerminalJson(
+async function fetchIndexerHistoryJson(
   url: string,
   timeoutMs: number,
   generation: number,
   fetchImpl?: typeof fetch
 ): Promise<unknown> {
-  // Default browser fetches are serialized through the pacing queue (350ms
-  // minimum spacing) and back off 1200ms before retrying a single HTTP 429.
-  // Injected test fetchers bypass pacing/backoff so Jest stays fast.
-  const useDefaultPacing = fetchImpl === undefined;
-  const maxAttempts = 2;
-  let lastError: unknown;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (generation !== cacheGeneration) {
-      throw new CacheClearedError();
-    }
-    try {
-      if (useDefaultPacing) {
-        return await enqueueGeckoTerminalFetch(
-          () => fetchJsonWithTimeout(url, timeoutMs),
-          generation
-        );
-      }
-      return await fetchJsonWithTimeout(url, timeoutMs, fetchImpl);
-    } catch (error) {
-      if (error instanceof CacheClearedError || generation !== cacheGeneration) {
-        throw error;
-      }
-      lastError = error;
-      if (attempt + 1 < maxAttempts && isHttp429Error(error)) {
-        if (useDefaultPacing) await delayMs(GECKOTERMINAL_RETRY_DELAY_MS);
-        continue;
-      }
-      throw error;
-    }
+  if (generation !== cacheGeneration) {
+    throw new CacheClearedError();
   }
-  throw lastError;
+  return fetchJsonWithTimeout(url, timeoutMs, fetchImpl);
 }
 
 async function performFetchPoolPriceHistory(
-  pool: GeckoTerminalPoolSpec,
+  poolId: number,
+  baseUrl: string | null | undefined,
   timeframe: PriceTimeframe,
-  spec: GeckoTerminalTimeframeSpec,
+  spec: IndexerTimeframeSpec,
   generation: number,
   options?: {
     timeoutMs?: number;
@@ -1120,17 +1007,17 @@ async function performFetchPoolPriceHistory(
 ): Promise<LivePriceHistoryResult | null> {
   const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
   try {
-    const json = await fetchGeckoTerminalJson(
-      buildGeckoTerminalOhlcvUrl(pool, spec),
+    const json = await fetchIndexerHistoryJson(
+      buildIndexerOhlcvUrl(baseUrl, poolId, spec),
       timeoutMs,
       generation,
       options?.fetchImpl
     );
-    const points = parseGeckoTerminalOhlcv(json);
+    const points = parseIndexerOhlcv(json);
     if (points.length === 0) return null;
     return {
       points,
-      source: SOURCE_GECKOTERMINAL,
+      source: SOURCE_INDEXER,
       timeframe,
     };
   } catch (error) {
@@ -1193,13 +1080,15 @@ export interface FetchPriceHistoryOptions {
   fetchImpl?: typeof fetch;
   /** When true, real HTTP/timeout/network failures reject instead of resolving null. */
   throwOnError?: boolean;
+  /** Indexer origin (normalized); omitted/empty means same-origin `/api/v1/...`. */
+  indexerBaseUrl?: string | null;
 }
 
 async function fetchCachedPoolPriceHistory(
   key: string,
-  pool: GeckoTerminalPoolSpec,
+  poolId: number,
   timeframe: PriceTimeframe,
-  spec: GeckoTerminalTimeframeSpec,
+  spec: IndexerTimeframeSpec,
   options?: FetchPriceHistoryOptions
 ): Promise<LivePriceHistoryResult | null> {
   const forceRefresh = options?.forceRefresh === true;
@@ -1209,7 +1098,7 @@ async function fetchCachedPoolPriceHistory(
     const cached = historyCache.get(key);
     if (cached) {
       const ageMs = Date.now() - cached.cachedAtMs;
-      if (Number.isFinite(ageMs) && ageMs < GECKOTERMINAL_HISTORY_TTL_MS) {
+      if (Number.isFinite(ageMs) && ageMs < INDEXER_HISTORY_TTL_MS) {
         return cached.result;
       }
       historyCache.delete(key);
@@ -1228,7 +1117,8 @@ async function fetchCachedPoolPriceHistory(
   const task = (async (): Promise<LivePriceHistoryResult | null> => {
     try {
       const result = await performFetchPoolPriceHistory(
-        pool,
+        poolId,
+        options?.indexerBaseUrl,
         timeframe,
         spec,
         generation,
@@ -1266,21 +1156,21 @@ export async function fetchLivePairPriceHistory(
   timeframe: PriceTimeframe,
   options?: FetchPriceHistoryOptions
 ): Promise<LivePriceHistoryResult | null> {
-  const pool = getGeckoTerminalPoolSpec(marketId);
-  if (!pool) return null;
+  const poolId = getIndexerMarketPoolId(marketId);
+  if (poolId === null) return null;
   if (
     typeof timeframe !== 'string' ||
-    !Object.prototype.hasOwnProperty.call(GECKOTERMINAL_TIMEFRAME_SPECS, timeframe)
+    !Object.prototype.hasOwnProperty.call(INDEXER_TIMEFRAME_SPECS, timeframe)
   ) {
     return null;
   }
-  const spec = GECKOTERMINAL_TIMEFRAME_SPECS[timeframe];
+  const spec = INDEXER_TIMEFRAME_SPECS[timeframe];
   if (!spec) return null;
-  return fetchCachedPoolPriceHistory(`${marketId}:${timeframe}`, pool, timeframe, spec, options);
+  return fetchCachedPoolPriceHistory(`${marketId}:${timeframe}`, poolId, timeframe, spec, options);
 }
 
 /**
- * Fetches STON.fi v2 OHLCV history for a Swap pair ID (namespaced under
+ * Fetches self-hosted indexer OHLCV history for a Swap pair ID (namespaced under
  * `swap:${pairId}:${timeframe}` so it never collides with canonical lending
  * market IDs). Unsupported pairs such as `'tsTON/STON'` return `null` cleanly
  * even when `throwOnError: true`.
@@ -1290,19 +1180,19 @@ export async function fetchSwapPairPriceHistory(
   timeframe: PriceTimeframe,
   options?: FetchPriceHistoryOptions
 ): Promise<LivePriceHistoryResult | null> {
-  const pool = getGeckoTerminalSwapPoolSpec(pairId);
-  if (!pool) return null;
+  const poolId = getIndexerSwapPoolId(pairId);
+  if (poolId === null) return null;
   if (
     typeof timeframe !== 'string' ||
-    !Object.prototype.hasOwnProperty.call(GECKOTERMINAL_TIMEFRAME_SPECS, timeframe)
+    !Object.prototype.hasOwnProperty.call(INDEXER_TIMEFRAME_SPECS, timeframe)
   ) {
     return null;
   }
-  const spec = GECKOTERMINAL_TIMEFRAME_SPECS[timeframe];
+  const spec = INDEXER_TIMEFRAME_SPECS[timeframe];
   if (!spec) return null;
   return fetchCachedPoolPriceHistory(
     `swap:${pairId.trim()}:${timeframe}`,
-    pool,
+    poolId,
     timeframe,
     spec,
     options

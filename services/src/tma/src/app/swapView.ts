@@ -1,7 +1,7 @@
 /**
  * STON.fi Swap view for the standalone Aegis Exchange App.
  *
- * Swiss two-column layout: real pair price history (GeckoTerminal) on the left
+ * Swiss two-column layout: real pair price history (self-hosted indexer) on the left
  * (`drawPoolChart`) and a sticky `.glass-card.order-ticket-card` on the right.
  * All DOM is built through the CSP-safe helpers in `./dom`: zero markup-string
  * sinks, zero inline styles, zero external CDNs. Quotes are debounced (300 ms) and
@@ -12,6 +12,7 @@
 import {
   buildStonFiSwapTx,
   MAX_STONFI_QUOTE_AGE_SEC,
+  resolveStonFiReferralConfig,
   simulateStonFiSwap,
   STONFI_ATTRIBUTION,
   STONFI_TOKENS,
@@ -126,8 +127,10 @@ export interface SwapViewContext {
   fetchPriceHistory(
     pairId: SwapPairId,
     timeframe: SwapChartTimeframe,
-    options?: { throwOnError?: boolean }
+    options?: { throwOnError?: boolean; indexerBaseUrl?: string | null }
   ): Promise<LivePriceHistoryResult | null>;
+  /** Optional self-hosted indexer origin; defaults to same-origin. */
+  client?: { baseUrl?: string | null } | null;
 }
 
 interface SwapPairMeta {
@@ -315,7 +318,7 @@ function sourceDisplay(source: string | undefined): string {
     .split('+')
     .map((part) => {
       const normalized = part.trim().toLowerCase();
-      if (normalized === 'geckoterminal') return 'STON.fi · Live';
+      if (normalized === 'indexer') return 'STON.fi · Live';
       if (normalized === 'stonfi') return 'STON.fi';
       if (normalized === 'demo') return 'Demo model';
       return part.trim();
@@ -420,15 +423,16 @@ function setChartOverlay(title: string, sub: string, visible: boolean): void {
   if (overlay instanceof HTMLElement) overlay.hidden = !visible;
 }
 
+function swapLiveRateText(ctx: SwapViewContext, pair: SwapPairMeta): string {
+  return formatSwapPairRate(pair.id, resolveSwapPairLiveRate(ctx.livePrices(), pair.id));
+}
+
 function updateSwapChartHeader(ctx: SwapViewContext, source?: string): void {
   const pair = swapPairForTokens(ctx.state.offerToken, ctx.state.askToken);
   const pairLabel = document.getElementById('swapChartPairLabel');
   if (pairLabel) pairLabel.textContent = displayPairLabel(pair.base, pair.quote);
   const rateEl = document.getElementById('swapChartLiveRate');
-  if (rateEl) {
-    const rate = resolveSwapPairLiveRate(ctx.livePrices(), pair.id);
-    rateEl.textContent = formatSwapPairRate(pair.id, rate);
-  }
+  if (rateEl) rateEl.textContent = swapLiveRateText(ctx, pair);
   const sourceEl = document.getElementById('swapChartSource');
   if (sourceEl && source !== undefined) sourceEl.textContent = sourceDisplay(source);
 }
@@ -444,7 +448,9 @@ function clearSwapCanvas(canvas: HTMLCanvasElement): void {
   }
 }
 
-function clearSwapChartHoverReadout(): void {
+function clearSwapChartHoverReadout(ctx: SwapViewContext, pair: SwapPairMeta): void {
+  const rateEl = document.getElementById('swapChartLiveRate');
+  if (rateEl) rateEl.textContent = swapLiveRateText(ctx, pair);
   const node = document.getElementById('swapChartHoverReadout');
   if (!(node instanceof HTMLElement)) return;
   node.textContent = '';
@@ -457,11 +463,14 @@ function updateSwapChartHoverReadout(
   pair: SwapPairMeta,
   timeframe: SwapChartTimeframe
 ): void {
+  const rateEl = document.getElementById('swapChartLiveRate');
   const node = document.getElementById('swapChartHoverReadout');
-  if (!(node instanceof HTMLElement)) return;
   if (!hovered || !hovered.point || !Number.isFinite(hovered.point.priceUsd)) {
-    node.textContent = '';
-    node.hidden = true;
+    if (rateEl) rateEl.textContent = swapLiveRateText(ctx, pair);
+    if (node instanceof HTMLElement) {
+      node.textContent = '';
+      node.hidden = true;
+    }
     return;
   }
   const priceText = formatSwapPairRate(pair.id, hovered.point.priceUsd);
@@ -470,8 +479,13 @@ function updateSwapChartHoverReadout(
     timeframe as PoolChartTimeframe,
     ctx.lang()
   );
-  node.textContent = `${priceText} · ${timeText}`;
-  node.hidden = false;
+  // Replace the primary rate in place with the hovered price and keep only the
+  // compact timestamp in the secondary slot: never two full rates side-by-side.
+  if (rateEl) rateEl.textContent = priceText;
+  if (node instanceof HTMLElement) {
+    node.textContent = timeText;
+    node.hidden = false;
+  }
 }
 
 export function redrawSwapChart(ctx: SwapViewContext): void {
@@ -486,7 +500,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (mode === 'demo') {
     updateSwapChartHeader(ctx, 'demo');
     clearSwapCanvas(canvas);
-    clearSwapChartHoverReadout();
+    clearSwapChartHoverReadout(ctx, pair);
     setChartOverlay(
       ctx.tr('Демо-режим', 'Demo mode'),
       ctx.tr(
@@ -531,7 +545,10 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
         : null;
     };
     void ctx
-      .fetchPriceHistory(pair.id, timeframe, { throwOnError: true })
+      .fetchPriceHistory(pair.id, timeframe, {
+        throwOnError: true,
+        ...(ctx.client ? { indexerBaseUrl: ctx.client.baseUrl ?? null } : {}),
+      })
       .then((res) => {
         if (requestGeneration !== swapHistoryGeneration || ctx.mode() !== requestMode) {
           return;
@@ -580,7 +597,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (series.length < 2) {
     updateSwapChartHeader(ctx, result?.source ?? '—');
     clearSwapCanvas(canvas);
-    clearSwapChartHoverReadout();
+    clearSwapChartHoverReadout(ctx, pair);
     const failed = entry !== undefined && entry.failedAtMs !== undefined;
     if (fetching) {
       setChartOverlay(
@@ -635,7 +652,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     context = null;
   }
   if (!context) {
-    clearSwapChartHoverReadout();
+    clearSwapChartHoverReadout(ctx, pair);
     setChartOverlay(
       ctx.tr('График недоступен', 'Chart unavailable'),
       '',
@@ -664,8 +681,8 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     quoteUnit: pair.quote === 'USDT' ? '$' : displayTokenSymbol(pair.quote),
   });
   setChartOverlay('', '', false);
-  updateSwapChartHoverReadout(ctx, drawResult.hovered, pair, timeframe);
   updateSwapChartHeader(ctx, result?.source);
+  updateSwapChartHoverReadout(ctx, drawResult.hovered, pair, timeframe);
 }
 
 // ---------------------------------------------------------------------------
@@ -876,11 +893,15 @@ async function runSwapSimulation(
     return;
   }
   try {
+    const referral = resolveStonFiReferralConfig();
     const simulation = await simulateStonFiSwap({
       offerToken,
       askToken,
       offerAmount: amount,
       slippagePct,
+      ...(referral
+        ? { referralAddress: referral.address, referralBps: referral.bps }
+        : {}),
     });
     if (ctx.mode() === 'testnet') {
       if (state.quoteGeneration === generation) {
@@ -1364,7 +1385,14 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
   state.receipt = null;
   refreshSwapDom(ctx);
   try {
-    const tx = await buildStonFiSwapTx({ simulation, userWalletAddress });
+    const referral = resolveStonFiReferralConfig();
+    const tx = await buildStonFiSwapTx({
+      simulation,
+      userWalletAddress,
+      ...(referral
+        ? { referralAddress: referral.address, referralBps: referral.bps }
+        : {}),
+    });
     const request: TonConnectRequest = {
       validUntil: Math.floor(Date.now() / 1000) + 600,
       messages: [tx],

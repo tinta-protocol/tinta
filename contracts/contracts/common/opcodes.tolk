@@ -58,6 +58,7 @@ const OP_POOL_SET_JETTON_WALLETS: uint32   = 0xae300007;
 const OP_POOL_SET_CAPS: uint32             = 0xae300008;
 const OP_POOL_SET_SECURITY_GUARDS: uint32  = 0xae300009;
 const OP_POOL_RECOVER_SILENT_BOUNCE: uint32 = 0xae30000a;
+const OP_POOL_WITHDRAW_RESERVE: uint32       = 0xae30000b;
 
 // ProtocolRegistry (immutable V1 -> V2 upgrade/migration registry)
 const OP_REG_REGISTER_MARKET: uint32   = 0xae610801;
@@ -162,6 +163,7 @@ const MIN_OP_GAS_REGISTRY: coins           = 50000000;  // 0.05 TON registry mut
 const MIN_OP_GAS_LOCK_NOTIFY: coins        = 40000000;  // 0.04 TON OP_LOCK_EXPIRED_NOTIFY
 const MIN_OP_GAS_CLAIM: coins              = 90000000;  // 0.09 TON OP_POOL_CLAIM_REFUND (JETTON_TRANSFER_GAS + margin)
 const MIN_OP_GAS_POOL_ADMIN: coins         = 40000000;  // 0.04 TON pool admin/governance ops
+const MIN_OP_GAS_ADMIN: coins              = MIN_OP_GAS_POOL_ADMIN; // alias for admin/reserve-withdraw ingress floor
 const MIN_OP_GAS_POOL_ORACLE: coins        = 20000000;  // 0.02 TON oracle root push (25m from OracleEpoch)
 const MIN_OP_GAS_POOL_2PC: coins           = 5000000;   // 0.005 TON pool 2PC callbacks
 const MIN_OP_GAS_POS_INIT: coins           = 50000000;  // 0.05 TON OP_POS_INIT (tests fund 80m+)

@@ -49,11 +49,11 @@ img, svg, canvas { max-width: 100%; }
   height: 11px;
   display: inline-block;
   flex-shrink: 0;
-  vertical-align: -1px;
+  vertical-align: -0.1em;
   color: currentColor;
 }
 .ink-arrow.ink-arrow-right {
-  transform: rotate(45deg);
+  transform: rotate(40deg);
 }
 
 /* Fixed ASCII stage + centered halo/contrast vignette */
@@ -120,6 +120,7 @@ img, svg, canvas { max-width: 100%; }
 .card-meta.danger { color: #ef8fa0; }
 .card-meta.accent { color: #b8e3ee; }
 .quiet-link {
+  display: inline-flex; align-items: center; gap: 6px;
   font-family: var(--mono); font-size: 10px; font-weight: 500; color: #a9afbd;
   background: none; border: 0; padding: 0; text-decoration: none; cursor: pointer;
   transition: color 0.2s ease;
@@ -404,6 +405,7 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
   box-shadow: inset 0 1px 0 0 #ffffff;
 }
 .text-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
   align-self: flex-start; padding: 2px 0; border: 0; background: none; cursor: pointer;
   font-family: var(--mono); font-size: 10px; font-weight: 500; letter-spacing: 0.01em;
   color: #a9afbd; transition: color 0.2s ease;
@@ -475,7 +477,7 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
 .hero-sub-line { display: block; }
 .hero-ctas { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; padding-top: 4px; }
 .github-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   border-radius: 999px; line-height: 1;
 }
 .hero-github-icon { width: 16px; height: 16px; flex: 0 0 16px; display: block; color: currentColor; }
@@ -520,6 +522,7 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
 .module-title { font-family: var(--display); font-size: clamp(17px, 1.6vw, 21px); font-weight: 700; line-height: 1.22; color: #ffffff; }
 .module-body { flex: 1 1 auto; font-size: 13px; line-height: 1.62; color: var(--fg-soft); }
 .module-link {
+  display: inline-flex; align-items: center; gap: 6px;
   align-self: flex-start; margin-top: 4px; font-family: var(--mono); font-size: 11px; font-weight: 600;
   letter-spacing: 0.03em; color: var(--accent); text-decoration: none;
   border-bottom: 1px solid transparent; transition: border-color 0.2s ease, color 0.2s ease;
@@ -577,6 +580,7 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
 }
 .registry-explorer-title { color: rgba(255, 255, 255, 0.62); }
 .registry-explorer-link {
+  display: inline-flex; align-items: center; gap: 6px;
   font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em; color: #d6dbe6;
   text-decoration: none; border-bottom: 1px solid rgba(255, 255, 255, 0.24); overflow-wrap: anywhere;
 }

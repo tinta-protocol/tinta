@@ -65,7 +65,7 @@ function jsonResponse(body: unknown, init: { ok?: boolean; status?: number } = {
 function makeLiveHistory(
   timeframe: LivePriceHistoryResult['timeframe'],
   points: Array<[number, number]>,
-  source = 'geckoterminal'
+  source = 'indexer'
 ): LivePriceHistoryResult {
   return {
     timeframe,
@@ -369,6 +369,7 @@ function installSwapChartDom(): FakeDom {
     'swapChartOverlaySub',
     'swapChartPairLabel',
     'swapChartLiveRate',
+    'swapChartHoverReadout',
     'swapChartSource',
   ];
   for (const id of ids) {
@@ -437,60 +438,47 @@ async function flushAsync(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 describe('ChartsAndSwapFixes: livePrices', () => {
-  const GECKO_PREFIX = 'https://api.geckoterminal.com/api/v2/networks/ton/pools/';
-  const POOLS = [
-    'EQCGScrZe1xbyWqWDvdI6mzP-GAcAWFv6ZXuaJOuSqemxku4',
-    'EQAFtMZmka_ki1em2CeWcYKZiia5IHeHzs2c9ll4cmSAePdX',
-    'EQBjiBVhFLQVCMS8mKMA3gS823m9Xeu9aXiZUYD4TP8GDvui',
-    'EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO',
-    'EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt',
-  ] as const;
-  const ORIENTATIONS = [
-    ['usd', 'quote'],
-    ['usd', 'quote'],
-    ['token', 'base'],
-    ['usd', 'quote'],
-    ['token', 'base'],
-  ] as const;
+  const INDEXER_ORIGIN = 'https://indexer.tinta.test';
 
-  function geckoBody(rows: Array<Array<number | string>>) {
-    return {
-      data: {
-        id: 'pool-ohlcv',
-        type: 'ohlcv_request_response',
-        attributes: { ohlcv_list: rows },
-      },
-    };
+  function indexerBody(
+    points: Array<{
+      timestampSec: number | string;
+      open?: number | string;
+      high?: number | string;
+      low?: number | string;
+      price: number | string;
+      volumeUsd?: number | string;
+    }>
+  ) {
+    return { points };
   }
 
   afterEach(() => {
     clearLivePricesCache();
   });
 
-  it('maps canonical markets 0..2 via fetchLivePairPriceHistory and swap pairs via fetchSwapPairPriceHistory', async () => {
+  it('maps canonical markets 0..2 and swap pairs 0..4 to self-hosted indexer OHLCV URLs', async () => {
     for (let marketId = 0; marketId < 3; marketId += 1) {
       clearLivePricesCache();
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
         return jsonResponse(
-          geckoBody([
-            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 10],
-            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 12],
+          indexerBody([
+            { timestampSec: 1_766_260_000, open: 0.7, high: 0.8, low: 0.6, price: 0.75, volumeUsd: 10 },
+            { timestampSec: 1_766_260_060, open: 0.75, high: 0.85, low: 0.7, price: 0.8, volumeUsd: 12 },
           ])
         );
       }) as unknown as typeof fetch;
-      const result = await fetchLivePairPriceHistory(marketId, '7d', { fetchImpl });
+      const result = await fetchLivePairPriceHistory(marketId, '7d', {
+        fetchImpl,
+        indexerBaseUrl: `${INDEXER_ORIGIN}/`,
+      });
       expect(result).not.toBeNull();
-      expect(result!.source).toBe('geckoterminal');
+      expect(result!.source).toBe('indexer');
       expect(result!.points.map((p) => p.price)).toEqual([0.75, 0.8]);
       expect(calls).toHaveLength(1);
-      const url = new URL(calls[0]!);
-      expect(`${url.origin}${url.pathname}`).toBe(`${GECKO_PREFIX}${POOLS[marketId]}/ohlcv/hour`);
-      expect(url.searchParams.get('aggregate')).toBe('1');
-      expect(url.searchParams.get('limit')).toBe('168');
-      expect(url.searchParams.get('currency')).toBe(ORIENTATIONS[marketId]![0]);
-      expect(url.searchParams.get('token')).toBe(ORIENTATIONS[marketId]![1]);
+      expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/${marketId}?tf=1h&limit=168`);
     }
     const swapPairs: Array<[string, number]> = [
       ['GRAM/USDT', 0],
@@ -499,72 +487,84 @@ describe('ChartsAndSwapFixes: livePrices', () => {
       ['STON/USDT', 3],
       ['STON/GRAM', 4],
     ];
-    for (const [pairId, poolIdx] of swapPairs) {
+    for (const [pairId, poolId] of swapPairs) {
       clearLivePricesCache();
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
         return jsonResponse(
-          geckoBody([
-            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 10],
-            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 12],
+          indexerBody([
+            { timestampSec: 1_766_260_000, open: 0.7, high: 0.8, low: 0.6, price: 0.75, volumeUsd: 10 },
+            { timestampSec: 1_766_260_060, open: 0.75, high: 0.85, low: 0.7, price: 0.8, volumeUsd: 12 },
           ])
         );
       }) as unknown as typeof fetch;
-      const result = await fetchSwapPairPriceHistory(pairId, '7d', { fetchImpl });
+      const result = await fetchSwapPairPriceHistory(pairId, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(result).not.toBeNull();
       expect(calls).toHaveLength(1);
-      const url = new URL(calls[0]!);
-      expect(`${url.origin}${url.pathname}`).toBe(`${GECKO_PREFIX}${POOLS[poolIdx]}/ohlcv/hour`);
-      expect(url.searchParams.get('currency')).toBe(ORIENTATIONS[poolIdx]![0]);
-      expect(url.searchParams.get('token')).toBe(ORIENTATIONS[poolIdx]![1]);
+      expect(calls[0]).toBe(`${INDEXER_ORIGIN}/api/v1/ohlcv/${poolId}?tf=1h&limit=168`);
     }
   });
 
-  it('parses OHLCV rows into ascending deduped points with close as price', async () => {
+  it('parses OHLCV points into ascending deduped candles with close as price', async () => {
     const fetchImpl = (async () =>
       jsonResponse(
-        geckoBody([
-          [200, '5.2', '5.4', '5.1', '5.3', '50'],
-          [100, 5.0, 5.2, 4.9, 5.1, 10],
-          [100, 5.01, 5.21, 4.91, 5.11, 11],
+        indexerBody([
+          { timestampSec: 200, open: '5.2', high: '5.4', low: '5.1', price: '5.3', volumeUsd: '50' },
+          { timestampSec: 100, open: 5.0, high: 5.2, low: 4.9, price: 5.1, volumeUsd: 10 },
+          { timestampSec: 100, open: 5.01, high: 5.21, low: 4.91, price: 5.11, volumeUsd: 11 },
         ])
       )) as unknown as typeof fetch;
-    const result = await fetchSwapPairPriceHistory('STON/USDT', '24h', { fetchImpl });
+    const result = await fetchSwapPairPriceHistory('STON/USDT', '24h', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
     expect(result).not.toBeNull();
     expect(result!.timeframe).toBe('24h');
-    expect(result!.source).toBe('geckoterminal');
+    expect(result!.source).toBe('indexer');
     expect(result!.points).toEqual([
       { timestampSec: 100, price: 5.11, open: 5.01, high: 5.21, low: 4.91, volumeUsd: 11 },
       { timestampSec: 200, price: 5.3, open: 5.2, high: 5.4, low: 5.1, volumeUsd: 50 },
     ]);
   });
 
-  it('caches 7d history for 5 minutes, dedupes in-flight fetches and retries HTTP 429 once', async () => {
+  it('caches 7d history for 5 minutes, dedupes in-flight fetches and fails cleanly once on HTTP errors', async () => {
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
     try {
       const calls: string[] = [];
       const fetchImpl = (async (input: unknown) => {
         calls.push(String(input));
         return jsonResponse(
-          geckoBody([
-            [1_766_260_000, 1.18, 1.2, 1.17, 1.19, 10],
-            [1_766_263_600, 1.19, 1.21, 1.18, 1.2, 11],
+          indexerBody([
+            { timestampSec: 1_766_260_000, open: 1.18, high: 1.2, low: 1.17, price: 1.19, volumeUsd: 10 },
+            { timestampSec: 1_766_263_600, open: 1.19, high: 1.21, low: 1.18, price: 1.2, volumeUsd: 11 },
           ])
         );
       }) as unknown as typeof fetch;
       const first = await fetchLivePairPriceHistory(2, '7d', {
         fetchImpl,
         forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
       });
-      const second = await fetchLivePairPriceHistory(2, '7d', { fetchImpl });
+      const second = await fetchLivePairPriceHistory(2, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(second).toBe(first);
       expect(calls).toHaveLength(1);
       nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000 - 1);
-      expect(await fetchLivePairPriceHistory(2, '7d', { fetchImpl })).toBe(first);
+      expect(
+        await fetchLivePairPriceHistory(2, '7d', { fetchImpl, indexerBaseUrl: INDEXER_ORIGIN })
+      ).toBe(first);
       expect(calls).toHaveLength(1);
       nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000);
-      const refreshed = await fetchLivePairPriceHistory(2, '7d', { fetchImpl });
+      const refreshed = await fetchLivePairPriceHistory(2, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
       expect(refreshed).not.toBe(first);
       expect(calls).toHaveLength(2);
     } finally {
@@ -582,15 +582,21 @@ describe('ChartsAndSwapFixes: livePrices', () => {
       return gate;
     }) as unknown as typeof fetch;
     const [left, right] = [
-      fetchSwapPairPriceHistory('STON/GRAM', '30d', { fetchImpl: slowFetch }),
-      fetchSwapPairPriceHistory('STON/GRAM', '30d', { fetchImpl: slowFetch }),
+      fetchSwapPairPriceHistory('STON/GRAM', '30d', {
+        fetchImpl: slowFetch,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      }),
+      fetchSwapPairPriceHistory('STON/GRAM', '30d', {
+        fetchImpl: slowFetch,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      }),
     ];
     expect(dedupeCalls).toHaveLength(1);
     release(
       jsonResponse(
-        geckoBody([
-          [1_766_260_000, 0.39, 0.41, 0.38, 0.4, 10],
-          [1_766_263_600, 0.4, 0.42, 0.39, 0.41, 12],
+        indexerBody([
+          { timestampSec: 1_766_260_000, open: 0.39, high: 0.41, low: 0.38, price: 0.4, volumeUsd: 10 },
+          { timestampSec: 1_766_263_600, open: 0.4, high: 0.42, low: 0.39, price: 0.41, volumeUsd: 12 },
         ])
       )
     );
@@ -601,38 +607,114 @@ describe('ChartsAndSwapFixes: livePrices', () => {
 
     clearLivePricesCache();
     let attempts = 0;
-    const retryFetch = (async () => {
+    const errorFetch = (async () => {
       attempts += 1;
-      if (attempts === 1) return jsonResponse({}, { ok: false, status: 429 });
+      return jsonResponse({}, { ok: false, status: 429 });
+    }) as unknown as typeof fetch;
+    await expect(
+      fetchLivePairPriceHistory(0, '1h', {
+        fetchImpl: errorFetch,
+        forceRefresh: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).resolves.toBeNull();
+    expect(attempts).toBe(1);
+
+    clearLivePricesCache();
+    let throwAttempts = 0;
+    const throwFetch = (async () => {
+      throwAttempts += 1;
+      return jsonResponse({}, { ok: false, status: 500 });
+    }) as unknown as typeof fetch;
+    await expect(
+      fetchSwapPairPriceHistory('STON/USDT', '24h', {
+        fetchImpl: throwFetch,
+        throwOnError: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).rejects.toThrow(/HTTP 500/);
+    expect(throwAttempts).toBe(1);
+  });
+
+  it('keeps swap cache keys isolated from market keys even when pool ids overlap', async () => {
+    const calls: string[] = [];
+    let counter = 0;
+    const fetchImpl = (async (input: unknown) => {
+      calls.push(String(input));
+      counter += 1;
       return jsonResponse(
-        geckoBody([
-          [1_766_260_000, 5, 5.2, 4.9, 5.1, 10],
-          [1_766_260_060, 5.1, 5.3, 5, 5.2, 12],
+        indexerBody([
+          {
+            timestampSec: 1_766_260_000,
+            open: counter,
+            high: counter + 0.2,
+            low: counter - 0.2,
+            price: counter + 0.1,
+            volumeUsd: 10,
+          },
+          {
+            timestampSec: 1_766_263_600,
+            open: counter,
+            high: counter + 0.3,
+            low: counter - 0.1,
+            price: counter + 0.2,
+            volumeUsd: 12,
+          },
         ])
       );
     }) as unknown as typeof fetch;
-    const recovered = await fetchLivePairPriceHistory(0, '1h', {
-      fetchImpl: retryFetch,
+
+    const market = await fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl,
       forceRefresh: true,
+      indexerBaseUrl: INDEXER_ORIGIN,
     });
-    expect(recovered).not.toBeNull();
-    expect(recovered!.points.map((p) => p.price)).toEqual([5.1, 5.2]);
-    expect(attempts).toBe(2);
+    const swap = await fetchSwapPairPriceHistory('GRAM/USDT', '7d', {
+      fetchImpl,
+      forceRefresh: true,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(market).not.toBeNull();
+    expect(swap).not.toBeNull();
+    expect(swap).not.toBe(market);
+    expect(calls).toHaveLength(2);
+
+    expect(
+      await fetchSwapPairPriceHistory('GRAM/USDT', '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).toBe(swap);
+    expect(
+      await fetchLivePairPriceHistory(0, '7d', {
+        fetchImpl,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).toBe(market);
+    expect(calls).toHaveLength(2);
   });
 
   it('returns null without fetching for unsupported market ids (-1, 3, 4, 5, 99) and tsTON/STON', async () => {
     const calls: string[] = [];
     const fetchImpl = (async (input: unknown) => {
       calls.push(String(input));
-      return jsonResponse(geckoBody([[1_766_260_000, 1, 2, 0.5, 1.5, 10]]));
+      return jsonResponse(indexerBody([{ timestampSec: 1_766_260_000, price: 1.5 }]));
     }) as unknown as typeof fetch;
     for (const marketId of [-1, 3, 4, 5, 99]) {
       await expect(
-        fetchLivePairPriceHistory(marketId, '1h', { fetchImpl, forceRefresh: true })
+        fetchLivePairPriceHistory(marketId, '1h', {
+          fetchImpl,
+          forceRefresh: true,
+          indexerBaseUrl: INDEXER_ORIGIN,
+        })
       ).resolves.toBeNull();
     }
     await expect(
-      fetchSwapPairPriceHistory('tsTON/STON', '7d', { fetchImpl, throwOnError: true })
+      fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl,
+        throwOnError: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
     ).resolves.toBeNull();
     expect(calls).toHaveLength(0);
   });
@@ -1020,6 +1102,55 @@ describe('ChartsAndSwapFixes: swapView', () => {
       dom.restore();
     }
   });
+
+  it('swapView: hover replaces the live rate in place and keeps only a compact non-wrapping timestamp', async () => {
+    const dom = installSwapChartDom();
+    try {
+      resetSwapHistoryCache();
+      const state = createSwapViewState();
+      state.chartTimeframe = '7d';
+      const fetchMock = jest.fn(async () =>
+        makeLiveHistory('7d', [
+          [1_800_000_000, 0.4003],
+          [1_800_003_600, 0.408],
+        ])
+      );
+      const ctx = makeSwapCtx(state, 'mainnet', fetchMock);
+      const snapshot = makeLiveSnapshot(0.4003, 2, 1, 1_800_000_000);
+      (ctx as unknown as { livePrices: () => LiveMarketPricesSnapshot }).livePrices = () =>
+        snapshot;
+
+      redrawSwapChart(ctx);
+      await flushAsync();
+      const rateEl = dom.elements.get('swapChartLiveRate')!;
+      const hoverEl = dom.elements.get('swapChartHoverReadout')!;
+      expect(rateEl.textContent).toBe('$0.4003');
+      expect(hoverEl.hidden).toBe(true);
+
+      // Hovering the last point swaps the primary rate in place; the secondary
+      // slot holds only the compact timestamp, never a second full rate.
+      state.chartHoverNormX = 1;
+      redrawSwapChart(ctx);
+      expect(rateEl.textContent).toBe('$0.4080');
+      expect(hoverEl.hidden).toBe(false);
+      expect(hoverEl.textContent).toMatch(/\d{2}:\d{2}/);
+      expect(hoverEl.textContent).not.toContain('$');
+      const readoutText = `${dom.elements.get('swapChartPairLabel')!.textContent} ${rateEl.textContent} ${hoverEl.textContent} ${dom.elements.get('swapChartSource')!.textContent}`;
+      expect(readoutText.split('$0.4080').length - 1).toBe(1);
+      expect(readoutText).not.toContain('$0.4003');
+      expect(dom.elements.get('swapChartSource')!.textContent).toContain('STON.fi');
+
+      // Leaving the chart restores the live rate and hides the timestamp slot.
+      state.chartHoverNormX = null;
+      redrawSwapChart(ctx);
+      expect(rateEl.textContent).toBe('$0.4003');
+      expect(hoverEl.hidden).toBe(true);
+      expect(hoverEl.textContent).toBe('');
+    } finally {
+      resetSwapHistoryCache();
+      dom.restore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1255,7 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
     const providerEnd = Math.floor(Date.UTC(2026, 11, 20, 12, 0, 0) / 1000);
     const history: LivePriceHistoryResult = {
       timeframe: '1y',
-      source: 'geckoterminal',
+      source: 'indexer',
       points: [{ timestampSec: providerEnd, price: 5.0 }],
     };
     const snapshot = makeLiveSnapshot(5.5, 6.0, 1, fetchedAt);
@@ -1701,9 +1832,9 @@ describe('#65r hardening regressions', () => {
   });
 
   it('livePrices: throwOnError rejects on HTTP 500 and forceRefresh guards stale responses', async () => {
-    const ohlcvBody = (rows: Array<Array<number | string>>) => ({
-      data: { id: 'pool', type: 'ohlcv_request_response', attributes: { ohlcv_list: rows } },
-    });
+    const ohlcvBody = (
+      rows: Array<{ timestampSec: number; open: number; high: number; low: number; price: number; volumeUsd: number }>
+    ) => ({ points: rows });
     const serverErrFetch = (async () =>
       jsonResponse({}, { ok: false, status: 500 })) as unknown as typeof fetch;
     await expect(
@@ -1736,8 +1867,8 @@ describe('#65r hardening regressions', () => {
     resolveFast(
       jsonResponse(
         ohlcvBody([
-          [1_766_260_000, 6.0, 6.1, 5.9, 6.05, 10],
-          [1_766_263_600, 6.05, 6.2, 6.0, 6.15, 12],
+          { timestampSec: 1_766_260_000, open: 6.0, high: 6.1, low: 5.9, price: 6.05, volumeUsd: 10 },
+          { timestampSec: 1_766_263_600, open: 6.05, high: 6.2, low: 6.0, price: 6.15, volumeUsd: 12 },
         ])
       )
     );
@@ -1745,8 +1876,8 @@ describe('#65r hardening regressions', () => {
     resolveSlow(
       jsonResponse(
         ohlcvBody([
-          [1_766_260_000, 4.0, 4.1, 3.9, 4.05, 10],
-          [1_766_263_600, 4.05, 4.2, 4.0, 4.15, 12],
+          { timestampSec: 1_766_260_000, open: 4.0, high: 4.1, low: 3.9, price: 4.05, volumeUsd: 10 },
+          { timestampSec: 1_766_263_600, open: 4.05, high: 4.2, low: 4.0, price: 4.15, volumeUsd: 12 },
         ])
       )
     );
@@ -1973,7 +2104,7 @@ describe('#65r hardening regressions', () => {
 
       const history: LivePriceHistoryResult = {
         timeframe: '7d',
-        source: 'geckoterminal',
+        source: 'indexer',
         points: [
           { timestampSec: 1_799_996_400, price: 5.0, open: 4.9, high: 5.1, low: 4.85, volumeUsd: 10 },
         ],
@@ -1990,5 +2121,93 @@ describe('#65r hardening regressions', () => {
     } finally {
       (globalThis as { document?: unknown }).document = origDocument;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Mobile UX/layout contracts: trade stacking, swap order, zero-shift readouts
+// ---------------------------------------------------------------------------
+
+describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
+  const css = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/app.css'), 'utf8');
+
+  function braceBlock(source: string, marker: string): string {
+    const start = source.indexOf(marker);
+    if (start < 0) return '';
+    const open = source.indexOf('{', start);
+    if (open < 0) return '';
+    let depth = 0;
+    for (let i = open; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1;
+      else if (source[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(open + 1, i);
+      }
+    }
+    return '';
+  }
+
+  it('app.css: braces balanced and every z-index stays at or below 200', () => {
+    let depth = 0;
+    for (const ch of css) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') depth -= 1;
+      expect(depth).toBeGreaterThanOrEqual(0);
+    }
+    expect(depth).toBe(0);
+    const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
+    expect(zIndexes.length).toBeGreaterThan(0);
+    expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
+  });
+
+  it('app.css: trade chart card stacks above the lower position card, and mobile timeframe menu is bounded', () => {
+    expect(css).toMatch(
+      /\.exchange-chart-card,\s*\.glass-card\.exchange-chart-card\s*\{[^}]*position:\s*relative;\s*z-index:\s*20;/s
+    );
+    expect(css).toMatch(
+      /\.exchange-bottom-card,\s*\.glass-card\.exchange-bottom-card\s*\{[^}]*position:\s*relative;\s*z-index:\s*1;/s
+    );
+    const mobile = braceBlock(css, '@media (max-width: 720px)');
+    expect(mobile).toContain('.chart-popover-menu');
+    expect(mobile).toMatch(
+      /\.chart-popover-menu[^{]*\{[^}]*max-height:\s*240px;/s
+    );
+    expect(mobile).toMatch(
+      /\.chart-popover-menu[^{]*\{[^}]*overflow-y:\s*auto;/s
+    );
+    expect(mobile).toMatch(/left:\s*0;\s*right:\s*auto;/);
+    expect(mobile).toMatch(/max-width:\s*calc\(100vw - 24px\)/);
+    expect(mobile).toMatch(/\.exchange-chart-card[^{]*\{[^}]*padding:\s*14px 12px;/s);
+    expect(mobile).toMatch(/\.pool-chart-canvas\s*\{[^}]*width:\s*100%/s);
+  });
+
+  it('app.css: mobile swap stacks form before chart and readout bars are fixed-height single-row', () => {
+    const mobileSwap = braceBlock(css, '@media (max-width: 900px)');
+    expect(mobileSwap).toMatch(/\.swap-grid\s+\.swap-ticket-card\s*\{\s*order:\s*1;/);
+    expect(mobileSwap).toMatch(/\.swap-grid\s+\.swap-chart-card\s*\{\s*order:\s*2;/);
+    // Desktop two-column swap grid stays chart left / form right.
+    expect(css).toMatch(
+      /\.exchange-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*2fr\)\s*minmax\(320px,\s*1fr\)/s
+    );
+    // Single-row fixed-height readouts prevent any canvas jump while scrubbing.
+    expect(css).toMatch(
+      /\.chart-readout-bar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*height:\s*26px;[^}]*overflow:\s*hidden;/s
+    );
+    expect(css).toMatch(
+      /\.swap-chart-readout\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*height:\s*28px;[^}]*overflow:\s*hidden;/s
+    );
+    expect(css).toMatch(/\.swap-chart-hover-readout\s*\{[^}]*white-space:\s*nowrap;/s);
+    expect(css).toMatch(/\.swap-chart-readout\s+\.chart-source-tag\s*\{[^}]*flex:\s*0 0 auto/s);
+  });
+
+  it('tradeView: readout updates hover time in place without replacing the readout node', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/tradeView.ts'),
+      'utf8'
+    );
+    expect(src).toContain("const readout = el('div', 'chart-readout-bar')");
+    expect(src).toContain("const hoverTime = el('span', 'mono', '')");
+    expect(src).toMatch(/timeNode\.textContent\s*=/);
+    expect(src).not.toMatch(/timeNode\.(?:style|className|hidden)/);
   });
 });
