@@ -25,6 +25,7 @@ import {
   packDepositColForwardPayload,
   packJettonDerivation,
   packLiquidateForwardPayload,
+  packPoolSetSecurityGuards,
   packRepayForwardPayload,
   packSupplyForwardPayload,
 } from '../wrappers/IsolatedPool';
@@ -55,6 +56,7 @@ import {
   DEFAULT_TIMELOCK_DELAY,
   GuardianTimelock,
   guardianTimelockConfigToCell,
+  hashGovQueuePayload,
 } from '../wrappers/GuardianTimelock';
 import { OracleEpoch, oracleEpochConfigToCell } from '../wrappers/OracleEpoch';
 
@@ -1534,9 +1536,9 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect(guards.anchorColPriceWad).toBe(5_500_000_000_000_000_000n);
       expect(guards.anchorLoanPriceWad).toBe(1n * WAD);
 
-      // Genuine >15% (>20% band) crash: liquidations are risk-reducing and
-      // succeed with the fresh signed dual-oracle proof, advancing anchors.
-      const crash15Price = 4_300_000_000_000_000_000n;
+      // Genuine within-band (-18.2%, <=20%) crash: liquidations are risk-reducing,
+      // succeed with the fresh signed dual-oracle proof, and advance anchors.
+      const crash15Price = 4_500_000_000_000_000_000n;
       const proofCrash15 = await pushOracleEpoch(env, 5n, crash15Price, 1n * WAD);
       await mintJettons(env, env.loanMaster, env.liquidator.address, 5_000n * pow10(6));
       const liqJW = deriveMockJettonWalletAddress(
@@ -1564,8 +1566,8 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect(guards.anchorColPriceWad).toBe(crash15Price);
       expect(guards.anchorLoanPriceWad).toBe(1n * WAD);
 
-      // Genuine >50% crash liquidation of Carol's 35k USDT debt also succeeds
-      // and advances anchors to the crash price (no 24-48h freeze).
+      // Genuine >50% crash liquidation of Carol's 35k USDT debt also succeeds,
+      // but out-of-band risk-reducing prices MUST preserve anchors (no poison).
       const crash50Price = 1_800_000_000_000_000_000n;
       const proofCrash50 = await pushOracleEpoch(env, 6n, crash50Price, 1n * WAD);
       await mintJettons(env, env.loanMaster, env.liquidator.address, 50_000n * pow10(6));
@@ -1586,11 +1588,11 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect(carolAfterLiq.colShares).toBeLessThan(carolColBefore);
       expect((await env.pool.getEscrowCounts()).escrowLiq).toBe(0);
       guards = await env.pool.getSecurityGuards();
-      expect(guards.anchorColPriceWad).toBe(crash50Price);
+      expect(guards.anchorColPriceWad).toBe(crash15Price);
       expect(guards.anchorLoanPriceWad).toBe(1n * WAD);
 
       // Emergency exit (0-debt) with a fresh signed proof succeeds even on a
-      // >50% crash and advances anchors instead of tripping the price-jump CB.
+      // >50% crash, but out-of-band prices MUST preserve anchors.
       const crashExitPrice = 1_500_000_000_000_000_000n;
       const proofCrashExit = await pushOracleEpoch(env, 7n, crashExitPrice, 1n * WAD);
       const daveShares = (await davePos.pos.getPositionState()).colShares;
@@ -1606,7 +1608,16 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect(findExitCode(exitRes.transactions, davePos.pos.address, Opcodes.POS_EMERGENCY_EXIT)).toBe(0);
       expect((await davePos.pos.getPositionState()).colShares).toBe(0n);
       guards = await env.pool.getSecurityGuards();
-      expect(guards.anchorColPriceWad).toBe(crashExitPrice);
+      expect(guards.anchorColPriceWad).toBe(crash15Price);
+      expect(guards.anchorLoanPriceWad).toBe(1n * WAD);
+
+      // Regression R-9: after out-of-band liquidations/emergency exits, a subsequent
+      // borrow at the preserved within-band price still passes (anchors were not poisoned).
+      const proofRecover = await pushOracleEpoch(env, 8n, crash15Price, 1n * WAD);
+      const recoverBorrow = await doBorrow(env, env.alice, alicePos, 100n * pow10(6), proofRecover);
+      expect(findExitCode(recoverBorrow.transactions, alicePos.pos.address, Opcodes.POS_BORROW)).toBe(0);
+      guards = await env.pool.getSecurityGuards();
+      expect(guards.anchorColPriceWad).toBe(crash15Price);
       expect(guards.anchorLoanPriceWad).toBe(1n * WAD);
     });
 
@@ -1966,6 +1977,137 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect((await env.pool.getPoolState()).paused).toBe(true);
     });
 
+    it('M-1: split small bad-debt liquidations trigger cumulative badDebtAutoPauseBps identically to one large event', async () => {
+      const env = await setupPoolEnv(codes, 'bad-debt-split');
+      await supplyLoan(env, env.supplier, 100_000n * pow10(6));
+      await depositCol(env, env.alice, 1_000n * pow10(9));
+      await depositCol(env, env.bob, 1_000n * pow10(9));
+      const alicePos = await initPos(env, env.alice, 'bds-alice');
+      const bobPos = await initPos(env, env.bob, 'bds-bob');
+
+      const proof = await pushOracleEpoch(env, 1n, 5n * WAD, 1n * WAD);
+      await setGuards(env, { badDebtAutoPauseBps: 200 }); // 2% of 100,000 USDT = 2,000 USDT
+      const aliceBorrow = await doBorrow(env, env.alice, alicePos, 2_500n * pow10(6), proof);
+      expect(findExitCode(aliceBorrow.transactions, alicePos.pos.address, Opcodes.POS_BORROW)).toBe(0);
+      const bobBorrow = await doBorrow(env, env.bob, bobPos, 2_500n * pow10(6), proof);
+      expect(findExitCode(bobBorrow.transactions, bobPos.pos.address, Opcodes.POS_BORROW)).toBe(0);
+
+      const crashProof = await pushOracleEpoch(env, 2n, 1_200_000_000_000_000_000n, 1n * WAD);
+      await mintJettons(env, env.loanMaster, env.liquidator.address, 10_000n * pow10(6));
+      const liqJW = deriveMockJettonWalletAddress(
+        env.liquidator.address,
+        env.loanMaster.address,
+        codes.jettonWallet
+      );
+
+      // First small bad-debt liquidation socializes some debt, but stays below 2%.
+      const liq1Op = env.opCounter++;
+      const liq1 = await sendWalletTransfer(env.bc, liqJW, env.liquidator, {
+        queryId: liq1Op,
+        amount: 3_000n * pow10(6),
+        destination: env.pool.address,
+        responseDestination: env.liquidator.address,
+        forwardTonAmount: 200_000_000n,
+        forwardPayload: packLiquidateForwardPayload(liq1Op, env.bob.address, 1n, crashProof),
+      });
+      expect(findExitCode(liq1.transactions, env.pool.address, Opcodes.LIQ_SETTLE)).toBe(0);
+      const st1 = await env.pool.getPoolState();
+      expect(st1.badDebtSocialized).toBeGreaterThan(0n);
+      expect(st1.badDebtSocialized * 10_000n).toBeLessThanOrEqual(100_000n * pow10(6) * 200n);
+      expect(st1.paused).toBe(false);
+
+      // Second small bad-debt liquidation pushes cumulative socialized bad debt above 2%.
+      const liq2Op = env.opCounter++;
+      const liq2 = await sendWalletTransfer(env.bc, liqJW, env.liquidator, {
+        queryId: liq2Op,
+        amount: 3_000n * pow10(6),
+        destination: env.pool.address,
+        responseDestination: env.liquidator.address,
+        forwardTonAmount: 200_000_000n,
+        forwardPayload: packLiquidateForwardPayload(liq2Op, env.alice.address, 1n, crashProof),
+      });
+      expect(findExitCode(liq2.transactions, env.pool.address, Opcodes.LIQ_SETTLE)).toBe(0);
+      const st2 = await env.pool.getPoolState();
+      expect(st2.badDebtSocialized).toBeGreaterThan(st1.badDebtSocialized);
+      expect(st2.badDebtSocialized * 10_000n).toBeGreaterThan(100_000n * pow10(6) * 200n);
+      expect(st2.paused).toBe(true);
+    });
+
+    it('R-5: resettable badDebtPauseBaseline on unpause: small new bad debt does not re-pause while cumulative threshold does', async () => {
+      const env = await setupPoolEnv(codes, 'bad-debt-baseline');
+      const dave = await env.bc.treasury('r5-dave');
+      await supplyLoan(env, env.supplier, 100_000n * pow10(6));
+      await depositCol(env, env.alice, 1_000n * pow10(9));
+      await depositCol(env, env.bob, 1_000n * pow10(9));
+      await depositCol(env, env.carol, 50n * pow10(9));
+      await depositCol(env, dave, 1_000n * pow10(9));
+      const alicePos = await initPos(env, env.alice, 'r5-alice');
+      const bobPos = await initPos(env, env.bob, 'r5-bob');
+      const carolPos = await initPos(env, env.carol, 'r5-carol');
+      const davePos = await initPos(env, dave, 'r5-dave');
+
+      const proof = await pushOracleEpoch(env, 1n, 5n * WAD, 1n * WAD);
+      await setGuards(env, { badDebtAutoPauseBps: 200 }); // 2%
+      for (const [owner, pos, amt] of [
+        [env.alice, alicePos, 2_500n * pow10(6)],
+        [env.bob, bobPos, 2_500n * pow10(6)],
+        [env.carol, carolPos, 100n * pow10(6)],
+        [dave, davePos, 3_500n * pow10(6)],
+      ] as Array<[any, any, bigint]>) {
+        const brw = await doBorrow(env, owner, pos, amt, proof);
+        expect(findExitCode(brw.transactions, pos.pos.address, Opcodes.POS_BORROW)).toBe(0);
+      }
+
+      const crashProof = await pushOracleEpoch(env, 2n, 1_200_000_000_000_000_000n, 1n * WAD);
+      await mintJettons(env, env.loanMaster, env.liquidator.address, 30_000n * pow10(6));
+      const liqJW = deriveMockJettonWalletAddress(
+        env.liquidator.address,
+        env.loanMaster.address,
+        codes.jettonWallet
+      );
+      const liquidate = async (target: Address, payAmt: bigint) => {
+        const op = env.opCounter++;
+        const res = await sendWalletTransfer(env.bc, liqJW, env.liquidator, {
+          queryId: op,
+          amount: payAmt,
+          destination: env.pool.address,
+          responseDestination: env.liquidator.address,
+          forwardTonAmount: 200_000_000n,
+          forwardPayload: packLiquidateForwardPayload(op, target, 1n, crashProof),
+        });
+        expect(findExitCode(res.transactions, env.pool.address, Opcodes.LIQ_SETTLE)).toBe(0);
+      };
+
+      // Two split bad-debt liquidations accumulate and trip the 2% auto-pause.
+      await liquidate(env.bob.address, 3_000n * pow10(6));
+      expect((await env.pool.getPoolState()).paused).toBe(false);
+      await liquidate(env.alice.address, 3_000n * pow10(6));
+      const stPaused = await env.pool.getPoolState();
+      expect(stPaused.paused).toBe(true);
+      const baselineBefore = stPaused.badDebtSocialized;
+      expect(baselineBefore).toBeGreaterThan(0n);
+      expect(await env.pool.getBadDebtPauseBaseline()).toBe(0n);
+
+      // Guardian unpauses; baseline resets to cumulative socialized bad debt.
+      await env.pool.sendSetPause(env.guardian.getSender(), 80_000_000n, env.opCounter++, false);
+      expect((await env.pool.getPoolState()).paused).toBe(false);
+      expect(await env.pool.getBadDebtPauseBaseline()).toBe(baselineBefore);
+
+      // Small new bad debt (Carol ~54 USDT) stays below 2% of ~97k -> must NOT re-pause.
+      await liquidate(env.carol.address, 1_000n * pow10(6));
+      const stSmall = await env.pool.getPoolState();
+      expect(stSmall.badDebtSocialized).toBeGreaterThan(baselineBefore);
+      expect(stSmall.paused).toBe(false);
+
+      // New cumulative bad debt since baseline (Dave ~2.5k USDT) exceeds 2% -> MUST re-pause.
+      await liquidate(dave.address, 4_000n * pow10(6));
+      const stRepaused = await env.pool.getPoolState();
+      expect(stRepaused.badDebtSocialized).toBeGreaterThan(
+        baselineBefore + 2_000n * pow10(6)
+      );
+      expect(stRepaused.paused).toBe(true);
+    });
+
     it('SIM-H4: standard 0.15 TON forward liquidates with direct collateral delivery while low-gas settle falls back to refundC', async () => {
       const env = await setupPoolEnv(codes, 'sim-h4-direct');
       await supplyLoan(env, env.supplier, 20_000n * pow10(6));
@@ -2098,6 +2240,177 @@ describe('ProtocolRegistry & Lazy On-Chain Security Guards', () => {
       expect(await env.pool.getRefundBalances(aliceHash)).toEqual(pendingAlice);
       expect(await env.pool.getPendingRefund(bobHash)).toEqual({ refundL: 0n, refundC: 0n });
       expect(await env.pool.getPendingRefund(0n)).toEqual({ refundL: 0n, refundC: 0n });
+    });
+
+    it('M-3: timelocked OP_POOL_SET_SECURITY_GUARDS via GuardianTimelock re-anchors and unblocks OP_BRW_REQ after >20% price jump', async () => {
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('m3-deployer');
+      const oracleTreasury = await bc.treasury('m3-oracle');
+      const supplier = await bc.treasury('m3-supplier');
+      const alice = await bc.treasury('m3-alice');
+      const relayer = await bc.treasury('m3-relayer');
+
+      const guardianCode = await compileTolk('contracts/guardian_timelock.tolk');
+      const govSeed0 = makeSeed('m3-gov-pk-0');
+      const govSeed1 = makeSeed('m3-gov-pk-1');
+      const govKey0 = XmssKeypair.createFastForTesting(makeSeed('m3-gov-ms-0'), govSeed0, 4, [0, 1]);
+      const govKey1 = XmssKeypair.createFastForTesting(makeSeed('m3-gov-ms-1'), govSeed1, 4, [0, 1]);
+      const guardianContract = bc.openContract(
+        GuardianTimelock.createFromConfig(
+          {
+            networkId: NETWORK_ID,
+            threshold: 2,
+            delaySec: DEFAULT_TIMELOCK_DELAY,
+            signers: [
+              { signerId: 0, xmssRoot: govKey0.root, pkSeed: govSeed0, height: 4 },
+              { signerId: 1, xmssRoot: govKey1.root, pkSeed: govSeed1, height: 4 },
+            ],
+          },
+          guardianCode
+        )
+      );
+      await guardianContract.sendDeploy(deployer.getSender(), 500_000_000n);
+
+      const loanMaster = bc.openContract(
+        MockJettonMaster.createFromConfig(
+          {
+            admin: deployer.address,
+            content: beginCell().storeStringTail('USDT').endCell(),
+            walletCode: codes.jettonWallet,
+          },
+          codes.jettonMaster
+        )
+      );
+      const colMaster = bc.openContract(
+        MockJettonMaster.createFromConfig(
+          {
+            admin: deployer.address,
+            content: beginCell().storeStringTail('TON').endCell(),
+            walletCode: codes.jettonWallet,
+          },
+          codes.jettonMaster
+        )
+      );
+      await loanMaster.sendDeploy(deployer.getSender(), 200_000_000n);
+      await colMaster.sendDeploy(deployer.getSender(), 200_000_000n);
+
+      const pool = bc.openContract(
+        IsolatedPool.createFromConfig(
+          {
+            market: MARKET_TON_USDT,
+            guardianAddr: guardianContract.address,
+            oracleAddr: oracleTreasury.address,
+            deployerAddr: deployer.address,
+            userPosCode: codes.pos,
+            initialLastAccrualTs: bc.now!,
+            initialRStarWad: 100_000_000_000_000_000n,
+            initialSecurityGuards: {
+              maxPriceJumpBps: 2000, // 20%
+              anchorColPriceWad: 5n * WAD,
+              anchorLoanPriceWad: 1n * WAD,
+              maxSingleBorrow: 0n,
+              maxSingleWithdraw: 0n,
+              badDebtAutoPauseBps: 0,
+            },
+          },
+          codes.pool
+        )
+      );
+      await pool.sendDeploy(deployer.getSender(), 300_000_000n);
+      const poolLoanJW = deriveMockJettonWalletAddress(pool.address, loanMaster.address, codes.jettonWallet);
+      const poolColJW = deriveMockJettonWalletAddress(pool.address, colMaster.address, codes.jettonWallet);
+      await pool.sendSetJettonWallets(deployer.getSender(), 50_000_000n, {
+        opId: 1n,
+        loanJettonWallet: poolLoanJW,
+        colJettonWallet: poolColJW,
+        derivation: packJettonDerivation({
+          loanJettonMaster: loanMaster.address,
+          colJettonMaster: colMaster.address,
+          loanWalletCode: codes.jettonWallet,
+          colWalletCode: codes.jettonWallet,
+          hasSilentBounceFlag: true,
+          layout: 0,
+        }),
+      });
+
+      const env: PoolEnv = {
+        bc,
+        deployer,
+        guardian: relayer,
+        oracleTreasury,
+        supplier,
+        alice,
+        bob: relayer,
+        carol: relayer,
+        liquidator: relayer,
+        loanMaster,
+        colMaster,
+        pool,
+        poolLoanJW,
+        poolColJW,
+        posCode: codes.pos,
+        walletCode: codes.jettonWallet,
+        opCounter: 10n,
+      };
+      await supplyLoan(env, supplier, 20_000n * pow10(6));
+      await depositCol(env, alice, 1_000n * pow10(9));
+      const alicePos = await initPos(env, alice, 'm3-alice-pos');
+
+      // Jump price +40% (5 WAD -> 7 WAD, > 20% maxPriceJumpBps)
+      const jumpProof = await pushOracleEpoch(env, 1n, 7n * WAD, 1n * WAD);
+
+      // Borrow is blocked (pool sends OP_BRW_NACK, debt remains 0)
+      const blockedBrw = await doBorrow(env, alice, alicePos, 500n * pow10(6), jumpProof);
+      expect(findTx(blockedBrw.transactions, alicePos.pos.address, Opcodes.BRW_NACK)).toBeDefined();
+      expect((await alicePos.pos.getPositionState()).debtShares).toBe(0n);
+
+      // Queue timelocked OP_POOL_SET_SECURITY_GUARDS re-anchoring to 7 WAD
+      const reanchorPayload = packPoolSetSecurityGuards({
+        opId: 9001n,
+        maxPriceJumpBps: 2000,
+        anchorColPriceWad: 7n * WAD,
+        anchorLoanPriceWad: 1n * WAD,
+        maxSingleBorrow: 0n,
+        maxSingleWithdraw: 0n,
+        badDebtAutoPauseBps: 0,
+      });
+      const vu = bc.now! + 600;
+      const qHash = hashGovQueuePayload({
+        opId: 9002n,
+        target: pool.address,
+        valueCoins: 80_000_000n,
+        delayOverride: 0,
+        opPayload: reanchorPayload,
+      });
+      const sig0 = govKey0.sign(0, vu, computeMsgHashForAddress(guardianContract.address, NETWORK_ID, 0, vu, qHash));
+      const sig1 = govKey1.sign(0, vu, computeMsgHashForAddress(guardianContract.address, NETWORK_ID, 0, vu, qHash));
+      const qRes = await guardianContract.sendQueue(relayer.getSender(), 600_000_000n, {
+        opId: 9002n,
+        target: pool.address,
+        valueCoins: 80_000_000n,
+        delayOverride: 0,
+        opPayload: reanchorPayload,
+        sigs: [
+          { signerId: 0, signature: sig0 },
+          { signerId: 1, signature: sig1 },
+        ],
+      });
+      expect(findExitCode(qRes.transactions, guardianContract.address, Opcodes.GOV_QUEUE)).toBe(0);
+
+      // Advance past timelock delay and execute permissionlessly
+      bc.now! += DEFAULT_TIMELOCK_DELAY + 1;
+      const execRes = await guardianContract.sendExecute(relayer.getSender(), 250_000_000n, 9003n, 1n);
+      expect(findExitCode(execRes.transactions, guardianContract.address, Opcodes.GOV_EXECUTE)).toBe(0);
+      expect(findExitCode(execRes.transactions, pool.address, Opcodes.POOL_SET_SECURITY_GUARDS)).toBe(0);
+      expect((await pool.getSecurityGuards()).anchorColPriceWad).toBe(7n * WAD);
+
+      // Push fresh oracle epoch at 7 WAD (after timelock warp) and confirm borrow now succeeds!
+      const freshProof = await pushOracleEpoch(env, 2n, 7n * WAD, 1n * WAD);
+      const okBrw = await doBorrow(env, alice, alicePos, 500n * pow10(6), freshProof);
+      expect(findExitCode(okBrw.transactions, alicePos.pos.address, Opcodes.POS_BORROW)).toBe(0);
+      expect(findTx(okBrw.transactions, pool.address, Opcodes.BRW_RELEASE)).toBeDefined();
+      expect((await alicePos.pos.getPositionState()).debtShares).toBeGreaterThan(0n);
     });
   });
 

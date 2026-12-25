@@ -18,6 +18,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::address::{Hash32, TonAddress};
+use crate::daemon::log_warn;
 use crate::error::{CoreError, CoreResult};
 use crate::ton::cell::{Cell, CellBuilder};
 use crate::ton::payloads::{pack_quorum_sig_list_cell, QuorumSigEntry};
@@ -645,6 +646,55 @@ impl ProtocolRegistryClient {
     }
 }
 
+/// Maximum supported off-chain market id + 1 (`0..=31`).
+pub const MAX_REGISTRY_MARKETS: u16 = 32;
+/// Canonical protocol markets always resolved via `ProtocolRegistry`.
+pub const CANONICAL_MARKET_IDS: [u16; 3] = [0, 1, 2];
+
+/// Resolves canonical markets `0..=2` plus only the explicitly configured
+/// optional markets (`3..=31`). This prevents the 3-market Testnet registry
+/// from being polled for all 32 market ids on every tick (29x `NotFound` RPC
+/// storm, M1).
+///
+/// RPC errors on optional markets `>= 3` are logged as degraded and skipped so
+/// canonical markets `0..=2` keep operating. Errors resolving canonical markets
+/// (including `NotFound`) fail closed and are propagated as errors.
+pub async fn resolve_registry_markets_selected<I>(
+    client: &ProtocolRegistryClient,
+    optional_market_ids: I,
+    service: &str,
+) -> CoreResult<RegistrySnapshot>
+where
+    I: IntoIterator<Item = u16>,
+{
+    let info = client.get_registry_info().await?;
+    let mut ids: Vec<u16> = CANONICAL_MARKET_IDS.to_vec();
+    for market_id in optional_market_ids {
+        if (3..MAX_REGISTRY_MARKETS).contains(&market_id) && !ids.contains(&market_id) {
+            ids.push(market_id);
+        }
+    }
+    ids.sort_unstable();
+    let mut markets = Vec::with_capacity(ids.len());
+    for market_id in ids {
+        match client.resolve_market(market_id).await {
+            Ok(market) => markets.push(market),
+            Err(CoreError::NotFound(_)) if market_id >= 3 => continue,
+            Err(err) if market_id >= 3 => {
+                log_warn(
+                    service,
+                    &format!(
+                        "optional market {market_id} registry resolution degraded: {err} — skipping optional market"
+                    ),
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(RegistrySnapshot { info, markets })
+}
+
 // ============================================================================
 // OP_GOV_INSTANT_PAUSE payload hash + unsigned BOC proposal builder
 // ============================================================================
@@ -796,6 +846,8 @@ pub fn build_gov_instant_pause_proposal(
 mod tests {
     use super::*;
     use crate::ton::cell::CellBuilder;
+    use crate::ton::stack::{GetMethodResult, SendBocResult};
+    use async_trait::async_trait;
 
     fn addr(byte: u8) -> TonAddress {
         TonAddress::new(0, [byte; 32])
@@ -1090,5 +1142,123 @@ mod tests {
         // Masterchain target rejected (T-08).
         assert!(compute_gov_instant_pause_payload_hash(op_id, &TonAddress::new(-1, [0u8; 32])).is_err());
         assert!(build_gov_instant_pause_unsigned_body(op_id, &TonAddress::new(-1, [0u8; 32])).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_registry_markets_selected_fails_closed_on_canonical_not_found_and_skips_optional() {
+        struct SelectedRegistryTransport {
+            missing_market: Option<u16>,
+        }
+        #[async_trait]
+        impl TonRpcTransport for SelectedRegistryTransport {
+            async fn run_get_method(
+                &self,
+                _address: &TonAddress,
+                method: &str,
+                stack: Vec<StackValue>,
+            ) -> CoreResult<GetMethodResult> {
+                match method {
+                    "getRegistryInfo" => Ok(GetMethodResult {
+                        exit_code: 0,
+                        gas_used: None,
+                        stack: vec![
+                            StackValue::int(2),
+                            StackValue::int(1),
+                            StackValue::Slice(address_slice_boc(&addr(0xa1))),
+                            StackValue::Slice(address_slice_boc(&addr(0xa2))),
+                            StackValue::Slice(address_slice_boc(&addr(0xa3))),
+                            StackValue::int(6),
+                        ],
+                    }),
+                    "getLatestMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => panic!("expected int market id"),
+                        };
+                        if self.missing_market == Some(market_id) || market_id >= 3 {
+                            return Ok(GetMethodResult {
+                                exit_code: 0,
+                                gas_used: None,
+                                stack: vec![
+                                    StackValue::bool(false),
+                                    StackValue::int(0),
+                                    StackValue::Slice(address_slice_boc(&TonAddress::zero())),
+                                    StackValue::int(0),
+                                    StackValue::Slice(addr_none_boc()),
+                                    StackValue::int(0),
+                                ],
+                            });
+                        }
+                        let pool = addr(0x10 + market_id as u8);
+                        Ok(GetMethodResult {
+                            exit_code: 0,
+                            gas_used: None,
+                            stack: vec![
+                                StackValue::bool(true),
+                                StackValue::int(2),
+                                StackValue::Slice(address_slice_boc(&pool)),
+                                StackValue::int(0),
+                                StackValue::Null,
+                                StackValue::int(0),
+                            ],
+                        })
+                    }
+                    "getMarketVersion" => {
+                        let market_id = match &stack[0] {
+                            StackValue::Int(i) => i.to_u16().unwrap(),
+                            _ => panic!("expected int market id"),
+                        };
+                        let pool = addr(0x10 + market_id as u8);
+                        Ok(GetMethodResult {
+                            exit_code: 0,
+                            gas_used: None,
+                            stack: vec![
+                                StackValue::bool(true),
+                                StackValue::Slice(address_slice_boc(&pool)),
+                                StackValue::int(0),
+                                StackValue::Slice(addr_none_boc()),
+                                StackValue::int(0xaa),
+                                StackValue::int(1_700_000_000),
+                                StackValue::int(1_800_000_000),
+                            ],
+                        })
+                    }
+                    other => Err(CoreError::Protocol(format!("unexpected {other}"))),
+                }
+            }
+            async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+                Ok(SendBocResult {
+                    accepted: true,
+                    hash: None,
+                })
+            }
+        }
+
+        // Canonical market 1 missing -> CoreError::NotFound must propagate (fail closed).
+        let client_missing = ProtocolRegistryClient::new(
+            Arc::new(SelectedRegistryTransport {
+                missing_market: Some(1),
+            }),
+            addr(0x99),
+        )
+        .unwrap();
+        let err = resolve_registry_markets_selected(&client_missing, [3u16], "test")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "expected NotFound, got {err:?}");
+
+        // Canonical 0..=2 present, optional market 3 missing -> skipped cleanly.
+        let client_ok = ProtocolRegistryClient::new(
+            Arc::new(SelectedRegistryTransport {
+                missing_market: None,
+            }),
+            addr(0x99),
+        )
+        .unwrap();
+        let snap = resolve_registry_markets_selected(&client_ok, [3u16], "test")
+            .await
+            .unwrap();
+        let ids: Vec<u16> = snap.markets.iter().map(|m| m.market_id).collect();
+        assert_eq!(ids, vec![0, 1, 2]);
     }
 }

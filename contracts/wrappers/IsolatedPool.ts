@@ -117,7 +117,10 @@ export function buildIsolatedPoolData(cfg: IsolatedPoolInitConfig): Cell {
     .storeUint(0, 128) // cShares
     .storeUint(0, 128) // accountedLExtra
     .storeUint(0, 128) // accountedCExtra
+    .storeUint(0, 32)  // skimSeq
+    .storeUint(0n, 128) // badDebtPauseBaseline
     .storeBit(false)   // recentSettled map<uint64, RecentSettledEntry>
+    .storeBit(false)   // settledArchive map<uint64, RecentSettledEntry>
     .endCell();
 
   const nowFallback = cfg.initialLastAccrualTs ?? Math.floor(Date.now() / 1000);
@@ -176,6 +179,7 @@ export function buildIsolatedPoolData(cfg: IsolatedPoolInitConfig): Cell {
     .storeInt(0, 32)   // networkId
     .storeUint(0, 256) // tep911BackupHash
     .storeRef(emptySlots)
+    .storeBit(false)   // retiredRoots map<uint256, bool>
     .endCell();
 
   const addresses = beginCell()
@@ -295,7 +299,7 @@ export function buildIsolatedPoolData(cfg: IsolatedPoolInitConfig): Cell {
     .storeBit(false) // processedOps (map<uint256, uint32>)
     .storeUint(0, 32) // processedCount
     .storeUint(1n, 64) // nextTransferTag
-    .storeBit(false) // transferTags (map<uint64, uint64>)
+    .storeBit(false) // transferTags (map<uint64, uint256>)
     .endCell();
 
   const sunsetBit = cfg.initialSunsetMode ? 0x8000 : 0;
@@ -591,6 +595,14 @@ export function packLockExpiredNotify(targetOpId: bigint, ownerHash: bigint): Ce
     .endCell();
 }
 
+export function packPoolRecoverSilentBounce(opId: bigint, tag: bigint): Cell {
+  return beginCell()
+    .storeUint(Opcodes.POOL_RECOVER_SILENT_BOUNCE, 32)
+    .storeUint(opId, 64)
+    .storeUint(tag, 64)
+    .endCell();
+}
+
 // Forward payload builders for TEP-74 OP_JETTON_TRANSFER
 export function packSupplyForwardPayload(opId: bigint, onBehalfOf: Address): Cell {
   return beginCell()
@@ -800,6 +812,20 @@ export class IsolatedPool implements Contract {
     });
   }
 
+  async sendRecoverSilentBounce(
+    provider: ContractProvider,
+    via: Sender,
+    value: bigint,
+    opId: bigint,
+    tag: bigint
+  ) {
+    await provider.internal(via, {
+      value,
+      sendMode: SendMode.PAY_GAS_SEPARATELY,
+      body: packPoolRecoverSilentBounce(opId, tag),
+    });
+  }
+
   async getPoolState(provider: ContractProvider): Promise<PoolState> {
     const res = await provider.get('getPoolState', []);
     return {
@@ -969,6 +995,33 @@ export class IsolatedPool implements Contract {
   async getRecentSettledCount(provider: ContractProvider): Promise<number> {
     const res = await provider.get('getRecentSettledCount', []);
     return res.stack.readNumber();
+  }
+
+  async getSettledArchiveEntry(provider: ContractProvider, tag: bigint) {
+    const res = await provider.get('getSettledArchiveEntry', [{ type: 'int', value: tag }]);
+    return {
+      found: res.stack.readBoolean(),
+      isCol: res.stack.readBoolean(),
+      ownerHash: res.stack.readBigNumber(),
+      amount: res.stack.readBigNumber(),
+      settledAt: res.stack.readNumber(),
+      createdAt: res.stack.readNumber(),
+    };
+  }
+
+  async getSettledArchiveCount(provider: ContractProvider): Promise<number> {
+    const res = await provider.get('getSettledArchiveCount', []);
+    return res.stack.readNumber();
+  }
+
+  async getSkimSeq(provider: ContractProvider): Promise<number> {
+    const res = await provider.get('getSkimSeq', []);
+    return res.stack.readNumber();
+  }
+
+  async getBadDebtPauseBaseline(provider: ContractProvider): Promise<bigint> {
+    const res = await provider.get('getBadDebtPauseBaseline', []);
+    return res.stack.readBigNumber();
   }
 
   async getJettonWallets(

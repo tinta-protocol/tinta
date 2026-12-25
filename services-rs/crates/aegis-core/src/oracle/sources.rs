@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{CoreError, CoreResult};
 use crate::http::{
-    redact_secret, validate_https_url, HttpRequest, HttpTransport,
-    MAX_RESPONSE_BYTES_HARD_CAP,
+    redact_secret, validate_https_url, DEDUST_POOLS_MAX_RESPONSE_BYTES, HttpRequest,
+    HttpTransport, MAX_RESPONSE_BYTES_HARD_CAP,
 };
 use crate::math::WAD;
 use crate::oracle::aggregator::PriceQuote;
@@ -23,7 +23,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_AGE_SEC: u64 = 60;
 pub const DEFAULT_FUTURE_SKEW_SEC: u64 = 5;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4_000_000;
-pub const DEDUST_MAX_RESPONSE_BYTES: usize = MAX_RESPONSE_BYTES_HARD_CAP;
+/// Dedicated bounded cap for DeDust `/v2/pools` catalog responses.
+pub const DEDUST_MAX_RESPONSE_BYTES: usize = DEDUST_POOLS_MAX_RESPONSE_BYTES;
 pub const DEFAULT_PYTH_TON_PRICE_ID: &str =
     "0x8963217838ab4cf5cadc172203c1f0b763fbaa45f346d8ee50ba994bbcac3026";
 pub const DEFAULT_PYTH_USDT_PRICE_ID: &str =
@@ -466,22 +467,39 @@ fn finalize_quote(
     })
 }
 
-async fn fetch_json(
+async fn fetch_json_inner(
     http: &Arc<dyn HttpTransport>,
     url: &str,
     opts: &AdapterOptions,
     extra_headers: Vec<(String, String)>,
     max_bytes_override: Option<usize>,
+    dedust_catalog_host: Option<&str>,
 ) -> CoreResult<Value> {
     opts.validate()?;
-    let max_bytes = max_bytes_override.unwrap_or(opts.max_response_bytes);
-    if max_bytes == 0 || max_bytes > MAX_RESPONSE_BYTES_HARD_CAP {
+    let dedust_pools_catalog = dedust_catalog_host.is_some();
+    let hard_cap = if dedust_pools_catalog {
+        DEDUST_POOLS_MAX_RESPONSE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES_HARD_CAP
+    };
+    let max_bytes = max_bytes_override.unwrap_or_else(|| {
+        if dedust_pools_catalog && opts.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES {
+            DEDUST_POOLS_MAX_RESPONSE_BYTES
+        } else {
+            opts.max_response_bytes
+        }
+    });
+    if max_bytes == 0 || max_bytes > hard_cap {
         return Err(CoreError::Config(format!(
-            "maxResponseBytes must be in 1..={MAX_RESPONSE_BYTES_HARD_CAP}"
+            "maxResponseBytes must be in 1..={hard_cap}"
         )));
     }
     let mut req = HttpRequest::get(url, opts.timeout_ms);
-    req.max_response_bytes = max_bytes;
+    if dedust_pools_catalog {
+        req = req.with_dedust_catalog_host_cap(max_bytes, dedust_catalog_host);
+    } else {
+        req.max_response_bytes = max_bytes;
+    }
     req.headers
         .push(("accept".to_string(), "application/json".to_string()));
     req.headers.extend(extra_headers);
@@ -496,6 +514,24 @@ async fn fetch_json(
     }
     serde_json::from_slice::<Value>(&resp.body)
         .map_err(|_| CoreError::Http("Malformed JSON response".to_string()))
+}
+
+async fn fetch_json(
+    http: &Arc<dyn HttpTransport>,
+    url: &str,
+    opts: &AdapterOptions,
+    extra_headers: Vec<(String, String)>,
+    max_bytes_override: Option<usize>,
+) -> CoreResult<Value> {
+    fetch_json_inner(
+        http,
+        url,
+        opts,
+        extra_headers,
+        max_bytes_override,
+        None,
+    )
+    .await
 }
 
 fn validate_base_url(raw: &str, field: &str) -> CoreResult<String> {
@@ -874,6 +910,114 @@ impl PriceSourceAdapter for OkxAdapter {
 // STON.fi / DeDust DEX spot
 // ============================================================================
 
+fn stonfi_is_stableswap_pool(pool: &Map<String, Value>) -> bool {
+    let looks_stable = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.contains("stableswap") || lower.contains("stable_swap")
+    };
+    for key in ["pool_type", "poolType", "type", "kind"] {
+        if let Some(v) = pool.get(key).and_then(|v| v.as_str()) {
+            if looks_stable(v) {
+                return true;
+            }
+        }
+    }
+    if let Some(tags) = pool.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags.iter().filter_map(|v| v.as_str()) {
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower.starts_with("pool:type:") {
+                if looks_stable(lower.trim_start_matches("pool:type:")) {
+                    return true;
+                }
+            } else if looks_stable(&lower) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn stonfi_usd_tvl(pool: &Map<String, Value>) -> Option<u128> {
+    let raw = pool.get("lp_total_supply_usd")?;
+    parse_decimal_to_wad(raw, "lp_total_supply_usd")
+        .ok()
+        .filter(|v| *v > 0)
+}
+
+fn stonfi_reserve_depth(pool: &Map<String, Value>) -> Option<U256> {
+    let r0 = parse_uint_string(pool.get("reserve0")?, "reserve0").ok()?;
+    let r1 = parse_uint_string(pool.get("reserve1")?, "reserve1").ok()?;
+    if r0 == 0 || r1 == 0 {
+        return None;
+    }
+    U256::from_u128(r0)
+        .checked_mul(U256::from_u128(r1))
+        .ok()
+        .filter(|p| !p.is_zero())
+}
+
+fn stonfi_matches_pair_order(
+    pool: &Map<String, Value>,
+    base_asset: &str,
+    quote_asset: &str,
+) -> bool {
+    let token0 = pool
+        .get("token0_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let token1 = pool
+        .get("token1_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    (token0 == base_asset && token1 == quote_asset)
+        || (token1 == base_asset && token0 == quote_asset)
+}
+
+fn stonfi_has_valid_positive_reserves(pool: &Map<String, Value>) -> bool {
+    let Some(r0) = pool
+        .get("reserve0")
+        .and_then(|v| parse_uint_string(v, "reserve0").ok())
+    else {
+        return false;
+    };
+    let Some(r1) = pool
+        .get("reserve1")
+        .and_then(|v| parse_uint_string(v, "reserve1").ok())
+    else {
+        return false;
+    };
+    r0 > 0 && r1 > 0
+}
+
+fn select_deepest_stonfi_pool<'a>(
+    candidates: &[&'a Map<String, Value>],
+) -> Option<&'a Map<String, Value>> {
+    if candidates.len() <= 1 {
+        return candidates.first().copied();
+    }
+    let any_usd = candidates
+        .iter()
+        .any(|p| stonfi_usd_tvl(p).is_some());
+    let mut best: Option<(&'a Map<String, Value>, U256)> = None;
+    for pool in candidates {
+        let score = if any_usd {
+            U256::from_u128(stonfi_usd_tvl(pool).unwrap_or(0))
+        } else {
+            stonfi_reserve_depth(pool).unwrap_or(U256::ZERO)
+        };
+        if best
+            .map(|(_, best_score)| score > best_score)
+            .unwrap_or(true)
+        {
+            best = Some((*pool, score));
+        }
+    }
+    best.map(|(pool, _)| pool)
+        .or_else(|| candidates.first().copied())
+}
+
 pub struct StonFiSpotAdapter {
     http: Arc<dyn HttpTransport>,
     opts: AdapterOptions,
@@ -882,6 +1026,7 @@ pub struct StonFiSpotAdapter {
     base_decimals: u32,
     quote_decimals: u32,
     pool_address: Option<String>,
+    allow_stableswap: bool,
     base_url: String,
 }
 
@@ -916,9 +1061,25 @@ impl StonFiSpotAdapter {
             quote_asset,
             base_decimals,
             quote_decimals,
-            pool_address: pool_address.map(|s| s.trim().to_string()),
+            pool_address: pool_address
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            allow_stableswap: false,
             base_url,
         })
+    }
+
+    /// Explicitly opt in to stableswap/weighted_stableswap pool selection when
+    /// `pool_address` is not pinned. Off by default because reserve ratio is
+    /// not the marginal price for stableswap pools.
+    pub fn with_allow_stableswap(mut self, allow: bool) -> Self {
+        self.allow_stableswap = allow;
+        self
+    }
+
+    /// Alias for `with_allow_stableswap`.
+    pub fn with_allow_stable_swap(self, allow: bool) -> Self {
+        self.with_allow_stableswap(allow)
     }
 }
 
@@ -943,6 +1104,7 @@ impl PriceSourceAdapter for StonFiSpotAdapter {
             .get("pool_list")
             .and_then(|v| v.as_array())
             .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing pool_list")))?;
+        let pinned_pool = self.pool_address.is_some();
         let candidates: Vec<&Map<String, Value>> = pools
             .iter()
             .filter_map(is_record)
@@ -959,7 +1121,13 @@ impl PriceSourceAdapter for StonFiSpotAdapter {
                     Some(a) => e.get("address").and_then(|v| v.as_str()) == Some(a.as_str()),
                     None => true,
                 };
-                !locked && !deprecated && addr_ok
+                let type_ok = pinned_pool
+                    || self.allow_stableswap
+                    || !stonfi_is_stableswap_pool(e);
+                let pair_and_reserves_ok = pinned_pool
+                    || (stonfi_matches_pair_order(e, &self.base_asset, &self.quote_asset)
+                        && stonfi_has_valid_positive_reserves(e));
+                !locked && !deprecated && addr_ok && type_ok && pair_and_reserves_ok
             })
             .collect();
         if candidates.is_empty() {
@@ -967,7 +1135,11 @@ impl PriceSourceAdapter for StonFiSpotAdapter {
                 "{source_id}: no matching STON.fi pool"
             )));
         }
-        let pool = candidates[0];
+        let pool = if pinned_pool {
+            candidates[0]
+        } else {
+            select_deepest_stonfi_pool(&candidates).unwrap_or(candidates[0])
+        };
         let token0 = pool
             .get("token0_address")
             .and_then(|v| v.as_str())
@@ -1051,13 +1223,14 @@ pub struct DeDustSpotAdapter {
     quote_decimals: u32,
     pool_address: Option<String>,
     base_url: String,
+    catalog_host: String,
 }
 
 impl DeDustSpotAdapter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         http: Arc<dyn HttpTransport>,
-        mut opts: AdapterOptions,
+        opts: AdapterOptions,
         base_asset: DeDustAssetRef,
         quote_asset: DeDustAssetRef,
         base_decimals: u32,
@@ -1065,9 +1238,6 @@ impl DeDustSpotAdapter {
         pool_address: Option<&str>,
         base_url: Option<&str>,
     ) -> CoreResult<Self> {
-        if opts.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES {
-            opts.max_response_bytes = DEDUST_MAX_RESPONSE_BYTES;
-        }
         opts.validate()?;
         pow10_decimals(base_decimals, "baseDecimals")?;
         pow10_decimals(quote_decimals, "quoteDecimals")?;
@@ -1089,6 +1259,20 @@ impl DeDustSpotAdapter {
             base_url.unwrap_or("https://api.dedust.io"),
             "DEDUST_BASE_URL",
         )?;
+        // The dedicated catalog cap is strictly scoped to `/v2/pools`; reject
+        // base URLs carrying a path/prefix so the request path can never widen
+        // beyond the validated origin.
+        let parsed_base = validate_https_url(&base_url, "DEDUST_BASE_URL", true)?;
+        if !matches!(parsed_base.path(), "" | "/") {
+            return Err(CoreError::Config(
+                "DEDUST_BASE_URL must not contain a path prefix".to_string(),
+            ));
+        }
+        let catalog_host = parsed_base
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| CoreError::Config("DEDUST_BASE_URL must include a host".to_string()))?;
         Ok(Self {
             http,
             opts,
@@ -1098,6 +1282,7 @@ impl DeDustSpotAdapter {
             quote_decimals,
             pool_address: pool_address.map(|s| s.trim().to_string()),
             base_url,
+            catalog_host,
         })
     }
 }
@@ -1111,14 +1296,23 @@ impl PriceSourceAdapter for DeDustSpotAdapter {
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
         let source_id = self.opts.source_id.clone();
         let url = format!("{}/v2/pools", self.base_url);
-        let json = fetch_json(&self.http, &url, &self.opts, Vec::new(), None).await?;
+        let json = fetch_json_inner(
+            &self.http,
+            &url,
+            &self.opts,
+            Vec::new(),
+            None,
+            Some(self.catalog_host.as_str()),
+        )
+        .await?;
         let pools = json
             .as_array()
             .ok_or_else(|| CoreError::invalid(format!("{source_id}: malformed pool array")))?;
-        let pool = pools
+        let pinned_pool = self.pool_address.is_some();
+        let matching_pools: Vec<&Map<String, Value>> = pools
             .iter()
             .filter_map(is_record)
-            .find(|entry| {
+            .filter(|entry| {
                 if let Some(addr) = &self.pool_address {
                     if entry.get("address").and_then(|v| v.as_str()) != Some(addr.as_str()) {
                         return false;
@@ -1130,11 +1324,46 @@ impl PriceSourceAdapter for DeDustSpotAdapter {
                 if assets.len() != 2 {
                     return false;
                 }
-                let has_base = assets.iter().any(|a| self.base_asset.matches(a));
-                let has_quote = assets.iter().any(|a| self.quote_asset.matches(a));
-                has_base && has_quote
+                let Some(base_idx) = assets.iter().position(|a| self.base_asset.matches(a)) else {
+                    return false;
+                };
+                let Some(quote_idx) = assets.iter().position(|a| self.quote_asset.matches(a)) else {
+                    return false;
+                };
+                base_idx != quote_idx
             })
-            .ok_or_else(|| CoreError::invalid(format!("{source_id}: no matching DeDust pool")))?;
+            .collect();
+        let pool = if pinned_pool {
+            matching_pools.first().copied()
+        } else {
+            let mut best: Option<(&Map<String, Value>, U256)> = None;
+            for entry in matching_pools {
+                let Some(reserves) = entry
+                    .get("reserves")
+                    .and_then(|v| v.as_array())
+                    .filter(|r| r.len() == 2)
+                else {
+                    continue;
+                };
+                let Ok(r0) = parse_uint_string(&reserves[0], "reserve0") else {
+                    continue;
+                };
+                let Ok(r1) = parse_uint_string(&reserves[1], "reserve1") else {
+                    continue;
+                };
+                if r0 == 0 || r1 == 0 {
+                    continue;
+                }
+                let Ok(depth) = U256::from_u128(r0).checked_mul(U256::from_u128(r1)) else {
+                    continue;
+                };
+                if best.map(|(_, b)| depth > b).unwrap_or(true) {
+                    best = Some((entry, depth));
+                }
+            }
+            best.map(|(entry, _)| entry)
+        }
+        .ok_or_else(|| CoreError::invalid(format!("{source_id}: no matching DeDust pool")))?;
         let assets = pool
             .get("assets")
             .and_then(|v| v.as_array())
@@ -1763,6 +1992,338 @@ mod tests {
         assert_eq!(col.failures.len(), 1);
         assert_eq!(col.failures[0].source_id, "failing");
     }
+    #[tokio::test]
+    async fn stonfi_selects_deepest_constant_product_pool_and_excludes_stableswap_by_default() {
+        let http = Arc::new(MockHttp::default());
+        let ton = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+        let usdt = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+        // Candidate order deliberately puts a shallow constant-product pool and
+        // a deep stableswap pool before the deepest constant-product pool.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {
+                        "address": "shallow-cp",
+                        "token0_address": ton,
+                        "token1_address": usdt,
+                        "reserve0": "100000000000",
+                        "reserve1": "100000000",
+                        "lp_total_supply_usd": "100.0",
+                        "tags": ["pool:type:constant_product"]
+                    },
+                    {
+                        "address": "deep-stable",
+                        "token0_address": ton,
+                        "token1_address": usdt,
+                        "reserve0": "5000000000000",
+                        "reserve1": "5000000000000",
+                        "lp_total_supply_usd": "9999999.0",
+                        "tags": ["pool:type:weighted_stableswap"]
+                    },
+                    {
+                        "address": "deep-cp",
+                        "token0_address": usdt,
+                        "token1_address": ton,
+                        "reserve0": "2500000000",
+                        "reserve1": "1000000000000",
+                        "lp_total_supply_usd": "2500000.5",
+                        "tags": ["pool:type:constant_product"]
+                    }
+                ]
+            }),
+        );
+        let ston = StonFiSpotAdapter::new(
+            http.clone(),
+            opts("stonfi-ton-usd", 1_700_000_010),
+            ton,
+            usdt,
+            9,
+            6,
+            None,
+            None,
+        )
+        .unwrap();
+        let q = ston.fetch_quote().await.unwrap();
+        // deep-cp: 2500 USDT (6dec) / 1000 TON (9dec) => 2.5 USD.
+        assert_eq!(q.price_wad, 2_500_000_000_000_000_000);
+
+        // Geometric reserve depth fallback when lp_total_supply_usd is absent.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "small", "token0_address": ton, "token1_address": usdt, "reserve0": "1000", "reserve1": "1000"},
+                    {"address": "big", "token0_address": ton, "token1_address": usdt, "reserve0": "1000000000000", "reserve1": "2500000000"}
+                ]
+            }),
+        );
+        let q2 = ston.fetch_quote().await.unwrap();
+        assert_eq!(q2.price_wad, 2_500_000_000_000_000_000);
+
+        // Explicit opt-in allows stableswap selection by USD TVL.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "cp", "token0_address": ton, "token1_address": usdt, "reserve0": "1000000000000", "reserve1": "1000000000", "lp_total_supply_usd": "10.0", "pool_type": "constant_product"},
+                    {"address": "st", "token0_address": ton, "token1_address": usdt, "reserve0": "1000000000000", "reserve1": "2000000000", "lp_total_supply_usd": "1000.0", "pool_type": "stableswap"}
+                ]
+            }),
+        );
+        let stable_opt_in = StonFiSpotAdapter::new(
+            http.clone(),
+            opts("stonfi-ton-usd", 1_700_000_010),
+            ton,
+            usdt,
+            9,
+            6,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_allow_stableswap(true);
+        let q3 = stable_opt_in.fetch_quote().await.unwrap();
+        assert_eq!(q3.price_wad, 2_000_000_000_000_000_000);
+
+        // Pinned pool address bypasses stableswap exclusion.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "st-pinned", "token0_address": ton, "token1_address": usdt, "reserve0": "1000000000000", "reserve1": "2000000000", "tags": ["pool:type:stableswap"]}
+                ]
+            }),
+        );
+        let pinned = StonFiSpotAdapter::new(
+            http.clone(),
+            opts("stonfi-ton-usd", 1_700_000_010),
+            ton,
+            usdt,
+            9,
+            6,
+            Some("st-pinned"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.fetch_quote().await.unwrap().price_wad,
+            2_000_000_000_000_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_stonfi_skips_zero_reserve_and_mismatched_pair_before_scoring() {
+        let http = Arc::new(MockHttp::default());
+        let ton = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+        let usdt = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+        let other = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "zero-huge", "token0_address": ton, "token1_address": usdt, "reserve0": "0", "reserve1": "5000000000", "lp_total_supply_usd": "99999999.0"},
+                    {"address": "wrong-pair-huge", "token0_address": ton, "token1_address": other, "reserve0": "1000000000000", "reserve1": "5000000000", "lp_total_supply_usd": "88888888.0"},
+                    {"address": "valid-low-tvl", "token0_address": ton, "token1_address": usdt, "reserve0": "1000000000000", "reserve1": "2500000000", "lp_total_supply_usd": "1000.0"}
+                ]
+            }),
+        );
+        let ston = StonFiSpotAdapter::new(
+            http.clone(),
+            opts("stonfi-ton-usd", 1_700_000_010),
+            ton,
+            usdt,
+            9,
+            6,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ston.fetch_quote().await.unwrap().price_wad,
+            2_500_000_000_000_000_000
+        );
+
+        // No valid unpinned candidates -> explicit error.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "zero", "token0_address": ton, "token1_address": usdt, "reserve0": "1000", "reserve1": "0", "lp_total_supply_usd": "10000.0"},
+                    {"address": "wrong", "token0_address": ton, "token1_address": other, "reserve0": "1000", "reserve1": "2000", "lp_total_supply_usd": "10000.0"}
+                ]
+            }),
+        );
+        let err = ston.fetch_quote().await.unwrap_err();
+        assert!(err.to_string().contains("no matching STON.fi pool"), "{err}");
+
+        // Pinned mismatched pool still validates token order directly.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "pool_list": [
+                    {"address": "pinned-bad", "token0_address": ton, "token1_address": other, "reserve0": "1000000000000", "reserve1": "2500000000"}
+                ]
+            }),
+        );
+        let pinned = StonFiSpotAdapter::new(
+            http,
+            opts("stonfi-ton-usd", 1_700_000_010),
+            ton,
+            usdt,
+            9,
+            6,
+            Some("pinned-bad"),
+            None,
+        )
+        .unwrap();
+        let err = pinned.fetch_quote().await.unwrap_err();
+        assert!(err.to_string().contains("token order"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn m5_dedust_skips_malformed_first_and_selects_deepest_by_u256_product() {
+        let http = Arc::new(MockHttp::default());
+        let usdt = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+        http.push_json(
+            200,
+            serde_json::json!([
+                {
+                    "address": "malformed-first",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["not-a-number", "1000"]
+                },
+                {
+                    "address": "zero-reserve",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["0", "999999999"]
+                },
+                {
+                    "address": "overflow-u128",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["340282366920938463463374607431768211456", "1000"]
+                },
+                {
+                    "address": "shallow-valid",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["1000000000000", "1000000000"]
+                },
+                {
+                    "address": "deep-valid",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["5000000000000", "15000000000"]
+                }
+            ]),
+        );
+        let adapter = DeDustSpotAdapter::new(
+            http.clone(),
+            opts("dedust-ton-usd", 1_700_000_010),
+            DeDustAssetRef::Native,
+            DeDustAssetRef::Jetton {
+                address: usdt.to_string(),
+            },
+            9,
+            6,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            adapter.fetch_quote().await.unwrap().price_wad,
+            3_000_000_000_000_000_000
+        );
+
+        // Pinned malformed pool still validates directly.
+        http.push_json(
+            200,
+            serde_json::json!([
+                {
+                    "address": "pinned-malformed",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["bad", "1000"]
+                }
+            ]),
+        );
+        let pinned = DeDustSpotAdapter::new(
+            http,
+            opts("dedust-ton-usd", 1_700_000_010),
+            DeDustAssetRef::Native,
+            DeDustAssetRef::Jetton {
+                address: usdt.to_string(),
+            },
+            9,
+            6,
+            Some("pinned-malformed"),
+            None,
+        )
+        .unwrap();
+        assert!(pinned.fetch_quote().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dedust_catalog_uses_dedicated_bounded_cap_path() {
+        let http = Arc::new(MockHttp::default());
+        let usdt = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+        http.push_json(
+            200,
+            serde_json::json!([
+                {
+                    "address": "dedust-pool",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["1000000000000", "2500000000"]
+                }
+            ]),
+        );
+        let adapter = DeDustSpotAdapter::new(
+            http.clone(),
+            opts("dedust-ton-usd", 1_700_000_010),
+            DeDustAssetRef::Native,
+            DeDustAssetRef::Jetton {
+                address: usdt.to_string(),
+            },
+            9,
+            6,
+            Some("dedust-pool"),
+            None,
+        )
+        .unwrap();
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 2_500_000_000_000_000_000);
+        let req = http.last_request();
+        assert!(req.dedust_pools_catalog);
+        assert_eq!(req.max_response_bytes, DEDUST_MAX_RESPONSE_BYTES);
+        assert_eq!(req.max_response_bytes, DEDUST_POOLS_MAX_RESPONSE_BYTES);
+
+        // Explicit smaller caller cap is still honored on the catalog path.
+        http.push_json(
+            200,
+            serde_json::json!([
+                {
+                    "address": "dedust-pool",
+                    "assets": [{"type": "native"}, {"type": "jetton", "address": usdt}],
+                    "reserves": ["1000000000000", "2500000000"]
+                }
+            ]),
+        );
+        let small = DeDustSpotAdapter::new(
+            http.clone(),
+            opts("dedust-ton-usd", 1_700_000_010).with_max_response_bytes(1024),
+            DeDustAssetRef::Native,
+            DeDustAssetRef::Jetton {
+                address: usdt.to_string(),
+            },
+            9,
+            6,
+            Some("dedust-pool"),
+            None,
+        )
+        .unwrap();
+        small.fetch_quote().await.unwrap();
+        let req = http.last_request();
+        assert!(req.dedust_pools_catalog);
+        assert_eq!(req.max_response_bytes, 1024);
+    }
+
     #[test]
     fn options_and_base_urls_reject_oversize_cap_and_query_injection() {
         let bad_opts = opts("binance-ton-usd", 1_700_000_010)

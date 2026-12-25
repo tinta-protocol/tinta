@@ -14,6 +14,8 @@ import {
   getConfiguredApiBaseUrl,
   loadRegistryStatus,
   resolveDefaultNetworkMode,
+  resolveMarketColDecimals,
+  resolveMarketLoanDecimals,
   resolveTestnetApiBaseUrl,
   DEMO_ADDRESS,
   type HealthResponse,
@@ -1273,7 +1275,7 @@ function buildOracleLimitsTab(
           : ''
     }`
   );
-  const loanDec = getTxMarketConfig(market.marketId).loanDecimals;
+  const loanDec = resolveMarketLoanDecimals(market);
   const quarantineAmount = formatUnitsCompact(safeBigIntString(market.quarantineAmountLoan), loanDec);
   add(
     t('quarantine_count'),
@@ -1935,6 +1937,43 @@ function currentUpgradeMarketRawFor(ctx: SettingsPanelsContext): RegistryMarket 
   return upgradeMarkets[0];
 }
 
+function migrationAssetDecimalsAndSymbol(
+  ctx: SettingsPanelsContext,
+  market: RegistryMarket,
+  asset: 'col' | 'sup' | 'repay'
+): { decimals: number; symbol: string; colDecimals: number; loanDecimals: number } {
+  const telemetry = ctx.state.marketsResp?.markets.find(
+    (candidate) => candidate.marketId === market.marketId
+  );
+  if (telemetry) {
+    const colDecimals = resolveMarketColDecimals(telemetry);
+    const loanDecimals = resolveMarketLoanDecimals(telemetry);
+    const isCol = asset === 'col';
+    return {
+      decimals: isCol ? colDecimals : loanDecimals,
+      symbol: displayTokenSymbol(isCol ? telemetry.colSymbol : telemetry.loanSymbol),
+      colDecimals,
+      loanDecimals,
+    };
+  }
+  try {
+    const cfg = getTxMarketConfig(market.marketId);
+    return {
+      decimals: asset === 'col' ? cfg.colDecimals : cfg.loanDecimals,
+      symbol: displayTokenSymbol(asset === 'col' ? cfg.colSymbol : cfg.loanSymbol),
+      colDecimals: cfg.colDecimals,
+      loanDecimals: cfg.loanDecimals,
+    };
+  } catch {
+    return {
+      decimals: 9,
+      symbol: asset === 'col' ? 'COLLATERAL' : 'LOAN',
+      colDecimals: 9,
+      loanDecimals: 9,
+    };
+  }
+}
+
 function resolveV1UserPositionAddressFor(
   ctx: SettingsPanelsContext,
   marketId: number,
@@ -2034,10 +2073,20 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
     ctx.rerender();
     return;
   }
-  const cfg = getTxMarketConfig(market.marketId);
+  if (verified.marketId > 2) {
+    state.migrationError = ctx.tr(
+      'Исполнение для этого рынка пока недоступно',
+      'Execution unavailable for this market yet'
+    );
+    ctx.rerender();
+    return;
+  }
   const asset = state.migrationStep1Asset;
-  const decimals = asset === 'col' ? cfg.colDecimals : cfg.loanDecimals;
-  const symbol = displayTokenSymbol(asset === 'col' ? cfg.colSymbol : cfg.loanSymbol);
+  const { decimals, symbol, colDecimals, loanDecimals } = migrationAssetDecimalsAndSymbol(
+    ctx,
+    market,
+    asset
+  );
   const parsed = parseDecimalUnits(state.migrationStep1Amount, decimals);
   if (parsed === null || parsed <= 0n) {
     state.migrationError = ctx.tr(
@@ -2093,10 +2142,10 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           let totalShares = 0n;
           if (record) {
             if (asset === 'col') {
-              totalAssets = parseIndexedUnits(record.colAmount, cfg.colDecimals);
+              totalAssets = parseIndexedUnits(record.colAmount, colDecimals);
               totalShares = parseShareString(record.colShares) ?? 0n;
             } else {
-              totalAssets = parseIndexedUnits(record.supAmount, cfg.loanDecimals);
+              totalAssets = parseIndexedUnits(record.supAmount, loanDecimals);
               totalShares = parseShareString(record.supplyShares) ?? 0n;
             }
           }
@@ -2115,7 +2164,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           }
         }
 
-        const hasDebt = asset === 'col' && positionHasDebt(record, cfg.loanDecimals);
+        const hasDebt = asset === 'col' && positionHasDebt(record, loanDecimals);
         let proofCell: OracleDualProof['dualProofCell'] | null = null;
         if (asset === 'col' && hasDebt) {
           const proofResult = await ctx.fetchOracleProofIfNeeded(
@@ -2347,10 +2396,16 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
     ctx.rerender();
     return;
   }
-  const cfg = getTxMarketConfig(market.marketId);
+  if (market.marketId > 2) {
+    state.migrationError = ctx.tr(
+      'Исполнение для этого рынка пока недоступно',
+      'Execution unavailable for this market yet'
+    );
+    ctx.rerender();
+    return;
+  }
   const asset = state.migrationStep2Asset;
-  const decimals = asset === 'col' ? cfg.colDecimals : cfg.loanDecimals;
-  const symbol = displayTokenSymbol(asset === 'col' ? cfg.colSymbol : cfg.loanSymbol);
+  const { decimals, symbol } = migrationAssetDecimalsAndSymbol(ctx, market, asset);
   const parsed = parseDecimalUnits(state.migrationStep2Amount, decimals);
   if (parsed === null || parsed <= 0n) {
     state.migrationError = ctx.tr(
@@ -2980,12 +3035,12 @@ export const APP_UI_TEXT: Record<UiLang, Record<string, string>> = {
     "settings_title": "Настройки протокола", "settings_close": "Закрыть",
     "settings_drawer_sub": "Сеть, Quantum Key, оракул, KYT и миграция V1→V2.", "settings_tab_network": "Сеть",
     "settings_tab_pq": "Quantum Key", "settings_tab_oracle": "Оракул и KYT", "settings_tab_migration": "Миграция V1→V2",
-    "bottom_site_link": "На сайт ↗", "wallet_pq_settings_link": "Quantum Key →",
-    "migration_banner_prefix": "Доступна миграция V1 → V2", "migration_banner_open": "Открыть миграцию →",
+    "bottom_site_link": "На сайт", "wallet_pq_settings_link": "Quantum Key",
+    "migration_banner_prefix": "Доступна миграция V1 → V2", "migration_banner_open": "Открыть миграцию",
     "inline_pq_title": "Quantum Key",
     "inline_pq_hint": "Для подписи нужен Quantum Key. Пароль не покидает браузер и не сохраняется.",
     "inline_pq_create": "Создать и продолжить", "inline_pq_unlock": "Разблокировать и продолжить",
-    "inline_pq_open_settings": "Открыть Quantum Key →", "inline_pq_cancel": "Отмена",
+    "inline_pq_open_settings": "Открыть Quantum Key", "inline_pq_cancel": "Отмена",
     "kyt_card_title": "KYT-скринер Basechain", "toast_direct_built": "Транзакция готова",
   },
   en: {
@@ -3064,12 +3119,12 @@ export const APP_UI_TEXT: Record<UiLang, Record<string, string>> = {
     "settings_title": "Protocol settings", "settings_close": "Close",
     "settings_drawer_sub": "Network, Quantum Key, oracle, KYT and V1→V2 migration.", "settings_tab_network": "Network",
     "settings_tab_pq": "Quantum Key", "settings_tab_oracle": "Oracle & KYT", "settings_tab_migration": "V1→V2 Migration",
-    "bottom_site_link": "Website ↗", "wallet_pq_settings_link": "Quantum Key →",
-    "migration_banner_prefix": "V1 → V2 upgrade available", "migration_banner_open": "Open migration →",
+    "bottom_site_link": "Website", "wallet_pq_settings_link": "Quantum Key",
+    "migration_banner_prefix": "V1 → V2 upgrade available", "migration_banner_open": "Open migration",
     "inline_pq_title": "Quantum Key",
     "inline_pq_hint": "Quantum Key is required to sign. Your password never leaves this browser or persists.",
     "inline_pq_create": "Create & continue", "inline_pq_unlock": "Unlock & continue",
-    "inline_pq_open_settings": "Open Quantum Key →", "inline_pq_cancel": "Cancel",
+    "inline_pq_open_settings": "Open Quantum Key", "inline_pq_cancel": "Cancel",
     "kyt_card_title": "Basechain KYT screener", "toast_direct_built": "Transaction ready",
   },
 };

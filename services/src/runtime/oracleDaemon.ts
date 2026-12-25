@@ -45,6 +45,7 @@ import {
 export const DEFAULT_TON_ASSET = 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c';
 export const DEFAULT_USDT_ASSET = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs';
 export const DEFAULT_TSTON_ASSET = 'EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav';
+export const DEFAULT_OPTIONAL_FEED_DEADLINE_MS = 5_000;
 
 export interface OracleDaemonConfig {
   checkpointPath: string;
@@ -55,6 +56,10 @@ export interface OracleDaemonConfig {
   futureSkewSec: number;
   sourceTimeoutMs: number;
   minSources: number;
+  /** Optional extra feed ids (>= 3) that never block canonical feeds 0..2. */
+  extraFeedIds?: number[];
+  /** Overall bounded wall-clock budget (ms) for optional extra feeds (default 5000). */
+  optionalFeedDeadlineMs?: number;
   startEpochId: bigint;
   pythBaseUrl: string;
   pythApiKey: string | null;
@@ -98,6 +103,33 @@ function validateTonAddressEnv(raw: string, name: string): string {
   return v;
 }
 
+function parseExtraFeedIdsEnv(env: EnvMap): number[] {
+  const raw = env.ORACLE_EXTRA_FEED_IDS?.trim();
+  if (!raw) return [];
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const part of raw.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (!/^\d+$/.test(token)) {
+      throw new Error('ORACLE_EXTRA_FEED_IDS must be comma-separated feed ids >= 3');
+    }
+    const id = Number(token);
+    if (!Number.isSafeInteger(id) || id < 3 || id > 0xfffe) {
+      throw new Error('ORACLE_EXTRA_FEED_IDS entries must be in [3, 65534]');
+    }
+    if (seen.has(id)) {
+      throw new Error(`ORACLE_EXTRA_FEED_IDS contains duplicate feed id ${id}`);
+    }
+    if (ids.length >= 32) {
+      throw new Error('ORACLE_EXTRA_FEED_IDS exceeds max 32 entries');
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
 export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonConfig {
   const checkpointPath = validatePathEnv(
     optionalEnv(env, 'CHECKPOINT_PATH', './data/oracle-state.json'),
@@ -127,6 +159,7 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
   });
   // H-8: require >= 3 independent sources in relayer deployment config.
   const minSources = parseIntegerEnv(env, 'MIN_SOURCES', 3, { min: 3, max: 32 });
+  const extraFeedIds = parseExtraFeedIdsEnv(env);
   const startEpochId = parseNonNegativeBigIntEnv(env, 'ORACLE_START_EPOCH_ID', 1n);
   if (startEpochId < 1n) {
     throw new Error('ORACLE_START_EPOCH_ID must be >= 1');
@@ -171,16 +204,17 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
     futureSkewSec,
     sourceTimeoutMs,
     minSources,
+    extraFeedIds,
     startEpochId,
     pythBaseUrl: parseUrlEnv(env, 'PYTH_HERMES_URL', 'https://hermes.pyth.network'),
     pythApiKey,
     pythTonPriceId,
     pythUsdtPriceId,
     binanceBaseUrl: parseUrlEnv(env, 'BINANCE_BASE_URL', 'https://api.binance.com'),
-    binanceTonSymbol: optionalEnv(env, 'BINANCE_TON_SYMBOL', 'TONUSDT'),
+    binanceTonSymbol: optionalEnv(env, 'BINANCE_TON_SYMBOL', 'GRAMUSDT'),
     binanceUsdtSymbol: optionalEnv(env, 'BINANCE_USDT_SYMBOL', 'USDCUSDT'),
     okxBaseUrl: parseUrlEnv(env, 'OKX_BASE_URL', 'https://www.okx.com'),
-    okxTonInstId: optionalEnv(env, 'OKX_TON_INST_ID', 'TON-USDT'),
+    okxTonInstId: optionalEnv(env, 'OKX_TON_INST_ID', 'GRAM-USDT'),
     okxUsdtInstId: optionalEnv(env, 'OKX_USDT_INST_ID', 'USDT-USDC'),
     stonfiBaseUrl: parseUrlEnv(env, 'STONFI_BASE_URL', 'https://api.ston.fi'),
     stonfiTonAsset,
@@ -488,11 +522,93 @@ export class OracleDaemon {
       aggregated.push(agg);
     }
 
+    // Optional extra feeds (>= 3) are best-effort: a degraded optional feed is
+    // skipped so canonical markets 0..2 keep full fail-closed quorum. Discover
+    // extra ids from both config and any injected adapter map keys, but only
+    // accept valid uint16 optional ids (3..=0xfffe) so malformed keys can never
+    // crash canonical epochs during bundle validation (L3).
+    const isValidOptionalFeedId = (id: unknown): id is number =>
+      typeof id === 'number' && Number.isInteger(id) && id >= 3 && id <= 0xfffe;
+    const extraFeedIdSet = new Set<number>();
+    for (const id of this.config.extraFeedIds ?? []) {
+      if (isValidOptionalFeedId(id)) {
+        extraFeedIdSet.add(id);
+      } else {
+        this.logger.warn(
+          `[aegis-oracle] ignoring invalid optional feed id: ${String(id)}`
+        );
+      }
+    }
+    for (const id of this.adapters.keys()) {
+      if (isValidOptionalFeedId(id)) {
+        extraFeedIdSet.add(id);
+      }
+    }
+    const extraFeedIds = [...extraFeedIdSet].sort((a, b) => a - b);
+    const pendingOptional = extraFeedIds
+      .map((feedId) => ({ feedId, adapters: this.adapters.get(feedId) ?? [] }))
+      .filter((entry) => entry.adapters.length > 0);
+    if (pendingOptional.length > 0) {
+      const deadlineMs = this.config.optionalFeedDeadlineMs ?? DEFAULT_OPTIONAL_FEED_DEADLINE_MS;
+      const completedOptional = new Map<number, AggregatedFeed>();
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadlinePromise = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          this.logger.warn(
+            `[aegis-oracle] optional feeds exceeded ${deadlineMs}ms deadline — continuing with canonical + completed feeds`
+          );
+          resolve();
+        }, deadlineMs);
+        timer.unref?.();
+      });
+      const workPromise = Promise.allSettled(
+        pendingOptional.map(async ({ feedId, adapters }) => {
+          try {
+            const { quotes, failures } = await collectQuotes(adapters);
+            if (timedOut) return;
+            for (const f of failures) {
+              this.logger.warn(
+                `[aegis-oracle] optional feed ${feedId} source ${f.sourceId} rejected: ${f.error}`
+              );
+            }
+            const agg = aggregateFeed(feedId, quotes, {
+              nowTs: now,
+              maxAgeSec: this.config.maxSourceAgeSec,
+              futureSkewSec: this.config.futureSkewSec,
+              minSources: this.config.minSources,
+            });
+            if (!timedOut) {
+              completedOptional.set(feedId, agg);
+            }
+          } catch (err) {
+            if (timedOut) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`[aegis-oracle] optional feed ${feedId} degraded: ${msg}`);
+          }
+        })
+      ).then(() => undefined);
+      try {
+        await Promise.race([workPromise, deadlinePromise]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+      for (const { feedId } of pendingOptional) {
+        const agg = completedOptional.get(feedId);
+        if (agg) aggregated.push(agg);
+      }
+    }
+
     const nextEpochId =
       prev.lastEpochId + 1n >= this.config.startEpochId
         ? prev.lastEpochId + 1n
         : this.config.startEpochId;
-    const bundle = buildEpochBundle(nextEpochId, now, aggregated);
+    const bundle = buildEpochBundle(nextEpochId, now, aggregated, {
+      extraFeedIds,
+    });
 
     const next: OracleCheckpointV1 = {
       version: 1,

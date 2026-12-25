@@ -57,6 +57,7 @@ const OP_POOL_UPDATE_ORACLE_ROOT: uint32   = 0xae300006;
 const OP_POOL_SET_JETTON_WALLETS: uint32   = 0xae300007;
 const OP_POOL_SET_CAPS: uint32             = 0xae300008;
 const OP_POOL_SET_SECURITY_GUARDS: uint32  = 0xae300009;
+const OP_POOL_RECOVER_SILENT_BOUNCE: uint32 = 0xae30000a;
 
 // ProtocolRegistry (immutable V1 -> V2 upgrade/migration registry)
 const OP_REG_REGISTER_MARKET: uint32   = 0xae610801;
@@ -141,6 +142,36 @@ const MIN_OP_GAS_LIQ: coins      = 150000000; // 0.15 TON covers liq exec + sett
 const MIN_OP_GAS_REP: coins      = 100000000; // 0.10 TON
 const MIN_OP_GAS_CONFIRM: coins  = 55000000;  // 0.055 TON lightweight 2PC ack/confirm min (>0.05 malformed probe)
 const MIN_OP_GAS_RETRY: coins    = 160000000; // 0.16 TON documented minimum for OP_POS_RETRY_RELEASE
+
+// Calibrated WOTS+C-256 anti-griefing floors.
+// Mainnet H=12 verification costs ~127k gas (~0.051 TON at 400 nanoton/gas);
+// 2-of-3 quorum ~267k gas (~0.107 TON) plus outbound message value.
+// These floors reject zero/dust malformed WOTS spam BEFORE storage loading or
+// signature verification while staying safely below all legitimate funded calls
+// (tests fund oracle updates at >=0.6 TON, governance quorum at >=0.5 TON,
+// permissionless execute at >=0.15 TON, and user PQ actions at >=0.22 TON).
+const MIN_OP_GAS_ORACLE_BASE: coins = 60000000;  // 0.06 TON base (pre-WOTS checks/dispatch)
+const MIN_OP_GAS_GOV_BASE: coins    = 80000000;  // 0.08 TON base (governance dispatch)
+const MIN_OP_GAS_WOTS_PER_SIG: coins = 60000000; // 0.06 TON per verified WOTS+C-256 leaf
+
+// Calibrated per-contract ingress floors (checked BEFORE Storage.load()/dispatch).
+// Empty-body plain TON top-ups remain free. These reject 1-nano/dust spam before
+// any storage cell parsing while staying below every legitimate funded call.
+const MIN_OP_GAS_ORACLE_ADMIN: coins       = 50000000;  // 0.05 TON oracle signer admin
+const MIN_OP_GAS_REGISTRY: coins           = 50000000;  // 0.05 TON registry mutations
+const MIN_OP_GAS_LOCK_NOTIFY: coins        = 40000000;  // 0.04 TON OP_LOCK_EXPIRED_NOTIFY
+const MIN_OP_GAS_CLAIM: coins              = 90000000;  // 0.09 TON OP_POOL_CLAIM_REFUND (JETTON_TRANSFER_GAS + margin)
+const MIN_OP_GAS_POOL_ADMIN: coins         = 40000000;  // 0.04 TON pool admin/governance ops
+const MIN_OP_GAS_POOL_ORACLE: coins        = 20000000;  // 0.02 TON oracle root push (25m from OracleEpoch)
+const MIN_OP_GAS_POOL_2PC: coins           = 5000000;   // 0.005 TON pool 2PC callbacks
+const MIN_OP_GAS_POS_INIT: coins           = 50000000;  // 0.05 TON OP_POS_INIT (tests fund 80m+)
+const MIN_OP_GAS_POS_2PC: coins            = 5000000;   // 0.005 TON position 2PC callbacks
+const MIN_OP_GAS_WTON_WRAP: coins          = 40000000;  // 0.04 TON wTON wrap gas reserve
+const MIN_OP_GAS_WTON_BURN_NOTIFY: coins   = 1000000;   // 0.001 TON wTON burn notification
+const MIN_OP_GAS_WTON_WALLET: coins        = 10000000;  // 0.01 TON wTON wallet transfer/burn
+const MIN_OP_GAS_WTON_INTERNAL: coins      = 20000000;  // 0.02 TON wTON internal_transfer
+const MIN_OP_GAS_BOUNCE: coins             = 2000000;   // 0.002 TON bounce ingress floor (blocks 1-nano/1m dust)
+const MIN_OP_GAS_EXCESSES: coins           = 2000000;   // 0.002 TON OP_JETTON_EXCESSES ingress floor
 
 // Helper: parse 96-bit canonical message prefix (op, op_id)
 @inline

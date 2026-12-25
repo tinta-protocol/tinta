@@ -23,14 +23,17 @@ use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::http::{HttpTransport, UreqHttpTransport};
 use aegis_core::oracle::sources::system_now_sec;
 use aegis_core::ton::registry::{
-    build_gov_instant_pause_proposal, InstantPauseProposal, ProtocolRegistryClient,
+    build_gov_instant_pause_proposal, resolve_registry_markets_selected, InstantPauseProposal,
+    ProtocolRegistryClient,
 };
 use aegis_core::ton::rpc::{
     AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
 };
 use base64::Engine;
 
-use crate::config::{load_sentinel_config, PriceMode, SentinelConfig};
+use crate::config::{
+    load_sentinel_config, PriceMode, SentinelConfig, MAX_MARKET_COUNT,
+};
 use crate::evaluate::{
     evaluate_oracle_staleness, evaluate_pool_accounting, evaluate_price_anomalies,
     evaluate_wton_backing, monitoring_degraded_finding, update_feed_prev, PoolObservation,
@@ -130,7 +133,7 @@ impl SentinelDaemon {
         let oracle_state = rpc.get_oracle_state().await?;
         let escrow = rpc.get_escrow_counts().await?;
         let guards = rpc.get_security_guards_optional().await?;
-        let resolved_market = if pool_state.market_id < 3 {
+        let resolved_market = if (pool_state.market_id as usize) < MAX_MARKET_COUNT {
             pool_state.market_id
         } else {
             market_id
@@ -153,7 +156,22 @@ impl SentinelDaemon {
         let mut out: Vec<(u16, TonAddress)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         if let Some(registry) = &self.registry_client {
-            let snapshot = registry.resolve_markets(&[0, 1, 2]).await?;
+            let optional_market_ids: Vec<u16> = (3..MAX_MARKET_COUNT as u16)
+                .filter(|market_id| {
+                    self.config
+                        .pool_addresses
+                        .get(*market_id as usize)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                })
+                .collect();
+            let snapshot = resolve_registry_markets_selected(
+                registry,
+                optional_market_ids,
+                "aegis-sentinel",
+            )
+            .await?;
             for pool in snapshot.active_pools() {
                 let raw = pool.pool_addr.to_raw_string();
                 if seen.insert(raw) {
@@ -785,7 +803,7 @@ mod tests {
     use aegis_core::ton::stack::{GetMethodResult, SendBocResult, StackValue};
     use aegis_core::u256::U256;
     use async_trait::async_trait;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -853,6 +871,8 @@ mod tests {
         balances: Mutex<HashMap<String, u128>>,
         registry_info: Mutex<Option<Vec<StackValue>>>,
         latest: Mutex<HashMap<u16, Vec<StackValue>>>,
+        latest_errors: Mutex<HashSet<u16>>,
+        latest_market_calls: Mutex<Vec<u16>>,
         versions: Mutex<HashMap<(u16, u16), Vec<StackValue>>>,
         gov_txs: Mutex<Vec<TonTransaction>>,
         gov_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
@@ -867,6 +887,8 @@ mod tests {
                 balances: Mutex::new(HashMap::new()),
                 registry_info: Mutex::new(None),
                 latest: Mutex::new(HashMap::new()),
+                latest_errors: Mutex::new(HashSet::new()),
+                latest_market_calls: Mutex::new(Vec::new()),
                 versions: Mutex::new(HashMap::new()),
                 gov_txs: Mutex::new(Vec::new()),
                 gov_calls: Mutex::new(Vec::new()),
@@ -980,6 +1002,12 @@ mod tests {
                         })
                         .unwrap_or(0);
                     if method == "getLatestMarketVersion" {
+                        self.latest_market_calls.lock().unwrap().push(market_id);
+                        if self.latest_errors.lock().unwrap().contains(&market_id) {
+                            return Err(CoreError::RpcTransport(format!(
+                                "optional market {market_id} RPC error"
+                            )));
+                        }
                         match self.latest.lock().unwrap().get(&market_id).cloned() {
                             Some(stack) => Ok(GetMethodResult {
                                 exit_code: 0,
@@ -1587,6 +1615,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_optional_market_rpc_error_is_degraded_and_canonical_pools_still_monitored() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let registry = addr(0x99);
+        cfg.protocol_registry_address = Some(registry);
+        let active0 = addr(0x11);
+        let active1 = addr(0x21);
+        let active2 = addr(0x31);
+        // Explicit optional market 3 in static config -> polled as optional.
+        cfg.pool_addresses[3] = Some(addr(0x43));
+        let pool = |market_id| {
+            let mut p = PoolMock::default();
+            p.market_id = market_id;
+            p
+        };
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(active0, pool(0));
+        transport.set_pool(active1, pool(1));
+        transport.set_pool(active2, pool(2));
+        let info = vec![
+            StackValue::int(2),
+            StackValue::int(1),
+            StackValue::Slice(addr_boc(&addr(0xa1))),
+            StackValue::Slice(addr_boc(&addr(0xa2))),
+            StackValue::Slice(addr_boc(&addr(0xa3))),
+            StackValue::int(6),
+        ];
+        *transport.registry_info.lock().unwrap() = Some(info);
+        let latest_stack = |active_pool: &TonAddress| {
+            vec![
+                StackValue::bool(true),
+                StackValue::int(2),
+                StackValue::Slice(addr_boc(active_pool)),
+                StackValue::int(0),
+                StackValue::Null,
+                StackValue::int(0),
+            ]
+        };
+        transport.latest.lock().unwrap().insert(0, latest_stack(&active0));
+        transport.latest.lock().unwrap().insert(1, latest_stack(&active1));
+        transport.latest.lock().unwrap().insert(2, latest_stack(&active2));
+        transport.latest_errors.lock().unwrap().insert(3);
+        let version_stack = |active_pool: &TonAddress, code: u64| {
+            vec![
+                StackValue::bool(true),
+                StackValue::Slice(addr_boc(active_pool)),
+                StackValue::int(0),
+                StackValue::Slice(
+                    CellBuilder::new()
+                        .store_uint_u64(0, 2)
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .to_boc(),
+                ),
+                StackValue::int(code as u128),
+                StackValue::int(1_700_000_000),
+                StackValue::int(1_800_000_000),
+            ]
+        };
+        transport.versions.lock().unwrap().insert((0, 2), version_stack(&active0, 0xaa));
+        transport.versions.lock().unwrap().insert((1, 2), version_stack(&active1, 0xcc));
+        transport.versions.lock().unwrap().insert((2, 2), version_stack(&active2, 0xdd));
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        let monitored: Vec<TonAddress> = report.monitored_pools.iter().map(|(_, p)| *p).collect();
+        assert!(monitored.contains(&active0));
+        assert!(monitored.contains(&active1));
+        assert!(monitored.contains(&active2));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|a| a.key == "monitoring-degraded:registry-resolution"));
+        let calls = transport.latest_market_calls.lock().unwrap().clone();
+        assert!(calls.contains(&3), "optional market 3 must be probed");
+        assert!(
+            calls.iter().all(|id| *id <= 3),
+            "must not poll unconfigured 4..31: {calls:?}"
+        );
+        assert!(calls.contains(&0) && calls.contains(&1) && calls.contains(&2));
+    }
+
+    #[tokio::test]
+    async fn market_id_three_static_pool_is_monitored_with_real_market_id() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool3 = addr(0x43);
+        cfg.pool_addresses[0] = Some(addr(0x11));
+        cfg.pool_addresses[1] = Some(addr(0x21));
+        cfg.pool_addresses[2] = Some(addr(0x31));
+        cfg.pool_addresses[3] = Some(pool3);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(addr(0x11), PoolMock::default());
+        transport.set_pool(addr(0x21), PoolMock { market_id: 1, ..PoolMock::default() });
+        transport.set_pool(addr(0x31), PoolMock { market_id: 2, ..PoolMock::default() });
+        transport.set_pool(
+            pool3,
+            PoolMock {
+                market_id: 3,
+                s_total: 1_000_000,
+                b_total: 2_000_000,
+                r_reserve: 0,
+                ..PoolMock::default()
+            },
+        );
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.monitored_pools.iter().any(|(id, p)| *id == 3 && *p == pool3));
+        let finding = report
+            .findings
+            .iter()
+            .find(|a| a.kind == AlertKind::SolvencyBreach && a.market_id == Some(3))
+            .expect("market 3 solvency finding");
+        assert!(finding.message.contains("Market 3"));
+    }
+
+    #[tokio::test]
     async fn symlink_incident_dir_and_symlink_checkpoint_are_rejected() {
         let dir = tempdir().unwrap();
         let mut cfg = default_test_config(dir.path());
@@ -1782,5 +1939,78 @@ mod tests {
             assert!(incident.guardian_timelock.is_none());
             assert!(incident.cli_sign_hint.contains("refused"));
         }
+    }
+
+    #[tokio::test]
+    async fn h1_canonical_registry_not_found_fails_closed() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.protocol_registry_address = Some(addr(0x99));
+        let active0 = addr(0x11);
+        let active2 = addr(0x31);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let info = vec![
+            StackValue::int(2),
+            StackValue::int(1),
+            StackValue::Slice(addr_boc(&addr(0xa1))),
+            StackValue::Slice(addr_boc(&addr(0xa2))),
+            StackValue::Slice(addr_boc(&addr(0xa3))),
+            StackValue::int(6),
+        ];
+        *transport.registry_info.lock().unwrap() = Some(info);
+        let latest_stack = |active_pool: &TonAddress| {
+            vec![
+                StackValue::bool(true),
+                StackValue::int(2),
+                StackValue::Slice(addr_boc(active_pool)),
+                StackValue::int(0),
+                StackValue::Null,
+                StackValue::int(0),
+            ]
+        };
+        // Canonical market 1 intentionally omitted -> getLatestMarketVersion returns exists=false (NotFound).
+        transport.latest.lock().unwrap().insert(0, latest_stack(&active0));
+        transport.latest.lock().unwrap().insert(2, latest_stack(&active2));
+        let version_stack = |active_pool: &TonAddress, code: u64| {
+            vec![
+                StackValue::bool(true),
+                StackValue::Slice(addr_boc(active_pool)),
+                StackValue::int(0),
+                StackValue::Slice(
+                    CellBuilder::new()
+                        .store_uint_u64(0, 2)
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .to_boc(),
+                ),
+                StackValue::int(code as u128),
+                StackValue::int(1_700_000_000),
+                StackValue::int(1_800_000_000),
+            ]
+        };
+        transport.versions.lock().unwrap().insert((0, 2), version_stack(&active0, 0xaa));
+        transport.versions.lock().unwrap().insert((2, 2), version_stack(&active2, 0xdd));
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.monitored_pools.is_empty());
+        let degraded = report
+            .findings
+            .iter()
+            .find(|a| a.key == "monitoring-degraded:registry-resolution")
+            .expect("canonical registry NotFound must emit critical monitoring-degraded alert");
+        assert_eq!(degraded.kind, AlertKind::MonitoringDegraded);
+        assert_eq!(degraded.severity, AlertSeverity::Critical);
+        assert!(
+            degraded.message.contains("market 1 not found"),
+            "unexpected message: {}",
+            degraded.message
+        );
     }
 }

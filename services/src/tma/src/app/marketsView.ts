@@ -6,19 +6,20 @@
  * `data-label` cards) and the 7-day sparkline painter.
  */
 
-import type {
-  MarketMetrics,
-  MarketTelemetry,
-  ProtocolRegistryResponse,
-  UserAccountRecord,
-  UserPositionRecord,
+import {
+  resolveMarketColDecimals,
+  resolveMarketLoanDecimals,
+  type MarketMetrics,
+  type MarketTelemetry,
+  type ProtocolRegistryResponse,
+  type UserAccountRecord,
+  type UserPositionRecord,
 } from '../apiClient';
 import { hasUpgradeAvailable } from '../migrationPanel';
-import { getTxMarketConfig } from '../txBuilder';
 import { drawMiniSparkline } from '../poolChart';
 import type { LiveMarketPricesSnapshot, LivePriceHistoryResult } from '../livePrices';
 import { buildTokenPairIcon } from '../tokenIcons';
-import { el, button } from './dom';
+import { el, button, buildArrowSvg } from './dom';
 import {
   isIndexerUnavailable,
 } from '../registryStatus';
@@ -80,7 +81,7 @@ export interface MarketsViewContext {
   onRetryMarkets?(): void;
 }
 
-function buildPortfolioStrip(ctx: MarketsViewContext): HTMLElement {
+export function buildPortfolioStrip(ctx: MarketsViewContext): HTMLElement {
   const strip = el('section', 'glass-card portfolio-strip');
   const markets = ctx.sortedMarkets();
   const account = ctx.state.account;
@@ -94,13 +95,14 @@ function buildPortfolioStrip(ctx: MarketsViewContext): HTMLElement {
       const pos = ctx.resolveActivePositionRecord(market.marketId);
       const isActive = pos !== null && pos.isSunset !== true;
       if (!pos || !isActive) continue;
-      const cfg = getTxMarketConfig(market.marketId);
-      const colUnits = parseIndexedUnits(pos.colAmount, cfg.colDecimals);
-      const supUnits = parseIndexedUnits(pos.supAmount, cfg.loanDecimals);
-      const debtUnits = parseIndexedUnits(pos.debtAmount, cfg.loanDecimals);
-      const colTokens = unitsToNumber(colUnits, cfg.colDecimals);
-      const supTokens = unitsToNumber(supUnits, cfg.loanDecimals);
-      const debtTokens = unitsToNumber(debtUnits, cfg.loanDecimals);
+      const colDecimals = resolveMarketColDecimals(market);
+      const loanDecimals = resolveMarketLoanDecimals(market);
+      const colUnits = parseIndexedUnits(pos.colAmount, colDecimals);
+      const supUnits = parseIndexedUnits(pos.supAmount, loanDecimals);
+      const debtUnits = parseIndexedUnits(pos.debtAmount, loanDecimals);
+      const colTokens = unitsToNumber(colUnits, colDecimals);
+      const supTokens = unitsToNumber(supUnits, loanDecimals);
+      const debtTokens = unitsToNumber(debtUnits, loanDecimals);
       const colPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.colSymbol);
       const loanPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
       if (colTokens > 0 || supTokens > 0 || debtTokens > 0) {
@@ -220,10 +222,13 @@ function sortableTh(ctx: MarketsViewContext, label: string, key: MarketSortKey):
   return th;
 }
 
-function buildMarketRow(ctx: MarketsViewContext, market: MarketTelemetry): HTMLTableRowElement {
+export function buildMarketRow(
+  ctx: MarketsViewContext,
+  market: MarketTelemetry
+): HTMLTableRowElement {
   const metrics = ctx.currentMetrics(market);
   const liveReady = ctx.state.livePrices !== null || ctx.state.mode === 'demo';
-  const loanDecimals = getTxMarketConfig(market.marketId).loanDecimals;
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const rowEl = el(
     'tr',
     `market-row${market.marketId === ctx.state.selectedMarketId ? ' active' : ''}`
@@ -319,21 +324,63 @@ function buildMarketRow(ctx: MarketsViewContext, market: MarketTelemetry): HTMLT
   return rowEl;
 }
 
+function normalizeMarketFilterSymbol(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const upper = raw.trim().toUpperCase();
+  if (!upper) return '';
+  if (upper === 'GRAM' || upper === 'WTON') return 'TON';
+  if (upper === 'TSTON') return 'LST';
+  return upper;
+}
+
 function matchesMarketFilter(market: MarketTelemetry, filter: string): boolean {
   if (filter === 'ALL') return true;
-  if (filter === 'USDT') return market.loanSymbol.toUpperCase() === 'USDT';
-  if (filter === 'TON' || filter === 'GRAM') {
-    return (
-      market.colSymbol.toUpperCase() === 'TON' || market.loanSymbol.toUpperCase() === 'TON'
-    );
-  }
-  if (filter === 'LST') {
+  const target = normalizeMarketFilterSymbol(filter);
+  if (!target) return true;
+  const col = normalizeMarketFilterSymbol(market.colSymbol);
+  const loan = normalizeMarketFilterSymbol(market.loanSymbol);
+  if (target === 'LST') {
     return (
       market.colSymbol.toLowerCase().includes('tston') ||
+      market.loanSymbol.toLowerCase().includes('tston') ||
       market.name.toLowerCase().includes('tston')
     );
   }
-  return true;
+  return col === target || loan === target;
+}
+
+function deriveMarketFilters(ctx: MarketsViewContext): Array<{ value: string; label: string }> {
+  const discovered: string[] = [];
+  const seen = new Set<string>();
+  const note = (symbol: unknown): void => {
+    const value = normalizeMarketFilterSymbol(symbol);
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    discovered.push(value);
+  };
+  for (const market of ctx.sortedMarkets()) {
+    note(market.colSymbol);
+    note(market.loanSymbol);
+  }
+  // Preserve the existing filter order/labels for GRAM/USDT/tsTON, then append
+  // any future market symbols (e.g. STON) dynamically as they are loaded.
+  const ordered: string[] = [];
+  for (const known of ['USDT', 'TON', 'LST']) {
+    if (seen.has(known)) ordered.push(known);
+  }
+  for (const value of discovered) {
+    if (!ordered.includes(value)) ordered.push(value);
+  }
+  const labelFor = (value: string): string => {
+    if (value === 'USDT') return ctx.t('filter_usdt');
+    if (value === 'TON') return ctx.t('filter_ton');
+    if (value === 'LST') return ctx.t('filter_lst');
+    return displayTokenSymbol(value);
+  };
+  return [
+    { value: 'ALL', label: ctx.t('filter_all') },
+    ...ordered.map((value) => ({ value, label: labelFor(value) })),
+  ];
 }
 
 function filteredSortedMarkets(ctx: MarketsViewContext): MarketTelemetry[] {
@@ -422,19 +469,13 @@ function buildMarketsTableCard(ctx: MarketsViewContext): HTMLElement {
   const section = el('section', 'glass-card panel-card markets-card');
   const toolbar = el('div', 'markets-toolbar');
   const filterGroup = el('div', 'mkt-filter-group');
-  const filters: Array<[string, string]> = [
-    ['ALL', 'filter_all'],
-    ['USDT', 'filter_usdt'],
-    ['TON', 'filter_ton'],
-    ['LST', 'filter_lst'],
-  ];
-  for (const [value, key] of filters) {
+  for (const filter of deriveMarketFilters(ctx)) {
     const filterBtn = button(
-      ctx.t(key),
-      `mkt-filter-btn${ctx.state.marketFilter === value ? ' active' : ''}`
+      filter.label,
+      `mkt-filter-btn${ctx.state.marketFilter === filter.value ? ' active' : ''}`
     );
-    filterBtn.dataset.filter = value;
-    filterBtn.addEventListener('click', () => applyMarketFilter(ctx, value));
+    filterBtn.dataset.filter = filter.value;
+    filterBtn.addEventListener('click', () => applyMarketFilter(ctx, filter.value));
     filterGroup.append(filterBtn);
   }
   const searchInput = el('input', 'search-input');
@@ -485,6 +526,7 @@ function buildUpgradeBanner(ctx: MarketsViewContext): HTMLElement | null {
     el('div', 'small muted', ctx.t('migration_title'))
   );
   const openBtn = button(ctx.t('migration_banner_open'), 'btn-glass sm', 'btn-open-migration-settings');
+  openBtn.append(buildArrowSvg('right'));
   openBtn.addEventListener('click', () => ctx.onOpenMigration());
   banner.append(copy, openBtn);
   return banner;

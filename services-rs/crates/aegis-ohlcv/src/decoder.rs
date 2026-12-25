@@ -1,0 +1,949 @@
+//! Clean-room TL-B/BOC decoder for STON.fi v1/v2 pool swap transactions.
+//!
+//! The decoder parses raw message bodies (`in_msg.raw_body` and
+//! `out_msgs[*].raw_body`) directly from their BOC cells and intentionally
+//! never trusts TonAPI's `decoded_body` / `decoded_op_name` convenience
+//! fields.
+//!
+//! On-chain message layouts (verified live against TonAPI raw bodies):
+//!
+//! **v2 pool swap** (`in_msg` op `0x6664de2a`):
+//! ```text
+//! stonfi_swap_v2#6664de2a query_id:uint64 from_user:MsgAddress
+//!     left_amount:Coins right_amount:Coins dex_payload:^DexPayloadV2
+//! dex_payload: transferred_op:uint32 token_wallet1:MsgAddress
+//!     refund_address:MsgAddress excesses_address:MsgAddress
+//!     tx_deadline:uint64 swap_body:^SwapBodyV2
+//! swap_body: min_out:Coins receiver:MsgAddress fwd_gas:Coins
+//!     custom_payload:(Maybe ^Cell) refund_fwd_gas:Coins
+//!     refund_payload:(Maybe ^Cell) ref_fee:uint16 ref_address:MsgAddress
+//! ```
+//!
+//! **v2 pay-to** (`out_msgs` op `0x657b54f5`):
+//! ```text
+//! stonfi_pay_to_v2#657b54f5 query_id:uint64 to_address:MsgAddress
+//!     excesses_address:MsgAddress original_caller:MsgAddress
+//!     exit_code:uint32 custom_payload:(Maybe ^Cell)
+//!     additional_info:^AdditionalInfo
+//! additional_info: fwd_ton_amount:Coins amount0_out:Coins
+//!     token0_address:MsgAddress amount1_out:Coins token1_address:MsgAddress
+//! ```
+//! (`additional_info` is ref #1 when `custom_payload` is present, else ref #0.)
+//!
+//! **v1 pool swap** (`in_msg` op `0x25938561`):
+//! ```text
+//! stonfi_swap#25938561 query_id:uint64 to_address:MsgAddress
+//!     sender_address:MsgAddress jetton_amount:Coins min_out:Coins
+//!     has_ref_address:(bool) addrs:^Addrs
+//! ```
+//!
+//! **v1 payment request** (`out_msgs` op `0xf93bb43f`):
+//! ```text
+//! stonfi_payment_request#f93bb43f query_id:uint64 owner:MsgAddress
+//!     exit_code:uint32 is_right:(bool) value:^Value
+//! value: amount0_out:Coins token0_address:MsgAddress
+//!     amount1_out:Coins token1_address:MsgAddress
+//! ```
+
+use std::fmt;
+
+use aegis_core::ton::cell::Cell;
+use serde::Deserialize;
+
+use crate::pools::{OhlcvPoolConfig, RouterVersion};
+
+/// STON.fi v1 pool swap opcode.
+pub const OP_STONFI_SWAP_V1: u32 = 0x2593_8561;
+/// STON.fi v1 payment request opcode (`out_msgs`).
+pub const OP_STONFI_PAYMENT_REQUEST_V1: u32 = 0xf93b_b43f;
+/// STON.fi v2 pool swap opcode.
+pub const OP_STONFI_SWAP_V2: u32 = 0x6664_de2a;
+/// STON.fi v2 pay-to opcode (`out_msgs`, user payout / refund payload).
+pub const OP_STONFI_PAY_TO_V2: u32 = 0x657b_54f5;
+/// STON.fi v2 pay-vault opcode (`out_msgs`, LP/protocol fee payout).
+pub const OP_STONFI_PAY_VAULT_V2: u32 = 0x6338_1632;
+/// STON.fi custom success exit code carried in successful pay-to /
+/// payment-request payloads (`0xc64370e5`). Refunded swaps carry a different
+/// exit code (observed live: `0x39603190`, `0x5ffe1295`, `0x45078540`).
+pub const STONFI_SUCCESS_EXIT_CODE: u32 = 0xc643_70e5;
+
+/// Result of clean-room swap decoding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedSwap {
+    pub market_id: u8,
+    /// Logical time of the pool transaction that executed the swap.
+    pub lt: u64,
+    /// Pool transaction hash (lowercase hex).
+    pub tx_hash: String,
+    /// Transaction unix timestamp in seconds.
+    pub utime: u64,
+    /// Raw base-token amount exchanged (human decimals `base_decimals`).
+    pub base_units: u128,
+    /// Raw quote-token amount exchanged (human decimals `quote_decimals`).
+    pub quote_units: u128,
+    /// Execution price in quote tokens per 1 base token.
+    pub price: f64,
+    /// Quote-token volume in human units (`quote_units / 10^quote_decimals`).
+    pub volume_quote: f64,
+    /// `true` when the swap bought base (quote in, base out), `false` when it
+    /// sold base (base in, quote out).
+    pub is_buy: bool,
+}
+
+/// Decoder rejection reasons. `NotSwap` means the pool transaction was a
+/// non-swap operation (e.g. LP mint/burn) and can be ignored by indexers; all
+/// other variants reject a swap-shaped transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Transaction's `in_msg` opcode is not a swap opcode for this router.
+    NotSwap,
+    /// `in_msg` is missing or has an empty `raw_body`.
+    MissingBody,
+    /// `raw_body` is not valid hex.
+    InvalidBodyHex,
+    /// `raw_body` is not a valid single-root BOC cell tree.
+    InvalidBoc(String),
+    /// On-chain body failed TL-B structural parsing.
+    MalformedBody(&'static str),
+    /// Transaction has no `in_msg`.
+    MissingInMsg,
+    /// Transaction `success` flag is not `true`.
+    FailedTransaction,
+    /// Transaction `aborted` flag is `true`.
+    Aborted,
+    /// Inbound message was bounced.
+    Bounced,
+    /// Compute phase failed / was skipped / had non-zero exit code.
+    ComputePhaseFailed,
+    /// Action phase failed / had non-zero result code / skipped actions.
+    ActionPhaseFailed,
+    /// Swap transaction has no matching payout/refund out message.
+    MissingPaymentOut,
+    /// More than one matching payout/refund out message was found.
+    MultiplePaymentOuts,
+    /// Payment payload carried a non-success exit code (refund/failed swap).
+    NonSuccessExitCode { exit_code: u32 },
+    /// Input or output token amount is zero.
+    ZeroAmount,
+    /// Direction could not be determined unambiguously.
+    AmbiguousDirection,
+    /// Output token/direction payload disagrees with the input direction
+    /// (e.g. a same-token refund disguised as a payout).
+    DirectionMismatch,
+    /// Successful payout output is below the swap's encoded `min_out`.
+    BelowMinOut { min_out: u128, output: u128 },
+    /// Amounts are below the dust thresholds.
+    Dust,
+    /// Price/volume arithmetic produced a non-finite or non-positive value.
+    NonFinitePrice,
+    /// Transaction hash is empty.
+    InvalidHash,
+    /// Transaction `utime` or `lt` is zero.
+    InvalidTime,
+    /// Decoded swap belonged to a different market than the aggregator.
+    MarketMismatch,
+    /// Integer sum overflow.
+    Overflow,
+}
+
+impl DecodeError {
+    /// Stable short label used in diagnostics.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DecodeError::NotSwap => "not_swap",
+            DecodeError::MissingBody => "missing_body",
+            DecodeError::InvalidBodyHex => "invalid_body_hex",
+            DecodeError::InvalidBoc(_) => "invalid_boc",
+            DecodeError::MalformedBody(_) => "malformed_body",
+            DecodeError::MissingInMsg => "missing_in_msg",
+            DecodeError::FailedTransaction => "failed_tx",
+            DecodeError::Aborted => "aborted_tx",
+            DecodeError::Bounced => "bounced",
+            DecodeError::ComputePhaseFailed => "compute_failed",
+            DecodeError::ActionPhaseFailed => "action_failed",
+            DecodeError::MissingPaymentOut => "missing_payment_out",
+            DecodeError::MultiplePaymentOuts => "multiple_payment_outs",
+            DecodeError::NonSuccessExitCode { .. } => "non_success_exit_code",
+            DecodeError::ZeroAmount => "zero_amount",
+            DecodeError::AmbiguousDirection => "ambiguous_direction",
+            DecodeError::DirectionMismatch => "direction_mismatch",
+            DecodeError::BelowMinOut { .. } => "below_min_out",
+            DecodeError::Dust => "dust",
+            DecodeError::NonFinitePrice => "non_finite_price",
+            DecodeError::InvalidHash => "invalid_hash",
+            DecodeError::InvalidTime => "invalid_time",
+            DecodeError::MarketMismatch => "market_mismatch",
+            DecodeError::Overflow => "overflow",
+        }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::NotSwap => write!(f, "not a swap transaction"),
+            DecodeError::MissingBody => write!(f, "missing message raw_body"),
+            DecodeError::InvalidBodyHex => write!(f, "raw_body is not valid hex"),
+            DecodeError::InvalidBoc(e) => write!(f, "invalid BOC: {e}"),
+            DecodeError::MalformedBody(e) => write!(f, "malformed swap body: {e}"),
+            DecodeError::MissingInMsg => write!(f, "transaction has no in_msg"),
+            DecodeError::FailedTransaction => write!(f, "transaction failed"),
+            DecodeError::Aborted => write!(f, "transaction was aborted"),
+            DecodeError::Bounced => write!(f, "inbound message was bounced"),
+            DecodeError::ComputePhaseFailed => write!(f, "compute phase failed"),
+            DecodeError::ActionPhaseFailed => write!(f, "action phase failed"),
+            DecodeError::MissingPaymentOut => write!(f, "missing payout/refund out message"),
+            DecodeError::MultiplePaymentOuts => write!(f, "multiple payout/refund out messages"),
+            DecodeError::NonSuccessExitCode { exit_code } => {
+                write!(f, "non-success payout exit code {exit_code:#x}")
+            }
+            DecodeError::ZeroAmount => write!(f, "zero swap amount"),
+            DecodeError::AmbiguousDirection => write!(f, "ambiguous swap direction"),
+            DecodeError::DirectionMismatch => write!(f, "payout direction does not match input"),
+            DecodeError::BelowMinOut { min_out, output } => {
+                write!(f, "payout {output} below min_out {min_out}")
+            }
+            DecodeError::Dust => write!(f, "swap amount is below dust threshold"),
+            DecodeError::NonFinitePrice => write!(f, "non-finite or non-positive price/volume"),
+            DecodeError::InvalidHash => write!(f, "transaction hash is empty"),
+            DecodeError::InvalidTime => write!(f, "transaction utime/lt is zero"),
+            DecodeError::MarketMismatch => write!(f, "decoded swap market mismatch"),
+            DecodeError::Overflow => write!(f, "integer overflow"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Compute-phase subset of a TonAPI transaction.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawComputePhase {
+    #[serde(default)]
+    pub skipped: Option<bool>,
+    #[serde(default)]
+    pub success: Option<bool>,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+}
+
+/// Action-phase subset of a TonAPI transaction.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawActionPhase {
+    #[serde(default)]
+    pub success: Option<bool>,
+    #[serde(default)]
+    pub result_code: Option<i64>,
+    #[serde(default)]
+    pub skipped_actions: Option<u64>,
+    #[serde(default)]
+    pub total_actions: Option<u64>,
+}
+
+/// Message subset used by the clean-room decoder.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawTonMessage {
+    #[serde(default)]
+    pub msg_type: Option<String>,
+    #[serde(default)]
+    pub bounced: Option<bool>,
+    #[serde(default)]
+    pub op_code: Option<String>,
+    /// Hex-encoded BOC body (TonAPI returns hex for raw bodies).
+    #[serde(default)]
+    pub raw_body: Option<String>,
+}
+
+/// Transaction subset needed by the decoder/fetcher. Unknown TonAPI fields
+/// (including `decoded_body`) are ignored by serde.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawTonTransaction {
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub lt: u64,
+    #[serde(default)]
+    pub utime: u64,
+    #[serde(default)]
+    pub success: Option<bool>,
+    #[serde(default)]
+    pub aborted: Option<bool>,
+    #[serde(default)]
+    pub orig_status: Option<String>,
+    #[serde(default)]
+    pub end_status: Option<String>,
+    #[serde(default)]
+    pub compute_phase: Option<RawComputePhase>,
+    #[serde(default)]
+    pub action_phase: Option<RawActionPhase>,
+    #[serde(default)]
+    pub in_msg: Option<RawTonMessage>,
+    #[serde(default)]
+    pub out_msgs: Vec<RawTonMessage>,
+}
+
+/// Parsed v2 `stonfi_swap_v2` inbound body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2SwapBody {
+    pub query_id: u64,
+    /// Amount deposited in pool token0 (quote for markets 0/1/2, base for 3).
+    pub left_amount: u128,
+    /// Amount deposited in pool token1 (base for markets 0/1/2, quote for 3).
+    pub right_amount: u128,
+    /// Minimum output amount encoded in `dex_payload.swap_body`.
+    pub min_out: u128,
+}
+
+/// Parsed v2 `stonfi_pay_to_v2` payout body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2PayTo {
+    pub query_id: u64,
+    pub exit_code: u32,
+    pub amount0_out: u128,
+    pub amount1_out: u128,
+    pub has_custom_payload: bool,
+}
+
+/// Parsed v1 `stonfi_swap` inbound body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V1SwapBody {
+    pub query_id: u64,
+    /// Input amount in the sold token's raw units.
+    pub jetton_amount: u128,
+    /// Minimum output amount encoded in the swap body.
+    pub min_out: u128,
+    pub has_ref_address: bool,
+}
+
+/// Parsed v1 `stonfi_payment_request` payout body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V1PaymentRequest {
+    pub query_id: u64,
+    pub exit_code: u32,
+    pub is_right: bool,
+    pub amount0_out: u128,
+    pub amount1_out: u128,
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_len: usize,
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(cell: &'a Cell) -> Self {
+        Self {
+            data: cell.data(),
+            bit_len: cell.bit_len(),
+            pos: 0,
+        }
+    }
+
+    fn read_uint(&mut self, bits: usize) -> Result<u128, DecodeError> {
+        if bits > 128 {
+            return Err(DecodeError::MalformedBody("uint wider than 128 bits"));
+        }
+        let end = self
+            .pos
+            .checked_add(bits)
+            .ok_or(DecodeError::MalformedBody("bit offset overflow"))?;
+        if end > self.bit_len {
+            return Err(DecodeError::MalformedBody("body truncated"));
+        }
+        let mut out = 0u128;
+        for _ in 0..bits {
+            let byte = self.data[self.pos / 8];
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            out = (out << 1) | bit as u128;
+            self.pos += 1;
+        }
+        Ok(out)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+        Ok(self.read_uint(32)? as u32)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(self.read_uint(64)? as u64)
+    }
+
+    fn read_bool(&mut self) -> Result<bool, DecodeError> {
+        Ok(self.read_uint(1)? != 0)
+    }
+
+    /// TL-B `Coins` / `VarUInteger 16`: 4-bit byte length + big-endian bytes.
+    fn read_coins(&mut self) -> Result<u128, DecodeError> {
+        let len_bytes = self.read_uint(4)? as usize;
+        if len_bytes == 0 {
+            return Ok(0);
+        }
+        self.read_uint(len_bytes * 8)
+    }
+
+    fn skip_bits(&mut self, bits: usize) -> Result<(), DecodeError> {
+        let end = self
+            .pos
+            .checked_add(bits)
+            .ok_or(DecodeError::MalformedBody("bit offset overflow"))?;
+        if end > self.bit_len {
+            return Err(DecodeError::MalformedBody("body truncated"));
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    /// Skips a TL-B `MsgAddress` (`addr_none`, `addr_std`, `addr_extern`,
+    /// `addr_var`), validating bounds.
+    fn skip_address(&mut self) -> Result<(), DecodeError> {
+        let tag = self.read_uint(2)? as u8;
+        match tag {
+            0b00 => Ok(()),
+            0b01 => {
+                // addr_extern$01 len:(## 9) external_address:(bits len)
+                let len = self.read_uint(9)? as usize;
+                self.skip_bits(len)
+            }
+            0b10 => {
+                // addr_std$10 anycast:(Maybe Anycast) workchain_id:int8 addr:bits256
+                self.skip_anycast()?;
+                self.skip_bits(8)?;
+                self.skip_bits(256)
+            }
+            0b11 => {
+                // addr_var$11 anycast:(Maybe Anycast) addr_len:(## 9)
+                // workchain_id:int32 address:(bits addr_len)
+                self.skip_anycast()?;
+                let len = self.read_uint(9)? as usize;
+                self.skip_bits(32)?;
+                self.skip_bits(len)
+            }
+            _ => Err(DecodeError::MalformedBody("invalid address tag")),
+        }
+    }
+
+    fn skip_anycast(&mut self) -> Result<(), DecodeError> {
+        if self.read_bool()? {
+            // Anycast: depth:(## 5) rewrite_pfx:(bits depth)
+            let depth = self.read_uint(5)? as usize;
+            self.skip_bits(depth)?;
+        }
+        Ok(())
+    }
+}
+
+fn decode_boc_root(hex_body: &str) -> Result<Cell, DecodeError> {
+    let trimmed = hex_body.trim();
+    if trimmed.is_empty() {
+        return Err(DecodeError::MissingBody);
+    }
+    let raw = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex::decode(raw).map_err(|_| DecodeError::InvalidBodyHex)?;
+    let mut roots = Cell::from_boc(&bytes).map_err(|e| DecodeError::InvalidBoc(e.to_string()))?;
+    if roots.len() != 1 {
+        return Err(DecodeError::MalformedBody("expected single-root BOC"));
+    }
+    roots
+        .pop()
+        .ok_or(DecodeError::MalformedBody("empty BOC roots"))
+}
+
+fn root_opcode(cell: &Cell) -> Result<u32, DecodeError> {
+    let mut reader = BitReader::new(cell);
+    reader.read_u32()
+}
+
+fn parse_v2_swap_root(cell: &Cell) -> Result<V2SwapBody, DecodeError> {
+    let mut reader = BitReader::new(cell);
+    let op = reader.read_u32()?;
+    if op != OP_STONFI_SWAP_V2 {
+        return Err(DecodeError::MalformedBody("unexpected v2 swap opcode"));
+    }
+    let query_id = reader.read_u64()?;
+    reader.skip_address()?; // from_user
+    let left_amount = reader.read_coins()?;
+    let right_amount = reader.read_coins()?;
+    // dex_payload ref -> swap_body ref -> min_out (first Coins field)
+    let dex_payload = cell
+        .refs()
+        .first()
+        .ok_or(DecodeError::MalformedBody("missing v2 dex_payload ref"))?;
+    let mut dex_reader = BitReader::new(dex_payload);
+    let _transferred_op = dex_reader.read_u32()?;
+    dex_reader.skip_address()?; // token_wallet1
+    dex_reader.skip_address()?; // refund_address
+    dex_reader.skip_address()?; // excesses_address
+    let _tx_deadline = dex_reader.read_u64()?;
+    let swap_body = dex_payload
+        .refs()
+        .first()
+        .ok_or(DecodeError::MalformedBody("missing v2 swap_body ref"))?;
+    let mut swap_reader = BitReader::new(swap_body);
+    let min_out = swap_reader.read_coins()?;
+    Ok(V2SwapBody {
+        query_id,
+        left_amount,
+        right_amount,
+        min_out,
+    })
+}
+
+fn parse_v2_pay_to_root(cell: &Cell) -> Result<V2PayTo, DecodeError> {
+    let mut reader = BitReader::new(cell);
+    let op = reader.read_u32()?;
+    if op != OP_STONFI_PAY_TO_V2 {
+        return Err(DecodeError::MalformedBody("unexpected v2 pay-to opcode"));
+    }
+    let query_id = reader.read_u64()?;
+    reader.skip_address()?; // to_address
+    reader.skip_address()?; // excesses_address
+    reader.skip_address()?; // original_caller
+    let exit_code = reader.read_u32()?;
+    let has_custom_payload = reader.read_bool()?;
+    let ref_idx = if has_custom_payload { 1 } else { 0 };
+    let additional_info = cell
+        .refs()
+        .get(ref_idx)
+        .ok_or(DecodeError::MalformedBody("missing v2 additional_info ref"))?;
+    let mut info_reader = BitReader::new(additional_info);
+    let _fwd_ton_amount = info_reader.read_coins()?;
+    let amount0_out = info_reader.read_coins()?;
+    info_reader.skip_address()?; // token0_address
+    let amount1_out = info_reader.read_coins()?;
+    info_reader.skip_address()?; // token1_address
+    Ok(V2PayTo {
+        query_id,
+        exit_code,
+        amount0_out,
+        amount1_out,
+        has_custom_payload,
+    })
+}
+
+fn parse_v1_swap_root(cell: &Cell) -> Result<V1SwapBody, DecodeError> {
+    let mut reader = BitReader::new(cell);
+    let op = reader.read_u32()?;
+    if op != OP_STONFI_SWAP_V1 {
+        return Err(DecodeError::MalformedBody("unexpected v1 swap opcode"));
+    }
+    let query_id = reader.read_u64()?;
+    reader.skip_address()?; // to_address
+    reader.skip_address()?; // sender_address
+    let jetton_amount = reader.read_coins()?;
+    let min_out = reader.read_coins()?;
+    let has_ref_address = reader.read_bool()?;
+    Ok(V1SwapBody {
+        query_id,
+        jetton_amount,
+        min_out,
+        has_ref_address,
+    })
+}
+
+fn parse_v1_payment_request_root(cell: &Cell) -> Result<V1PaymentRequest, DecodeError> {
+    let mut reader = BitReader::new(cell);
+    let op = reader.read_u32()?;
+    if op != OP_STONFI_PAYMENT_REQUEST_V1 {
+        return Err(DecodeError::MalformedBody(
+            "unexpected v1 payment request opcode",
+        ));
+    }
+    let query_id = reader.read_u64()?;
+    reader.skip_address()?; // owner
+    let exit_code = reader.read_u32()?;
+    let is_right = reader.read_bool()?;
+    let value = cell
+        .refs()
+        .first()
+        .ok_or(DecodeError::MalformedBody("missing v1 payment value ref"))?;
+    let mut value_reader = BitReader::new(value);
+    let amount0_out = value_reader.read_coins()?;
+    value_reader.skip_address()?; // token0_address
+    let amount1_out = value_reader.read_coins()?;
+    value_reader.skip_address()?; // token1_address
+    Ok(V1PaymentRequest {
+        query_id,
+        exit_code,
+        is_right,
+        amount0_out,
+        amount1_out,
+    })
+}
+
+/// Decode a raw v2 swap inbound body (hex BOC).
+pub fn decode_v2_swap_body(raw_body_hex: &str) -> Result<V2SwapBody, DecodeError> {
+    let root = decode_boc_root(raw_body_hex)?;
+    parse_v2_swap_root(&root)
+}
+
+/// Decode a raw v2 pay-to payout body (hex BOC).
+pub fn decode_v2_pay_to(raw_body_hex: &str) -> Result<V2PayTo, DecodeError> {
+    let root = decode_boc_root(raw_body_hex)?;
+    parse_v2_pay_to_root(&root)
+}
+
+/// Decode a raw v1 swap inbound body (hex BOC).
+pub fn decode_v1_swap_body(raw_body_hex: &str) -> Result<V1SwapBody, DecodeError> {
+    let root = decode_boc_root(raw_body_hex)?;
+    parse_v1_swap_root(&root)
+}
+
+/// Decode a raw v1 payment request payout body (hex BOC).
+pub fn decode_v1_payment_request(raw_body_hex: &str) -> Result<V1PaymentRequest, DecodeError> {
+    let root = decode_boc_root(raw_body_hex)?;
+    parse_v1_payment_request_root(&root)
+}
+
+fn message_root(msg: &RawTonMessage) -> Option<Result<Cell, DecodeError>> {
+    msg.raw_body.as_deref().map(decode_boc_root)
+}
+
+fn find_matching_out_root(tx: &RawTonTransaction, expected_op: u32) -> Result<Cell, DecodeError> {
+    let mut found: Option<Cell> = None;
+    for msg in &tx.out_msgs {
+        let Some(root_result) = message_root(msg) else {
+            continue;
+        };
+        let root = match root_result {
+            Ok(cell) => cell,
+            Err(_) => continue,
+        };
+        let Ok(op) = root_opcode(&root) else {
+            continue;
+        };
+        if op != expected_op {
+            continue;
+        }
+        if found.is_some() {
+            return Err(DecodeError::MultiplePaymentOuts);
+        }
+        found = Some(root);
+    }
+    found.ok_or(DecodeError::MissingPaymentOut)
+}
+
+fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
+    if tx.success != Some(true) {
+        return Err(DecodeError::FailedTransaction);
+    }
+    if tx.aborted == Some(true) {
+        return Err(DecodeError::Aborted);
+    }
+    let compute = tx
+        .compute_phase
+        .as_ref()
+        .ok_or(DecodeError::ComputePhaseFailed)?;
+    if compute.skipped == Some(true)
+        || compute.success == Some(false)
+        || compute.exit_code != Some(0)
+    {
+        return Err(DecodeError::ComputePhaseFailed);
+    }
+    let action = tx
+        .action_phase
+        .as_ref()
+        .ok_or(DecodeError::ActionPhaseFailed)?;
+    if action.success == Some(false)
+        || action.result_code != Some(0)
+        || action.skipped_actions.unwrap_or(0) != 0
+    {
+        return Err(DecodeError::ActionPhaseFailed);
+    }
+    let in_msg = tx.in_msg.as_ref().ok_or(DecodeError::MissingInMsg)?;
+    if in_msg.bounced == Some(true) {
+        return Err(DecodeError::Bounced);
+    }
+    if let Some(msg_type) = in_msg.msg_type.as_deref() {
+        if msg_type != "int_msg" {
+            return Err(DecodeError::MalformedBody(
+                "in_msg is not an internal message",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_decoded_swap(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    token0_in: u128,
+    token0_out: u128,
+    token1_in: u128,
+    token1_out: u128,
+) -> Result<DecodedSwap, DecodeError> {
+    if (token0_in > 0) == (token1_in > 0) {
+        return Err(DecodeError::ZeroAmount);
+    }
+    let (base_units, quote_units, is_buy) = if token0_in > 0 {
+        if token0_out > 0 || token1_in > 0 || token1_out == 0 {
+            return Err(DecodeError::DirectionMismatch);
+        }
+        if market.token0_is_base {
+            // token0 is base: selling base token0 for quote token1.
+            (token0_in, token1_out, false)
+        } else {
+            // token0 is quote: buying base token1 with quote token0.
+            (token1_out, token0_in, true)
+        }
+    } else {
+        if token1_out > 0 || token0_in > 0 || token0_out == 0 {
+            return Err(DecodeError::DirectionMismatch);
+        }
+        if market.token0_is_base {
+            // token1 is quote: buying base token0 with quote token1.
+            (token0_out, token1_in, true)
+        } else {
+            // token1 is base: selling base token1 for quote token0.
+            (token1_in, token0_out, false)
+        }
+    };
+    if base_units == 0 || quote_units == 0 {
+        return Err(DecodeError::ZeroAmount);
+    }
+    if base_units < market.min_base_units() || quote_units < market.min_quote_units() {
+        return Err(DecodeError::Dust);
+    }
+    let base_human = market.base_units_to_f64(base_units);
+    let quote_human = market.quote_units_to_f64(quote_units);
+    if !base_human.is_finite()
+        || base_human <= 0.0
+        || !quote_human.is_finite()
+        || quote_human <= 0.0
+    {
+        return Err(DecodeError::NonFinitePrice);
+    }
+    let price = quote_human / base_human;
+    if !price.is_finite() || price <= 0.0 {
+        return Err(DecodeError::NonFinitePrice);
+    }
+    if tx.utime == 0 || tx.lt == 0 {
+        return Err(DecodeError::InvalidTime);
+    }
+    let tx_hash = tx.hash.trim().to_ascii_lowercase();
+    if tx_hash.is_empty() {
+        return Err(DecodeError::InvalidHash);
+    }
+    Ok(DecodedSwap {
+        market_id: market.market_id,
+        lt: tx.lt,
+        tx_hash,
+        utime: tx.utime,
+        base_units,
+        quote_units,
+        price,
+        volume_quote: quote_human,
+        is_buy,
+    })
+}
+
+fn decode_v2_swap(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    in_root: &Cell,
+) -> Result<DecodedSwap, DecodeError> {
+    let swap = parse_v2_swap_root(in_root)?;
+    let pay_root = find_matching_out_root(tx, OP_STONFI_PAY_TO_V2)?;
+    let pay = parse_v2_pay_to_root(&pay_root)?;
+    if pay.query_id != swap.query_id {
+        return Err(DecodeError::MalformedBody(
+            "v2 pay-to query_id mismatches swap",
+        ));
+    }
+    if pay.exit_code != STONFI_SUCCESS_EXIT_CODE {
+        return Err(DecodeError::NonSuccessExitCode {
+            exit_code: pay.exit_code,
+        });
+    }
+    if pay.amount0_out == 0 && pay.amount1_out == 0 {
+        return Err(DecodeError::ZeroAmount);
+    }
+    if (swap.left_amount > 0) == (swap.right_amount > 0) {
+        return Err(if swap.left_amount == 0 && swap.right_amount == 0 {
+            DecodeError::ZeroAmount
+        } else {
+            DecodeError::AmbiguousDirection
+        });
+    }
+    let (token0_in, token1_in, token0_out, token1_out) = if swap.left_amount > 0 {
+        // token0 deposited -> token1 paid out.
+        if pay.amount0_out != 0 || pay.amount1_out == 0 {
+            return Err(DecodeError::DirectionMismatch);
+        }
+        (swap.left_amount, 0, 0, pay.amount1_out)
+    } else {
+        // token1 deposited -> token0 paid out.
+        if pay.amount1_out != 0 || pay.amount0_out == 0 {
+            return Err(DecodeError::DirectionMismatch);
+        }
+        (0, swap.right_amount, pay.amount0_out, 0)
+    };
+    let output = token0_out.max(token1_out);
+    if swap.min_out > 0 && output < swap.min_out {
+        return Err(DecodeError::BelowMinOut {
+            min_out: swap.min_out,
+            output,
+        });
+    }
+    build_decoded_swap(market, tx, token0_in, token0_out, token1_in, token1_out)
+}
+
+fn decode_v1_swap(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    in_root: &Cell,
+) -> Result<DecodedSwap, DecodeError> {
+    let swap = parse_v1_swap_root(in_root)?;
+    // A v1 swap transaction may emit more than one `stonfi_payment_request`:
+    // e.g. a referral/fee payout with a non-success custom exit code plus the
+    // actual user payout carrying STONFI_SUCCESS_EXIT_CODE. Select the unique
+    // success request matching this swap's query_id; if none exist, propagate
+    // the non-success exit code so refunds are never counted.
+    let mut payments: Vec<V1PaymentRequest> = Vec::new();
+    for msg in &tx.out_msgs {
+        let Some(root_result) = message_root(msg) else {
+            continue;
+        };
+        let Ok(root) = root_result else {
+            continue;
+        };
+        let Ok(op) = root_opcode(&root) else {
+            continue;
+        };
+        if op != OP_STONFI_PAYMENT_REQUEST_V1 {
+            continue;
+        }
+        payments.push(parse_v1_payment_request_root(&root)?);
+    }
+    if payments.is_empty() {
+        return Err(DecodeError::MissingPaymentOut);
+    }
+    let mut success: Option<V1PaymentRequest> = None;
+    let mut non_success_exit: Option<u32> = None;
+    for pay in payments {
+        if pay.query_id != swap.query_id {
+            return Err(DecodeError::MalformedBody(
+                "v1 payment query_id mismatches swap",
+            ));
+        }
+        if pay.exit_code == STONFI_SUCCESS_EXIT_CODE {
+            if success.is_some() {
+                return Err(DecodeError::MultiplePaymentOuts);
+            }
+            success = Some(pay);
+        } else if non_success_exit.is_none() {
+            non_success_exit = Some(pay.exit_code);
+        }
+    }
+    let pay = match success {
+        Some(pay) => pay,
+        None => {
+            return Err(DecodeError::NonSuccessExitCode {
+                exit_code: non_success_exit.unwrap_or(0),
+            });
+        }
+    };
+    if pay.amount0_out == 0 && pay.amount1_out == 0 {
+        return Err(DecodeError::ZeroAmount);
+    }
+    if (pay.amount0_out > 0) == (pay.amount1_out > 0) {
+        return Err(if pay.amount0_out == 0 && pay.amount1_out == 0 {
+            DecodeError::ZeroAmount
+        } else {
+            DecodeError::AmbiguousDirection
+        });
+    }
+    let (token0_in, token1_in, token0_out, token1_out) = if pay.amount0_out > 0 {
+        // token0 paid out -> input was token1.
+        (0, swap.jetton_amount, pay.amount0_out, 0)
+    } else {
+        // token1 paid out -> input was token0.
+        (swap.jetton_amount, 0, 0, pay.amount1_out)
+    };
+    if swap.jetton_amount == 0 {
+        return Err(DecodeError::ZeroAmount);
+    }
+    let output = token0_out.max(token1_out);
+    if swap.min_out > 0 && output < swap.min_out {
+        return Err(DecodeError::BelowMinOut {
+            min_out: swap.min_out,
+            output,
+        });
+    }
+    build_decoded_swap(market, tx, token0_in, token0_out, token1_in, token1_out)
+}
+
+/// Decode one pool transaction into a validated [`DecodedSwap`].
+///
+/// Returns [`DecodeError::NotSwap`] for non-swap pool operations (safe to
+/// ignore). Failed/aborted/bounced/compute-failed/action-failed transactions,
+/// non-success payout exit codes (refunds), direction mismatches, zero/dust
+/// amounts, below-`min_out` payouts and non-finite values are rejected.
+pub fn decode_swap_transaction(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+) -> Result<DecodedSwap, DecodeError> {
+    validate_envelope(tx)?;
+    let in_msg = tx.in_msg.as_ref().ok_or(DecodeError::MissingInMsg)?;
+    let raw_body = in_msg.raw_body.as_deref().ok_or(DecodeError::MissingBody)?;
+    if raw_body.trim().is_empty() {
+        return Err(DecodeError::MissingBody);
+    }
+    let in_root = decode_boc_root(raw_body)?;
+    let op = root_opcode(&in_root)?;
+    match market.router_version {
+        RouterVersion::V2 => {
+            if op != OP_STONFI_SWAP_V2 {
+                return Err(DecodeError::NotSwap);
+            }
+            decode_v2_swap(market, tx, &in_root)
+        }
+        RouterVersion::V1 => {
+            if op != OP_STONFI_SWAP_V1 {
+                return Err(DecodeError::NotSwap);
+            }
+            decode_v1_swap(market, tx, &in_root)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bit_reader_rejects_truncated_body() {
+        let cell = Cell::new(&[0b1010_0000], 3, vec![]).unwrap();
+        let mut r = BitReader::new(&cell);
+        assert_eq!(r.read_uint(3).unwrap(), 0b101);
+        assert!(matches!(
+            r.read_uint(2),
+            Err(DecodeError::MalformedBody("body truncated"))
+        ));
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(DecodeError::NotSwap.code(), "not_swap");
+        assert_eq!(
+            DecodeError::NonSuccessExitCode {
+                exit_code: 0x3960_3190
+            }
+            .code(),
+            "non_success_exit_code"
+        );
+        assert!(DecodeError::Bounced.to_string().contains("bounced"));
+    }
+
+    #[test]
+    fn expected_opcodes_match_live_stonfi_constants() {
+        assert_eq!(OP_STONFI_SWAP_V1, 0x2593_8561);
+        assert_eq!(OP_STONFI_PAYMENT_REQUEST_V1, 0xf93b_b43f);
+        assert_eq!(OP_STONFI_SWAP_V2, 0x6664_de2a);
+        assert_eq!(OP_STONFI_PAY_TO_V2, 0x657b_54f5);
+        assert_eq!(OP_STONFI_PAY_VAULT_V2, 0x6338_1632);
+        assert_eq!(STONFI_SUCCESS_EXIT_CODE, 0xc643_70e5);
+    }
+}

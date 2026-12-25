@@ -14,6 +14,11 @@ use crate::error::{CoreError, CoreResult};
 /// Callers may request a smaller cap, never a larger one.
 pub const MAX_RESPONSE_BYTES_HARD_CAP: usize = 4_000_000;
 
+/// Dedicated bounded hard cap for DeDust `/v2/pools` catalog fetches
+/// (~25 MB live payload as of 2026). Only requests explicitly opted into the
+/// `dedust_pools_catalog` cap path may exceed `MAX_RESPONSE_BYTES_HARD_CAP`.
+pub const DEDUST_POOLS_MAX_RESPONSE_BYTES: usize = 36 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
     pub method: String,
@@ -22,6 +27,12 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout_ms: u64,
     pub max_response_bytes: usize,
+    /// Dedicated cap path used exclusively by DeDust pool catalog fetches.
+    pub(crate) dedust_pools_catalog: bool,
+    /// Host explicitly validated by the DeDust adapter builder (default
+    /// `api.dedust.io` is always accepted). Kept crate-private so arbitrary
+    /// callers cannot widen the 36 MiB cap to attacker-controlled URLs.
+    pub(crate) dedust_catalog_host: Option<String>,
 }
 
 impl HttpRequest {
@@ -33,6 +44,8 @@ impl HttpRequest {
             body: None,
             timeout_ms,
             max_response_bytes: 4_000_000,
+            dedust_pools_catalog: false,
+            dedust_catalog_host: None,
         }
     }
 
@@ -49,11 +62,35 @@ impl HttpRequest {
             body: Some(body),
             timeout_ms,
             max_response_bytes,
+            dedust_pools_catalog: false,
+            dedust_catalog_host: None,
         }
     }
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Opts this request into the dedicated bounded DeDust pool-catalog cap.
+    /// Crate-private: only the validated DeDust adapter may opt in, and the
+    /// cap is only honored for `GET https://api.dedust.io/v2/pools`.
+    pub(crate) fn with_dedust_pools_catalog_cap(self, max_response_bytes: usize) -> Self {
+        self.with_dedust_catalog_host_cap(max_response_bytes, None)
+    }
+
+    /// Same as [`Self::with_dedust_pools_catalog_cap`] but also permits the
+    /// explicit DeDust base host validated by `DeDustSpotAdapter::new`.
+    pub(crate) fn with_dedust_catalog_host_cap(
+        mut self,
+        max_response_bytes: usize,
+        allowed_host: Option<&str>,
+    ) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self.dedust_pools_catalog = true;
+        self.dedust_catalog_host = allowed_host
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
         self
     }
 }
@@ -98,16 +135,52 @@ fn valid_header_value(value: &str) -> bool {
             .any(|c| c == '\r' || c == '\n' || c == '\0' || (c.is_control() && c != '\t'))
 }
 
+fn validate_response_cap(
+    max_response_bytes: usize,
+    dedust_pools_catalog: bool,
+    method: &str,
+    url: &Url,
+    dedust_allowed_host: Option<&str>,
+) -> CoreResult<()> {
+    let hard_cap = if dedust_pools_catalog {
+        // Strictly scope the 36 MiB DeDust catalog cap: GET only, exactly
+        // `/v2/pools` with no query, and host `api.dedust.io` (or the host
+        // explicitly validated by the DeDust adapter builder).
+        if method != "GET" {
+            return Err(CoreError::invalid(
+                "DeDust pool catalog cap requires HTTP GET",
+            ));
+        }
+        if url.path() != "/v2/pools" || url.query().is_some() {
+            return Err(CoreError::invalid(
+                "DeDust pool catalog cap requires path /v2/pools without query",
+            ));
+        }
+        let host = url.host_str().unwrap_or("");
+        let host_allowed = host.eq_ignore_ascii_case("api.dedust.io")
+            || dedust_allowed_host
+                .map(|allowed| host.eq_ignore_ascii_case(allowed))
+                .unwrap_or(false);
+        if host.is_empty() || !host_allowed {
+            return Err(CoreError::invalid(
+                "DeDust pool catalog cap only allowed for api.dedust.io or the validated DeDust base host",
+            ));
+        }
+        DEDUST_POOLS_MAX_RESPONSE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES_HARD_CAP
+    };
+    if max_response_bytes == 0 || max_response_bytes > hard_cap {
+        return Err(CoreError::invalid(format!(
+            "maxResponseBytes must be in 1..={hard_cap}"
+        )));
+    }
+    Ok(())
+}
+
 fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     if request.timeout_ms == 0 || request.timeout_ms > 120_000 {
         return Err(CoreError::invalid("timeoutMs must be in (0, 120000]"));
-    }
-    if request.max_response_bytes == 0
-        || request.max_response_bytes > MAX_RESPONSE_BYTES_HARD_CAP
-    {
-        return Err(CoreError::invalid(format!(
-            "maxResponseBytes must be in 1..={MAX_RESPONSE_BYTES_HARD_CAP}"
-        )));
     }
     if request.method.len() > 16
         || !request.method.chars().all(|c| c.is_ascii_uppercase())
@@ -116,7 +189,14 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     }
     // Enforce HTTPS (or loopback HTTP for local dev) and reject credentials in
     // URLs even when called directly without adapter-side validation.
-    validate_https_url(&request.url, "request.url", true)?;
+    let parsed_url = validate_https_url(&request.url, "request.url", true)?;
+    validate_response_cap(
+        request.max_response_bytes,
+        request.dedust_pools_catalog,
+        &request.method,
+        &parsed_url,
+        request.dedust_catalog_host.as_deref(),
+    )?;
     for (name, value) in &request.headers {
         if !valid_header_name(name) || !valid_header_value(value) {
             return Err(CoreError::invalid("invalid HTTP header name or value"));
@@ -301,6 +381,125 @@ mod tests {
         assert!(mk(&|r| r.url = format!("https://api.example.com/{}", "a".repeat(3000))).is_err());
         assert!(mk(&|r| r.headers = vec![("bad name".to_string(), "x".to_string())]).is_err());
         assert!(mk(&|r| r.headers = vec![("x-test".to_string(), "a\r\nInjected: 1".to_string())]).is_err());
+    }
+
+    #[test]
+    fn dedust_pools_catalog_cap_is_dedicated_and_bounded() {
+        let url = Url::parse("https://api.dedust.io/v2/pools").unwrap();
+        // Normal requests keep the strict 4 MB hard cap.
+        assert!(validate_response_cap(
+            MAX_RESPONSE_BYTES_HARD_CAP,
+            false,
+            "GET",
+            &url,
+            None
+        )
+        .is_ok());
+        assert!(validate_response_cap(
+            MAX_RESPONSE_BYTES_HARD_CAP + 1,
+            false,
+            "GET",
+            &url,
+            None
+        )
+        .is_err());
+        assert!(validate_response_cap(25_000_000, false, "GET", &url, None).is_err());
+        // Dedicated DeDust pool catalog path allows the ~25 MB live payload up
+        // to its own 36 MB hard bound.
+        assert!(validate_response_cap(0, true, "GET", &url, None).is_err());
+        assert!(validate_response_cap(25_000_000, true, "GET", &url, None).is_ok());
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES,
+            true,
+            "GET",
+            &url,
+            None
+        )
+        .is_ok());
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES + 1,
+            true,
+            "GET",
+            &url,
+            None
+        )
+        .is_err());
+        let req = HttpRequest::get("https://api.dedust.io/v2/pools", 1_000)
+            .with_dedust_pools_catalog_cap(DEDUST_POOLS_MAX_RESPONSE_BYTES);
+        assert!(req.dedust_pools_catalog);
+        assert_eq!(req.max_response_bytes, DEDUST_POOLS_MAX_RESPONSE_BYTES);
+        // Default HttpRequest is not on the dedicated cap path.
+        assert!(!HttpRequest::get("https://api.example.com", 1_000).dedust_pools_catalog);
+        // Validated custom DeDust base host is accepted only when explicitly
+        // passed by the crate-internal DeDust adapter builder.
+        let custom = Url::parse("https://mock.dedust.test/v2/pools").unwrap();
+        assert!(validate_response_cap(
+            25_000_000,
+            true,
+            "GET",
+            &custom,
+            Some("mock.dedust.test")
+        )
+        .is_ok());
+        assert!(validate_response_cap(25_000_000, true, "GET", &custom, None).is_err());
+    }
+
+    #[test]
+    fn dedust_catalog_cap_rejects_unscoped_urls_paths_methods_and_hosts() {
+        let api_url = Url::parse("https://api.dedust.io/v2/pools").unwrap();
+        // Wrong method.
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES,
+            true,
+            "POST",
+            &api_url,
+            None
+        )
+        .is_err());
+        // Wrong path / query.
+        let wrong_path = Url::parse("https://api.dedust.io/v2/other").unwrap();
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES,
+            true,
+            "GET",
+            &wrong_path,
+            None
+        )
+        .is_err());
+        let with_query = Url::parse("https://api.dedust.io/v2/pools?redirect=evil").unwrap();
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES,
+            true,
+            "GET",
+            &with_query,
+            None
+        )
+        .is_err());
+        // Wrong host cannot borrow the 36 MiB catalog cap.
+        let evil_url = Url::parse("https://evil.example/v2/pools").unwrap();
+        assert!(validate_response_cap(
+            DEDUST_POOLS_MAX_RESPONSE_BYTES,
+            true,
+            "GET",
+            &evil_url,
+            None
+        )
+        .is_err());
+        // Even with the flag set, an arbitrary host exceeding the 4 MB hard cap
+        // is rejected by execute_blocking before any network I/O.
+        let mut evil_req = HttpRequest::get("https://evil.example/v2/pools", 1_000)
+            .with_dedust_pools_catalog_cap(DEDUST_POOLS_MAX_RESPONSE_BYTES);
+        evil_req.max_response_bytes = 25_000_000;
+        assert!(execute_blocking(evil_req).is_err());
+        // Wrong method through execute_blocking is rejected before network I/O.
+        let mut post_req = HttpRequest::get("https://api.dedust.io/v2/pools", 1_000)
+            .with_dedust_pools_catalog_cap(25_000_000);
+        post_req.method = "POST".to_string();
+        assert!(execute_blocking(post_req).is_err());
+        // A raw request with no catalog flag cannot exceed the 4 MB hard cap.
+        let mut oversized = HttpRequest::get("https://api.dedust.io/v2/pools", 1_000);
+        oversized.max_response_bytes = DEDUST_POOLS_MAX_RESPONSE_BYTES;
+        assert!(execute_blocking(oversized).is_err());
     }
 
     #[test]

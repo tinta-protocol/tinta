@@ -10,13 +10,13 @@ import {
 } from './pqKeystore';
 import { loadAegisWasm } from './wasm/aegisWasm';
 import {
-  createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError,
+  createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError, MAX_MARKET_ID,
   resolveDefaultNetworkMode, resolveMainnetApiBaseUrl, resolveTestnetApiBaseUrl,
   type HealthResponse, type IndexerClient, type MarketHistoryPoint, type MarketsResponse,
   type ProtocolRegistryResponse, type UserAccountRecord, type UserPositionRecord,
 } from './apiClient';
 import {
-  clearLivePricesCache, fetchLivePairPriceHistory, fetchWalletTokenBalances, resolveWalletJettonMasters,
+  clearLivePricesCache, fetchLivePairPriceHistory, fetchSwapPairPriceHistory, fetchWalletTokenBalances, resolveWalletJettonMasters,
   type LiveMarketPricesSnapshot, type LivePriceHistoryResult, type WalletTokenBalances,
 } from './livePrices';
 import {
@@ -39,7 +39,7 @@ import {
   type BuiltTransaction,
 } from './txBuilder';
 import {
-  el, button, buildChevronSvg,
+  el, button, buildArrowSvg, buildChevronSvg,
 } from './app/dom';
 import { displayPairLabel, displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
 import { MIN_KEYSTORE_PASSWORD_LENGTH } from './passwordPolicy';
@@ -242,7 +242,7 @@ function applyHashQueryParams(hash: string): void {
   const marketRaw = params.get('market');
   if (marketRaw !== null) {
     const marketId = Number(marketRaw);
-    if (Number.isInteger(marketId) && marketId >= 0 && marketId <= 2) {
+    if (Number.isInteger(marketId) && marketId >= 0 && marketId <= MAX_MARKET_ID) {
       const markets = sortedMarkets();
       if (markets.length === 0 || markets.some((m) => m.marketId === marketId)) {
         state.selectedMarketId = marketId;
@@ -338,7 +338,7 @@ const initialHash = typeof window !== 'undefined' ? window.location.hash : '';
 const initialRoute = parseRouteFromHash(initialHash);
 let lastSyncedHash = initialHash;
 
-const DEMO_FALLBACK_PRICES = { TON: 0.74, tsTON: 0.88, USDT: 1.0 } as const;
+const DEMO_FALLBACK_PRICES = { TON: 0.74, tsTON: 0.88, USDT: 1.0, STON: 0.3 } as const;
 
 function initDevModeUnlocked(): boolean {
   if (!canUseDevMode()) return false;
@@ -376,6 +376,7 @@ function buildDemoFallbackPrices(): LiveMarketPricesSnapshot {
     TON: make('TON', DEMO_FALLBACK_PRICES.TON),
     tsTON: make('tsTON', DEMO_FALLBACK_PRICES.tsTON),
     USDT: make('USDT', DEMO_FALLBACK_PRICES.USDT),
+    stonUsd: DEMO_FALLBACK_PRICES.STON,
     tstonPerTon: DEMO_FALLBACK_PRICES.tsTON / DEMO_FALLBACK_PRICES.TON,
     sourcesUsed: ['demo-fallback'],
     fetchedAtSec: now,
@@ -489,7 +490,7 @@ const state: AppState = {
   localLedger:
     initialNetworkMode === 'demo'
       ? loadLocalTestLedger()
-      : { ton: 0, usdt: 0, tston: 0, positions: {} },
+      : { ton: 0, usdt: 0, tston: 0, ston: 0, positions: {} },
   walletBalances: null, localTestApplied: false, devModeUnlocked: initDevModeUnlocked(),
   swap: createSwapViewState(),
   recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
@@ -785,6 +786,7 @@ function deriveLocalTestWalletBalances(address: string): WalletTokenBalances {
     ton: state.localLedger.ton,
     usdt: state.localLedger.usdt,
     tston: state.localLedger.tston,
+    ston: state.localLedger.ston,
     source: 'tonapi',
     fetchedAtSec: Math.floor(Date.now() / 1000),
   };
@@ -812,6 +814,7 @@ function fetchWalletBalancesForAddress(raw: string, forceRefresh = false): Promi
     network,
     usdtMaster: masters.usdtMaster,
     tstonMaster: masters.tstonMaster,
+    ...(masters.stonMaster ? { stonMaster: masters.stonMaster } : {}),
     ...(forceRefresh ? { forceRefresh: true } : {}),
   });
 }
@@ -836,7 +839,8 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
       prev.address !== next.address ||
       prev.ton !== next.ton ||
       prev.usdt !== next.usdt ||
-      prev.tston !== next.tston;
+      prev.tston !== next.tston ||
+      prev.ston !== next.ston;
     state.walletBalances = next;
     return changed;
   }
@@ -852,7 +856,8 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
     previous.address === balances.address &&
     previous.ton === balances.ton &&
     previous.usdt === balances.usdt &&
-    previous.tston === balances.tston
+    previous.tston === balances.tston &&
+    previous.ston === balances.ston
   ) {
     return false;
   }
@@ -1770,7 +1775,7 @@ function ensureRealPoolHistoryFor(market: { marketId: number }): void {
   if (state.route !== 'trade') return;
   if (state.chartMetric !== 'tvl' && state.chartMetric !== 'apy') return;
   const marketId = market.marketId;
-  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) return;
   const timeframe = state.chartTimeframe;
   const key = realPoolHistoryKey(marketId, timeframe);
   const existing = state.realPoolHistory[key];
@@ -2231,7 +2236,7 @@ function selectMode(mode: UiMode): void {
   resetSwapHistoryCache();
   normalizeChartMetricForMode();
   if (mode !== 'demo') {
-    state.localLedger = { ton: 0, usdt: 0, tston: 0, positions: {} };
+    state.localLedger = { ton: 0, usdt: 0, tston: 0, ston: 0, positions: {} };
   }
   state.dataError = null;
   state.health = null;
@@ -2777,7 +2782,12 @@ function openTradeForMarket(
     return;
   }
   let targetMarketId: number | null = null;
-  if (typeof marketId === 'number' && Number.isInteger(marketId) && marketId >= 0 && marketId <= 2) {
+  if (
+    typeof marketId === 'number' &&
+    Number.isInteger(marketId) &&
+    marketId >= 0 &&
+    marketId <= MAX_MARKET_ID
+  ) {
     const list = sortedMarkets();
     const valid = list.length === 0 || list.some((m) => m.marketId === marketId);
     if (valid) {
@@ -2909,7 +2919,6 @@ function buildTopBar(): HTMLElement {
   const walletText = watched ? shortFriendly(watched.friendly) : t('nav_connect_wallet');
   const walletCta = button(walletText, 'btn-ceramic nav-wallet-cta', 'navWalletCta');
   walletCta.title = watched ? watched.raw : t('nav_connect_wallet');
-  if (watched) walletCta.append(buildChevronSvg('ink-chevron'));
   const expanded = watched ? state.walletMenuOpen : false;
   walletCta.setAttribute('aria-expanded', expanded ? 'true' : 'false');
   walletCta.setAttribute('aria-haspopup', 'dialog');
@@ -3024,6 +3033,7 @@ function buildBottomBar(): HTMLElement {
   right.append(termsLink, privacyLink);
 
   const siteLink = el('a', 'bottom-bar-link', t('bottom_site_link'));
+  siteLink.append(buildArrowSvg('up-right'));
   siteLink.href = legalBase;
   right.append(siteLink);
 
@@ -3403,14 +3413,18 @@ function swapCtx(): SwapViewContext {
           ),
         };
       }
-      const keyFor = (token: string): 'ton' | 'usdt' | 'tston' | null =>
+      const keyFor = (
+        token: string
+      ): 'ton' | 'usdt' | 'tston' | 'ston' | null =>
         token === 'GRAM'
           ? 'ton'
           : token === 'USDT'
             ? 'usdt'
             : token === 'tsTON'
               ? 'tston'
-              : null;
+              : token === 'STON'
+                ? 'ston'
+                : null;
       const offerKey = keyFor(params.offerToken);
       const askKey = keyFor(params.askToken);
       if (!offerKey || !askKey || offerKey === askKey) {
@@ -3439,6 +3453,7 @@ function swapCtx(): SwapViewContext {
         ton: state.localLedger.ton,
         usdt: state.localLedger.usdt,
         tston: state.localLedger.tston,
+        ston: state.localLedger.ston,
         positions: { ...state.localLedger.positions },
       };
       next[offerKey] = Math.max(0, next[offerKey] - params.offerAmount);
@@ -3452,10 +3467,10 @@ function swapCtx(): SwapViewContext {
     switchNetworkMode: (mode) => selectMode(mode),
     showToast,
     rerender: render,
-    fetchPriceHistory: (marketId, timeframe) =>
+    fetchPriceHistory: (pairId, timeframe, options) =>
       state.mode === 'demo'
         ? Promise.resolve(null)
-        : fetchLivePairPriceHistory(marketId, timeframe),
+        : fetchSwapPairPriceHistory(pairId, timeframe, options),
   };
 }
 
@@ -3538,7 +3553,7 @@ const SPARKLINE_HISTORY_TTL_MS = 60_000;
 function ensureMarketSparklineHistory(marketId: number, force = false): void {
   // Demo mode is synthetic: never fetch or cache real network price history.
   if (state.mode === 'demo') return;
-  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) return;
   const now = Date.now();
   const key = `${marketId}:7d`;
   const existing = state.livePriceHistory[key];

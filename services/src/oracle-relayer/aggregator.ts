@@ -133,7 +133,7 @@ export function aggregateFeed(
   const futureSkewSec = opts.futureSkewSec ?? 5;
   const sigmaFloorWad = opts.sigmaFloorWad ?? 1_000_000_000_000_000n; // 10 bps
   const outlierK = opts.outlierK ?? 3n;
-  const gammaOracleWad = opts.gammaOracleWad ?? 20_000_000_000_000_000n;
+  const gammaOracleWad = opts.gammaOracleWad ?? 250_000_000_000_000n;
   const alphaWad = opts.alphaWad ?? 1_000_000_000_000_000_000n;
   // H-8: require at least 3 independent sources by default (quorum hardening).
   const minSources = opts.minSources ?? 3;

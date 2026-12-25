@@ -9,6 +9,7 @@ export const TOKEN_ICON_PATHS: Readonly<Record<string, string>> = Object.freeze(
   TON: './tokens/ton.png',
   USDT: './tokens/usdt.png',
   tsTON: './tokens/tston.png',
+  STON: './tokens/ston.png',
 });
 
 export const BRAND_LOGO_ASSET = './brand-logo.png';
@@ -32,6 +33,7 @@ const NORMALIZED_ICON_PATHS: Readonly<Record<string, string>> = Object.freeze({
   ton: './tokens/ton.png',
   usdt: './tokens/usdt.png',
   tston: './tokens/tston.png',
+  ston: './tokens/ston.png',
 });
 
 function lookupOwn(table: Readonly<Record<string, string>>, key: string): string | null {

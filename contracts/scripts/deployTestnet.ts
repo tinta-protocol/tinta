@@ -15,6 +15,7 @@ import { DEFAULT_TIMELOCK_DELAY, GuardianTimelock } from '../wrappers/GuardianTi
 import { OracleEpoch, buildOracleRotateSetPoolBody } from '../wrappers/OracleEpoch';
 import {
   IsolatedPool,
+  SecurityGuardsConfig,
   deriveJettonWalletAddress,
   packJettonDerivation,
 } from '../wrappers/IsolatedPool';
@@ -338,6 +339,25 @@ function parseBoolEnv(value: string | undefined, fallback: boolean): boolean {
   throw new Error(`Invalid boolean env value "${value}"`);
 }
 
+export const DEFAULT_INITIAL_MAX_PRICE_JUMP_BPS = 2000;
+export const DEFAULT_INITIAL_BAD_DEBT_AUTO_PAUSE_BPS = 500;
+
+// M-1: deployment must never leave a pool with all-zero (disabled) guards.
+// maxSingleBorrow is calibrated to half of each market's pilot supply cap in
+// native loan-asset units (USDT 6-dec: 5,000 USDT; TON 9-dec: 1,000 TON ~= $5k).
+// maxSingleWithdraw stays 0 (disabled) for mixed-decimal safety; anchors start
+// at 0 and are seeded from the first verified oracle read.
+export function resolveInitialSecurityGuards(caps: MarketCapsConfig): SecurityGuardsConfig {
+  return {
+    maxPriceJumpBps: DEFAULT_INITIAL_MAX_PRICE_JUMP_BPS,
+    anchorColPriceWad: 0n,
+    anchorLoanPriceWad: 0n,
+    maxSingleBorrow: caps.maxSupplyCap / 2n,
+    maxSingleWithdraw: 0n,
+    badDebtAutoPauseBps: DEFAULT_INITIAL_BAD_DEBT_AUTO_PAUSE_BPS,
+  };
+}
+
 export function resolveMarketCaps(
   market: MarketConfig,
   env: NodeJS.ProcessEnv = process.env
@@ -657,16 +677,8 @@ export async function runDryRun(env: NodeJS.ProcessEnv = process.env): Promise<D
 const POOL_LOCK_READBACK_MAX_ATTEMPTS = 30;
 const POOL_LOCK_READBACK_DELAY_MS = 2_000;
 
-// deployTestnet does not configure initialSecurityGuards, so the on-chain
-// getSecurityGuards() must return the disabled all-zero default.
-const EXPECTED_POST_DEPLOY_SECURITY_GUARDS = {
-  maxPriceJumpBps: 0,
-  anchorColPriceWad: 0n,
-  anchorLoanPriceWad: 0n,
-  maxSingleBorrow: 0n,
-  maxSingleWithdraw: 0n,
-  badDebtAutoPauseBps: 0,
-} as const;
+// deployTestnet configures safe non-zero initialSecurityGuards per market;
+// post-deploy readback must match resolveInitialSecurityGuards(caps) exactly.
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -856,6 +868,7 @@ export async function run(provider: NetworkProvider) {
           initialMaxSupplyCap: caps.maxSupplyCap,
           initialMaxColCap: caps.maxColCap,
           initialSunsetMode: caps.sunsetMode,
+          initialSecurityGuards: resolveInitialSecurityGuards(caps),
         },
         poolCode
       )
@@ -986,7 +999,7 @@ export async function run(provider: NetworkProvider) {
   //     before deploying dependents or writing the manifest.
   for (const dep of poolDeployments) {
     const { market, caps, pool, t, loanJettonWallet, colJettonWallet } = dep;
-    const expectedGuards = EXPECTED_POST_DEPLOY_SECURITY_GUARDS;
+    const expectedGuards = resolveInitialSecurityGuards(caps);
     let verified = false;
     let lastError = 'no readback attempt executed';
     for (let attempt = 1; attempt <= POOL_LOCK_READBACK_MAX_ATTEMPTS && !verified; attempt++) {

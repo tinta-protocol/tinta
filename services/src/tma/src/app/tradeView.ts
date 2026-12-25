@@ -42,6 +42,9 @@ import {
 } from '../txBuilder';
 import {
   computeMarketMetrics,
+  normalizeMarketTokenSymbol,
+  resolveMarketColDecimals,
+  resolveMarketLoanDecimals,
   resolveOracleFreshness,
   type MarketHistoryPoint,
   type MarketMetrics,
@@ -63,6 +66,7 @@ import {
 import type {
   LiveMarketPricesSnapshot,
   LivePriceHistoryResult,
+  LiveTokenPrice,
   WalletTokenBalances,
 } from '../livePrices';
 import { fetchLivePairPriceHistory } from '../livePrices';
@@ -85,7 +89,7 @@ import {
   type RecoveryModalMode,
 } from './recoveryModal';
 import { buildTokenPairIcon } from '../tokenIcons';
-import { buildChevronSvg, el, button } from './dom';
+import { buildArrowSvg, buildChevronSvg, buildSettingsGearSvg, el, button } from './dom';
 import {
   displayPairLabel,
   displayTokenSubtitle,
@@ -404,10 +408,25 @@ export function formatKinkPct(kinkPct: number): string {
   return Number.isInteger(kinkPct) ? String(kinkPct) : kinkPct.toFixed(2);
 }
 
+function marketQuotesInLoanSymbol(market: Pick<MarketTelemetry, 'loanSymbol'>): boolean {
+  const loanSymbol =
+    typeof market.loanSymbol === 'string' ? market.loanSymbol.trim().toUpperCase() : '';
+  return loanSymbol.length > 0 && loanSymbol !== 'USDT' && loanSymbol !== 'USD';
+}
+
+function formatMarketPairPrice(
+  market: Pick<MarketTelemetry, 'loanSymbol'>,
+  price: number,
+  trimZeros = false
+): string {
+  if (!marketQuotesInLoanSymbol(market)) return fmtPriceUsd(price);
+  const fixed = price.toFixed(4);
+  const value = trimZeros ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
+  return `${value} ${displayTokenSymbol(market.loanSymbol)}`;
+}
+
 export function formatPairPrice(market: MarketTelemetry, metrics: MarketMetrics): string {
-  return market.marketId === 2
-    ? `${metrics.oraclePairPrice.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')} ${displayTokenSymbol(market.loanSymbol)}`
-    : fmtPriceUsd(metrics.oraclePairPrice);
+  return formatMarketPairPrice(market, metrics.oraclePairPrice, true);
 }
 
 export function marketHumanSubtitle(market: MarketTelemetry): string {
@@ -506,11 +525,12 @@ export function actionDecimalsFor(
   action: TxAction,
   isCol: boolean
 ): number {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
+  const loanDecimals = marketLoanDecimals(market);
   if (action === 'wton_wrap') return 9;
-  if (action === 'withdraw_col' || action === 'deposit_col') return cfg.colDecimals;
-  if (action === 'emergency_exit') return isCol ? cfg.colDecimals : cfg.loanDecimals;
-  return cfg.loanDecimals;
+  if (action === 'withdraw_col' || action === 'deposit_col') return colDecimals;
+  if (action === 'emergency_exit') return isCol ? colDecimals : loanDecimals;
+  return loanDecimals;
 }
 
 export function actionSymbolFor(
@@ -678,6 +698,44 @@ export function localizedWasmStatus(lang: UiLang, wasmStatus: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Metadata-driven market helpers (supports marketIds 0..31 in UI flows)
+// ---------------------------------------------------------------------------
+
+function marketColDecimals(market: MarketTelemetry): number {
+  return resolveMarketColDecimals(market);
+}
+
+function marketLoanDecimals(market: MarketTelemetry): number {
+  return resolveMarketLoanDecimals(market);
+}
+
+function marketHfTargetWad(market: MarketTelemetry): bigint | null {
+  try {
+    return getTxMarketConfig(market.marketId).hfTargetWad;
+  } catch {
+    return null;
+  }
+}
+
+function safeDefaultPoolAddressRaw(marketId: number): string {
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return '';
+  try {
+    return getDefaultPoolAddress(marketId).toRawString();
+  } catch {
+    return '';
+  }
+}
+
+function safeDefaultUserPositionAddressRaw(marketId: number): string {
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return '';
+  try {
+    return getDefaultUserPositionAddress(marketId).toRawString();
+  } catch {
+    return '';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -711,7 +769,7 @@ export interface UiSnapshot {
 }
 
 export interface HfPresentation {
-  hfTarget: number;
+  hfTarget: number | null;
   live: { value: number | null; authoritative: boolean };
   hfKind: string;
   statusLabel: string;
@@ -1022,7 +1080,8 @@ export function actionSymbol(ctx: TradeViewContext, market: MarketTelemetry): st
 }
 
 export function buildUiSnapshot(ctx: TradeViewContext, market: MarketTelemetry): UiSnapshot {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
+  const loanDecimals = marketLoanDecimals(market);
   const metrics = ctx.currentMetrics(market);
   const record = ctx.resolveActivePositionRecord(market.marketId);
   const sTotal = safeBigIntString(market.sTotal);
@@ -1039,7 +1098,7 @@ export function buildUiSnapshot(ctx: TradeViewContext, market: MarketTelemetry):
       ? parsedCTotal
       : sTotal > 0n
         ? sTotal
-        : convertAssetsToShares(10n ** BigInt(cfg.colDecimals), 0n, 0n);
+        : convertAssetsToShares(10n ** BigInt(colDecimals), 0n, 0n);
   const cShares =
     parseShareString(market.cShares) ??
     (cTotal > 0n ? convertAssetsToShares(cTotal, 0n, 0n) : 0n);
@@ -1052,15 +1111,15 @@ export function buildUiSnapshot(ctx: TradeViewContext, market: MarketTelemetry):
     sTotal,
     sShares,
   };
-  const colUnits = record ? parseIndexedUnits(record.colAmount, cfg.colDecimals) : 0n;
+  const colUnits = record ? parseIndexedUnits(record.colAmount, colDecimals) : 0n;
   const pendingColUnits = record
-    ? parseIndexedUnits(record.pendingWdCol, cfg.colDecimals)
+    ? parseIndexedUnits(record.pendingWdCol, colDecimals)
     : 0n;
-  const supUnits = record ? parseIndexedUnits(record.supAmount, cfg.loanDecimals) : 0n;
+  const supUnits = record ? parseIndexedUnits(record.supAmount, loanDecimals) : 0n;
   const pendingSupUnits = record
-    ? parseIndexedUnits(record.pendingWdSup, cfg.loanDecimals)
+    ? parseIndexedUnits(record.pendingWdSup, loanDecimals)
     : 0n;
-  const debtUnits = record ? parseIndexedUnits(record.debtAmount, cfg.loanDecimals) : 0n;
+  const debtUnits = record ? parseIndexedUnits(record.debtAmount, loanDecimals) : 0n;
   const deriveSharesWithSanity = (raw: string | undefined, derived: bigint): bigint => {
     const parsed = parseShareString(raw);
     if (parsed === null || parsed <= 0n) return derived;
@@ -1151,6 +1210,17 @@ export function simulateForState(
     }
   }
 
+  if (!Number.isInteger(market.marketId) || market.marketId < 0 || market.marketId > 2) {
+    return {
+      result: null,
+      actionError: ctx.tr(
+        'Исполнение для этого рынка пока недоступно',
+        'Execution unavailable for this market yet'
+      ),
+      actionApplied: null,
+    };
+  }
+
   try {
     const result = simulateHealthFactor({
       marketId: market.marketId,
@@ -1182,35 +1252,66 @@ export function simulateForState(
   }
 }
 
-export function hfClassFromWad(hfWad: bigint, hfTargetWad: bigint): string {
+export function hfClassFromWad(hfWad: bigint, hfTargetWad: bigint | null): string {
   if (hfWad >= HF_INFINITY_WAD / 2n) return 'ok';
   if (hfWad < WAD) return 'danger';
+  if (hfTargetWad === null) return '';
   if (hfWad < hfTargetWad) return 'warn';
   return 'ok';
+}
+
+function resolveLiveSnapshotTokenEntry(
+  snapshot: LiveMarketPricesSnapshot | null | undefined,
+  symbol: string
+): { priceUsd: number; diff24hPct: number | null } | null {
+  if (!snapshot) return null;
+  const normalized = normalizeMarketTokenSymbol(symbol);
+  let entry: LiveTokenPrice | null = null;
+  if (normalized === 'TON') entry = snapshot.TON ?? null;
+  else if (normalized === 'TSTON') entry = snapshot.tsTON ?? null;
+  else if (normalized === 'USDT') entry = snapshot.USDT ?? null;
+  else if (normalized === 'STON') {
+    const stonPrice = snapshot.stonUsd ?? snapshot.STON?.priceUsd;
+    if (typeof stonPrice === 'number' && Number.isFinite(stonPrice) && stonPrice > 0) {
+      const base = snapshot.STON;
+      entry = {
+        symbol: 'STON',
+        priceUsd: stonPrice,
+        diff24hPct: base?.diff24hPct ?? null,
+        diff7dPct: base?.diff7dPct ?? null,
+        diff30dPct: base?.diff30dPct ?? null,
+        sources: base?.sources ?? [],
+        updatedAtSec: base?.updatedAtSec ?? snapshot.fetchedAtSec ?? 0,
+      };
+    }
+  }
+  if (
+    !entry ||
+    typeof entry.priceUsd !== 'number' ||
+    !Number.isFinite(entry.priceUsd) ||
+    entry.priceUsd <= 0
+  ) {
+    return null;
+  }
+  const diff =
+    typeof entry.diff24hPct === 'number' && Number.isFinite(entry.diff24hPct)
+      ? entry.diff24hPct
+      : null;
+  return { priceUsd: entry.priceUsd, diff24hPct: diff };
 }
 
 export function resolveLiveTokenPriceUsd(
   snapshot: LiveMarketPricesSnapshot | null | undefined,
   symbol: string
 ): number | null {
-  if (!snapshot) return null;
-  const normalized = symbol.trim().toUpperCase();
-  const entry =
-    normalized === 'TON'
-      ? snapshot.TON
-      : normalized === 'TSTON'
-        ? snapshot.tsTON
-        : normalized === 'USDT'
-          ? snapshot.USDT
-          : null;
-  const price = entry?.priceUsd;
-  return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
+  return resolveLiveSnapshotTokenEntry(snapshot, symbol)?.priceUsd ?? null;
 }
 
 const DEMO_OFFLINE_PRICES_USD: Readonly<Record<string, number>> = {
   TON: 0.74,
   TSTON: 0.88,
   USDT: 1.0,
+  STON: 0.3,
 };
 
 export function resolveLiveMarketPricesUsd(
@@ -1221,8 +1322,8 @@ export function resolveLiveMarketPricesUsd(
   const loanPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
   if (colPriceUsd !== null && loanPriceUsd !== null) return { colPriceUsd, loanPriceUsd };
   if (ctx.state.mode === 'demo' && ctx.state.livePrices === null) {
-    const demoCol = DEMO_OFFLINE_PRICES_USD[market.colSymbol.toUpperCase()];
-    const demoLoan = DEMO_OFFLINE_PRICES_USD[market.loanSymbol.toUpperCase()];
+    const demoCol = DEMO_OFFLINE_PRICES_USD[normalizeMarketTokenSymbol(market.colSymbol)];
+    const demoLoan = DEMO_OFFLINE_PRICES_USD[normalizeMarketTokenSymbol(market.loanSymbol)];
     if (demoCol !== undefined && demoLoan !== undefined) {
       return { colPriceUsd: demoCol, loanPriceUsd: demoLoan };
     }
@@ -1236,10 +1337,9 @@ function refundAmountsForMarket(
 ): { refundCUnits: bigint; refundLUnits: bigint } {
   const record = ctx.resolveActivePositionRecord(market.marketId);
   if (!record) return { refundCUnits: 0n, refundLUnits: 0n };
-  const cfg = getTxMarketConfig(market.marketId);
   return {
-    refundCUnits: parseIndexedUnits(record.refundC ?? '0', cfg.colDecimals),
-    refundLUnits: parseIndexedUnits(record.refundL ?? '0', cfg.loanDecimals),
+    refundCUnits: parseIndexedUnits(record.refundC ?? '0', marketColDecimals(market)),
+    refundLUnits: parseIndexedUnits(record.refundL ?? '0', marketLoanDecimals(market)),
   };
 }
 
@@ -1301,7 +1401,7 @@ interface PositionHumanAmounts {
 function resolveColPoolTotals(
   market: MarketTelemetry
 ): { cTotal: bigint; cShares: bigint } {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
   const sTotal = safeBigIntString(market.sTotal);
   const parsedCTotal = parseShareString(market.cTotal);
   const cTotal =
@@ -1309,7 +1409,7 @@ function resolveColPoolTotals(
       ? parsedCTotal
       : sTotal > 0n
         ? sTotal
-        : convertAssetsToShares(10n ** BigInt(cfg.colDecimals), 0n, 0n);
+        : convertAssetsToShares(10n ** BigInt(colDecimals), 0n, 0n);
   const cShares =
     parseShareString(market.cShares) ??
     (cTotal > 0n ? convertAssetsToShares(cTotal, 0n, 0n) : 0n);
@@ -1321,27 +1421,28 @@ function positionHumanAmounts(
   record: UserPositionRecord | null
 ): PositionHumanAmounts {
   if (!record) return { colTokens: 0, supTokens: 0, debtTokens: 0 };
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
+  const loanDecimals = marketLoanDecimals(market);
   const totals = resolveColPoolTotals(market);
   const freeColTokens = unitsToNumber(
-    parseIndexedUnits(record.colAmount, cfg.colDecimals),
-    cfg.colDecimals
+    parseIndexedUnits(record.colAmount, colDecimals),
+    colDecimals
   );
   const pendingColTokens = resolvePendingWdColAssetsTokens({
     pendingWdCol: record.pendingWdCol,
-    colDecimals: cfg.colDecimals,
+    colDecimals,
     cTotal: totals.cTotal,
     cShares: totals.cShares,
   });
   return {
     colTokens: freeColTokens + pendingColTokens,
     supTokens: unitsToNumber(
-      parseIndexedUnits(record.supAmount, cfg.loanDecimals),
-      cfg.loanDecimals
+      parseIndexedUnits(record.supAmount, loanDecimals),
+      loanDecimals
     ),
     debtTokens: unitsToNumber(
-      parseIndexedUnits(record.debtAmount, cfg.loanDecimals),
-      cfg.loanDecimals
+      parseIndexedUnits(record.debtAmount, loanDecimals),
+      loanDecimals
     ),
   };
 }
@@ -1429,8 +1530,8 @@ export function computeHfPresentation(
   market: MarketTelemetry,
   snapshot: UiSnapshot
 ): HfPresentation {
-  const cfg = getTxMarketConfig(market.marketId);
-  const hfTarget = Number(cfg.hfTargetWad) / 1e18;
+  const hfTargetWad = marketHfTargetWad(market);
+  const hfTarget = hfTargetWad === null ? null : Number(hfTargetWad) / 1e18;
   const livePrices = resolveLiveMarketPricesUsd(ctx, market);
   const hasPosition = snapshot.record !== null;
   const { metrics } = computePositionMetrics(market, snapshot.record, livePrices);
@@ -1502,6 +1603,7 @@ function presetWalletBalances(ctx: TradeViewContext): WalletTokenBalances | null
         ton: ledger.ton,
         usdt: ledger.usdt,
         tston: ledger.tston,
+        ston: ledger.ston,
         source: 'tonapi',
         fetchedAtSec: Math.floor(Date.now() / 1000),
       };
@@ -1515,11 +1617,12 @@ function presetDecimalsFor(
   market: MarketTelemetry,
   action: TxAction
 ): number {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
+  const loanDecimals = marketLoanDecimals(market);
   if (action === 'wton_wrap') return 9;
-  if (action === 'deposit_col' || action === 'withdraw_col') return cfg.colDecimals;
-  if (action === 'emergency_exit') return ctx.state.exitIsCol ? cfg.colDecimals : cfg.loanDecimals;
-  return cfg.loanDecimals;
+  if (action === 'deposit_col' || action === 'withdraw_col') return colDecimals;
+  if (action === 'emergency_exit') return ctx.state.exitIsCol ? colDecimals : loanDecimals;
+  return loanDecimals;
 }
 
 export function orderPresetBaseUnits(
@@ -1752,8 +1855,8 @@ export function evaluateUnsafeActionGuard(
         );
   const collateralSymbol = displayTokenSymbol(market.colSymbol);
   const buttonLabel = ctx.tr(
-    `Добавить залог (${collateralSymbol}) →`,
-    `Add collateral (${collateralSymbol}) →`
+    `Добавить залог (${collateralSymbol})`,
+    `Add collateral (${collateralSymbol})`
   );
   return { message, buttonLabel };
 }
@@ -2234,7 +2337,7 @@ export async function prepareBuildParams(
   }
 
   const position = ctx.resolveActivePositionRecord(market.marketId);
-  const hasDebt = positionHasDebt(position, getTxMarketConfig(market.marketId).loanDecimals);
+  const hasDebt = positionHasDebt(position, marketLoanDecimals(market));
   const { proof, error: proofError } = await fetchOracleProofIfNeeded(
     ctx,
     market.marketId,
@@ -2398,7 +2501,7 @@ export async function prepareBuildParams(
         action === 'wton_wrap' &&
         oneClickWtonSubOp === null &&
         ctx.state.oneClickDepositCol &&
-        market.marketId === 0,
+        isNativeGramMarketSymbol(market.colSymbol),
     },
   };
 }
@@ -2744,7 +2847,7 @@ export function checkAmountAgainstAvailableBalance(
   if (
     action === 'withdraw_col' &&
     record &&
-    positionHasDebt(record, getTxMarketConfig(market.marketId).loanDecimals) &&
+    positionHasDebt(record, marketLoanDecimals(market)) &&
     livePrices === null
   ) {
     return ok;
@@ -2815,7 +2918,7 @@ function fillOrderLiqPriceRow(
   snapshot?: UiSnapshot
 ): void {
   const snap = snapshot ?? buildUiSnapshot(ctx, market);
-  const cfg = getTxMarketConfig(market.marketId);
+  const loanDecimals = marketLoanDecimals(market);
   const livePrices = resolveLiveMarketPricesUsd(ctx, market);
   const preview = computePreviewOrderMath(ctx, market, snap);
   const fallbackMetrics = computePositionMetrics(market, snap.record, livePrices).metrics;
@@ -2823,7 +2926,7 @@ function fillOrderLiqPriceRow(
   const currentLiq = currentMetrics?.liquidationPriceInLoan ?? null;
   const projectedMetrics = preview.projectedMetrics;
   const projectedLiq = projectedMetrics?.liquidationPriceInLoan ?? null;
-  const hasDebtNow = snap.record ? positionHasDebt(snap.record, cfg.loanDecimals) : false;
+  const hasDebtNow = snap.record ? positionHasDebt(snap.record, loanDecimals) : false;
   const hasAmountPreview =
     preview.connected && preview.hasAmount && projectedMetrics !== null;
   const action = ctx.state.action;
@@ -2910,6 +3013,7 @@ export function refreshOrderTicketLiveState(ctx: TradeViewContext): void {
     if (guard) {
       guardRow.append(el('span', undefined, guard.message));
       const addBtn = button(guard.buttonLabel, 'btn-glass sm', 'orderAddCollateralBtn');
+      addBtn.append(buildArrowSvg('right'));
       addBtn.addEventListener('click', () => {
         ctx.state.pendingTradeTx = null;
         ctx.onActionSelect('deposit_col');
@@ -2947,7 +3051,7 @@ export function refreshTradeHfReadouts(ctx: TradeViewContext): void {
   }
   const tradeHfBar = document.getElementById('tradeHfBar');
   if (tradeHfBar instanceof HTMLProgressElement) {
-    const hfMax = Math.max(2, presentation.hfTarget * 2);
+    const hfMax = Math.max(2, (presentation.hfTarget ?? 1.05) * 2);
     tradeHfBar.max = hfMax;
     tradeHfBar.value =
       presentation.live.value === null
@@ -3452,14 +3556,14 @@ function describePriceHistorySource(
     ? normalized
         .split('+')
         .map((part) => {
-          if (part === 'tonapi') return 'TonAPI';
-          if (part === 'defillama') return 'DeFiLlama';
+          if (part === 'geckoterminal') return 'STON.fi · Live';
           if (part === 'stonfi') return 'STON.fi';
+          if (part === 'demo') return 'Demo model';
           return part;
         })
         .filter((part) => part.length > 0)
     : [];
-  const base = parts.length > 0 ? parts.join(' · ') : 'TonAPI · DeFiLlama';
+  const base = parts.length > 0 ? parts.join(' · ') : 'STON.fi · Live';
   if (bridge) {
     const endLabel = formatShortMonthDayEn(bridge.lastProviderTimestampSec);
     return endLabel ? `${base} (ends ${endLabel}) + live` : `${base} + live`;
@@ -3515,7 +3619,14 @@ export function priceSeriesFromHistory(
   endSecOverride?: number
 ): PoolChartPoint[] {
   if (!history || !Array.isArray(history.points)) return [];
-  const validRaw: Array<{ timestampSec: number; price: number }> = [];
+  const validRaw: Array<{
+    timestampSec: number;
+    price: number;
+    volumeUsd?: number;
+    open?: number;
+    high?: number;
+    low?: number;
+  }> = [];
   let maxTimestampSec = 0;
   for (const point of history.points) {
     if (
@@ -3529,7 +3640,27 @@ export function priceSeriesFromHistory(
     ) {
       continue;
     }
-    validRaw.push({ timestampSec: point.timestampSec, price: point.price });
+    const entry: (typeof validRaw)[number] = {
+      timestampSec: point.timestampSec,
+      price: point.price,
+    };
+    if (
+      typeof point.volumeUsd === 'number' &&
+      Number.isFinite(point.volumeUsd) &&
+      point.volumeUsd >= 0
+    ) {
+      entry.volumeUsd = point.volumeUsd;
+    }
+    if (typeof point.open === 'number' && Number.isFinite(point.open) && point.open > 0) {
+      entry.open = point.open;
+    }
+    if (typeof point.high === 'number' && Number.isFinite(point.high) && point.high > 0) {
+      entry.high = point.high;
+    }
+    if (typeof point.low === 'number' && Number.isFinite(point.low) && point.low > 0) {
+      entry.low = point.low;
+    }
+    validRaw.push(entry);
     if (point.timestampSec > maxTimestampSec) maxTimestampSec = point.timestampSec;
   }
   if (validRaw.length === 0) return [];
@@ -3545,16 +3676,20 @@ export function priceSeriesFromHistory(
   const byTimestamp = new Map<number, PoolChartPoint>();
   for (const point of validRaw) {
     if (point.timestampSec < startSec || point.timestampSec > endSec) continue;
-    byTimestamp.set(point.timestampSec, {
+    const mapped: PoolChartPoint = {
       timestampSec: point.timestampSec,
       tvlUsd: 0,
       netFlowUsd: 0,
-      volumeUsd: 0,
+      volumeUsd: point.volumeUsd ?? 0,
       supplyAprPct: 0,
       borrowAprPct: 0,
       priceUsd: point.price,
       utilizationPct: 0,
-    });
+    };
+    if (point.open !== undefined) mapped.openUsd = point.open;
+    if (point.high !== undefined) mapped.highUsd = point.high;
+    if (point.low !== undefined) mapped.lowUsd = point.low;
+    byTimestamp.set(point.timestampSec, mapped);
   }
   return Array.from(byTimestamp.values()).sort(
     (a, b) => a.timestampSec - b.timestampSec
@@ -3599,7 +3734,8 @@ export function priceSeriesForChart(
   if (lastPoint && fetchedAtSec <= lastPoint.timestampSec) return points;
   const rawHistoryValid = priceSeriesFromHistory(history).length > 0;
   if (!lastPoint && !rawHistoryValid) return points;
-  points.push({
+  const prevClose = lastPoint ? lastPoint.priceUsd : livePrice;
+  const bridgePoint: PoolChartPoint = {
     timestampSec: fetchedAtSec,
     tvlUsd: 0,
     netFlowUsd: 0,
@@ -3608,7 +3744,19 @@ export function priceSeriesForChart(
     borrowAprPct: 0,
     priceUsd: livePrice,
     utilizationPct: 0,
-  });
+  };
+  const hasOhlc = points.some(
+    (p) =>
+      typeof p.openUsd === 'number' &&
+      typeof p.highUsd === 'number' &&
+      typeof p.lowUsd === 'number'
+  );
+  if (hasOhlc) {
+    bridgePoint.openUsd = prevClose;
+    bridgePoint.highUsd = Math.max(prevClose, livePrice);
+    bridgePoint.lowUsd = Math.min(prevClose, livePrice);
+  }
+  points.push(bridgePoint);
   return points;
 }
 
@@ -3686,34 +3834,11 @@ export async function ensureLivePriceHistory(
   }
 }
 
-function resolveLiveTokenEntry(
+export function resolveLiveTokenEntry(
   ctx: TradeViewContext,
   symbol: string
 ): { priceUsd: number; diff24hPct: number | null } | null {
-  const snapshot = ctx.state.livePrices;
-  if (!snapshot) return null;
-  const normalized = symbol.trim().toUpperCase();
-  const entry =
-    normalized === 'TON'
-      ? snapshot.TON
-      : normalized === 'TSTON'
-        ? snapshot.tsTON
-        : normalized === 'USDT'
-          ? snapshot.USDT
-          : null;
-  if (
-    !entry ||
-    typeof entry.priceUsd !== 'number' ||
-    !Number.isFinite(entry.priceUsd) ||
-    entry.priceUsd <= 0
-  ) {
-    return null;
-  }
-  const diff =
-    typeof entry.diff24hPct === 'number' && Number.isFinite(entry.diff24hPct)
-      ? entry.diff24hPct
-      : null;
-  return { priceUsd: entry.priceUsd, diff24hPct: diff };
+  return resolveLiveSnapshotTokenEntry(ctx.state.livePrices, symbol);
 }
 
 function market24hDiffPct(ctx: TradeViewContext, market: MarketTelemetry): number | null {
@@ -3881,7 +4006,7 @@ function populatePriceHistoryOverlay(
       el(
         'div',
         'chart-state-sub',
-        ctx.tr('Реальные рыночные цены · TonAPI / DeFiLlama', 'Real market prices · TonAPI / DeFiLlama')
+        ctx.tr('Реальные рыночные цены · STON.fi · Live', 'Real market prices · STON.fi · Live')
       )
     );
     return;
@@ -4438,22 +4563,23 @@ export function sessionBuiltAmountDetails(
   market: MarketTelemetry,
   exitIsColFallback = false
 ): { decimals: number; symbol: string; isColToken: boolean } {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = marketColDecimals(market);
+  const loanDecimals = marketLoanDecimals(market);
   const action = effectiveSessionAction(built);
   if (action === 'deposit_col' || action === 'withdraw_col') {
-    return { decimals: cfg.colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true };
+    return { decimals: colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true };
   }
   if (action === 'emergency_exit') {
     const isColSide =
       built.isCol === null || built.isCol === undefined ? exitIsColFallback : built.isCol;
     return isColSide
-      ? { decimals: cfg.colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true }
-      : { decimals: cfg.loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
+      ? { decimals: colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true }
+      : { decimals: loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
   }
   if (action === 'wton_wrap') {
     return { decimals: 9, symbol: displayTokenSymbol('TON'), isColToken: false };
   }
-  return { decimals: cfg.loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
+  return { decimals: loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
 }
 
 function effectiveLocalTestAction(built: BuiltTransaction): TxAction {
@@ -5036,10 +5162,11 @@ export function buildInlinePqPrompt(ctx: TradeViewContext): HTMLElement {
   row.append(cancelBtn);
   panel.append(row);
   const openKeySettings = button(
-    ctx.tr('Настройки Quantum Key →', 'Quantum Key settings →'),
+    ctx.tr('Настройки Quantum Key', 'Quantum Key settings'),
     'text-toggle inline-pq-open-settings',
     'btn-inline-pq-open-settings'
   );
+  openKeySettings.append(buildArrowSvg('right'));
   openKeySettings.addEventListener('click', () => ctx.onOpenSettings('pq'));
   panel.append(openKeySettings);
   return panel;
@@ -5168,8 +5295,9 @@ function buildPendingTradeBanner(ctx: TradeViewContext, pending: PendingTradeTx)
     const explorerLink = el(
       'a',
       'pending-tx-banner-link',
-      ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗')
+      ctx.tr('Открыть в Tonviewer', 'View on Tonviewer')
     );
+    explorerLink.append(buildArrowSvg('up-right'));
     explorerLink.href = pending.explorerUrl;
     explorerLink.target = '_blank';
     explorerLink.rel = 'noopener noreferrer';
@@ -5389,6 +5517,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
       'btn-glass sm',
       'orderAddCollateralBtn'
     );
+    addCollateralBtn.append(buildArrowSvg('right'));
     addCollateralBtn.addEventListener('click', () => {
       ctx.state.pendingTradeTx = null;
       ctx.onActionSelect('deposit_col');
@@ -5460,7 +5589,8 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
             : ctx.tr('готово', 'ready')
     }`;
     inlineStatus.append(el('span', undefined, builtLabel));
-    const historyBtn = button(ctx.tr('История TX →', 'Tx history →'), 'text-toggle', 'btn-open-tx-history');
+    const historyBtn = button(ctx.tr('История TX', 'Tx history'), 'text-toggle', 'btn-open-tx-history');
+    historyBtn.append(buildArrowSvg('right'));
     historyBtn.addEventListener('click', () => ctx.onTxHistoryLink());
     inlineStatus.append(document.createTextNode(' '), historyBtn);
   } else if (ctx.state.buildError || ctx.state.signError) {
@@ -5535,7 +5665,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     });
     const defaultPool =
       ctx.resolveSelectedPoolAddress(market.marketId) ??
-      (ctx.state.mode === 'demo' ? getDefaultPoolAddress(market.marketId).toRawString() : '');
+      (ctx.state.mode === 'demo' ? safeDefaultPoolAddressRaw(market.marketId) : '');
     const poolInput = textInput(
       'pool-address-input',
       ctx.state.poolAddressInput,
@@ -5553,7 +5683,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     });
     const defaultPos =
       ctx.resolveActivePositionRecord(market.marketId)?.positionAddress ??
-      (ctx.state.mode === 'demo' ? getDefaultUserPositionAddress(market.marketId).toRawString() : '');
+      (ctx.state.mode === 'demo' ? safeDefaultUserPositionAddressRaw(market.marketId) : '');
     const posPlaceholder =
       defaultPos ||
       (devMode
@@ -5646,6 +5776,11 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   return card;
 }
 
+function isNativeGramMarketSymbol(symbol: string): boolean {
+  const normalized = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+  return normalized === 'TON' || normalized === 'GRAM';
+}
+
 function formatTickerPrice(
   market: MarketTelemetry,
   metrics: MarketMetrics,
@@ -5654,17 +5789,10 @@ function formatTickerPrice(
   if (ctx) {
     const live = resolveLiveMarketPricesUsd(ctx, market);
     if (!live) return '—';
-    if (market.marketId === 2) {
-      const pair = live.loanPriceUsd > 0 ? live.colPriceUsd / live.loanPriceUsd : 0;
-      return `${pair.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`;
-    }
     const pair = live.loanPriceUsd > 0 ? live.colPriceUsd / live.loanPriceUsd : 0;
-    return fmtPriceUsd(pair);
+    return formatMarketPairPrice(market, pair);
   }
-  if (market.marketId === 2) {
-    return `${metrics.oraclePairPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`;
-  }
-  return fmtPriceUsd(metrics.oraclePairPrice);
+  return formatMarketPairPrice(market, metrics.oraclePairPrice);
 }
 
 export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTelemetry | null): HTMLElement {
@@ -5753,7 +5881,7 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
   if (market) {
     const metrics = ctx.currentMetrics(market);
     const liveReady = ctx.state.livePrices !== null || ctx.state.mode === 'demo';
-    const loanDecimals = getTxMarketConfig(market.marketId).loanDecimals;
+    const loanDecimals = marketLoanDecimals(market);
     const availableUnits =
       metrics.tvlLoanUnits > metrics.borrowedLoanUnits
         ? metrics.tvlLoanUnits - metrics.borrowedLoanUnits
@@ -5807,7 +5935,8 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
         explorerNetworkForMode(ctx.state.mode)
       );
       if (poolUrl && registryMarket) {
-        const contractLink = el('a', 'ticker-contract-link', 'Active pool contract ↗');
+        const contractLink = el('a', 'ticker-contract-link', 'Active pool contract');
+        contractLink.append(buildArrowSvg('up-right'));
         contractLink.href = poolUrl;
         contractLink.target = '_blank';
         contractLink.rel = 'noopener noreferrer';
@@ -5867,6 +5996,9 @@ function timeframeDisplayLabel(ctx: TradeViewContext, tf: LineChartTimeframe): s
 function lineStyleDisplayLabel(ctx: TradeViewContext, style: PoolChartLineStyle): string {
   if (style === 'line') return ctx.tr('Линия', 'Line');
   if (style === 'step') return ctx.tr('Ступ.', 'Step');
+  if (style === 'candles') return ctx.tr('Свечи', 'Candles');
+  if (style === 'hollow') return ctx.tr('Полые', 'Hollow');
+  if (style === 'bars') return ctx.tr('Бары', 'Bars');
   return ctx.tr('Область', 'Area');
 }
 
@@ -5993,6 +6125,9 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
         ['area', ctx.tr('Область', 'Area')],
         ['line', ctx.tr('Линия', 'Line')],
         ['step', ctx.tr('Ступ.', 'Step')],
+        ['candles', ctx.tr('Свечи', 'Candles')],
+        ['hollow', ctx.tr('Полые', 'Hollow')],
+        ['bars', ctx.tr('Бары', 'Bars')],
       ];
       for (const [style, label] of styleOptions) {
         const active = ctx.state.chartLineStyle === style;
@@ -6067,10 +6202,11 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
       !ctx.state.chartShowGrid ||
       !ctx.state.chartShowLastLine;
     const gearBtn = button(
-      '⚙',
+      '',
       `chart-icon-btn${openPopover === 'gear' || gearActive ? ' active' : ''}`,
       'chartGearBtn'
     );
+    gearBtn.append(buildSettingsGearSvg('ink-gear'));
     gearBtn.setAttribute('aria-haspopup', 'menu');
     gearBtn.setAttribute('aria-expanded', openPopover === 'gear' ? 'true' : 'false');
     gearBtn.setAttribute('aria-label', ctx.tr('Настройки графика', 'Chart settings'));
@@ -6445,12 +6581,11 @@ function buildPositionTabContent(ctx: TradeViewContext, market: MarketTelemetry 
     wrap.append(el('div', 'empty-state', ctx.t('fig03_no_market')));
     return wrap;
   }
-  const cfg = getTxMarketConfig(market.marketId);
   const snapshot = buildUiSnapshot(ctx, market);
   const presentation = computeHfPresentation(ctx, market, snapshot);
   const record = snapshot.record;
-  const colDec = cfg.colDecimals;
-  const loanDec = cfg.loanDecimals;
+  const colDec = marketColDecimals(market);
+  const loanDec = marketLoanDecimals(market);
   const colUnits = record ? parseIndexedUnits(record.colAmount, colDec) : 0n;
   const supUnits = record ? parseIndexedUnits(record.supAmount, loanDec) : 0n;
   const debtUnits = record ? parseIndexedUnits(record.debtAmount, loanDec) : 0n;
@@ -6500,7 +6635,7 @@ function buildPositionTabContent(ctx: TradeViewContext, market: MarketTelemetry 
   const hfHeadRight = el('span', 'row');
   hfHeadRight.append(hfStatus, hfValue);
   hfHead.append(hfHeadRight);
-  const hfMax = Math.max(2, presentation.hfTarget * 2);
+  const hfMax = Math.max(2, (presentation.hfTarget ?? 1.05) * 2);
   const hfBar = progressBar(
     presentation.live.value === null
       ? 0
@@ -6582,9 +6717,8 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   }
   const metrics = ctx.currentMetrics(market);
   const liveReady = ctx.state.livePrices !== null || ctx.state.mode === 'demo';
-  const txCfg = getTxMarketConfig(market.marketId);
-  const loanDec = txCfg.loanDecimals;
-  const colDec = txCfg.colDecimals;
+  const loanDec = marketLoanDecimals(market);
+  const colDec = marketColDecimals(market);
   const guards = metrics.securityGuards;
   const availableUnits =
     metrics.tvlLoanUnits > metrics.borrowedLoanUnits
@@ -6673,10 +6807,7 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   if (ctx.state.mode === 'demo') {
     const epochPrice = computeMarketMetrics(market).oraclePairPrice;
     if (Number.isFinite(epochPrice) && epochPrice > 0) {
-      oracleEpochPriceText =
-        market.marketId === 2
-          ? `${epochPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
-          : fmtPriceUsd(epochPrice);
+      oracleEpochPriceText = formatMarketPairPrice(market, epochPrice);
     }
   } else {
     const finitePositive = (value: number | undefined): number | null =>
@@ -6684,17 +6815,12 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
     const actualPair = finitePositive(market.pairPrice);
     const actualOracleUsd = finitePositive(market.oraclePriceUsd);
     if (actualPair !== null) {
-      oracleEpochPriceText =
-        market.marketId === 2
-          ? `${actualPair.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
-          : fmtPriceUsd(actualPair);
+      oracleEpochPriceText = formatMarketPairPrice(market, actualPair);
     } else if (actualOracleUsd !== null) {
-      if (market.marketId === 2) {
+      if (marketQuotesInLoanSymbol(market)) {
         const loanUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
         if (loanUsd !== null && loanUsd > 0) {
-          oracleEpochPriceText = `${(actualOracleUsd / loanUsd).toFixed(4)} ${displayTokenSymbol(
-            market.loanSymbol
-          )}`;
+          oracleEpochPriceText = formatMarketPairPrice(market, actualOracleUsd / loanUsd);
         }
       } else {
         oracleEpochPriceText = fmtPriceUsd(actualOracleUsd);
@@ -6714,9 +6840,7 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   const liveSpotPriceText =
     livePairPrice === null || !Number.isFinite(livePairPrice) || livePairPrice <= 0
       ? '—'
-      : market.marketId === 2
-        ? `${livePairPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
-        : fmtPriceUsd(livePairPrice);
+      : formatMarketPairPrice(market, livePairPrice);
   addDepth(ctx.tr('Живая спот-цена (вне сети)', 'Live spot price (off-chain)'), liveSpotPriceText);
   wrap.append(grid);
   return wrap;
@@ -6850,8 +6974,7 @@ function resolveTapeTokenPriceUsd(
   market: MarketTelemetry | null,
   tokenSymbol: string
 ): number | null {
-  const rawUpper = tokenSymbol.trim().toUpperCase();
-  const upper = rawUpper === 'WTON' ? 'GRAM' : rawUpper;
+  const upper = normalizeMarketTokenSymbol(tokenSymbol);
   if (!upper) return null;
   const snapshot = ctx.state.livePrices;
   if (upper === 'GRAM' || upper === 'TON') {
@@ -6862,6 +6985,9 @@ function resolveTapeTokenPriceUsd(
     if (live !== null) return live;
   } else if (upper === 'USDT') {
     return resolveLiveTokenPriceUsd(snapshot, 'USDT') ?? 1.0;
+  } else if (upper === 'STON') {
+    const live = resolveLiveTokenPriceUsd(snapshot, 'STON');
+    if (live !== null) return live;
   } else {
     return null;
   }
@@ -6997,7 +7123,8 @@ function buildOnchainTapeRow(
   dot.setAttribute('role', 'img');
   dot.setAttribute('aria-label', statusTitle);
   txWrap.append(dot);
-  const explorer = el('a', 'tx-explorer-btn', '↗') as HTMLAnchorElement;
+  const explorer = el('a', 'tx-explorer-btn') as HTMLAnchorElement;
+  explorer.append(buildArrowSvg('up-right'));
   explorer.href = item.explorerUrl;
   explorer.target = '_blank';
   explorer.rel = 'noopener noreferrer';
@@ -7903,7 +8030,7 @@ async function handleSignAndBuild(): Promise<void> {
         }
         const signHasDebt = positionHasDebt(
           resolveActivePositionRecord(market.marketId),
-          getTxMarketConfig(market.marketId).loanDecimals
+          marketLoanDecimals(market)
         );
         const freshProofError = validateOracleProofFreshness(
           tradeCtx(),
@@ -8852,7 +8979,7 @@ export function createMarketDataHelpers(state: MarketDataState): MarketDataHelpe
   const currentMarket = (): MarketTelemetry | null =>
     sortedMarkets().find((m) => m.marketId === state.selectedMarketId) ?? null;
   const liveTokenEntry = (symbol: string): { priceUsd: number; diff24hPct: number | null } | null => {
-    const normalized = symbol.trim().toUpperCase();
+    const normalized = normalizeMarketTokenSymbol(symbol);
     const snapshot = state.livePrices;
     if (!snapshot) {
       if (state.mode === 'demo') {
@@ -8861,27 +8988,7 @@ export function createMarketDataHelpers(state: MarketDataState): MarketDataHelpe
       }
       return null;
     }
-    const entry =
-      normalized === 'TON'
-        ? snapshot.TON
-        : normalized === 'TSTON'
-          ? snapshot.tsTON
-          : normalized === 'USDT'
-            ? snapshot.USDT
-            : null;
-    if (
-      !entry ||
-      typeof entry.priceUsd !== 'number' ||
-      !Number.isFinite(entry.priceUsd) ||
-      entry.priceUsd <= 0
-    ) {
-      return null;
-    }
-    const diff =
-      typeof entry.diff24hPct === 'number' && Number.isFinite(entry.diff24hPct)
-        ? entry.diff24hPct
-        : null;
-    return { priceUsd: entry.priceUsd, diff24hPct: diff };
+    return resolveLiveSnapshotTokenEntry(snapshot, symbol);
   };
   const currentMetrics = (market: MarketTelemetry): MarketMetrics => {
     const base = computeMarketMetrics(market, { mode: state.mode });

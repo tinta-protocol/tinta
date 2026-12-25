@@ -29,7 +29,13 @@ export type PoolChartTimeframe =
   | '30d'
   | '90d'
   | '1y';
-export type PoolChartLineStyle = 'area' | 'line' | 'step';
+export type PoolChartLineStyle =
+  | 'area'
+  | 'line'
+  | 'step'
+  | 'candles'
+  | 'hollow'
+  | 'bars';
 
 export interface PoolChartPoint {
   timestampSec: number;
@@ -40,6 +46,10 @@ export interface PoolChartPoint {
   borrowAprPct: number;
   priceUsd: number;
   utilizationPct: number;
+  /** Optional real OHLC candle fields (price metric); `priceUsd` mirrors close. */
+  openUsd?: number;
+  highUsd?: number;
+  lowUsd?: number;
 }
 
 export interface PoolSeriesInput {
@@ -70,7 +80,7 @@ export interface PoolChartDrawOptions {
   hoverNormX?: number | null;
   colSymbol?: string;
   loanSymbol?: string;
-  /** Primary rendering style: gradient area, bare line, or crisp step line. Defaults to `'area'`. */
+  /** Primary rendering style: gradient area, bare line, step line, or OHLC candles/hollow/bars. Defaults to `'area'`. */
   lineStyle?: PoolChartLineStyle;
   /** Use a log10 Y axis when true and all plotted values are > 0; falls back to linear. Defaults to `false`. */
   logScale?: boolean;
@@ -465,6 +475,16 @@ function clamp(n: number, lo: number, hi: number): number {
 
 function finiteOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function positiveFiniteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
+function isOhlcLineStyle(style: PoolChartLineStyle): boolean {
+  return style === 'candles' || style === 'hollow' || style === 'bars';
 }
 
 function normalizeTimeframe(tf: unknown): PoolChartTimeframe {
@@ -1319,6 +1339,114 @@ function computeDomain(
   return { lo: loP, hi: hiP };
 }
 
+interface OhlcSeriesDrawOptions {
+  style: 'candles' | 'hollow' | 'bars';
+  xs: readonly number[];
+  opens: readonly number[];
+  highs: readonly number[];
+  lows: readonly number[];
+  closes: readonly number[];
+  hasOhlc: readonly boolean[];
+  startIndex: number;
+  yFor: (value: number) => number;
+  plotLeft: number;
+  plotRight: number;
+  hoverVisIdx: number;
+}
+
+function drawOhlcPriceSeries(
+  ctx: CanvasRenderingContext2D,
+  options: OhlcSeriesDrawOptions
+): void {
+  const { style, xs, opens, highs, lows, closes, hasOhlc, startIndex, yFor } = options;
+  const vn = xs.length;
+  if (vn <= 0) return;
+  const plotW = Math.max(1, options.plotRight - options.plotLeft);
+  const slotW = vn > 1 ? plotW / Math.max(1, vn - 1) : plotW;
+  const bodyW = Math.max(1, Math.min(12, slotW * 0.62));
+  const tickW = Math.max(1, Math.min(3.5, bodyW * 0.55));
+  for (let i = 0; i < vn; i += 1) {
+    const orig = startIndex + i;
+    if (!hasOhlc[orig]) continue;
+    const open = opens[orig];
+    const high = highs[orig];
+    const low = lows[orig];
+    const close = closes[orig];
+    if (
+      !Number.isFinite(open) ||
+      open <= 0 ||
+      !Number.isFinite(high) ||
+      high <= 0 ||
+      !Number.isFinite(low) ||
+      low <= 0 ||
+      !Number.isFinite(close) ||
+      close <= 0
+    ) {
+      continue;
+    }
+    const x = xs[i];
+    if (!Number.isFinite(x)) continue;
+    const up = close >= open;
+    const color = up ? COLOR_POSITIVE : COLOR_NEGATIVE;
+    const yHigh = yFor(high);
+    const yLow = yFor(low);
+    const yOpen = yFor(open);
+    const yClose = yFor(close);
+    if (
+      !Number.isFinite(yHigh) ||
+      !Number.isFinite(yLow) ||
+      !Number.isFinite(yOpen) ||
+      !Number.isFinite(yClose)
+    ) {
+      continue;
+    }
+    const hovered = i === options.hoverVisIdx;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = hovered ? 1.5 : 1;
+    setDash(ctx, []);
+    if (style === 'bars') {
+      const cx = crisp(x);
+      ctx.beginPath();
+      ctx.moveTo(cx, yHigh);
+      ctx.lineTo(cx, yLow);
+      ctx.moveTo(cx - tickW, yOpen);
+      ctx.lineTo(cx, yOpen);
+      ctx.moveTo(cx, yClose);
+      ctx.lineTo(cx + tickW, yClose);
+      ctx.stroke();
+      continue;
+    }
+    // Wick through the real high-low range.
+    const cx = crisp(x);
+    ctx.beginPath();
+    ctx.moveTo(cx, yHigh);
+    ctx.lineTo(cx, yLow);
+    ctx.stroke();
+
+    const top = Math.min(yOpen, yClose);
+    const bottom = Math.max(yOpen, yClose);
+    const bodyH = Math.max(1, bottom - top);
+    const bodyX = x - bodyW / 2;
+    if (style === 'hollow' && up) {
+      // Hollow up candle: transparent body with a crisp outline.
+      ctx.beginPath();
+      if (typeof ctx.rect === 'function') {
+        ctx.rect(bodyX, top, bodyW, bodyH);
+      } else {
+        ctx.moveTo(bodyX, top);
+        ctx.lineTo(bodyX + bodyW, top);
+        ctx.lineTo(bodyX + bodyW, top + bodyH);
+        ctx.lineTo(bodyX, top + bodyH);
+        if (typeof ctx.closePath === 'function') ctx.closePath();
+      }
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = color;
+      ctx.fillRect(bodyX, top, bodyW, bodyH);
+    }
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main chart                                                                */
 /* ------------------------------------------------------------------------- */
@@ -1370,10 +1498,21 @@ export function drawPoolChart(
     typeof options.quoteUnit === 'string' && options.quoteUnit.trim().length > 0
       ? options.quoteUnit.trim()
       : '$';
+  const rawLineStyle =
+    typeof options.lineStyle === 'string' ? options.lineStyle.trim().toLowerCase() : '';
   const lineStyle: PoolChartLineStyle =
-    options.lineStyle === 'line' || options.lineStyle === 'step'
-      ? options.lineStyle
-      : 'area';
+    rawLineStyle === 'line'
+      ? 'line'
+      : rawLineStyle === 'step'
+        ? 'step'
+        : rawLineStyle === 'candles' || rawLineStyle === 'candle'
+          ? 'candles'
+          : rawLineStyle === 'hollow'
+            ? 'hollow'
+            : rawLineStyle === 'bars' || rawLineStyle === 'bar'
+              ? 'bars'
+              : 'area';
+  const priceUsesOhlc = metric === 'price' && isOhlcLineStyle(lineStyle);
   const showVolume = options.showVolume !== false;
   const showGrid = options.showGrid !== false;
   const showLastLine = options.showLastLine !== false;
@@ -1385,6 +1524,10 @@ export function drawPoolChart(
   const supplyVals = new Array<number>(n);
   const borrowVals = new Array<number>(n);
   const priceVals = new Array<number>(n);
+  const openVals = new Array<number>(n);
+  const highVals = new Array<number>(n);
+  const lowVals = new Array<number>(n);
+  const hasOhlcVals = new Array<boolean>(n);
   const flowVals = new Array<number>(n);
   const timeVals = new Array<number>(n);
   for (let i = 0; i < n; i++) {
@@ -1392,7 +1535,27 @@ export function drawPoolChart(
     tvlVals[i] = Math.max(0, finiteOr(p ? p.tvlUsd : 0, 0));
     supplyVals[i] = Math.max(0, finiteOr(p ? p.supplyAprPct : 0, 0));
     borrowVals[i] = Math.max(0, finiteOr(p ? p.borrowAprPct : 0, 0));
-    priceVals[i] = Math.max(0, finiteOr(p ? p.priceUsd : 0, 0));
+    const close = Math.max(0, finiteOr(p ? p.priceUsd : 0, 0));
+    priceVals[i] = close;
+    const open = positiveFiniteOr(p ? p.openUsd : undefined, close);
+    const high = Math.max(
+      positiveFiniteOr(p ? p.highUsd : undefined, Math.max(open, close)),
+      open,
+      close
+    );
+    const low = Math.min(
+      positiveFiniteOr(p ? p.lowUsd : undefined, Math.min(open, close)),
+      open,
+      close
+    );
+    openVals[i] = open;
+    highVals[i] = high;
+    lowVals[i] = low;
+    hasOhlcVals[i] =
+      close > 0 &&
+      ((typeof p?.openUsd === 'number' && Number.isFinite(p.openUsd) && p.openUsd > 0) ||
+        (typeof p?.highUsd === 'number' && Number.isFinite(p.highUsd) && p.highUsd > 0) ||
+        (typeof p?.lowUsd === 'number' && Number.isFinite(p.lowUsd) && p.lowUsd > 0));
     flowVals[i] = finiteOr(p ? p.netFlowUsd : 0, 0);
     timeVals[i] = finiteOr(p ? p.timestampSec : 0, 0);
   }
@@ -1444,9 +1607,30 @@ export function drawPoolChart(
     changePct = Number.isFinite(pct) ? pct : 0;
   }
 
-  // Drawing domain spans both APY curves, otherwise the active metric ------
-  const domainVals =
-    metric === 'apy' ? visibleSupply.concat(visibleBorrow) : primaryVisible;
+  // Drawing domain spans both APY curves, otherwise the active metric. For
+  // OHLC price candles include real highs/lows so wicks are never clipped.
+  let priceHasOhlc = false;
+  if (priceUsesOhlc) {
+    for (let i = 0; i < vn; i += 1) {
+      if (hasOhlcVals[viewStart + i]) {
+        priceHasOhlc = true;
+        break;
+      }
+    }
+  }
+  let domainVals: number[];
+  if (metric === 'apy') {
+    domainVals = visibleSupply.concat(visibleBorrow);
+  } else if (priceUsesOhlc && priceHasOhlc) {
+    domainVals = primaryVisible.slice();
+    for (let i = 0; i < vn; i += 1) {
+      const orig = viewStart + i;
+      if (!hasOhlcVals[orig]) continue;
+      domainVals.push(highVals[orig], lowVals[orig]);
+    }
+  } else {
+    domainVals = primaryVisible;
+  }
   let useLog = options.logScale === true && domainVals.length > 0;
   if (useLog) {
     for (let i = 0; i < domainVals.length; i++) {
@@ -1784,7 +1968,13 @@ export function drawPoolChart(
   } else {
     const ys = new Array<number>(vn);
     for (let i = 0; i < vn; i++) ys[i] = yFor(visiblePrice[i]);
-    if (lineStyle === 'area' && vn >= 2) {
+    const effectivePriceStyle: PoolChartLineStyle =
+      priceUsesOhlc && priceHasOhlc
+        ? lineStyle
+        : isOhlcLineStyle(lineStyle)
+          ? 'line'
+          : lineStyle;
+    if (effectivePriceStyle === 'area' && vn >= 2) {
       fillSeriesArea(
         ctx,
         xs,
@@ -1805,9 +1995,27 @@ export function drawPoolChart(
         [3, 3]
       );
     }
-    if (vn >= 2) {
-      if (lineStyle === 'step') strokeSeriesStep(ctx, xs, ys, COLOR_NEUTRAL, 2);
-      else strokeSeriesLine(ctx, xs, ys, COLOR_NEUTRAL, 2);
+    if (priceUsesOhlc && priceHasOhlc) {
+      drawOhlcPriceSeries(ctx, {
+        style: lineStyle as 'candles' | 'hollow' | 'bars',
+        xs,
+        opens: openVals,
+        highs: highVals,
+        lows: lowVals,
+        closes: priceVals,
+        hasOhlc: hasOhlcVals,
+        startIndex: viewStart,
+        yFor,
+        plotLeft,
+        plotRight,
+        hoverVisIdx,
+      });
+    } else if (vn >= 2) {
+      if (effectivePriceStyle === 'step') {
+        strokeSeriesStep(ctx, xs, ys, COLOR_NEUTRAL, 2);
+      } else {
+        strokeSeriesLine(ctx, xs, ys, COLOR_NEUTRAL, 2);
+      }
     } else {
       fillCircle(ctx, xs[0], ys[0], 3, COLOR_NEUTRAL);
     }
@@ -1828,7 +2036,18 @@ export function drawPoolChart(
           ? `${customLabel} ${priceText}`
           : customLabel
         : `Liquidation ${priceText}`;
-      if (liqRaw >= minVal && liqRaw <= maxVal) {
+      // Compare against the plotted domain values (including OHLC wicks) so
+      // wick-level liquidation prices draw at their true Y coordinate instead
+      // of snapping to top/bottom edge tags.
+      let liqMin = minVal;
+      let liqMax = maxVal;
+      for (let i = 0; i < domainVals.length; i++) {
+        const v = domainVals[i];
+        if (!Number.isFinite(v)) continue;
+        if (v < liqMin) liqMin = v;
+        if (v > liqMax) liqMax = v;
+      }
+      if (liqRaw >= liqMin && liqRaw <= liqMax) {
         const liqY = yFor(liqRaw);
         strokeCrispLine(
           ctx,
@@ -1854,7 +2073,7 @@ export function drawPoolChart(
           Math.max(mainTop, mainBottom - liqPillH)
         );
         drawPill(ctx, { x: liqPillX, y: liqPillY, w: liqPillW, h: liqPillH }, labelText);
-      } else if (liqRaw < minVal) {
+      } else if (liqRaw < liqMin) {
         drawLiquidationTag(ctx, plotLeft + 4, Math.max(mainTop, mainBottom - 17), `↓ ${labelText}`);
       } else {
         drawLiquidationTag(ctx, plotLeft + 4, mainTop + 3, `↑ ${labelText}`);

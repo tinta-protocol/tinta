@@ -59,11 +59,11 @@ fun onBouncedMessage(in: InMessageBounced) {
     // deterministic recipient wallet may bounce, totalSupply is rolled back,
     // and the wrapper sender receives the native TON refund while preserving
     // remaining 1:1 backing + MIN_STORAGE_RESERVE.
+    if (in.valueCoins < MIN_OP_GAS_BOUNCE) { return; }
     var bs = in.bouncedBody;
-    if (bs.remainingBitsCount() < 32) { return; }
+    if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
     val tag = bs.preloadUint(32);
     if (tag != 0xfffffffe) { return; }
-    if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
     var rb = bs;
     rb.loadUint(32);
     val originalBody = rb.loadRef();
@@ -146,8 +146,19 @@ fun onInternalMessage(in: InMessage) {
     if (body.isEmpty()) {
         return; // Allow plain TON funding top-ups (storage reserve)
     }
-
+    if (body.remainingBitsCount() < 32) {
+        return;
+    }
     val op = body.loadUint(32);
+
+    // R-1: reject unknown opcodes + enforce calibrated ingress floors BEFORE Storage.load().
+    if (op == OP_WTON_WRAP) {
+        assert(in.valueCoins >= MIN_OP_GAS_WTON_WRAP) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_JETTON_BURN_NOTIFICATION) {
+        assert(in.valueCoins >= MIN_OP_GAS_WTON_BURN_NOTIFY) throw ERR_INSUFFICIENT_GAS;
+    } else {
+        throw 0xffff;
+    }
 
     if (op == OP_WTON_WRAP) {
         val queryId = body.loadUint(64) as uint64;
@@ -194,11 +205,11 @@ fun onInternalMessage(in: InMessage) {
             .storeAddress(in.senderAddress)
             .storeAddressOpt(in.senderAddress)
             .storeCoins(forwardTonAmount);
-        if (fwdPayload != null) {
-            intBody = intBody.storeBool(true).storeRef(fwdPayload!);
-        } else {
-            intBody = intBody.storeBool(false);
-        }
+        // H-1: ALWAYS write Either.right (1 ref cell) before appending the trailing
+        // recipient metadata ref, so an empty forward payload never leaks the
+        // recipient ref into OP_JETTON_TRANSFER_NOTIFICATION.
+        val payloadCell = fwdPayload != null ? fwdPayload! : beginCell().endCell();
+        intBody = intBody.storeBool(true).storeRef(payloadCell);
         // Trailing ref binds the recipient wallet owner for authenticated bounce recovery.
         intBody = intBody.storeRef(beginCell().storeAddress(recipient).endCell());
 

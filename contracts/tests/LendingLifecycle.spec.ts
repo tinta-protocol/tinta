@@ -744,6 +744,136 @@ describe('Aegis TON-PQ End-to-End Lifecycle Across All 3 Markets (TVM v12)', () 
     }
   });
 
+  it('R-6: calibrates gammaOracleWad so liquidations at age = tMaxLiq - 1 succeed for Markets 0, 1, 2 at realistic sigma0', async () => {
+    const w = await setupWorld();
+    const { bc, deployer, supplier, alice, liq, m0, m1, m2, pushOracleEpoch } = w;
+    const markets = [
+      { env: m0, supplyAmt: 100_000n * pow10(6), colAmt: 1_000n * pow10(9), borrowAmt: 3_500n * pow10(6), payAmt: 4_000n * pow10(6) },
+      { env: m1, supplyAmt: 100_000n * pow10(6), colAmt: 1_000n * pow10(9), borrowAmt: 3_500n * pow10(6), payAmt: 4_000n * pow10(6) },
+      { env: m2, supplyAmt: 20_000n * pow10(9), colAmt: 1_000n * pow10(9), borrowAmt: 1_000n * pow10(9), payAmt: 1_100n * pow10(9) },
+    ];
+
+    let leafIdx = 0;
+    let epochId = 50n;
+    for (let mi = 0; mi < markets.length; mi++) {
+      const tc = markets[mi];
+      const env = tc.env;
+      const market = env.market;
+      const t0 = bc.now!;
+      const healthyLeaves: OraclePriceLeaf[] = [
+        { feedId: 0, priceWad: 5n * WAD, sigmaWad: 10_000_000_000_000_000n, sampleTs: t0 },
+        { feedId: 1, priceWad: 1n * WAD, sigmaWad: 1_000_000_000_000_000n, sampleTs: t0 },
+        { feedId: 2, priceWad: 5_400_000_000_000_000_000n, sigmaWad: 10_000_000_000_000_000n, sampleTs: t0 },
+      ];
+      const healthyTree = await pushOracleEpoch(epochId++, healthyLeaves, leafIdx++, [env.pool.address]);
+      const healthyProof = packDualOracleProofCell(
+        healthyTree.proofForFeed(market.colFeedId),
+        healthyTree.proofForFeed(market.loanFeedId)
+      );
+
+      const opBase = BigInt(1000 + mi * 100);
+      await env.loanMaster.sendMint(deployer.getSender(), 100_000_000n, {
+        queryId: opBase,
+        toAddress: supplier.address,
+        jettonAmount: tc.supplyAmt,
+      });
+      await env.colMaster.sendMint(deployer.getSender(), 100_000_000n, {
+        queryId: opBase + 1n,
+        toAddress: alice.address,
+        jettonAmount: tc.colAmt,
+      });
+      const supJW = bc.openContract(
+        MockJettonWallet.createFromAddress(
+          deriveMockJettonWalletAddress(supplier.address, env.loanMaster.address, codes.jettonWallet)
+        )
+      );
+      await supJW.sendTransfer(supplier.getSender(), 250_000_000n, {
+        queryId: opBase + 2n,
+        amount: tc.supplyAmt,
+        destination: env.pool.address,
+        responseDestination: supplier.address,
+        forwardTonAmount: 150_000_000n,
+        forwardPayload: packSupplyForwardPayload(opBase + 2n, supplier.address),
+      });
+      const colJW = bc.openContract(
+        MockJettonWallet.createFromAddress(
+          deriveMockJettonWalletAddress(alice.address, env.colMaster.address, codes.jettonWallet)
+        )
+      );
+      await colJW.sendTransfer(alice.getSender(), 250_000_000n, {
+        queryId: opBase + 3n,
+        amount: tc.colAmt,
+        destination: env.pool.address,
+        responseDestination: alice.address,
+        forwardTonAmount: 150_000_000n,
+        forwardPayload: packDepositColForwardPayload(opBase + 3n, alice.address),
+      });
+      await env.alicePos.sendInit(alice.getSender(), 80_000_000n, {
+        opId: opBase + 4n,
+        xmssRoot: bufToUint256(env.alicePq.root),
+        pkSeed: bufToUint256(env.alicePkSeed),
+        height: 12,
+        networkId: -239,
+        tep911BackupHash: 0n,
+      });
+      const brwOp = opBase + 5n;
+      const brwRes = await env.alicePos.sendBorrow(alice.getSender(), 400_000_000n, {
+        opId: brwOp,
+        amount: tc.borrowAmt,
+        recipient: alice.address,
+        maxDebtShares: 0n,
+        sig: env.alicePq.sign(
+          0,
+          bc.now! + 120,
+          computeMsgHashForAddress(
+            env.alicePos.address,
+            -239,
+            0,
+            bc.now! + 120,
+            hashBorrowPayload(brwOp, tc.borrowAmt, alice.address, 0n)
+          )
+        ),
+        oracleDualProof: healthyProof,
+      });
+      expect(findExitCode(brwRes.transactions, env.alicePos.address, 0xae100012)).toBe(0);
+
+      // Crash epoch with the SAME epochTs/sampleTs (t0), then advance to age = tMaxLiq - 1.
+      const crashLeaves: OraclePriceLeaf[] = [
+        { feedId: 0, priceWad: 4n * WAD, sigmaWad: 10_000_000_000_000_000n, sampleTs: t0 },
+        { feedId: 1, priceWad: 1n * WAD, sigmaWad: 1_000_000_000_000_000n, sampleTs: t0 },
+        { feedId: 2, priceWad: 4n * WAD, sigmaWad: 10_000_000_000_000_000n, sampleTs: t0 },
+      ];
+      const crashTree = await pushOracleEpoch(epochId++, crashLeaves, leafIdx++, [env.pool.address]);
+      const crashProof = packDualOracleProofCell(
+        crashTree.proofForFeed(market.colFeedId),
+        crashTree.proofForFeed(market.loanFeedId)
+      );
+      bc.now! = t0 + market.tMaxLiq - 1; // 119s
+
+      await env.loanMaster.sendMint(deployer.getSender(), 100_000_000n, {
+        queryId: opBase + 6n,
+        toAddress: liq.address,
+        jettonAmount: tc.payAmt,
+      });
+      const liqJW = bc.openContract(
+        MockJettonWallet.createFromAddress(
+          deriveMockJettonWalletAddress(liq.address, env.loanMaster.address, codes.jettonWallet)
+        )
+      );
+      const liqOp = opBase + 7n;
+      const liqRes = await liqJW.sendTransfer(liq.getSender(), 300_000_000n, {
+        queryId: liqOp,
+        amount: tc.payAmt,
+        destination: env.pool.address,
+        responseDestination: liq.address,
+        forwardTonAmount: 200_000_000n,
+        forwardPayload: packLiquidateForwardPayload(liqOp, alice.address, 1n, crashProof),
+      });
+      expect(findExitCode(liqRes.transactions, env.pool.address, 0xae200041)).toBe(0);
+      expect((await env.pool.getEscrowCounts()).escrowLiq).toBe(0);
+    }
+  });
+
   it('executes exact-to-target-HF partial liquidation, full insolvency + 2-tier bad debt shield, guardian pause, timelocked params, and EWMA CB', async () => {
     const w = await setupWorld();
     const { bc, deployer, supplier, alice, bob, liq, guardian, gKeys, m0, m1, pushOracleEpoch, assertCashCoverage } = w;

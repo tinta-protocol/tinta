@@ -113,14 +113,14 @@ impl LivePriceProvider {
         let binance_ton: Arc<dyn PriceSourceAdapter> = Arc::new(BinanceAdapter::new(
             self.http.clone(),
             opts("binance-ton-usd"),
-            "TONUSDT",
+            "GRAMUSDT",
             None,
             BinancePriceField::LastPrice,
         )?);
         let okx_ton: Arc<dyn PriceSourceAdapter> = Arc::new(OkxAdapter::new(
             self.http.clone(),
             opts("okx-ton-usd"),
-            "TON-USDT",
+            "GRAM-USDT",
             None,
         )?);
         let stonfi_ton: Arc<dyn PriceSourceAdapter> = Arc::new(StonFiSpotAdapter::new(
@@ -232,4 +232,55 @@ impl SentinelPriceProvider for LivePriceProvider {
 pub fn default_live_provider() -> Arc<dyn SentinelPriceProvider> {
     let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
     Arc::new(LivePriceProvider::new(http))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::http::{HttpRequest, HttpResponse};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingHttp {
+        requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for RecordingHttp {
+        async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+            self.requests.lock().unwrap().push(request);
+            Err(CoreError::Http("offline test".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_provider_defaults_use_gram_cex_tickers() {
+        let http = Arc::new(RecordingHttp::default());
+        let provider = LivePriceProvider::new(http.clone());
+        let adapters = provider.build_adapters(1_700_000_010).unwrap();
+        let col = collect_quotes(&adapters[&0]).await;
+        assert!(!col.failures.is_empty());
+        let urls: Vec<String> = http
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("api.binance.com/api/v3/ticker/24hr?symbol=GRAMUSDT")),
+            "{urls:?}"
+        );
+        assert!(
+            urls.iter().any(|u| {
+                u.contains("www.okx.com/api/v5/market/ticker?instId=")
+                    && (u.contains("GRAM-USDT") || u.contains("GRAM%2DUSDT"))
+            }),
+            "{urls:?}"
+        );
+        assert!(!urls
+            .iter()
+            .any(|u| u.contains("TONUSDT") || u.contains("TON-USDT")));
+    }
 }

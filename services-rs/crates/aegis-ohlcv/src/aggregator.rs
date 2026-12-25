@@ -1,0 +1,2133 @@
+//! Deterministic OHLCV aggregation with exact multi-timeframe rollups,
+//! carry-forward `prev_close` emission, compact long-horizon `1h`/`1d`
+//! retention, idempotent `(lt, tx_hash)` deduplication, persisted sync cursors,
+//! and bounded 64 MiB atomic JSON checkpoints.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use aegis_core::{CoreError, CoreResult};
+
+use crate::decoder::DecodedSwap;
+use crate::pools::OhlcvPoolConfig;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Default bounded 1m candle retention (7 days of 1-minute buckets).
+pub const DEFAULT_MAX_CANDLES: usize = 10_080;
+/// Default bounded 1h long-horizon retention (30 days of 1-hour buckets).
+pub const DEFAULT_MAX_HOURLY_CANDLES: usize = 720;
+/// Default bounded 1d long-horizon retention (1 year of 1-day buckets).
+pub const DEFAULT_MAX_DAILY_CANDLES: usize = 365;
+/// Hard bound accepted for checkpoint/configuration 1m retention.
+pub const MAX_RETENTION_CANDLES: usize = 200_000;
+/// Hard bound accepted for checkpoint/configuration 1h retention.
+pub const MAX_RETENTION_HOURLY_CANDLES: usize = 20_000;
+/// Hard bound accepted for checkpoint/configuration 1d retention.
+pub const MAX_RETENTION_DAILY_CANDLES: usize = 5_000;
+/// Hard bound for checkpoint JSON input/output (64 MiB).
+pub const MAX_CHECKPOINT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Checkpoint format version.
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+fn default_max_hourly_candles() -> usize {
+    DEFAULT_MAX_HOURLY_CANDLES
+}
+
+fn default_max_daily_candles() -> usize {
+    DEFAULT_MAX_DAILY_CANDLES
+}
+
+#[cfg(unix)]
+fn same_file_and_not_symlink(path: &Path, file: &fs::File) -> CoreResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let path_meta = fs::symlink_metadata(path).map_err(|e| {
+        CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display()))
+    })?;
+    if path_meta.file_type().is_symlink() {
+        return Err(CoreError::Io(format!(
+            "refusing symlink checkpoint path {}",
+            path.display()
+        )));
+    }
+    if !path_meta.file_type().is_file() {
+        return Err(CoreError::Io(format!(
+            "checkpoint path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let file_meta = file.metadata().map_err(|e| {
+        CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display()))
+    })?;
+    if path_meta.dev() != file_meta.dev() || path_meta.ino() != file_meta.ino() {
+        return Err(CoreError::Io(format!(
+            "checkpoint path changed while opening (symlink/TOCTOU refused): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn same_file_and_not_symlink(path: &Path, file: &fs::File) -> CoreResult<()> {
+    let path_meta = fs::symlink_metadata(path).map_err(|e| {
+        CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display()))
+    })?;
+    if path_meta.file_type().is_symlink() {
+        return Err(CoreError::Io(format!(
+            "refusing symlink checkpoint path {}",
+            path.display()
+        )));
+    }
+    if !path_meta.file_type().is_file() {
+        return Err(CoreError::Io(format!(
+            "checkpoint path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if !file
+        .metadata()
+        .map_err(|e| CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display())))?
+        .is_file()
+    {
+        return Err(CoreError::Io(format!(
+            "checkpoint handle is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("checkpoint");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let name = format!(".{base}.{pid}.{nanos}.{counter}.tmp");
+    match parent {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Writes JSON atomically with a 64 MiB cap: serialize compactly, write to
+/// `.{name}.{pid}.{nanos}.{counter}.tmp` in the same directory with mode
+/// `0600` on Unix, `fsync`, atomically `rename` over `path`, and best-effort
+/// `fsync` the parent directory. On error the existing target is preserved and
+/// the temp file is removed.
+pub fn write_checkpoint_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
+    let mut json = serde_json::to_string(value)
+        .map_err(|e| CoreError::Json(format!("failed to serialize checkpoint: {e}")))?;
+    json.push('\n');
+    let bytes = json.as_bytes();
+    if bytes.len() as u64 > MAX_CHECKPOINT_JSON_BYTES {
+        return Err(CoreError::Json(format!(
+            "checkpoint {} exceeds max size {} bytes (serialized {} bytes)",
+            path.display(),
+            MAX_CHECKPOINT_JSON_BYTES,
+            bytes.len()
+        )));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to create checkpoint dir {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let tmp_path = unique_tmp_path(path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| -> CoreResult<()> {
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to create temp checkpoint {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    CoreError::Io(format!(
+                        "failed to chmod temp checkpoint {}: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+        }
+        file.write_all(bytes).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to write temp checkpoint {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|e| {
+            CoreError::Io(format!(
+                "failed to fsync temp checkpoint {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        let tmp_meta = file.metadata().map_err(|e| {
+            CoreError::Io(format!(
+                "failed to stat temp checkpoint {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(file);
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(CoreError::Io(format!(
+                        "refusing symlink checkpoint path {}",
+                        path.display()
+                    )));
+                }
+                if !md.file_type().is_file() {
+                    return Err(CoreError::Io(format!(
+                        "checkpoint path is not a regular file: {}",
+                        path.display()
+                    )));
+                }
+                let existing = fs::File::open(path).map_err(|e| {
+                    CoreError::Io(format!(
+                        "failed to open existing checkpoint {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                same_file_and_not_symlink(path, &existing)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CoreError::Io(format!(
+                    "failed to stat checkpoint {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        fs::rename(&tmp_path, path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to rename checkpoint {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let final_meta = fs::symlink_metadata(path).map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to stat checkpoint after rename {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if final_meta.file_type().is_symlink() || !final_meta.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint path became a symlink/non-file after rename: {}",
+                    path.display()
+                )));
+            }
+            if final_meta.dev() != tmp_meta.dev() || final_meta.ino() != tmp_meta.ino() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint path changed during rename (TOCTOU refused): {}",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir_handle) = fs::File::open(parent) {
+                let _ = dir_handle.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// Reads and deserializes a JSON checkpoint bounded to
+/// [`MAX_CHECKPOINT_JSON_BYTES`] (64 MiB), refusing symlinks and non-regular
+/// files.
+pub fn read_checkpoint_bounded<T: DeserializeOwned>(path: &Path) -> CoreResult<T> {
+    let file = fs::File::open(path).map_err(|e| {
+        CoreError::Io(format!("failed to open checkpoint {}: {e}", path.display()))
+    })?;
+    same_file_and_not_symlink(path, &file)?;
+    let meta = file.metadata().map_err(|e| {
+        CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display()))
+    })?;
+    if meta.len() > MAX_CHECKPOINT_JSON_BYTES {
+        return Err(CoreError::Json(format!(
+            "checkpoint {} exceeds max size {} bytes",
+            path.display(),
+            MAX_CHECKPOINT_JSON_BYTES
+        )));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_CHECKPOINT_JSON_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|e| {
+        CoreError::Io(format!("failed to read checkpoint {}: {e}", path.display()))
+    })?;
+    if bytes.len() as u64 > MAX_CHECKPOINT_JSON_BYTES {
+        return Err(CoreError::Json(format!(
+            "checkpoint {} exceeds max size {} bytes",
+            path.display(),
+            MAX_CHECKPOINT_JSON_BYTES
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Json(format!("malformed checkpoint {}: {e}", path.display())))
+}
+
+/// Supported aggregation timeframes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Timeframe {
+    M1,
+    M5,
+    M15,
+    M30,
+    H1,
+    H4,
+    D1,
+}
+
+impl Timeframe {
+    pub const ALL: [Timeframe; 7] = [
+        Timeframe::M1,
+        Timeframe::M5,
+        Timeframe::M15,
+        Timeframe::M30,
+        Timeframe::H1,
+        Timeframe::H4,
+        Timeframe::D1,
+    ];
+
+    pub fn seconds(self) -> u64 {
+        match self {
+            Timeframe::M1 => 60,
+            Timeframe::M5 => 300,
+            Timeframe::M15 => 900,
+            Timeframe::M30 => 1_800,
+            Timeframe::H1 => 3_600,
+            Timeframe::H4 => 14_400,
+            Timeframe::D1 => 86_400,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Timeframe::M1 => "1m",
+            Timeframe::M5 => "5m",
+            Timeframe::M15 => "15m",
+            Timeframe::M30 => "30m",
+            Timeframe::H1 => "1h",
+            Timeframe::H4 => "4h",
+            Timeframe::D1 => "1d",
+        }
+    }
+
+    /// Floor a unix timestamp (seconds) to this timeframe's bucket start.
+    pub fn bucket_start(self, timestamp: u64) -> u64 {
+        let step = self.seconds();
+        (timestamp / step) * step
+    }
+}
+
+impl FromStr for Timeframe {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1m" => Ok(Timeframe::M1),
+            "5m" => Ok(Timeframe::M5),
+            "15m" => Ok(Timeframe::M15),
+            "30m" => Ok(Timeframe::M30),
+            "1h" => Ok(Timeframe::H1),
+            "4h" => Ok(Timeframe::H4),
+            "1d" => Ok(Timeframe::D1),
+            other => Err(CoreError::invalid(format!(
+                "unsupported timeframe {other:?} (expected 1m|5m|15m|30m|1h|4h|1d)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// OHLCV candle. `open_time` is the bucket start in unix seconds (UTC).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candle {
+    pub open_time: u64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    /// Quote-token volume in human units (sum of quote_units / 10^quote_dec).
+    pub volume_quote: f64,
+    /// Base-token volume in human units.
+    #[serde(default)]
+    pub volume_base: f64,
+    #[serde(default)]
+    pub trade_count: u64,
+    #[serde(default)]
+    pub buy_count: u64,
+    #[serde(default)]
+    pub sell_count: u64,
+}
+
+/// Result of ingesting one decoded swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Inserted,
+    Duplicate,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OrderKey {
+    utime: u64,
+    lt: u64,
+    tx_hash: String,
+}
+
+impl OrderKey {
+    fn new(swap: &DecodedSwap) -> Self {
+        Self {
+            utime: swap.utime,
+            lt: swap.lt,
+            tx_hash: swap.tx_hash.clone(),
+        }
+    }
+
+    fn cmp_swap(&self, swap: &DecodedSwap) -> std::cmp::Ordering {
+        (self.utime, self.lt, self.tx_hash.as_str()).cmp(&(
+            swap.utime,
+            swap.lt,
+            swap.tx_hash.as_str(),
+        ))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BucketState {
+    open_time: u64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    quote_units_sum: u128,
+    base_units_sum: u128,
+    trade_count: u64,
+    buy_count: u64,
+    sell_count: u64,
+    open_key: OrderKey,
+    close_key: OrderKey,
+}
+
+impl BucketState {
+    fn new(swap: &DecodedSwap, open_time: u64) -> Self {
+        let key = OrderKey::new(swap);
+        Self {
+            open_time,
+            open: swap.price,
+            high: swap.price,
+            low: swap.price,
+            close: swap.price,
+            quote_units_sum: swap.quote_units,
+            base_units_sum: swap.base_units,
+            trade_count: 1,
+            buy_count: u64::from(swap.is_buy),
+            sell_count: u64::from(!swap.is_buy),
+            open_key: key.clone(),
+            close_key: key,
+        }
+    }
+
+    fn apply(&mut self, swap: &DecodedSwap) -> CoreResult<()> {
+        self.quote_units_sum = self
+            .quote_units_sum
+            .checked_add(swap.quote_units)
+            .ok_or_else(|| CoreError::overflow("quote units sum overflow"))?;
+        self.base_units_sum = self
+            .base_units_sum
+            .checked_add(swap.base_units)
+            .ok_or_else(|| CoreError::overflow("base units sum overflow"))?;
+        self.trade_count = self
+            .trade_count
+            .checked_add(1)
+            .ok_or_else(|| CoreError::overflow("trade count overflow"))?;
+        if swap.is_buy {
+            self.buy_count = self
+                .buy_count
+                .checked_add(1)
+                .ok_or_else(|| CoreError::overflow("buy count overflow"))?;
+        } else {
+            self.sell_count = self
+                .sell_count
+                .checked_add(1)
+                .ok_or_else(|| CoreError::overflow("sell count overflow"))?;
+        }
+        self.high = self.high.max(swap.price);
+        self.low = self.low.min(swap.price);
+        let cmp_open = self.open_key.cmp_swap(swap);
+        if cmp_open == std::cmp::Ordering::Greater {
+            self.open = swap.price;
+            self.open_key = OrderKey::new(swap);
+        }
+        let cmp_close = self.close_key.cmp_swap(swap);
+        if cmp_close == std::cmp::Ordering::Less {
+            self.close = swap.price;
+            self.close_key = OrderKey::new(swap);
+        }
+        Ok(())
+    }
+
+    fn merge_bucket(&mut self, other: &BucketState) -> CoreResult<()> {
+        self.quote_units_sum = self
+            .quote_units_sum
+            .checked_add(other.quote_units_sum)
+            .ok_or_else(|| CoreError::overflow("quote units sum overflow"))?;
+        self.base_units_sum = self
+            .base_units_sum
+            .checked_add(other.base_units_sum)
+            .ok_or_else(|| CoreError::overflow("base units sum overflow"))?;
+        self.trade_count = self
+            .trade_count
+            .checked_add(other.trade_count)
+            .ok_or_else(|| CoreError::overflow("trade count overflow"))?;
+        self.buy_count = self
+            .buy_count
+            .checked_add(other.buy_count)
+            .ok_or_else(|| CoreError::overflow("buy count overflow"))?;
+        self.sell_count = self
+            .sell_count
+            .checked_add(other.sell_count)
+            .ok_or_else(|| CoreError::overflow("sell count overflow"))?;
+        self.high = self.high.max(other.high);
+        self.low = self.low.min(other.low);
+        if (
+            other.open_key.utime,
+            other.open_key.lt,
+            other.open_key.tx_hash.as_str(),
+        ) < (
+            self.open_key.utime,
+            self.open_key.lt,
+            self.open_key.tx_hash.as_str(),
+        ) {
+            self.open = other.open;
+            self.open_key = other.open_key.clone();
+        }
+        if (
+            other.close_key.utime,
+            other.close_key.lt,
+            other.close_key.tx_hash.as_str(),
+        ) > (
+            self.close_key.utime,
+            self.close_key.lt,
+            self.close_key.tx_hash.as_str(),
+        ) {
+            self.close = other.close;
+            self.close_key = other.close_key.clone();
+        }
+        Ok(())
+    }
+
+    fn to_saved(&self) -> SavedBucket {
+        SavedBucket {
+            open_time: self.open_time,
+            open: self.open,
+            high: self.high,
+            low: self.low,
+            close: self.close,
+            quote_units_sum: self.quote_units_sum,
+            base_units_sum: self.base_units_sum,
+            trade_count: self.trade_count,
+            buy_count: self.buy_count,
+            sell_count: self.sell_count,
+            open_utime: self.open_key.utime,
+            open_lt: self.open_key.lt,
+            open_tx_hash: self.open_key.tx_hash.clone(),
+            close_utime: self.close_key.utime,
+            close_lt: self.close_key.lt,
+            close_tx_hash: self.close_key.tx_hash.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RollupState {
+    open_time: u64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    quote_units_sum: u128,
+    base_units_sum: u128,
+    trade_count: u64,
+    buy_count: u64,
+    sell_count: u64,
+}
+
+impl RollupState {
+    fn from_bucket(bucket: &BucketState, open_time: u64) -> Self {
+        Self {
+            open_time,
+            open: bucket.open,
+            high: bucket.high,
+            low: bucket.low,
+            close: bucket.close,
+            quote_units_sum: bucket.quote_units_sum,
+            base_units_sum: bucket.base_units_sum,
+            trade_count: bucket.trade_count,
+            buy_count: bucket.buy_count,
+            sell_count: bucket.sell_count,
+        }
+    }
+
+    fn merge_bucket(&mut self, bucket: &BucketState) -> CoreResult<()> {
+        self.high = self.high.max(bucket.high);
+        self.low = self.low.min(bucket.low);
+        // Buckets are visited in ascending open_time order, so the last
+        // candle merged in the bucket determines the rollup close.
+        self.close = bucket.close;
+        self.quote_units_sum = self
+            .quote_units_sum
+            .checked_add(bucket.quote_units_sum)
+            .ok_or_else(|| CoreError::overflow("rollup quote units overflow"))?;
+        self.base_units_sum = self
+            .base_units_sum
+            .checked_add(bucket.base_units_sum)
+            .ok_or_else(|| CoreError::overflow("rollup base units overflow"))?;
+        self.trade_count = self
+            .trade_count
+            .checked_add(bucket.trade_count)
+            .ok_or_else(|| CoreError::overflow("rollup trade count overflow"))?;
+        self.buy_count = self
+            .buy_count
+            .checked_add(bucket.buy_count)
+            .ok_or_else(|| CoreError::overflow("rollup buy count overflow"))?;
+        self.sell_count = self
+            .sell_count
+            .checked_add(bucket.sell_count)
+            .ok_or_else(|| CoreError::overflow("rollup sell count overflow"))?;
+        Ok(())
+    }
+
+    fn merge_rollup(&mut self, other: &RollupState) -> CoreResult<()> {
+        self.high = self.high.max(other.high);
+        self.low = self.low.min(other.low);
+        // Rollups are visited in ascending open_time order, so the last
+        // bucket merged determines the rollup close.
+        self.close = other.close;
+        self.quote_units_sum = self
+            .quote_units_sum
+            .checked_add(other.quote_units_sum)
+            .ok_or_else(|| CoreError::overflow("rollup quote units overflow"))?;
+        self.base_units_sum = self
+            .base_units_sum
+            .checked_add(other.base_units_sum)
+            .ok_or_else(|| CoreError::overflow("rollup base units overflow"))?;
+        self.trade_count = self
+            .trade_count
+            .checked_add(other.trade_count)
+            .ok_or_else(|| CoreError::overflow("rollup trade count overflow"))?;
+        self.buy_count = self
+            .buy_count
+            .checked_add(other.buy_count)
+            .ok_or_else(|| CoreError::overflow("rollup buy count overflow"))?;
+        self.sell_count = self
+            .sell_count
+            .checked_add(other.sell_count)
+            .ok_or_else(|| CoreError::overflow("rollup sell count overflow"))?;
+        Ok(())
+    }
+
+    fn into_candle(self, market: &OhlcvPoolConfig) -> Candle {
+        Candle {
+            open_time: self.open_time,
+            open: self.open,
+            high: self.high,
+            low: self.low,
+            close: self.close,
+            volume_quote: market.quote_units_to_f64(self.quote_units_sum),
+            volume_base: market.base_units_to_f64(self.base_units_sum),
+            trade_count: self.trade_count,
+            buy_count: self.buy_count,
+            sell_count: self.sell_count,
+        }
+    }
+}
+
+/// Apply carry-forward `prev_close` across a sparse, ascending candle series:
+/// the first candle keeps its own first-trade `open`, and every subsequent
+/// non-empty candle sets `open = prev_close`, `high = high.max(open)`, and
+/// `low = low.min(open)`. Zero-trade intervals are never synthesized.
+fn apply_carry_forward(candles: &mut [Candle]) {
+    let mut prev_close: Option<f64> = None;
+    for candle in candles.iter_mut() {
+        if let Some(prev) = prev_close {
+            candle.open = prev;
+            candle.high = candle.high.max(prev);
+            candle.low = candle.low.min(prev);
+        }
+        prev_close = Some(candle.close);
+    }
+}
+
+fn rollup_buckets(buckets: &BTreeMap<u64, BucketState>, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
+    let mut out: BTreeMap<u64, RollupState> = BTreeMap::new();
+    for bucket in buckets.values() {
+        let group_start = timeframe.bucket_start(bucket.open_time);
+        if let Some(acc) = out.get_mut(&group_start) {
+            if acc.merge_bucket(bucket).is_err() {
+                acc.high = acc.high.max(bucket.high);
+                acc.low = acc.low.min(bucket.low);
+                acc.close = bucket.close;
+            }
+        } else {
+            out.insert(group_start, RollupState::from_bucket(bucket, group_start));
+        }
+    }
+    out
+}
+
+fn rollup_states(states: &BTreeMap<u64, RollupState>, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
+    let mut out: BTreeMap<u64, RollupState> = BTreeMap::new();
+    for state in states.values() {
+        let group_start = timeframe.bucket_start(state.open_time);
+        if let Some(acc) = out.get_mut(&group_start) {
+            if acc.merge_rollup(state).is_err() {
+                acc.high = acc.high.max(state.high);
+                acc.low = acc.low.min(state.low);
+                acc.close = state.close;
+            }
+        } else {
+            let mut next = state.clone();
+            next.open_time = group_start;
+            out.insert(group_start, next);
+        }
+    }
+    out
+}
+
+fn apply_swap_to_map(
+    map: &mut BTreeMap<u64, BucketState>,
+    max_len: usize,
+    open_time: u64,
+    swap: &DecodedSwap,
+) -> CoreResult<bool> {
+    if !map.contains_key(&open_time) && map.len() >= max_len {
+        if map
+            .keys()
+            .next()
+            .copied()
+            .is_some_and(|oldest| open_time < oldest)
+        {
+            return Ok(false);
+        }
+    }
+    if let Some(bucket) = map.get_mut(&open_time) {
+        bucket.apply(swap)?;
+    } else {
+        map.insert(open_time, BucketState::new(swap, open_time));
+    }
+    Ok(true)
+}
+
+fn parse_saved_buckets(
+    raw: Vec<SavedBucket>,
+    step_seconds: u64,
+    label: &str,
+) -> CoreResult<BTreeMap<u64, BucketState>> {
+    let mut map = BTreeMap::new();
+    for b in raw {
+        if b.open_time == 0 || b.open_time % step_seconds != 0 {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket open_time invalid"
+            )));
+        }
+        if !b.open.is_finite()
+            || !b.high.is_finite()
+            || !b.low.is_finite()
+            || !b.close.is_finite()
+            || b.open <= 0.0
+            || b.high <= 0.0
+            || b.low <= 0.0
+            || b.close <= 0.0
+        {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket has invalid OHLC"
+            )));
+        }
+        if b.low > b.open || b.low > b.close || b.high < b.open || b.high < b.close {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket OHLC inconsistent"
+            )));
+        }
+        if b.quote_units_sum == 0 || b.base_units_sum == 0 || b.trade_count == 0 {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket has zero sums/count"
+            )));
+        }
+        if b.buy_count.checked_add(b.sell_count) != Some(b.trade_count) {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket counts inconsistent"
+            )));
+        }
+        if b.open_tx_hash.trim().is_empty() || b.close_tx_hash.trim().is_empty() {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket missing order hashes"
+            )));
+        }
+        if (b.open_utime / step_seconds) * step_seconds != b.open_time
+            || (b.close_utime / step_seconds) * step_seconds != b.open_time
+        {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket order utime outside bucket"
+            )));
+        }
+        if (b.open_utime, b.open_lt, b.open_tx_hash.as_str())
+            > (b.close_utime, b.close_lt, b.close_tx_hash.as_str())
+        {
+            return Err(CoreError::invalid(format!(
+                "checkpoint {label} bucket open order after close order"
+            )));
+        }
+        let state = BucketState {
+            open_time: b.open_time,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            quote_units_sum: b.quote_units_sum,
+            base_units_sum: b.base_units_sum,
+            trade_count: b.trade_count,
+            buy_count: b.buy_count,
+            sell_count: b.sell_count,
+            open_key: OrderKey {
+                utime: b.open_utime,
+                lt: b.open_lt,
+                tx_hash: b.open_tx_hash,
+            },
+            close_key: OrderKey {
+                utime: b.close_utime,
+                lt: b.close_lt,
+                tx_hash: b.close_tx_hash,
+            },
+        };
+        if map.insert(b.open_time, state).is_some() {
+            return Err(CoreError::invalid(format!(
+                "checkpoint has duplicate {label} bucket"
+            )));
+        }
+    }
+    Ok(map)
+}
+
+fn rebuild_horizon_from_m1(
+    buckets: &BTreeMap<u64, BucketState>,
+    timeframe: Timeframe,
+) -> BTreeMap<u64, BucketState> {
+    let mut horizon: BTreeMap<u64, BucketState> = BTreeMap::new();
+    for bucket in buckets.values() {
+        let group_start = timeframe.bucket_start(bucket.open_time);
+        if let Some(existing) = horizon.get_mut(&group_start) {
+            let _ = existing.merge_bucket(bucket);
+        } else {
+            let mut next = bucket.clone();
+            next.open_time = group_start;
+            horizon.insert(group_start, next);
+        }
+    }
+    horizon
+}
+
+/// Per-market OHLCV aggregator.
+#[derive(Clone, Debug)]
+pub struct OhlcvAggregator {
+    market: OhlcvPoolConfig,
+    max_candles: usize,
+    max_hourly_candles: usize,
+    max_daily_candles: usize,
+    buckets: BTreeMap<u64, BucketState>,
+    /// Compact rolled-up long-horizon `1h` retention tier (default 30 days).
+    hourly_horizon: BTreeMap<u64, BucketState>,
+    /// Compact rolled-up long-horizon `1d` retention tier (default 1 year).
+    daily_horizon: BTreeMap<u64, BucketState>,
+    /// `(lt, tx_hash) -> utime` for idempotent ingestion of overlapping sync
+    /// windows. Pruned together with the oldest retained `1m` bucket.
+    seen: HashMap<(u64, String), u64>,
+    /// Persisted incremental sync cursor (highest observed transaction lt).
+    last_seen_lt: Option<u64>,
+    /// Persisted historical backfill cursor (`before_lt` for next older page).
+    backfill_before_lt: Option<u64>,
+    /// Whether historical backfill has reached the beginning of pool history.
+    backfill_complete: bool,
+}
+
+impl OhlcvAggregator {
+    /// Create an aggregator with [`DEFAULT_MAX_CANDLES`] (7d `1m`),
+    /// [`DEFAULT_MAX_HOURLY_CANDLES`] (30d `1h`), and
+    /// [`DEFAULT_MAX_DAILY_CANDLES`] (1y `1d`) retention.
+    pub fn new(market: OhlcvPoolConfig) -> Self {
+        Self::with_retention(
+            market,
+            DEFAULT_MAX_CANDLES,
+            DEFAULT_MAX_HOURLY_CANDLES,
+            DEFAULT_MAX_DAILY_CANDLES,
+        )
+    }
+
+    /// Create an aggregator with a bounded 1m candle retention window and
+    /// default long-horizon `1h`/`1d` retention windows. Values below 1 are
+    /// clamped to 1 and values above [`MAX_RETENTION_CANDLES`] are clamped to
+    /// that hard bound.
+    pub fn with_max_candles(market: OhlcvPoolConfig, max_candles: usize) -> Self {
+        Self::with_retention(
+            market,
+            max_candles,
+            DEFAULT_MAX_HOURLY_CANDLES,
+            DEFAULT_MAX_DAILY_CANDLES,
+        )
+    }
+
+    /// Create an aggregator with explicit bounded retention windows for the
+    /// `1m` ring, `1h` long-horizon tier, and `1d` long-horizon tier.
+    pub fn with_retention(
+        market: OhlcvPoolConfig,
+        max_candles: usize,
+        max_hourly_candles: usize,
+        max_daily_candles: usize,
+    ) -> Self {
+        Self {
+            market,
+            max_candles: max_candles.clamp(1, MAX_RETENTION_CANDLES),
+            max_hourly_candles: max_hourly_candles.clamp(1, MAX_RETENTION_HOURLY_CANDLES),
+            max_daily_candles: max_daily_candles.clamp(1, MAX_RETENTION_DAILY_CANDLES),
+            buckets: BTreeMap::new(),
+            hourly_horizon: BTreeMap::new(),
+            daily_horizon: BTreeMap::new(),
+            seen: HashMap::new(),
+            last_seen_lt: None,
+            backfill_before_lt: None,
+            backfill_complete: false,
+        }
+    }
+
+    pub fn market(&self) -> &OhlcvPoolConfig {
+        &self.market
+    }
+
+    pub fn max_candles(&self) -> usize {
+        self.max_candles
+    }
+
+    pub fn max_hourly_candles(&self) -> usize {
+        self.max_hourly_candles
+    }
+
+    pub fn max_daily_candles(&self) -> usize {
+        self.max_daily_candles
+    }
+
+    pub fn candle_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub fn hourly_horizon_count(&self) -> usize {
+        self.hourly_horizon.len()
+    }
+
+    pub fn daily_horizon_count(&self) -> usize {
+        self.daily_horizon.len()
+    }
+
+    pub fn seen_count(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn earliest_open_time(&self) -> Option<u64> {
+        self.buckets.keys().next().copied()
+    }
+
+    pub fn latest_open_time(&self) -> Option<u64> {
+        self.buckets.keys().next_back().copied()
+    }
+
+    pub fn last_seen_lt(&self) -> Option<u64> {
+        self.last_seen_lt
+    }
+
+    pub fn set_last_seen_lt(&mut self, lt: Option<u64>) {
+        self.last_seen_lt = lt;
+    }
+
+    /// Advance `last_seen_lt` monotonically (never moves backwards).
+    pub fn advance_last_seen_lt(&mut self, lt: u64) {
+        if lt > 0 {
+            self.last_seen_lt = Some(self.last_seen_lt.map_or(lt, |cur| cur.max(lt)));
+        }
+    }
+
+    pub fn backfill_before_lt(&self) -> Option<u64> {
+        self.backfill_before_lt
+    }
+
+    pub fn set_backfill_before_lt(&mut self, lt: Option<u64>) {
+        self.backfill_before_lt = lt;
+    }
+
+    pub fn backfill_complete(&self) -> bool {
+        self.backfill_complete
+    }
+
+    pub fn set_backfill_complete(&mut self, complete: bool) {
+        self.backfill_complete = complete;
+    }
+
+    /// Idempotently ingest one validated swap.
+    ///
+    /// Duplicate `(lt, tx_hash)` swaps within the retained `1m` window return
+    /// [`IngestOutcome::Duplicate`] without touching candle volume.
+    /// Out-of-order swaps update `open` and `close` using strict
+    /// `(utime, lt, tx_hash)` ordering, so ingesting paginated pages backwards
+    /// produces bit-identical candles.
+    pub fn ingest_swap(&mut self, swap: &DecodedSwap) -> CoreResult<IngestOutcome> {
+        if swap.market_id != self.market.market_id {
+            return Err(CoreError::invalid(format!(
+                "swap market {} does not match aggregator market {}",
+                swap.market_id, self.market.market_id
+            )));
+        }
+        if swap.utime == 0 || swap.lt == 0 {
+            return Err(CoreError::invalid("swap utime/lt must be non-zero"));
+        }
+        if swap.tx_hash.trim().is_empty() {
+            return Err(CoreError::invalid("swap tx_hash must be non-empty"));
+        }
+        if swap.base_units == 0 || swap.quote_units == 0 {
+            return Err(CoreError::invalid("swap amounts must be non-zero"));
+        }
+        if !swap.price.is_finite()
+            || swap.price <= 0.0
+            || !swap.volume_quote.is_finite()
+            || swap.volume_quote <= 0.0
+        {
+            return Err(CoreError::invalid(
+                "swap price and volume_quote must be finite and positive",
+            ));
+        }
+        let seen_key = (swap.lt, swap.tx_hash.clone());
+        if self.seen.contains_key(&seen_key) {
+            return Ok(IngestOutcome::Duplicate);
+        }
+        let m1_open = Timeframe::M1.bucket_start(swap.utime);
+        let h1_open = Timeframe::H1.bucket_start(swap.utime);
+        let d1_open = Timeframe::D1.bucket_start(swap.utime);
+
+        let inserted_m1 =
+            apply_swap_to_map(&mut self.buckets, self.max_candles, m1_open, swap)?;
+        apply_swap_to_map(
+            &mut self.hourly_horizon,
+            self.max_hourly_candles,
+            h1_open,
+            swap,
+        )?;
+        apply_swap_to_map(
+            &mut self.daily_horizon,
+            self.max_daily_candles,
+            d1_open,
+            swap,
+        )?;
+        if inserted_m1 {
+            self.seen.insert(seen_key, swap.utime);
+        }
+        self.enforce_retention();
+        Ok(IngestOutcome::Inserted)
+    }
+
+    fn enforce_retention(&mut self) {
+        while self.buckets.len() > self.max_candles {
+            self.buckets.pop_first();
+        }
+        while self.hourly_horizon.len() > self.max_hourly_candles {
+            self.hourly_horizon.pop_first();
+        }
+        while self.daily_horizon.len() > self.max_daily_candles {
+            self.daily_horizon.pop_first();
+        }
+        if let Some(oldest) = self.buckets.keys().next().copied() {
+            self.seen.retain(|_, utime| *utime >= oldest);
+        } else {
+            self.seen.clear();
+        }
+    }
+
+    fn merged_horizon(&self, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
+        let horizon = match timeframe {
+            Timeframe::H1 => &self.hourly_horizon,
+            Timeframe::D1 => &self.daily_horizon,
+            _ => unreachable!("merged_horizon only supports H1 and D1"),
+        };
+        let mut merged: BTreeMap<u64, RollupState> = horizon
+            .iter()
+            .map(|(&open_time, b)| (open_time, RollupState::from_bucket(b, open_time)))
+            .collect();
+        let earliest_1m = self.buckets.keys().next().copied().unwrap_or(0);
+        for (group_start, rollup) in rollup_buckets(&self.buckets, timeframe) {
+            // Current 1m rollups win for overlapping timestamps covered by the
+            // retained 1m ring. For a bucket that straddles `earliest_1m`
+            // (early minutes already aged out of 1m), keep the complete
+            // long-horizon rollup so evicted minutes are never lost.
+            if !merged.contains_key(&group_start) || group_start >= earliest_1m {
+                merged.insert(group_start, rollup);
+            }
+        }
+        merged
+    }
+
+    /// Exact sparse rollup into `timeframe`, sorted by `open_time` ascending,
+    /// with carry-forward `prev_close` applied. For `1h`, `4h`, and `1d`, the
+    /// compact long-horizon tier is merged with current `1m` rollups so
+    /// queries spanning beyond the 7d `1m` window remain complete.
+    pub fn candles(&self, timeframe: Timeframe) -> Vec<Candle> {
+        self.candles_since(timeframe, 0)
+    }
+
+    /// Exact sparse rollup into `timeframe` filtered to `open_time >= since`,
+    /// preserving carry-forward `prev_close` from earlier non-empty buckets.
+    pub fn candles_since(&self, timeframe: Timeframe, since: u64) -> Vec<Candle> {
+        let merged = match timeframe {
+            Timeframe::M1 | Timeframe::M5 | Timeframe::M15 | Timeframe::M30 => {
+                rollup_buckets(&self.buckets, timeframe)
+            }
+            Timeframe::H1 => self.merged_horizon(Timeframe::H1),
+            Timeframe::H4 => {
+                let effective_h1 = self.merged_horizon(Timeframe::H1);
+                rollup_states(&effective_h1, Timeframe::H4)
+            }
+            Timeframe::D1 => self.merged_horizon(Timeframe::D1),
+        };
+        let mut out: Vec<Candle> = merged
+            .into_values()
+            .map(|state| state.into_candle(&self.market))
+            .collect();
+        apply_carry_forward(&mut out);
+        if since > 0 {
+            out.retain(|c| c.open_time >= since);
+        }
+        out
+    }
+
+    /// Fetch one rolled-up candle by timeframe and bucket open_time.
+    pub fn candle(&self, timeframe: Timeframe, open_time: u64) -> Option<Candle> {
+        let bucket_start = timeframe.bucket_start(open_time);
+        self.candles(timeframe)
+            .into_iter()
+            .find(|c| c.open_time == bucket_start)
+    }
+
+    /// Return the `1m` bucket series as sparse candles (ascending) with
+    /// carry-forward `prev_close` applied.
+    pub fn base_candles(&self) -> Vec<Candle> {
+        self.candles(Timeframe::M1)
+    }
+
+    fn to_checkpoint(&self) -> CheckpointFile {
+        let buckets = self.buckets.values().map(BucketState::to_saved).collect();
+        let hourly_buckets = self
+            .hourly_horizon
+            .values()
+            .map(BucketState::to_saved)
+            .collect();
+        let daily_buckets = self
+            .daily_horizon
+            .values()
+            .map(BucketState::to_saved)
+            .collect();
+        let mut seen_pairs: Vec<(u64, String, u64)> = self
+            .seen
+            .iter()
+            .map(|((lt, hash), utime)| (*lt, hash.clone(), *utime))
+            .collect();
+        seen_pairs.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+        let seen = seen_pairs
+            .into_iter()
+            .map(|(lt, tx_hash, utime)| SavedSeen { lt, tx_hash, utime })
+            .collect();
+        CheckpointFile {
+            version: CHECKPOINT_VERSION,
+            market_id: self.market.market_id,
+            base_decimals: self.market.base_decimals,
+            quote_decimals: self.market.quote_decimals,
+            max_candles: self.max_candles,
+            max_hourly_candles: self.max_hourly_candles,
+            max_daily_candles: self.max_daily_candles,
+            buckets,
+            hourly_buckets,
+            daily_buckets,
+            seen,
+            last_seen_lt: self.last_seen_lt,
+            backfill_before_lt: self.backfill_before_lt,
+            backfill_complete: self.backfill_complete,
+        }
+    }
+
+    /// Atomically save the full aggregator state as JSON using the crate-local
+    /// 64 MiB writer ([`write_checkpoint_atomic`]).
+    pub fn save_checkpoint(&self, path: &Path) -> CoreResult<()> {
+        let snapshot = self.to_checkpoint();
+        write_checkpoint_atomic(path, &snapshot)
+    }
+
+    /// Load a checkpoint saved for the same market/decimals using the
+    /// crate-local 64 MiB bounded reader ([`read_checkpoint_bounded`]).
+    pub fn load_checkpoint(path: &Path, market: OhlcvPoolConfig) -> CoreResult<Self> {
+        let saved: CheckpointFile = read_checkpoint_bounded(path)?;
+        Self::from_checkpoint(saved, market)
+    }
+
+    fn from_checkpoint(saved: CheckpointFile, market: OhlcvPoolConfig) -> CoreResult<Self> {
+        if saved.version != CHECKPOINT_VERSION {
+            return Err(CoreError::invalid(format!(
+                "unsupported checkpoint version {}",
+                saved.version
+            )));
+        }
+        if saved.market_id != market.market_id
+            || saved.base_decimals != market.base_decimals
+            || saved.quote_decimals != market.quote_decimals
+        {
+            return Err(CoreError::invalid(format!(
+                "checkpoint market/decimals ({}/{}/{}) do not match market ({}/{}/{})",
+                saved.market_id,
+                saved.base_decimals,
+                saved.quote_decimals,
+                market.market_id,
+                market.base_decimals,
+                market.quote_decimals
+            )));
+        }
+        if saved.max_candles == 0 || saved.max_candles > MAX_RETENTION_CANDLES {
+            return Err(CoreError::invalid(format!(
+                "checkpoint max_candles {} out of range",
+                saved.max_candles
+            )));
+        }
+        if saved.max_hourly_candles == 0 || saved.max_hourly_candles > MAX_RETENTION_HOURLY_CANDLES
+        {
+            return Err(CoreError::invalid(format!(
+                "checkpoint max_hourly_candles {} out of range",
+                saved.max_hourly_candles
+            )));
+        }
+        if saved.max_daily_candles == 0 || saved.max_daily_candles > MAX_RETENTION_DAILY_CANDLES {
+            return Err(CoreError::invalid(format!(
+                "checkpoint max_daily_candles {} out of range",
+                saved.max_daily_candles
+            )));
+        }
+        if saved.buckets.len() > saved.max_candles {
+            return Err(CoreError::invalid(
+                "checkpoint has more buckets than max_candles",
+            ));
+        }
+        if saved.hourly_buckets.len() > saved.max_hourly_candles {
+            return Err(CoreError::invalid(
+                "checkpoint has more hourly_buckets than max_hourly_candles",
+            ));
+        }
+        if saved.daily_buckets.len() > saved.max_daily_candles {
+            return Err(CoreError::invalid(
+                "checkpoint has more daily_buckets than max_daily_candles",
+            ));
+        }
+        let buckets = parse_saved_buckets(saved.buckets, Timeframe::M1.seconds(), "1m")?;
+        let mut hourly_horizon =
+            parse_saved_buckets(saved.hourly_buckets, Timeframe::H1.seconds(), "1h")?;
+        let mut daily_horizon =
+            parse_saved_buckets(saved.daily_buckets, Timeframe::D1.seconds(), "1d")?;
+        // Backwards compatibility with legacy checkpoints without horizon tiers.
+        if hourly_horizon.is_empty() && !buckets.is_empty() {
+            hourly_horizon = rebuild_horizon_from_m1(&buckets, Timeframe::H1);
+        }
+        if daily_horizon.is_empty() && !buckets.is_empty() {
+            daily_horizon = rebuild_horizon_from_m1(&buckets, Timeframe::D1);
+        }
+        let mut seen = HashMap::new();
+        for s in saved.seen {
+            if s.tx_hash.trim().is_empty() || s.lt == 0 {
+                return Err(CoreError::invalid("checkpoint seen entry invalid"));
+            }
+            if seen.insert((s.lt, s.tx_hash), s.utime).is_some() {
+                return Err(CoreError::invalid("checkpoint has duplicate seen entry"));
+            }
+        }
+        let mut agg = Self {
+            market,
+            max_candles: saved.max_candles,
+            max_hourly_candles: saved.max_hourly_candles,
+            max_daily_candles: saved.max_daily_candles,
+            buckets,
+            hourly_horizon,
+            daily_horizon,
+            seen,
+            last_seen_lt: saved.last_seen_lt,
+            backfill_before_lt: saved.backfill_before_lt,
+            backfill_complete: saved.backfill_complete,
+        };
+        agg.enforce_retention();
+        Ok(agg)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CheckpointFile {
+    version: u32,
+    market_id: u8,
+    base_decimals: u8,
+    quote_decimals: u8,
+    max_candles: usize,
+    #[serde(default = "default_max_hourly_candles")]
+    max_hourly_candles: usize,
+    #[serde(default = "default_max_daily_candles")]
+    max_daily_candles: usize,
+    buckets: Vec<SavedBucket>,
+    #[serde(default)]
+    hourly_buckets: Vec<SavedBucket>,
+    #[serde(default)]
+    daily_buckets: Vec<SavedBucket>,
+    seen: Vec<SavedSeen>,
+    #[serde(default)]
+    last_seen_lt: Option<u64>,
+    #[serde(default)]
+    backfill_before_lt: Option<u64>,
+    #[serde(default)]
+    backfill_complete: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedBucket {
+    open_time: u64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    #[serde(with = "aegis_core::checkpoint::u128_serde")]
+    quote_units_sum: u128,
+    #[serde(with = "aegis_core::checkpoint::u128_serde")]
+    base_units_sum: u128,
+    trade_count: u64,
+    buy_count: u64,
+    sell_count: u64,
+    open_utime: u64,
+    open_lt: u64,
+    open_tx_hash: String,
+    close_utime: u64,
+    close_lt: u64,
+    close_tx_hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedSeen {
+    lt: u64,
+    tx_hash: String,
+    utime: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pools::pool_by_market_id;
+    use tempfile::tempdir;
+
+    fn market0() -> OhlcvPoolConfig {
+        pool_by_market_id(0).unwrap()
+    }
+
+    fn swap(
+        market: &OhlcvPoolConfig,
+        utime: u64,
+        lt: u64,
+        tx_hash: &str,
+        price: f64,
+        base_units: u128,
+        quote_units: u128,
+        is_buy: bool,
+    ) -> DecodedSwap {
+        DecodedSwap {
+            market_id: market.market_id,
+            lt,
+            tx_hash: tx_hash.to_string(),
+            utime,
+            base_units,
+            quote_units,
+            price,
+            volume_quote: market.quote_units_to_f64(quote_units),
+            is_buy,
+        }
+    }
+
+    #[test]
+    fn out_of_order_ingestion_is_deterministic_for_every_timeframe() {
+        let market = market0();
+        // Three swaps in minute 1798214400; ingestion order differs.
+        let a = swap(
+            &market,
+            1_798_214_400,
+            100,
+            "aa",
+            0.70,
+            1_000_000_000,
+            700_000,
+            false,
+        );
+        let b = swap(
+            &market,
+            1_798_214_420,
+            120,
+            "bb",
+            0.75,
+            2_000_000_000,
+            1_500_000,
+            true,
+        );
+        let c = swap(
+            &market,
+            1_798_214_459,
+            90,
+            "cc",
+            0.72,
+            1_500_000_000,
+            1_080_000,
+            false,
+        );
+        // Note c has higher utime than b but lower lt; (utime, lt) orders b
+        // before c because utime is the primary key.
+        let d = swap(
+            &market,
+            1_798_214_460,
+            200,
+            "dd",
+            0.74,
+            1_000_000_000,
+            740_000,
+            true,
+        );
+
+        let mut forward = OhlcvAggregator::with_max_candles(market.clone(), 100);
+        for s in [&a, &d, &b, &c] {
+            assert_eq!(forward.ingest_swap(s).unwrap(), IngestOutcome::Inserted);
+        }
+        let mut backward = OhlcvAggregator::with_max_candles(market.clone(), 100);
+        for s in [&c, &b, &d, &a] {
+            assert_eq!(backward.ingest_swap(s).unwrap(), IngestOutcome::Inserted);
+        }
+        for tf in Timeframe::ALL {
+            assert_eq!(forward.candles(tf), backward.candles(tf), "tf {tf}");
+        }
+        let m1 = forward.candles(Timeframe::M1);
+        assert_eq!(m1.len(), 2);
+        let first = &m1[0];
+        assert_eq!(first.open_time, 1_798_214_400);
+        assert_eq!(first.open, 0.70); // earliest (utime, lt) = a
+        assert_eq!(first.high, 0.75); // b
+        assert_eq!(first.low, 0.70); // a
+        assert_eq!(first.close, 0.72); // latest (utime, lt) = c despite lower lt than b
+        assert!((first.volume_quote - 3.28).abs() < 1e-12); // 0.7+1.5+1.08
+        assert!((first.volume_base - 4.5).abs() < 1e-12);
+        assert_eq!(first.trade_count, 3);
+        assert_eq!(first.buy_count, 1);
+        assert_eq!(first.sell_count, 2);
+        let second = &m1[1];
+        assert_eq!(second.open_time, 1_798_214_460);
+        // Carry-forward: open equals previous non-empty candle's close (0.72),
+        // low expands down to include open.
+        assert_eq!(second.open, 0.72);
+        assert_eq!(second.high, 0.74);
+        assert_eq!(second.low, 0.72);
+        assert_eq!(second.close, 0.74);
+    }
+
+    #[test]
+    fn duplicate_lt_tx_hash_never_double_counts_volume() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::new(market.clone());
+        let s = swap(
+            &market,
+            1_798_214_400,
+            7,
+            "deadbeef",
+            0.73,
+            1_000_000_000,
+            730_000,
+            true,
+        );
+        assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+        assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Duplicate);
+        // Same lt, different hash is a distinct swap by the specified key.
+        let mut s2 = s.clone();
+        s2.tx_hash = "cafebabe".to_string();
+        assert_eq!(agg.ingest_swap(&s2).unwrap(), IngestOutcome::Inserted);
+        let c = agg.candle(Timeframe::M1, 1_798_214_400).unwrap();
+        assert!((c.volume_quote - 1.46).abs() < 1e-12);
+        assert_eq!(c.trade_count, 2);
+        assert_eq!(agg.seen_count(), 2);
+    }
+
+    #[test]
+    fn multi_timeframe_rollups_are_exact_and_aligned() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::new(market.clone());
+        // Minute 0, 1, 2, 5 in hour bucket, then minute 60 in next hour.
+        let base_min = 1_798_214_400; // divisible by 60, not 300? 1798214400/300=5994048 exact; use offset 60s to test 5m boundary
+        let start = base_min + 60; // 1798214460: 5m bucket starts 1798214400? 1798214460/300 = 5994048.2 -> bucket 1798214400
+        let rows = [
+            (start + 0, 1u64, "s0", 1.0, 1_000_000_000, 1_000_000, false),
+            (start + 60, 2, "s1", 3.0, 1_000_000_000, 3_000_000, true),
+            (start + 120, 3, "s2", 2.0, 1_000_000_000, 2_000_000, true),
+            (start + 240, 4, "s3", 5.0, 1_000_000_000, 5_000_000, false),
+            (start + 3600, 5, "s4", 4.0, 1_000_000_000, 4_000_000, true),
+        ];
+        for (utime, lt, hash, price, base_u, quote_u, buy) in rows {
+            let s = swap(&market, utime, lt, hash, price, base_u, quote_u, buy);
+            assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+        }
+        let m1 = agg.candles(Timeframe::M1);
+        assert_eq!(m1.len(), 5);
+        let m5 = agg.candles(Timeframe::M5);
+        // First 5m bucket: start=1798214400 contains minutes start+0,+60,+120,+240 (all < 1798214700? start=1798214460; +240=1798214700 is exactly next 5m bucket!)
+        // Recompute exact buckets dynamically to avoid hand-arithmetic mistakes.
+        let b1 = Timeframe::M5.bucket_start(start);
+        let b2 = Timeframe::M5.bucket_start(start + 240);
+        let b3 = Timeframe::M5.bucket_start(start + 3600);
+        assert_ne!(b1, b2);
+        assert_ne!(b2, b3);
+        assert_eq!(m5.len(), 3);
+        let first = &m5[0];
+        assert_eq!(first.open_time, b1);
+        assert_eq!(first.open, 1.0);
+        assert_eq!(first.high, 3.0);
+        assert_eq!(first.low, 1.0);
+        assert_eq!(first.close, 2.0);
+        assert_eq!(first.trade_count, 3);
+        assert_eq!(first.buy_count, 2);
+        assert_eq!(first.sell_count, 1);
+        assert!((first.volume_quote - 6.0).abs() < 1e-9);
+        assert!((first.volume_base - 3.0).abs() < 1e-9);
+        let second = &m5[1];
+        assert_eq!(second.open_time, b2);
+        // Carry-forward from first.close (2.0) expands low down to 2.0.
+        assert_eq!(second.open, 2.0);
+        assert_eq!(second.high, 5.0);
+        assert_eq!(second.low, 2.0);
+        assert_eq!(second.close, 5.0);
+        assert!((second.volume_quote - 5.0).abs() < 1e-9);
+        let third = &m5[2];
+        assert_eq!(third.open_time, b3);
+        // Carry-forward from second.close (5.0) expands high up to 5.0.
+        assert_eq!(third.open, 5.0);
+        assert_eq!(third.high, 5.0);
+        assert_eq!(third.low, 4.0);
+        assert_eq!(third.close, 4.0);
+        assert!((third.volume_quote - 4.0).abs() < 1e-9);
+
+        let m15 = agg.candles(Timeframe::M15);
+        let m30 = agg.candles(Timeframe::M30);
+        let h1 = agg.candles(Timeframe::H1);
+        let h4 = agg.candles(Timeframe::H4);
+        let d1 = agg.candles(Timeframe::D1);
+        assert_eq!(m15[0].open, 1.0);
+        assert_eq!(m30[0].high, 5.0);
+        let hour_bucket = Timeframe::H1.bucket_start(start);
+        let hour2_bucket = Timeframe::H1.bucket_start(start + 3600);
+        assert_ne!(hour_bucket, hour2_bucket);
+        assert_eq!(h1.len(), 2);
+        assert!((h1[0].volume_quote - 11.0).abs() < 1e-9);
+        assert_eq!(h1[0].trade_count, 4);
+        assert_eq!(h1[1].volume_quote, 4.0);
+        assert_eq!(h4.len(), 1);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].volume_quote, 15.0);
+        assert_eq!(d1[0].high, 5.0);
+        assert_eq!(d1[0].low, 1.0);
+        // Rollup close is last candle close overall.
+        assert_eq!(d1[0].close, 4.0);
+        // Unaligned lookup resolves to bucket start.
+        assert_eq!(agg.candle(Timeframe::M5, start + 13).unwrap().open_time, b1);
+        assert!(agg.candle(Timeframe::M5, b1 - 300).is_none());
+    }
+
+    #[test]
+    fn retention_is_bounded_and_prunes_seen_dedupe_set() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 2);
+        for i in 0..4u64 {
+            let s = swap(
+                &market,
+                1_798_214_400 + i * 60,
+                i + 1,
+                &format!("h{i}"),
+                0.7 + i as f64 * 0.01,
+                1_000_000_000,
+                700_000,
+                true,
+            );
+            assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+            assert!(agg.candle_count() <= 2);
+        }
+        assert_eq!(agg.candle_count(), 2);
+        assert_eq!(agg.earliest_open_time(), Some(1_798_214_400 + 120));
+        assert_eq!(agg.latest_open_time(), Some(1_798_214_400 + 180));
+        // Only swaps in retained buckets remain in the dedupe set.
+        assert_eq!(agg.seen_count(), 2);
+        let old = swap(
+            &market,
+            1_798_214_400,
+            1,
+            "h0",
+            0.7,
+            1_000_000_000,
+            700_000,
+            true,
+        );
+        assert_eq!(agg.ingest_swap(&old).unwrap(), IngestOutcome::Inserted);
+        // f0 was re-inserted and immediately evicted as oldest, leaving the
+        // two newest buckets intact.
+        assert_eq!(agg.earliest_open_time(), Some(1_798_214_400 + 120));
+        assert_eq!(agg.latest_open_time(), Some(1_798_214_400 + 180));
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_candles_and_idempotency() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ohlcv-market0.json");
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 50);
+        for i in 0..6u64 {
+            let s = swap(
+                &market,
+                1_798_214_400 + i * 60,
+                i + 10,
+                &format!("tx{i}"),
+                0.70 + (i % 3) as f64 * 0.02,
+                1_000_000_000 + i as u128 * 1_000_000,
+                700_000 + i as u128 * 10_000,
+                i % 2 == 0,
+            );
+            assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+        }
+        // Duplicate before save to ensure dedupe set is persisted.
+        let dup = swap(
+            &market,
+            1_798_214_400,
+            10,
+            "tx0",
+            0.70,
+            1_000_000_000,
+            700_000,
+            true,
+        );
+        agg.save_checkpoint(&path).unwrap();
+        assert!(path.exists());
+        let files: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files, vec!["ohlcv-market0.json".to_string()]);
+
+        let mut loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.max_candles(), 50);
+        for tf in Timeframe::ALL {
+            assert_eq!(loaded.candles(tf), agg.candles(tf), "tf {tf}");
+        }
+        assert_eq!(loaded.seen_count(), agg.seen_count());
+        assert_eq!(loaded.ingest_swap(&dup).unwrap(), IngestOutcome::Duplicate);
+        let next = swap(
+            &market,
+            1_798_214_400 + 6 * 60,
+            16,
+            "tx6",
+            0.80,
+            1_000_000_000,
+            800_000,
+            true,
+        );
+        assert_eq!(loaded.ingest_swap(&next).unwrap(), IngestOutcome::Inserted);
+        let original_next = swap(
+            &market,
+            1_798_214_400 + 6 * 60,
+            16,
+            "tx6",
+            0.80,
+            1_000_000_000,
+            800_000,
+            true,
+        );
+        assert_eq!(
+            agg.ingest_swap(&original_next).unwrap(),
+            IngestOutcome::Inserted
+        );
+        for tf in Timeframe::ALL {
+            assert_eq!(loaded.candles(tf), agg.candles(tf), "tf {tf}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_rejects_corrupt_or_mismatched_files() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        fs::write(&path, b"{not json").unwrap();
+        assert!(OhlcvAggregator::load_checkpoint(&path, market.clone()).is_err());
+        let missing = dir.path().join("missing.json");
+        assert!(OhlcvAggregator::load_checkpoint(&missing, market.clone()).is_err());
+        // Wrong market config is rejected even if JSON is valid.
+        let good_path = dir.path().join("good.json");
+        let agg = OhlcvAggregator::new(market.clone());
+        agg.save_checkpoint(&good_path).unwrap();
+        let other = pool_by_market_id(1).unwrap();
+        assert!(OhlcvAggregator::load_checkpoint(&good_path, other).is_err());
+        // Empty aggregator round-trips cleanly.
+        let loaded = OhlcvAggregator::load_checkpoint(&good_path, market).unwrap();
+        assert_eq!(loaded.candle_count(), 0);
+        assert_eq!(loaded.candles(Timeframe::D1), vec![]);
+    }
+
+    #[test]
+    fn checkpoint_round_tripped_volume_is_exact_integer_sum() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vol.json");
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 10);
+        // Large quote amounts exercising u128 string serialization.
+        let big_quote = 12_345_678_901_234_567_890_123_456u128;
+        let s = swap(
+            &market,
+            1_798_214_400,
+            99,
+            "big",
+            0.75,
+            10_000_000_000_000_000_000,
+            big_quote,
+            false,
+        );
+        agg.ingest_swap(&s).unwrap();
+        agg.save_checkpoint(&path).unwrap();
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        let c = loaded.candles(Timeframe::M1).pop().unwrap();
+        assert_eq!(c.volume_quote, s.volume_quote);
+        assert_eq!(c.volume_base, market.base_units_to_f64(s.base_units));
+    }
+
+    #[test]
+    fn timeframe_parsing_and_alignment() {
+        for tf in Timeframe::ALL {
+            assert_eq!(tf.as_str().parse::<Timeframe>().unwrap(), tf);
+        }
+        assert!("2m".parse::<Timeframe>().is_err());
+        assert_eq!(Timeframe::M5.bucket_start(1_798_214_499), 1_798_214_400);
+        assert_eq!(
+            Timeframe::D1.bucket_start(1_798_214_499),
+            1_798_214_400 - (1_798_214_400 % 86_400)
+        );
+    }
+
+    #[test]
+    fn carry_forward_prev_close_expands_high_low_across_sparse_gaps() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::new(market.clone());
+        let base = Timeframe::D1.bucket_start(1_798_214_400);
+        // First trade sets the first candle's own open (10.0) and closes at 12.0.
+        let s1 = swap(&market, base + 60, 1, "a", 10.0, 1_000_000_000, 10_000_000, true);
+        let s2 = swap(&market, base + 65, 2, "b", 12.0, 1_000_000_000, 12_000_000, true);
+        // Huge sparse gap (5h17m) then trade strictly BELOW prev_close (high must expand up to 12.0).
+        let s3 = swap(
+            &market,
+            base + 5 * 3600 + 17 * 60,
+            3,
+            "c",
+            8.0,
+            1_000_000_000,
+            8_000_000,
+            false,
+        );
+        // Another sparse gap (2 days) then trade strictly ABOVE prev_close (low must expand down to 8.0).
+        let s4 = swap(
+            &market,
+            base + 2 * 86_400 + 120,
+            4,
+            "d",
+            15.0,
+            1_000_000_000,
+            15_000_000,
+            true,
+        );
+        for s in [&s1, &s2, &s3, &s4] {
+            assert_eq!(agg.ingest_swap(s).unwrap(), IngestOutcome::Inserted);
+        }
+
+        // Sparse: exact count of non-empty buckets, zero flat synthetic candles.
+        let m1 = agg.candles(Timeframe::M1);
+        assert_eq!(m1.len(), 3);
+        assert_eq!(m1[0].open, 10.0);
+        assert_eq!(m1[0].high, 12.0);
+        assert_eq!(m1[0].low, 10.0);
+        assert_eq!(m1[0].close, 12.0);
+
+        assert_eq!(m1[1].open, 12.0);
+        assert_eq!(m1[1].high, 12.0); // expanded up from 8.0
+        assert_eq!(m1[1].low, 8.0);
+        assert_eq!(m1[1].close, 8.0);
+
+        assert_eq!(m1[2].open, 8.0);
+        assert_eq!(m1[2].high, 15.0);
+        assert_eq!(m1[2].low, 8.0); // expanded down from 15.0
+        assert_eq!(m1[2].close, 15.0);
+
+        // base_candles() matches candles(Timeframe::M1).
+        assert_eq!(agg.base_candles(), m1);
+
+        // candles_since preserves prev_close from earlier non-empty candle.
+        let since_m1 = agg.candles_since(Timeframe::M1, m1[1].open_time);
+        assert_eq!(since_m1, m1[1..]);
+
+        // Higher timeframes also apply carry-forward sparsely.
+        for tf in [
+            Timeframe::M5,
+            Timeframe::M15,
+            Timeframe::M30,
+            Timeframe::H1,
+            Timeframe::H4,
+        ] {
+            let series = agg.candles(tf);
+            assert_eq!(series.len(), 3, "sparse count for {tf}");
+            assert_eq!(series[0].open, 10.0, "first open for {tf}");
+            assert_eq!(series[1].open, 12.0, "gap1 open for {tf}");
+            assert_eq!(series[1].high, 12.0, "gap1 high for {tf}");
+            assert_eq!(series[1].low, 8.0, "gap1 low for {tf}");
+            assert_eq!(series[2].open, 8.0, "gap2 open for {tf}");
+            assert_eq!(series[2].low, 8.0, "gap2 low for {tf}");
+            assert_eq!(series[2].high, 15.0, "gap2 high for {tf}");
+        }
+        let d1 = agg.candles(Timeframe::D1);
+        assert_eq!(d1.len(), 2);
+        assert_eq!(d1[0].open, 10.0);
+        assert_eq!(d1[0].close, 8.0);
+        assert_eq!(d1[1].open, 8.0);
+        assert_eq!(d1[1].low, 8.0);
+        assert_eq!(d1[1].high, 15.0);
+        assert_eq!(d1[1].close, 15.0);
+    }
+
+    #[test]
+    fn atomic_checkpoint_supports_above_4mib_and_rejects_above_64mib() {
+        #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+        struct Blob {
+            payload: String,
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("big-checkpoint.json");
+        // 5 MiB payload exceeds aegis-core's 4 MiB cap but succeeds under 64 MiB.
+        let five_mib = Blob {
+            payload: "a".repeat(5 * 1024 * 1024),
+        };
+        write_checkpoint_atomic(&path, &five_mib).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(meta.len() > 4 * 1024 * 1024);
+        assert!(meta.len() <= MAX_CHECKPOINT_JSON_BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let loaded: Blob = read_checkpoint_bounded(&path).unwrap();
+        assert_eq!(loaded, five_mib);
+        // No leftover temp files.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Writing >64 MiB is rejected before creating a temp file, preserving existing file.
+        let over_cap = Blob {
+            payload: "b".repeat(MAX_CHECKPOINT_JSON_BYTES as usize + 1),
+        };
+        let err = write_checkpoint_atomic(&path, &over_cap).unwrap_err();
+        assert!(err.to_string().contains("exceeds max size"), "{err}");
+        let still_valid: Blob = read_checkpoint_bounded(&path).unwrap();
+        assert_eq!(still_valid.payload.len(), 5 * 1024 * 1024);
+
+        // Reading >64 MiB is rejected.
+        let huge_path = dir.path().join("huge.json");
+        let huge_file = fs::File::create(&huge_path).unwrap();
+        huge_file.set_len(MAX_CHECKPOINT_JSON_BYTES + 1).unwrap();
+        drop(huge_file);
+        let err = read_checkpoint_bounded::<Blob>(&huge_path).unwrap_err();
+        assert!(err.to_string().contains("exceeds max size"), "{err}");
+
+        // Symlinks are refused on both write and read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.json");
+            symlink(&path, &link).unwrap();
+            assert!(read_checkpoint_bounded::<Blob>(&link)
+                .unwrap_err()
+                .to_string()
+                .contains("symlink"));
+            assert!(write_checkpoint_atomic(&link, &Blob { payload: "x".into() })
+                .unwrap_err()
+                .to_string()
+                .contains("symlink"));
+        }
+    }
+
+    #[test]
+    fn checkpoint_persists_sync_cursors_and_loads_legacy_json() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cursors.json");
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 20);
+        assert_eq!(agg.last_seen_lt(), None);
+        assert_eq!(agg.backfill_before_lt(), None);
+        assert!(!agg.backfill_complete());
+
+        agg.advance_last_seen_lt(500);
+        agg.advance_last_seen_lt(400); // monotonic: never decreases
+        assert_eq!(agg.last_seen_lt(), Some(500));
+        agg.set_backfill_before_lt(Some(123));
+        agg.set_backfill_complete(true);
+        let s = swap(
+            &market,
+            1_798_214_400,
+            500,
+            "c0",
+            1.25,
+            1_000_000_000,
+            1_250_000,
+            true,
+        );
+        agg.ingest_swap(&s).unwrap();
+        agg.save_checkpoint(&path).unwrap();
+
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.last_seen_lt(), Some(500));
+        assert_eq!(loaded.backfill_before_lt(), Some(123));
+        assert!(loaded.backfill_complete());
+        assert_eq!(loaded.hourly_horizon_count(), 1);
+        assert_eq!(loaded.daily_horizon_count(), 1);
+
+        // Legacy checkpoint JSON without cursors or horizon tiers still loads cleanly
+        // and rebuilds horizon maps from retained 1m buckets.
+        let legacy_path = dir.path().join("legacy.json");
+        let legacy_json = serde_json::json!({
+            "version": CHECKPOINT_VERSION,
+            "market_id": market.market_id,
+            "base_decimals": market.base_decimals,
+            "quote_decimals": market.quote_decimals,
+            "max_candles": 100,
+            "buckets": [{
+                "open_time": 1_798_214_400u64,
+                "open": 1.25,
+                "high": 1.25,
+                "low": 1.25,
+                "close": 1.25,
+                "quote_units_sum": "1250000",
+                "base_units_sum": "1000000000",
+                "trade_count": 1,
+                "buy_count": 1,
+                "sell_count": 0,
+                "open_utime": 1_798_214_400u64,
+                "open_lt": 500u64,
+                "open_tx_hash": "legacy0",
+                "close_utime": 1_798_214_400u64,
+                "close_lt": 500u64,
+                "close_tx_hash": "legacy0"
+            }],
+            "seen": [{"lt": 500u64, "tx_hash": "legacy0", "utime": 1_798_214_400u64}]
+        });
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let legacy = OhlcvAggregator::load_checkpoint(&legacy_path, market).unwrap();
+        assert_eq!(legacy.last_seen_lt(), None);
+        assert_eq!(legacy.backfill_before_lt(), None);
+        assert!(!legacy.backfill_complete());
+        assert_eq!(legacy.max_hourly_candles(), DEFAULT_MAX_HOURLY_CANDLES);
+        assert_eq!(legacy.max_daily_candles(), DEFAULT_MAX_DAILY_CANDLES);
+        assert_eq!(legacy.hourly_horizon_count(), 1);
+        assert_eq!(legacy.daily_horizon_count(), 1);
+        assert_eq!(legacy.candles(Timeframe::H1).len(), 1);
+        assert_eq!(legacy.candles(Timeframe::D1).len(), 1);
+    }
+
+    #[test]
+    fn long_horizon_retention_survives_m1_eviction_and_serves_30d_and_1y() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("horizon.json");
+        // Small 1m ring (only 2 minutes retained), default 30d (720) 1h & 1y (365) 1d tiers.
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 2);
+        let day0 = Timeframe::D1.bucket_start(1_798_214_400);
+
+        // Ingest 30 consecutive days (one swap/day) + 30 hourly swaps in day 29.
+        let mut lt = 1u64;
+        for d in 0..365u64 {
+            let price = 1.0 + d as f64 * 0.01;
+            let s = swap(
+                &market,
+                day0 + d * 86_400 + 60,
+                lt,
+                &format!("d{d}"),
+                price,
+                1_000_000_000,
+                (price * 1_000_000.0) as u128,
+                d % 2 == 0,
+            );
+            lt += 1;
+            assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+        }
+        // Add an extra swap in the latest hour, plus 2 more minutes to evict earlier
+        // minutes of that same hour so we test straddling-bucket completeness.
+        let last_day = day0 + 364 * 86_400;
+        let extra = swap(
+            &market,
+            last_day + 120,
+            lt,
+            "straddle1",
+            9.0,
+            1_000_000_000,
+            9_000_000,
+            true,
+        );
+        lt += 1;
+        let extra2 = swap(
+            &market,
+            last_day + 180,
+            lt,
+            "straddle2",
+            8.0,
+            1_000_000_000,
+            8_000_000,
+            false,
+        );
+        agg.ingest_swap(&extra).unwrap();
+        agg.ingest_swap(&extra2).unwrap();
+
+        // Only 2 latest 1m buckets remain in the 1m ring.
+        assert_eq!(agg.candle_count(), 2);
+        assert_eq!(agg.candles(Timeframe::M1).len(), 2);
+        assert_eq!(agg.earliest_open_time(), Some(last_day + 120));
+
+        // 1d horizon serves the full 365-day year!
+        let d1 = agg.candles(Timeframe::D1);
+        assert_eq!(d1.len(), 365);
+        assert_eq!(d1[0].open_time, day0);
+        assert_eq!(d1[0].open, 1.0);
+        assert_eq!(d1[364].open_time, last_day);
+        // Straddling last day keeps ALL 3 trades (1m evicted day+60, horizon kept it).
+        assert_eq!(d1[364].trade_count, 3);
+        assert_eq!(d1[364].high, 9.0);
+        assert_eq!(d1[364].close, 8.0);
+        // Carry-forward holds from day 363 close (4.63) -> day 364 open.
+        assert!((d1[364].open - d1[363].close).abs() < 1e-12);
+
+        // 1h horizon preserves evicted hours and straddling latest hour completely.
+        let h1 = agg.candles(Timeframe::H1);
+        assert_eq!(h1.len(), 365);
+        let last_h1 = h1.last().unwrap();
+        assert_eq!(last_h1.open_time, last_day);
+        assert_eq!(last_h1.trade_count, 3);
+        assert_eq!(last_h1.high, 9.0);
+        assert_eq!(last_h1.close, 8.0);
+
+        // 4h rollup merges horizon 1h buckets seamlessly.
+        let h4 = agg.candles(Timeframe::H4);
+        assert_eq!(h4.len(), 365);
+        assert_eq!(h4.last().unwrap().trade_count, 3);
+
+        // Checkpoint round-trip preserves horizon tiers within JSON f64 rounding.
+        agg.save_checkpoint(&path).unwrap();
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market).unwrap();
+        let assert_candles_close = |actual: &[Candle], expected: &[Candle], label: &str| {
+            assert_eq!(actual.len(), expected.len(), "len mismatch for {label}");
+            for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.open_time, e.open_time, "{label}[{i}] open_time");
+                assert!((a.open - e.open).abs() < 1e-12, "{label}[{i}] open");
+                assert!((a.high - e.high).abs() < 1e-12, "{label}[{i}] high");
+                assert!((a.low - e.low).abs() < 1e-12, "{label}[{i}] low");
+                assert!((a.close - e.close).abs() < 1e-12, "{label}[{i}] close");
+                assert!((a.volume_quote - e.volume_quote).abs() < 1e-12, "{label}[{i}] vol_q");
+                assert!((a.volume_base - e.volume_base).abs() < 1e-12, "{label}[{i}] vol_b");
+                assert_eq!(a.trade_count, e.trade_count, "{label}[{i}] trades");
+                assert_eq!(a.buy_count, e.buy_count, "{label}[{i}] buys");
+                assert_eq!(a.sell_count, e.sell_count, "{label}[{i}] sells");
+            }
+        };
+        assert_candles_close(&loaded.candles(Timeframe::D1), &d1, "1d");
+        assert_candles_close(&loaded.candles(Timeframe::H1), &h1, "1h");
+        assert_candles_close(&loaded.candles(Timeframe::H4), &h4, "4h");
+        assert_candles_close(&loaded.candles(Timeframe::M1), &agg.candles(Timeframe::M1), "1m");
+
+        // 30d window query returns 30 daily candles with carry-forward preserved.
+        let thirty_days_since = last_day - 29 * 86_400;
+        let d30 = loaded.candles_since(Timeframe::D1, thirty_days_since);
+        assert_eq!(d30.len(), 30);
+        assert_eq!(d30[0].open_time, thirty_days_since);
+        assert!((d30[0].open - d1[365 - 30].open).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hourly_horizon_caps_at_720_candles_by_default() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 4);
+        let start = Timeframe::H1.bucket_start(1_798_214_400);
+        for h in 0..750u64 {
+            let s = swap(
+                &market,
+                start + h * 3600 + 60,
+                h + 1,
+                &format!("h{h}"),
+                1.0 + (h % 5) as f64 * 0.1,
+                1_000_000_000,
+                1_000_000,
+                true,
+            );
+            agg.ingest_swap(&s).unwrap();
+        }
+        assert_eq!(agg.candle_count(), 4);
+        assert_eq!(agg.hourly_horizon_count(), DEFAULT_MAX_HOURLY_CANDLES);
+        let h1 = agg.candles(Timeframe::H1);
+        assert_eq!(h1.len(), DEFAULT_MAX_HOURLY_CANDLES);
+        assert_eq!(h1[0].open_time, start + 30 * 3600);
+        assert_eq!(h1.last().unwrap().open_time, start + 749 * 3600);
+    }
+}

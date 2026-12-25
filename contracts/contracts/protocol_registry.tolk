@@ -111,13 +111,28 @@ fun onBouncedMessage(in: InMessageBounced) {
 
 fun onInternalMessage(in: InMessage) {
     var body = in.body;
-    if (body.isEmpty()) {
-        return; // Allow plain TON funding top-ups
+    if (body.isEmpty() || body.remainingBitsCount() < 96) {
+        return; // Allow plain TON funding top-ups and short text comments
     }
-    if (body.remainingBitsCount() < 96) {
+    if (body.preloadUint(32) == 0) {
+        return; // Allow standard TON text-comment top-ups (op == 0)
+    }
+    val op = body.loadUint(32) as uint32;
+
+    // R-1: reject unknown opcodes and enforce calibrated ingress floor BEFORE Storage.load().
+    if (
+        op != OP_REG_REGISTER_MARKET &&
+        op != OP_REG_PROPOSE_UPGRADE &&
+        op != OP_REG_SET_STATUS &&
+        op != OP_REG_SET_CORE_ADDRESSES
+    ) {
+        throw 0xffff;
+    }
+    assert(in.valueCoins >= MIN_OP_GAS_REGISTRY) throw ERR_INSUFFICIENT_GAS;
+    if (body.remainingBitsCount() < 64) {
         return;
     }
-    val (op, opId) = parseHeader(mutate body);
+    val opId = body.loadUint(64) as uint64;
     var st = RegistryStorage.load();
 
     if (op == OP_REG_REGISTER_MARKET) {

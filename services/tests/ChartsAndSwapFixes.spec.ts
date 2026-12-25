@@ -9,9 +9,15 @@ import {
 import {
   clearLivePricesCache,
   fetchLivePairPriceHistory,
+  fetchSwapPairPriceHistory,
   type LiveMarketPricesSnapshot,
   type LivePriceHistoryResult,
 } from '../src/tma/src/livePrices';
+import { buildLocalTestAccountRecord } from '../src/tma/src/app/localLedger';
+import {
+  buildMigrationStep1ExitTx,
+  buildMigrationStep2DepositTx,
+} from '../src/tma/src/migrationPanel';
 import {
   drawMiniSparkline,
   drawPoolChart,
@@ -25,13 +31,17 @@ import {
   maybeScheduleSwapQuote,
   redrawSwapChart,
   resetSwapHistoryCache,
+  resolveSwapPairLiveRate,
   scheduleSwapSimulation,
+  swapPairForTokens,
   type SwapViewContext,
 } from '../src/tma/src/app/swapView';
 import {
   buildExchangeBottomCard,
   buildExchangeChartCard,
+  computeHfPresentation,
   createMarketDataHelpers,
+  hfClassFromWad,
   poolChartSourceText,
   priceSeriesForChart,
   redrawExchangeChart,
@@ -42,10 +52,6 @@ import {
   fetchTonApiMarketHistoryResult,
 } from '../src/tma/src/app/onchainHistory';
 import * as stonfiClient from '../src/tma/src/stonfiClient';
-
-const TONAPI_CHART_PREFIX = 'https://tonapi.io/v2/rates/chart?';
-const LLAMA_CHART_PREFIX = 'https://coins.llama.fi/chart/';
-const TSTON_MASTER = 'EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav';
 
 function jsonResponse(body: unknown, init: { ok?: boolean; status?: number } = {}) {
   const ok = init.ok ?? true;
@@ -59,7 +65,7 @@ function jsonResponse(body: unknown, init: { ok?: boolean; status?: number } = {
 function makeLiveHistory(
   timeframe: LivePriceHistoryResult['timeframe'],
   points: Array<[number, number]>,
-  source = 'tonapi'
+  source = 'geckoterminal'
 ): LivePriceHistoryResult {
   return {
     timeframe,
@@ -431,366 +437,204 @@ async function flushAsync(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 describe('ChartsAndSwapFixes: livePrices', () => {
+  const GECKO_PREFIX = 'https://api.geckoterminal.com/api/v2/networks/ton/pools/';
+  const POOLS = [
+    'EQCGScrZe1xbyWqWDvdI6mzP-GAcAWFv6ZXuaJOuSqemxku4',
+    'EQAFtMZmka_ki1em2CeWcYKZiia5IHeHzs2c9ll4cmSAePdX',
+    'EQBjiBVhFLQVCMS8mKMA3gS823m9Xeu9aXiZUYD4TP8GDvui',
+    'EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO',
+    'EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt',
+  ] as const;
+  const ORIENTATIONS = [
+    ['usd', 'quote'],
+    ['usd', 'quote'],
+    ['token', 'base'],
+    ['usd', 'quote'],
+    ['token', 'base'],
+  ] as const;
+
+  function geckoBody(rows: Array<Array<number | string>>) {
+    return {
+      data: {
+        id: 'pool-ohlcv',
+        type: 'ohlcv_request_response',
+        attributes: { ohlcv_list: rows },
+      },
+    };
+  }
+
   afterEach(() => {
     clearLivePricesCache();
   });
 
-  it('livePrices: stale 1y/90d tails fall back to TonAPI and keep best DeFiLlama series when TonAPI 429s', async () => {
-    const cases = [
-      { tf: '1y' as const, durationSec: 365 * 86_400, lagSec: 120 * 3_600 },
-      { tf: '90d' as const, durationSec: 90 * 86_400, lagSec: 24 * 3_600 },
+  it('maps canonical markets 0..2 via fetchLivePairPriceHistory and swap pairs via fetchSwapPairPriceHistory', async () => {
+    for (let marketId = 0; marketId < 3; marketId += 1) {
+      clearLivePricesCache();
+      const calls: string[] = [];
+      const fetchImpl = (async (input: unknown) => {
+        calls.push(String(input));
+        return jsonResponse(
+          geckoBody([
+            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 10],
+            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 12],
+          ])
+        );
+      }) as unknown as typeof fetch;
+      const result = await fetchLivePairPriceHistory(marketId, '7d', { fetchImpl });
+      expect(result).not.toBeNull();
+      expect(result!.source).toBe('geckoterminal');
+      expect(result!.points.map((p) => p.price)).toEqual([0.75, 0.8]);
+      expect(calls).toHaveLength(1);
+      const url = new URL(calls[0]!);
+      expect(`${url.origin}${url.pathname}`).toBe(`${GECKO_PREFIX}${POOLS[marketId]}/ohlcv/hour`);
+      expect(url.searchParams.get('aggregate')).toBe('1');
+      expect(url.searchParams.get('limit')).toBe('168');
+      expect(url.searchParams.get('currency')).toBe(ORIENTATIONS[marketId]![0]);
+      expect(url.searchParams.get('token')).toBe(ORIENTATIONS[marketId]![1]);
+    }
+    const swapPairs: Array<[string, number]> = [
+      ['GRAM/USDT', 0],
+      ['tsTON/USDT', 1],
+      ['tsTON/GRAM', 2],
+      ['STON/USDT', 3],
+      ['STON/GRAM', 4],
     ];
-    for (const testCase of cases) {
-      for (const tonApiFails of [false, true]) {
-        clearLivePricesCache();
-        const endSec = Math.floor(Date.now() / 1000);
-        const llamaPrices = [
-          { timestamp: endSec - testCase.durationSec, price: 5.0 },
-          { timestamp: endSec - Math.floor(testCase.durationSec / 2), price: 5.1 },
-          { timestamp: endSec - testCase.lagSec, price: 5.2 },
-        ];
-        const calls: string[] = [];
-        let tonApiAttempts = 0;
-        const fetchImpl = (async (input: unknown) => {
-          const url = String(input);
-          calls.push(url);
-          if (url.startsWith(LLAMA_CHART_PREFIX)) {
-            return jsonResponse({
-              coins: { 'coingecko:the-open-network': { prices: llamaPrices } },
-            });
-          }
-          if (url.startsWith(TONAPI_CHART_PREFIX)) {
-            tonApiAttempts += 1;
-            if (tonApiFails) return jsonResponse({}, { ok: false, status: 429 });
-            return jsonResponse({
-              points: [
-                [endSec - 1_800, '5.8'],
-                [endSec - 600, '5.9'],
-                [endSec, '6.0'],
-              ],
-            });
-          }
-          throw new Error(`unexpected URL: ${url}`);
-        }) as unknown as typeof fetch;
-
-        const result = await fetchLivePairPriceHistory(0, testCase.tf, {
-          fetchImpl,
-          forceRefresh: true,
-        });
-        expect(result).not.toBeNull();
-        if (tonApiFails) {
-          expect(result!.source).toBe('defillama');
-          expect(result!.points.map((p) => p.price)).toEqual([5.0, 5.1, 5.2]);
-          expect(tonApiAttempts).toBe(2);
-        } else {
-          expect(result!.source).toBe('tonapi');
-          expect(result!.points.map((p) => p.price)).toEqual([5.8, 5.9, 6.0]);
-          expect(tonApiAttempts).toBe(1);
-        }
-        expect(calls.filter((u) => u.startsWith(LLAMA_CHART_PREFIX))).toHaveLength(1);
-        expect(calls.some((u) => u.startsWith(TONAPI_CHART_PREFIX))).toBe(true);
-      }
+    for (const [pairId, poolIdx] of swapPairs) {
+      clearLivePricesCache();
+      const calls: string[] = [];
+      const fetchImpl = (async (input: unknown) => {
+        calls.push(String(input));
+        return jsonResponse(
+          geckoBody([
+            [1_766_260_000, 0.7, 0.8, 0.6, 0.75, 10],
+            [1_766_260_060, 0.75, 0.85, 0.7, 0.8, 12],
+          ])
+        );
+      }) as unknown as typeof fetch;
+      const result = await fetchSwapPairPriceHistory(pairId, '7d', { fetchImpl });
+      expect(result).not.toBeNull();
+      expect(calls).toHaveLength(1);
+      const url = new URL(calls[0]!);
+      expect(`${url.origin}${url.pathname}`).toBe(`${GECKO_PREFIX}${POOLS[poolIdx]}/ohlcv/hour`);
+      expect(url.searchParams.get('currency')).toBe(ORIENTATIONS[poolIdx]![0]);
+      expect(url.searchParams.get('token')).toBe(ORIENTATIONS[poolIdx]![1]);
     }
   });
 
-  it('livePrices: rejects a degenerate 1-point DeFiLlama intraday fallback instead of returning span 0', async () => {
-    const endSec = Math.floor(Date.now() / 1000);
-    const calls: string[] = [];
-    const fetchImpl = (async (input: unknown) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.startsWith(TONAPI_CHART_PREFIX)) {
-        return jsonResponse({}, { ok: false, status: 429 });
-      }
-      if (url.startsWith(LLAMA_CHART_PREFIX)) {
-        return jsonResponse({
-          coins: {
-            'coingecko:the-open-network': {
-              prices: [{ timestamp: endSec - 30, price: 5.5 }],
-            },
-          },
-        });
-      }
-      throw new Error(`unexpected URL: ${url}`);
-    }) as unknown as typeof fetch;
-
-    const result = await fetchLivePairPriceHistory(0, '1h', {
-      fetchImpl,
-      forceRefresh: true,
-    });
-    expect(result).toBeNull();
-    expect(calls.filter((u) => u.startsWith(TONAPI_CHART_PREFIX))).toHaveLength(2);
-    expect(calls.filter((u) => u.startsWith(LLAMA_CHART_PREFIX))).toHaveLength(1);
-
-    // A valid >=2-point fallback is still accepted.
-    clearLivePricesCache();
-    const goodFetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.startsWith(TONAPI_CHART_PREFIX)) {
-        return jsonResponse({}, { ok: false, status: 429 });
-      }
-      if (url.startsWith(LLAMA_CHART_PREFIX)) {
-        return jsonResponse({
-          coins: {
-            'coingecko:the-open-network': {
-              prices: [
-                { timestamp: endSec - 60, price: 5.5 },
-                { timestamp: endSec - 10, price: 5.6 },
-              ],
-            },
-          },
-        });
-      }
-      throw new Error(`unexpected URL: ${url}`);
-    }) as unknown as typeof fetch;
-    const good = await fetchLivePairPriceHistory(0, '1h', {
-      fetchImpl: goodFetch,
-      forceRefresh: true,
-    });
-    expect(good).not.toBeNull();
-    expect(good!.source).toBe('defillama');
-    expect(good!.points.map((p) => p.price)).toEqual([5.5, 5.6]);
-  });
-
-  it('livePrices: market 2 rejects short-span DeFiLlama legs, retries TonAPI once, and keeps a valid fallback', async () => {
-    // 4h: DeFiLlama legs span only 2h (< 3h required) -> TonAPI fallback.
-    {
-      clearLivePricesCache();
-      const endSec = Math.floor(Date.now() / 1000);
-      const tstonPrices = [
-        { timestamp: endSec - 7_200, price: 5.4 },
-        { timestamp: endSec - 3_600, price: 5.5 },
-        { timestamp: endSec - 60, price: 5.6 },
-      ];
-      const tonPrices = [
-        { timestamp: endSec - 7_200, price: 5.0 },
-        { timestamp: endSec - 3_600, price: 5.0 },
-        { timestamp: endSec - 60, price: 5.0 },
-      ];
-      const calls: string[] = [];
-      const fetchImpl = (async (input: unknown) => {
-        const url = String(input);
-        calls.push(url);
-        if (url.startsWith(LLAMA_CHART_PREFIX)) {
-          if (url.includes(TSTON_MASTER)) {
-            return jsonResponse({
-              coins: { [`ton:${TSTON_MASTER}`]: { prices: tstonPrices } },
-            });
-          }
-          if (url.includes('coingecko:the-open-network')) {
-            return jsonResponse({
-              coins: { 'coingecko:the-open-network': { prices: tonPrices } },
-            });
-          }
-        }
-        if (url.startsWith(TONAPI_CHART_PREFIX)) {
-          if (url.includes('token=ton&')) {
-            return jsonResponse({
-              points: [
-                [endSec - 3_600, '5.0'],
-                [endSec - 1_800, '5.1'],
-                [endSec, '5.2'],
-              ],
-            });
-          }
-          if (url.includes(`token=${TSTON_MASTER}`)) {
-            return jsonResponse({
-              points: [
-                [endSec - 3_600, '5.5'],
-                [endSec - 1_800, '5.6'],
-                [endSec, '5.7'],
-              ],
-            });
-          }
-        }
-        throw new Error(`unexpected URL: ${url}`);
-      }) as unknown as typeof fetch;
-
-      const result = await fetchLivePairPriceHistory(2, '4h', {
-        fetchImpl,
-        forceRefresh: true,
-      });
-      expect(result).not.toBeNull();
-      expect(result!.source).toBe('tonapi');
-      expect(result!.points).toHaveLength(3);
-      expect(calls.filter((u) => u.startsWith(LLAMA_CHART_PREFIX))).toHaveLength(2);
-      expect(calls.filter((u) => u.startsWith(TONAPI_CHART_PREFIX))).toHaveLength(2);
-    }
-
-    // 4h: TonAPI 429s on both legs -> fall back to the best >=2-point DeFiLlama ratio.
-    {
-      clearLivePricesCache();
-      const endSec = Math.floor(Date.now() / 1000);
-      const tstonPrices = [
-        { timestamp: endSec - 7_200, price: 5.4 },
-        { timestamp: endSec - 3_600, price: 5.5 },
-        { timestamp: endSec - 60, price: 5.6 },
-      ];
-      const tonPrices = [
-        { timestamp: endSec - 7_200, price: 5.0 },
-        { timestamp: endSec - 3_600, price: 5.0 },
-        { timestamp: endSec - 60, price: 5.0 },
-      ];
-      const calls: string[] = [];
-      const fetchImpl = (async (input: unknown) => {
-        const url = String(input);
-        calls.push(url);
-        if (url.startsWith(LLAMA_CHART_PREFIX)) {
-          if (url.includes(TSTON_MASTER)) {
-            return jsonResponse({
-              coins: { [`ton:${TSTON_MASTER}`]: { prices: tstonPrices } },
-            });
-          }
-          if (url.includes('coingecko:the-open-network')) {
-            return jsonResponse({
-              coins: { 'coingecko:the-open-network': { prices: tonPrices } },
-            });
-          }
-        }
-        if (url.startsWith(TONAPI_CHART_PREFIX)) {
-          return jsonResponse({}, { ok: false, status: 429 });
-        }
-        throw new Error(`unexpected URL: ${url}`);
-      }) as unknown as typeof fetch;
-
-      const result = await fetchLivePairPriceHistory(2, '4h', {
-        fetchImpl,
-        forceRefresh: true,
-      });
-      expect(result).not.toBeNull();
-      expect(result!.source).toBe('defillama');
-      expect(result!.points).toHaveLength(3);
-      expect(result!.points[0]!.price).toBeCloseTo(5.4 / 5.0, 9);
-      expect(calls.filter((u) => u.startsWith(LLAMA_CHART_PREFIX))).toHaveLength(2);
-      // 2 legs x 2 attempts (initial + one retry).
-      expect(calls.filter((u) => u.startsWith(TONAPI_CHART_PREFIX))).toHaveLength(4);
-    }
-
-    // 1y: DeFiLlama legs only span 1h -> TonAPI retry once per leg on 429.
-    {
-      clearLivePricesCache();
-      const endSec = Math.floor(Date.now() / 1000);
-      const tstonPrices = [
-        { timestamp: endSec - 3_600, price: 5.4 },
-        { timestamp: endSec - 1_800, price: 5.5 },
-        { timestamp: endSec - 60, price: 5.6 },
-      ];
-      const tonPrices = [
-        { timestamp: endSec - 3_600, price: 5.0 },
-        { timestamp: endSec - 1_800, price: 5.0 },
-        { timestamp: endSec - 60, price: 5.0 },
-      ];
-      const attempts = new Map<string, number>();
-      const calls: string[] = [];
-      const fetchImpl = (async (input: unknown) => {
-        const url = String(input);
-        calls.push(url);
-        if (url.startsWith(LLAMA_CHART_PREFIX)) {
-          if (url.includes(TSTON_MASTER)) {
-            return jsonResponse({
-              coins: { [`ton:${TSTON_MASTER}`]: { prices: tstonPrices } },
-            });
-          }
-          if (url.includes('coingecko:the-open-network')) {
-            return jsonResponse({
-              coins: { 'coingecko:the-open-network': { prices: tonPrices } },
-            });
-          }
-        }
-        if (url.startsWith(TONAPI_CHART_PREFIX)) {
-          const key = url.includes('token=ton&') ? 'ton' : 'tston';
-          const attempt = (attempts.get(key) ?? 0) + 1;
-          attempts.set(key, attempt);
-          if (attempt === 1) return jsonResponse({}, { ok: false, status: 429 });
-          if (key === 'ton') {
-            return jsonResponse({
-              points: [
-                [endSec - 3_600, '5.0'],
-                [endSec - 1_800, '5.1'],
-                [endSec, '5.2'],
-              ],
-            });
-          }
-          return jsonResponse({
-            points: [
-              [endSec - 3_600, '5.5'],
-              [endSec - 1_800, '5.6'],
-              [endSec, '5.7'],
-            ],
-          });
-        }
-        throw new Error(`unexpected URL: ${url}`);
-      }) as unknown as typeof fetch;
-
-      const result = await fetchLivePairPriceHistory(2, '1y', {
-        fetchImpl,
-        forceRefresh: true,
-      });
-      expect(result).not.toBeNull();
-      expect(result!.source).toBe('tonapi');
-      expect(result!.points).toHaveLength(3);
-      expect(calls.filter((u) => u.startsWith(LLAMA_CHART_PREFIX))).toHaveLength(2);
-      expect(calls.filter((u) => u.startsWith(TONAPI_CHART_PREFIX))).toHaveLength(4);
-    }
-  });
-
-  it('livePrices: market 2 ratio linearly interpolates the denominator between bracketing points', async () => {
-    clearLivePricesCache();
-    const endSec = Math.floor(Date.now() / 1000);
-    const tA = endSec - 14_000;
-    const tB = endSec - 7_000;
-    const tC = endSec - 100;
-    const d1 = endSec - 14_050;
-    const d2 = endSec - 6_010;
-    const d3 = endSec - 5_920;
-    const d4 = endSec - 200;
-    const tstonPrices = [
-      { timestamp: tA, price: 5.4 },
-      { timestamp: tB, price: 5.5 },
-      { timestamp: tC, price: 5.6 },
-    ];
-    const tonPrices = [
-      { timestamp: d1, price: 4.8 },
-      { timestamp: d2, price: 5.0 },
-      { timestamp: d3, price: 5.02 },
-      { timestamp: d4, price: 5.1 },
-    ];
-    const calls: string[] = [];
-    const fetchImpl = (async (input: unknown) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.startsWith(LLAMA_CHART_PREFIX)) {
-        if (url.includes(TSTON_MASTER)) {
-          return jsonResponse({
-            coins: { [`ton:${TSTON_MASTER}`]: { prices: tstonPrices } },
-          });
-        }
-        if (url.includes('coingecko:the-open-network')) {
-          return jsonResponse({
-            coins: { 'coingecko:the-open-network': { prices: tonPrices } },
-          });
-        }
-      }
-      throw new Error(`unexpected URL: ${url}`);
-    }) as unknown as typeof fetch;
-
-    const result = await fetchLivePairPriceHistory(2, '4h', {
-      fetchImpl,
-      forceRefresh: true,
-    });
+  it('parses OHLCV rows into ascending deduped points with close as price', async () => {
+    const fetchImpl = (async () =>
+      jsonResponse(
+        geckoBody([
+          [200, '5.2', '5.4', '5.1', '5.3', '50'],
+          [100, 5.0, 5.2, 4.9, 5.1, 10],
+          [100, 5.01, 5.21, 4.91, 5.11, 11],
+        ])
+      )) as unknown as typeof fetch;
+    const result = await fetchSwapPairPriceHistory('STON/USDT', '24h', { fetchImpl });
     expect(result).not.toBeNull();
-    expect(result!.source).toBe('defillama');
-    expect(result!.points.map((p) => p.timestampSec)).toEqual([tA, tB, tC]);
-    const expectedA = 5.4 / (4.8 + ((tA - d1) / (d2 - d1)) * (5.0 - 4.8));
-    const expectedB = 5.5 / (4.8 + ((tB - d1) / (d2 - d1)) * (5.0 - 4.8));
-    const expectedC = 5.6 / 5.1;
-    expect(result!.points[0]!.price).toBeCloseTo(expectedA, 9);
-    expect(result!.points[1]!.price).toBeCloseTo(expectedB, 9);
-    expect(result!.points[2]!.price).toBeCloseTo(expectedC, 9);
-    // Nearest-neighbor matching would have produced 5.5 / 5.0 = 1.1 at tB.
-    expect(Math.abs(result!.points[1]!.price - 5.5 / 5.0)).toBeGreaterThan(0.004);
-    expect(calls).toHaveLength(2);
-    expect(calls.every((u) => u.startsWith(LLAMA_CHART_PREFIX))).toBe(true);
+    expect(result!.timeframe).toBe('24h');
+    expect(result!.source).toBe('geckoterminal');
+    expect(result!.points).toEqual([
+      { timestampSec: 100, price: 5.11, open: 5.01, high: 5.21, low: 4.91, volumeUsd: 11 },
+      { timestampSec: 200, price: 5.3, open: 5.2, high: 5.4, low: 5.1, volumeUsd: 50 },
+    ]);
+  });
+
+  it('caches 7d history for 5 minutes, dedupes in-flight fetches and retries HTTP 429 once', async () => {
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const calls: string[] = [];
+      const fetchImpl = (async (input: unknown) => {
+        calls.push(String(input));
+        return jsonResponse(
+          geckoBody([
+            [1_766_260_000, 1.18, 1.2, 1.17, 1.19, 10],
+            [1_766_263_600, 1.19, 1.21, 1.18, 1.2, 11],
+          ])
+        );
+      }) as unknown as typeof fetch;
+      const first = await fetchLivePairPriceHistory(2, '7d', {
+        fetchImpl,
+        forceRefresh: true,
+      });
+      const second = await fetchLivePairPriceHistory(2, '7d', { fetchImpl });
+      expect(second).toBe(first);
+      expect(calls).toHaveLength(1);
+      nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000 - 1);
+      expect(await fetchLivePairPriceHistory(2, '7d', { fetchImpl })).toBe(first);
+      expect(calls).toHaveLength(1);
+      nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000);
+      const refreshed = await fetchLivePairPriceHistory(2, '7d', { fetchImpl });
+      expect(refreshed).not.toBe(first);
+      expect(calls).toHaveLength(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    clearLivePricesCache();
+    const dedupeCalls: string[] = [];
+    let release!: (value: unknown) => void;
+    const gate = new Promise<unknown>((resolve) => {
+      release = resolve;
+    });
+    const slowFetch = (async (input: unknown) => {
+      dedupeCalls.push(String(input));
+      return gate;
+    }) as unknown as typeof fetch;
+    const [left, right] = [
+      fetchSwapPairPriceHistory('STON/GRAM', '30d', { fetchImpl: slowFetch }),
+      fetchSwapPairPriceHistory('STON/GRAM', '30d', { fetchImpl: slowFetch }),
+    ];
+    expect(dedupeCalls).toHaveLength(1);
+    release(
+      jsonResponse(
+        geckoBody([
+          [1_766_260_000, 0.39, 0.41, 0.38, 0.4, 10],
+          [1_766_263_600, 0.4, 0.42, 0.39, 0.41, 12],
+        ])
+      )
+    );
+    const [a, b] = await Promise.all([left, right]);
+    expect(a).not.toBeNull();
+    expect(b).toBe(a);
+    expect(dedupeCalls).toHaveLength(1);
+
+    clearLivePricesCache();
+    let attempts = 0;
+    const retryFetch = (async () => {
+      attempts += 1;
+      if (attempts === 1) return jsonResponse({}, { ok: false, status: 429 });
+      return jsonResponse(
+        geckoBody([
+          [1_766_260_000, 5, 5.2, 4.9, 5.1, 10],
+          [1_766_260_060, 5.1, 5.3, 5, 5.2, 12],
+        ])
+      );
+    }) as unknown as typeof fetch;
+    const recovered = await fetchLivePairPriceHistory(0, '1h', {
+      fetchImpl: retryFetch,
+      forceRefresh: true,
+    });
+    expect(recovered).not.toBeNull();
+    expect(recovered!.points.map((p) => p.price)).toEqual([5.1, 5.2]);
+    expect(attempts).toBe(2);
+  });
+
+  it('returns null without fetching for unsupported market ids (-1, 3, 4, 5, 99) and tsTON/STON', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: unknown) => {
+      calls.push(String(input));
+      return jsonResponse(geckoBody([[1_766_260_000, 1, 2, 0.5, 1.5, 10]]));
+    }) as unknown as typeof fetch;
+    for (const marketId of [-1, 3, 4, 5, 99]) {
+      await expect(
+        fetchLivePairPriceHistory(marketId, '1h', { fetchImpl, forceRefresh: true })
+      ).resolves.toBeNull();
+    }
+    await expect(
+      fetchSwapPairPriceHistory('tsTON/STON', '7d', { fetchImpl, throwOnError: true })
+    ).resolves.toBeNull();
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -1135,6 +979,47 @@ describe('ChartsAndSwapFixes: swapView', () => {
       dom.restore();
     }
   });
+
+  it('swapView: STON pairs request swap pair IDs with throwOnError, tsTON/STON shows direct unavailable, and source is STON.fi · Live', async () => {
+    const dom = installSwapChartDom();
+    try {
+      const cases: Array<['STON' | 'tsTON', 'USDT' | 'GRAM' | 'STON', string]> = [
+        ['STON', 'USDT', 'STON/USDT'],
+        ['STON', 'GRAM', 'STON/GRAM'],
+        ['tsTON', 'STON', 'tsTON/STON'],
+      ];
+      for (const [offer, ask, expectedPairId] of cases) {
+        resetSwapHistoryCache();
+        const state = createSwapViewState();
+        state.offerToken = offer;
+        state.askToken = ask;
+        const result =
+          expectedPairId === 'tsTON/STON'
+            ? null
+            : makeLiveHistory('7d', [
+                [1_800_000_000, 5],
+                [1_800_003_600, 5.1],
+              ]);
+        const fetchMock = jest.fn(async () => result);
+        const ctx = makeSwapCtx(state, 'mainnet', fetchMock);
+        redrawSwapChart(ctx);
+        await flushAsync();
+        expect(fetchMock).toHaveBeenCalledWith(expectedPairId, '7d', {
+          throwOnError: true,
+        });
+        if (expectedPairId === 'tsTON/STON') {
+          expect(dom.elements.get('swapChartOverlayTitle')!.textContent).toBe(
+            'Direct pool chart unavailable'
+          );
+        } else {
+          expect(dom.elements.get('swapChartSource')!.textContent).toBe('STON.fi · Live');
+          expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+        }
+      }
+    } finally {
+      dom.restore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1239,7 +1124,7 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
     const providerEnd = Math.floor(Date.UTC(2026, 11, 20, 12, 0, 0) / 1000);
     const history: LivePriceHistoryResult = {
       timeframe: '1y',
-      source: 'defillama',
+      source: 'geckoterminal',
       points: [{ timestampSec: providerEnd, price: 5.0 }],
     };
     const snapshot = makeLiveSnapshot(5.5, 6.0, 1, fetchedAt);
@@ -1256,7 +1141,7 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
       currentMetrics: (m: any) => computeMarketMetrics(m),
     } as unknown as TradeViewContext;
 
-    expect(poolChartSourceText(ctx, market)).toBe('DeFiLlama (ends Dec 20) + live');
+    expect(poolChartSourceText(ctx, market)).toBe('STON.fi · Live (ends Dec 20) + live');
     const series = priceSeriesForChart(ctx, market, history);
     expect(series).toHaveLength(2);
     expect(series[0]!.timestampSec).toBe(providerEnd);
@@ -1274,7 +1159,7 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
         livePriceHistory: { '0:1y': history },
       },
     } as unknown as TradeViewContext;
-    expect(poolChartSourceText(closeCtx, market)).toBe('DeFiLlama');
+    expect(poolChartSourceText(closeCtx, market)).toBe('STON.fi · Live');
   });
 
   it('app.css: pool chart canvas opts into vertical page scrolling with touch-action: pan-y', () => {
@@ -1752,6 +1637,358 @@ describe('ChartsAndSwapFixes: Wave 8 regressions', () => {
       expect(state.chartHoverNormX).toBeNull();
     } finally {
       dom.restore();
+    }
+  });
+});
+
+describe('Wave 9 STON swap pairs', () => {
+  it('swapView: resolves STON/USDT, STON/GRAM and tsTON/STON pairs and never falls back to GRAM/USDT', () => {
+    expect(swapPairForTokens('STON', 'USDT')).toMatchObject({
+      id: 'STON/USDT',
+      base: 'STON',
+      quote: 'USDT',
+      chartSupported: true,
+    });
+    expect(swapPairForTokens('USDT', 'STON').id).toBe('STON/USDT');
+    expect(swapPairForTokens('STON', 'GRAM')).toMatchObject({
+      id: 'STON/GRAM',
+      base: 'STON',
+      quote: 'GRAM',
+      chartSupported: true,
+    });
+    expect(swapPairForTokens('GRAM', 'STON').id).toBe('STON/GRAM');
+    expect(swapPairForTokens('tsTON', 'STON')).toMatchObject({
+      id: 'tsTON/STON',
+      base: 'tsTON',
+      quote: 'STON',
+      chartSupported: false,
+    });
+    expect(swapPairForTokens('STON', 'tsTON').id).toBe('tsTON/STON');
+
+    // Old behavior silently returned SWAP_PAIRS[0] (GRAM/USDT); unsupported
+    // pairs must fail loudly instead.
+    expect(() => swapPairForTokens('GRAM', 'GRAM')).toThrow(RangeError);
+    expect(() => swapPairForTokens('USDT', 'USDT')).toThrow(/Unsupported swap pair: USDT\/USDT/);
+    expect(() => swapPairForTokens('tsTON', 'tsTON')).toThrow(/Unsupported swap pair: tsTON\/tsTON/);
+
+    const snapshot = makeLiveSnapshot(5, 5.4, 1, 1_800_000_000);
+    snapshot.stonUsd = 0.3;
+    expect(resolveSwapPairLiveRate(snapshot, 'STON/USDT')).toBeCloseTo(0.3, 9);
+    expect(resolveSwapPairLiveRate(snapshot, 'STON/GRAM')).toBeCloseTo(0.3 / 5, 9);
+    expect(resolveSwapPairLiveRate(snapshot, 'tsTON/STON')).toBeCloseTo(5.4 / 0.3, 9);
+
+    const entry = (symbol: string, priceUsd: number) => ({
+      symbol,
+      priceUsd,
+      diff24hPct: null,
+      diff7dPct: null,
+      diff30dPct: null,
+      sources: ['stonfi'],
+      updatedAtSec: 1_800_000_000,
+    });
+    const entryOnly: LiveMarketPricesSnapshot = {
+      ...makeLiveSnapshot(5, 5.4, 1, 1_800_000_000),
+      STON: entry('STON', 0.4) as any,
+    };
+    expect(resolveSwapPairLiveRate(entryOnly, 'STON/USDT')).toBeCloseTo(0.4, 9);
+  });
+});
+
+describe('#65r hardening regressions', () => {
+  afterEach(() => {
+    clearLivePricesCache();
+    resetSwapHistoryCache();
+  });
+
+  it('livePrices: throwOnError rejects on HTTP 500 and forceRefresh guards stale responses', async () => {
+    const ohlcvBody = (rows: Array<Array<number | string>>) => ({
+      data: { id: 'pool', type: 'ohlcv_request_response', attributes: { ohlcv_list: rows } },
+    });
+    const serverErrFetch = (async () =>
+      jsonResponse({}, { ok: false, status: 500 })) as unknown as typeof fetch;
+    await expect(
+      fetchSwapPairPriceHistory('STON/USDT', '7d', {
+        fetchImpl: serverErrFetch,
+        throwOnError: true,
+      })
+    ).rejects.toThrow(/HTTP 500/);
+
+    clearLivePricesCache();
+    let resolveSlow!: (value: unknown) => void;
+    let resolveFast!: (value: unknown) => void;
+    let callIdx = 0;
+    const raceFetch = (async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveFast = resolve;
+      });
+    }) as unknown as typeof fetch;
+    const p1 = fetchLivePairPriceHistory(0, '7d', { fetchImpl: raceFetch });
+    const p2 = fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl: raceFetch,
+      forceRefresh: true,
+    });
+    resolveFast(
+      jsonResponse(
+        ohlcvBody([
+          [1_766_260_000, 6.0, 6.1, 5.9, 6.05, 10],
+          [1_766_263_600, 6.05, 6.2, 6.0, 6.15, 12],
+        ])
+      )
+    );
+    const fresh = await p2;
+    resolveSlow(
+      jsonResponse(
+        ohlcvBody([
+          [1_766_260_000, 4.0, 4.1, 3.9, 4.05, 10],
+          [1_766_263_600, 4.05, 4.2, 4.0, 4.15, 12],
+        ])
+      )
+    );
+    await p1;
+    const cached = await fetchLivePairPriceHistory(0, '7d', {
+      fetchImpl: raceFetch,
+    });
+    expect(cached).toBe(fresh);
+    expect(cached!.points[1]!.price).toBeCloseTo(6.15, 9);
+    expect(callIdx).toBe(2);
+  });
+
+  it('migrationPanel: rejects marketId >= 3 with clean unavailable error', () => {
+    const registryMarket = {
+      marketId: 3,
+      activeVersion: 2,
+      sunsetVersion: 1,
+      sunsetPoolAddr: `0:${'1'.repeat(64)}`,
+      activePoolAddr: `0:${'2'.repeat(64)}`,
+      activeCodeHash: 'a'.repeat(64),
+      migrationDeadline: 2_000_000_000,
+    };
+    const owner = `0:${'3'.repeat(64)}`;
+    expect(() =>
+      buildMigrationStep1ExitTx({
+        registryMarket,
+        asset: 'repay',
+        opId: 1n,
+        amount: 1_000_000n,
+        owner,
+        liveMode: true,
+        kytAllowed: true,
+      })
+    ).toThrow(/Execution unavailable for this market yet/);
+    expect(() =>
+      buildMigrationStep2DepositTx({
+        registryMarket,
+        asset: 'sup',
+        opId: 2n,
+        amount: 1_000_000n,
+        owner,
+        liveMode: true,
+        kytAllowed: true,
+      })
+    ).toThrow(/Execution unavailable for this market yet/);
+  });
+
+  it('localLedger: supports marketId >= 3 and normalizes GRAM/WTON/LST fallback prices', () => {
+    const market3: MarketTelemetry = {
+      ...DEMO_MARKETS[0]!,
+      marketId: 3,
+      name: 'STON / GRAM',
+      colSymbol: 'STON',
+      loanSymbol: 'GRAM',
+      lltvPct: 62.5,
+      oraclePriceUsd: 0,
+      pairPrice: 0,
+    };
+    const record = buildLocalTestAccountRecord(
+      `0:${'4'.repeat(64)}`,
+      {
+        wallet: { ton: 0, usdt: 0, tston: 0 },
+        positions: {
+          3: { colTokens: 100, supTokens: 0, debtTokens: 2, refundLoanTokens: 0, refundColTokens: 0 },
+        },
+        history: [],
+      } as any,
+      [...DEMO_MARKETS, market3],
+      null
+    );
+    const pos3 = record.positions.find((p) => p.marketId === 3);
+    expect(pos3).toBeDefined();
+    expect(pos3!.marketName).toBe('STON / GRAM');
+    // STON fallback $0.30 * 100 = $30; GRAM normalized to TON fallback $5.00 * 2 = $10;
+    // HF = (30 * 0.625) / 10 = 1.875.
+    expect(pos3!.healthFactor).toBeCloseTo(1.875, 4);
+  });
+
+  it('poolChart: draws OHLC liquidation line within wick range instead of edge tag', () => {
+    const series: PoolChartPoint[] = [
+      { timestampSec: 100, tvlUsd: 0, netFlowUsd: 0, volumeUsd: 10, supplyAprPct: 0, borrowAprPct: 0, priceUsd: 5.0, openUsd: 5.0, highUsd: 5.1, lowUsd: 4.9, utilizationPct: 0 },
+      { timestampSec: 200, tvlUsd: 0, netFlowUsd: 0, volumeUsd: 12, supplyAprPct: 0, borrowAprPct: 0, priceUsd: 5.1, openUsd: 5.0, highUsd: 5.2, lowUsd: 4.2, utilizationPct: 0 },
+    ];
+    const rec = createRecordingChartContext();
+    drawPoolChart(rec.ctx, {
+      width: 360,
+      height: 200,
+      series,
+      metric: 'price',
+      timeframe: '1h',
+      lang: 'en',
+      lineStyle: 'candles',
+      showVolume: false,
+      showGrid: false,
+      showLastLine: false,
+      liquidationPrice: 4.4,
+      liquidationLabel: 'Liq 4.40',
+    });
+    expect(rec.calls.fillTexts.some((t) => t.includes('↓'))).toBe(false);
+    expect(rec.calls.fillTexts.some((t) => t.includes('Liq 4.40'))).toBe(true);
+    // Horizontal liquidation line spans the plot width.
+    expect(
+      rec.calls.strokes.some((s) => {
+        if (s.path.length !== 2) return false;
+        const [a, b] = s.path;
+        return (
+          a!.type === 'move' &&
+          b!.type === 'line' &&
+          a!.y === b!.y &&
+          Math.abs(Number(b!.x) - Number(a!.x)) > 100
+        );
+      })
+    ).toBe(true);
+  });
+
+  it('tradeView & apiClient: unknown market HF target fails closed and pairPrice is 0 without loan USD price', () => {
+    const market3: MarketTelemetry = {
+      ...DEMO_MARKETS[0]!,
+      marketId: 3,
+      colSymbol: 'STON',
+      loanSymbol: 'GRAM',
+      oraclePriceUsd: 0.35,
+      pairPrice: undefined,
+    };
+    const metrics = computeMarketMetrics(market3);
+    expect(metrics.oraclePairPrice).toBe(0);
+
+    expect(hfClassFromWad(1_020_000_000_000_000_000n, null)).toBe('');
+    expect(hfClassFromWad(900_000_000_000_000_000n, null)).toBe('danger');
+
+    const ctx = {
+      state: { mode: 'mainnet', livePrices: null },
+      tr: (_ru: string, en: string) => en,
+    } as unknown as TradeViewContext;
+    const hfPres = computeHfPresentation(ctx, market3, {
+      pool: {} as any,
+      position: {} as any,
+      prices: {} as any,
+      record: null,
+      authoritativeHfWad: null,
+      simulatorPreview: true,
+    });
+    expect(hfPres.hfTarget).toBeNull();
+  });
+
+  it('tradeView: style dropdown exposes candles, hollow and bars and OHLC live bridge carries OHLC', () => {
+    const origDocument = (globalThis as { document?: unknown }).document;
+    const makeEl = (tag: string): any => {
+      const node: any = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        className: '',
+        textContent: '',
+        hidden: false,
+        children: [],
+        attributes: {},
+        append(...items: any[]) {
+          for (const item of items) node.children.push(item);
+        },
+        replaceChildren(...items: any[]) {
+          node.children = [...items];
+        },
+        setAttribute(k: string, v: string) {
+          node.attributes[k] = v;
+        },
+        addEventListener() {},
+        classList: { add() {}, remove() {}, toggle() {} },
+      };
+      return node;
+    };
+    (globalThis as { document?: unknown }).document = {
+      createElement: makeEl,
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (t: string) => ({ textContent: t, children: [] }),
+    };
+    try {
+      const ctx = {
+        state: {
+          mode: 'mainnet',
+          lang: 'en',
+          chartMetric: 'price',
+          chartTimeframe: '7d',
+          chartLineStyle: 'candles',
+          chartOpenPopover: 'style',
+          chartOptions: {
+            logScale: false,
+            showVolume: false,
+            showGrid: true,
+            showLastLine: true,
+            showMa7: false,
+            showEma20: false,
+          },
+          livePrices: makeLiveSnapshot(5.2, 5.6, 1, 1_800_000_000),
+          livePriceHistory: {},
+          selectedMarketId: 0,
+        },
+        tr: (_ru: string, en: string) => en,
+        currentMetrics: (m: any) => computeMarketMetrics(m),
+        onChartModeSelect: () => undefined,
+        onTimeframeSelect: () => undefined,
+        onChartPopoverToggle: () => undefined,
+        onChartLineStyleSelect: () => undefined,
+        onChartOptionToggle: () => undefined,
+        onChartZoomReset: () => undefined,
+      } as unknown as TradeViewContext;
+      const card = buildExchangeChartCard(ctx, DEMO_MARKETS[0]!);
+      const ids: string[] = [];
+      const walk = (n: any) => {
+        if (!n) return;
+        if (n.id) ids.push(n.id);
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(card);
+      expect(ids).toEqual(
+        expect.arrayContaining([
+          'chart-style-opt-area',
+          'chart-style-opt-line',
+          'chart-style-opt-step',
+          'chart-style-opt-candles',
+          'chart-style-opt-hollow',
+          'chart-style-opt-bars',
+        ])
+      );
+
+      const history: LivePriceHistoryResult = {
+        timeframe: '7d',
+        source: 'geckoterminal',
+        points: [
+          { timestampSec: 1_799_996_400, price: 5.0, open: 4.9, high: 5.1, low: 4.85, volumeUsd: 10 },
+        ],
+      };
+      const bridged = priceSeriesForChart(ctx, DEMO_MARKETS[0]!, history);
+      expect(bridged).toHaveLength(2);
+      expect(bridged[1]).toMatchObject({
+        timestampSec: 1_800_000_000,
+        openUsd: 5.0,
+        highUsd: 5.2,
+        lowUsd: 5.0,
+        priceUsd: 5.2,
+      });
+    } finally {
+      (globalThis as { document?: unknown }).document = origDocument;
     }
   });
 });

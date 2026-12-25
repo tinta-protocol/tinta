@@ -45,7 +45,7 @@ use aegis_core::ton::payloads::{
     MAX_COINS, MIN_OP_GAS_LIQ,
 };
 pub use aegis_core::ton::payloads::build_claim_refund_body;
-use aegis_core::ton::registry::ProtocolRegistryClient;
+use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
 use aegis_core::ton::rpc::{AegisTonRpc, TonRpcTransport, ToncenterConfig, ToncenterTransport};
 use aegis_core::{Cell, OracleProof, U256};
 use async_trait::async_trait;
@@ -57,8 +57,125 @@ use crate::policy::{
 
 pub const DEFAULT_MAX_RELATIVE_SPREAD_WAD: u128 = 50_000_000_000_000_000; // 5%
 pub const DEFAULT_GAS_COST_USD_WAD: u128 = 50_000_000_000_000_000; // $0.05
+/// Dynamic off-chain market ceiling: markets 0..=31 are supported.
+pub const MAX_MARKET_COUNT: usize = 32;
 /// Strict JSON input cap for watchlist / oracle bundle files (4 MiB).
 pub const MAX_LOCAL_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Explicit off-chain market config lookup supporting markets 0..=31.
+///
+/// Canonical markets `0..=2` use the core risk/feed/decimals config. Optional
+/// markets `>= 3` MUST NOT clone Market 0's TON/USD feed ids/decimals/LLTV/IRM:
+/// when no explicit config exists they return `None` and callers fail closed
+/// (skip scanning/pre-flight), while static pool/wallet configuration remains
+/// safe (H2).
+fn liquidator_market_config(market_id: u16) -> Option<MarketConfig> {
+    if (market_id as usize) >= MAX_MARKET_COUNT {
+        return None;
+    }
+    aegis_core::liquidation::market_config(market_id).ok()
+}
+
+/// Explicit optional-market ids (3..=31) from static pool/wallet config.
+/// A generic `LIQUIDATOR_JETTON_WALLET_ADDRESS` fills every slot with the same
+/// wallet and must not turn into 29 optional registry probes; only explicit
+/// per-market differences are treated as configured optional markets (M1/M2).
+fn explicit_optional_wallet_markets<F>(wallet_at: F) -> BTreeSet<u16>
+where
+    F: Fn(u16) -> Option<TonAddress>,
+{
+    let fallback = wallet_at(0).filter(|w| wallet_at(1) == Some(*w) && wallet_at(2) == Some(*w));
+    let mut filled: Vec<(u16, TonAddress)> = Vec::new();
+    for market_id in 3..MAX_MARKET_COUNT as u16 {
+        if let Some(w) = wallet_at(market_id) {
+            filled.push((market_id, w));
+        }
+    }
+    if filled.len() == MAX_MARKET_COUNT - 3 && fallback.is_some() {
+        return filled
+            .into_iter()
+            .filter_map(|(market_id, w)| {
+                if Some(w) != fallback {
+                    Some(market_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    filled.into_iter().map(|(market_id, _)| market_id).collect()
+}
+
+fn configured_optional_market_ids(config: &LiquidatorConfig) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    for market_id in 3..MAX_MARKET_COUNT as u16 {
+        if config
+            .market_pool_addresses
+            .get(market_id as usize)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            out.insert(market_id);
+        }
+    }
+    for &market_id in &config.explicit_jetton_wallet_markets {
+        if (3..MAX_MARKET_COUNT as u16).contains(&market_id) {
+            out.insert(market_id);
+        }
+    }
+    out
+}
+
+fn required_live_jetton_wallets(
+    config: &LiquidatorConfig,
+    markets: &[(u16, TonAddress)],
+    registry_mode: bool,
+) -> CoreResult<Vec<(u16, TonAddress)>> {
+    let mut required_markets: BTreeSet<u16> = if registry_mode {
+        [0u16, 1, 2].into_iter().collect()
+    } else {
+        markets.iter().map(|(market_id, _)| *market_id).collect()
+    };
+    if registry_mode {
+        for (market_id, _) in markets {
+            required_markets.insert(*market_id);
+        }
+    }
+    // M2: wallet-only optional markets (e.g. registry-discovered market 3
+    // configured explicitly via LIQUIDATOR_JETTON_WALLET_MARKET_3) must be
+    // included without dragging in generic-fallback slots 3..31.
+    for &market_id in &config.explicit_jetton_wallet_markets {
+        if (market_id as usize) < MAX_MARKET_COUNT {
+            required_markets.insert(market_id);
+        }
+    }
+    let mut jetton_wallets = Vec::with_capacity(required_markets.len());
+    for market_id in required_markets {
+        let idx = market_id as usize;
+        if idx >= MAX_MARKET_COUNT {
+            return Err(CoreError::Config(format!(
+                "marketId {market_id} out of supported range 0..=31"
+            )));
+        }
+        let jw = config
+            .jetton_wallet_addresses
+            .get(idx)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                CoreError::Config(format!(
+                    "missing liquidator jetton wallet for market {market_id}"
+                ))
+            })?;
+        jetton_wallets.push((market_id, jw));
+    }
+    if !registry_mode {
+        let allowed: BTreeSet<u16> = markets.iter().map(|(market_id, _)| *market_id).collect();
+        jetton_wallets.retain(|(market_id, _)| allowed.contains(market_id));
+    }
+    Ok(jetton_wallets)
+}
 
 // ============================================================================
 // Configuration
@@ -84,14 +201,18 @@ pub struct LiquidatorConfig {
     pub rpc_api_key: Option<String>,
     /// Legacy single-market pool address (market 0 alias).
     pub pool_address: Option<TonAddress>,
-    /// Per-market IsolatedPool addresses for markets 0, 1 and 2.
-    pub market_pool_addresses: [Option<TonAddress>; 3],
+    /// Dynamic marketId-indexed IsolatedPool addresses (markets 0..=31).
+    pub market_pool_addresses: Vec<Option<TonAddress>>,
     pub watchlist_path: Option<PathBuf>,
     pub oracle_bundle_path: Option<PathBuf>,
     /// Safe default is `true`; live broadcasting is opt-in via `LIQUIDATOR_DRY_RUN=false`.
     pub dry_run: bool,
     pub wallet_address: Option<TonAddress>,
-    pub jetton_wallet_addresses: [Option<TonAddress>; 3],
+    /// Dynamic marketId-indexed liquidator loan jetton wallets (markets 0..=31).
+    pub jetton_wallet_addresses: Vec<Option<TonAddress>>,
+    /// Markets whose wallet came from an explicit `LIQUIDATOR_JETTON_WALLET_MARKET_{i}`
+    /// env override rather than the generic `LIQUIDATOR_JETTON_WALLET_ADDRESS` fallback.
+    pub explicit_jetton_wallet_markets: BTreeSet<u16>,
     pub signer_hook_path: Option<PathBuf>,
     pub signer_hook_timeout_ms: u64,
     pub forward_ton_amount: u128,
@@ -112,6 +233,10 @@ impl std::fmt::Debug for LiquidatorConfig {
             .field("dry_run", &self.dry_run)
             .field("wallet_address", &self.wallet_address)
             .field("jetton_wallet_addresses", &self.jetton_wallet_addresses)
+            .field(
+                "explicit_jetton_wallet_markets",
+                &self.explicit_jetton_wallet_markets,
+            )
             .field("signer_hook_path", &self.signer_hook_path)
             .field("signer_hook_timeout_ms", &self.signer_hook_timeout_ms)
             .field("protocol_registry_address", &self.protocol_registry_address)
@@ -230,11 +355,23 @@ pub fn validate_live_liquidator_config(config: &LiquidatorConfig) -> CoreResult<
             "LIQUIDATOR_WALLET_ADDRESS must be Basechain (wc=0)".to_string(),
         ));
     }
-    let required_markets: Vec<u16> = if config.protocol_registry_address.is_some() {
-        vec![0, 1, 2]
+    let mut required_markets: BTreeSet<u16> = if config.protocol_registry_address.is_some() {
+        [0u16, 1, 2].into_iter().collect()
     } else {
         markets.iter().map(|(market_id, _)| *market_id).collect()
     };
+    if config.protocol_registry_address.is_some() {
+        for (market_id, _) in &markets {
+            required_markets.insert(*market_id);
+        }
+    }
+    // M2: validate wallet-only optional markets (including registry-discovered
+    // market 3 configured explicitly via LIQUIDATOR_JETTON_WALLET_MARKET_3).
+    for &market_id in &config.explicit_jetton_wallet_markets {
+        if (market_id as usize) < MAX_MARKET_COUNT {
+            required_markets.insert(market_id);
+        }
+    }
     for market_id in required_markets {
         let idx = market_id as usize;
         let Some(jw) = config.jetton_wallet_addresses.get(idx).copied().flatten() else {
@@ -331,22 +468,20 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         .get("RPC_ENDPOINT")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let market_names = [
-        "POOL_ADDRESS_MARKET_0",
-        "POOL_ADDRESS_MARKET_1",
-        "POOL_ADDRESS_MARKET_2",
-    ];
+    let market_names: Vec<String> = (0..MAX_MARKET_COUNT)
+        .map(|i| format!("POOL_ADDRESS_MARKET_{i}"))
+        .collect();
     let market_values: Vec<String> = market_names
         .iter()
         .map(|n| {
-            env.get(*n)
+            env.get(n)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         })
         .collect();
     let any_market = market_values.iter().any(|v| !v.is_empty());
-    let all_market = market_values.iter().all(|v| !v.is_empty());
-    if any_market && !all_market {
+    let core_market = (0..3).all(|i| !market_values[i].is_empty());
+    if any_market && !core_market {
         return Err(CoreError::Config(
             "POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set"
                 .to_string(),
@@ -361,7 +496,7 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         &["PROTOCOL_REGISTRY_ADDRESS"],
         "protocol registry address",
     )?;
-    let has_any_pool = all_market || !legacy_pool_raw.is_empty() || protocol_registry_address.is_some();
+    let has_any_pool = any_market || !legacy_pool_raw.is_empty() || protocol_registry_address.is_some();
     if rpc_raw.is_empty() != !has_any_pool {
         return Err(CoreError::Config(
             "RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)".to_string(),
@@ -372,10 +507,13 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
     } else {
         Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
     };
-    let mut market_pool_addresses: [Option<TonAddress>; 3] = [None, None, None];
+    let mut market_pool_addresses: Vec<Option<TonAddress>> = vec![None; MAX_MARKET_COUNT];
     let mut pool_address: Option<TonAddress> = None;
-    if all_market {
+    if any_market {
         for (i, raw) in market_values.iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
             let addr = TonAddress::parse_basechain(raw).map_err(|e| {
                 CoreError::Config(format!("Environment variable {}: {e}", market_names[i]))
             })?;
@@ -426,18 +564,18 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         &["LIQUIDATOR_JETTON_WALLET_ADDRESS"],
         "liquidator loan jetton wallet",
     )?;
-    let mut jetton_wallet_addresses: [Option<TonAddress>; 3] = [None, None, None];
-    let jetton_names = [
-        "LIQUIDATOR_JETTON_WALLET_MARKET_0",
-        "LIQUIDATOR_JETTON_WALLET_MARKET_1",
-        "LIQUIDATOR_JETTON_WALLET_MARKET_2",
-    ];
-    for i in 0..3 {
+    let mut jetton_wallet_addresses: Vec<Option<TonAddress>> = vec![None; MAX_MARKET_COUNT];
+    let mut explicit_jetton_wallet_markets: BTreeSet<u16> = BTreeSet::new();
+    for i in 0..MAX_MARKET_COUNT {
+        let name = format!("LIQUIDATOR_JETTON_WALLET_MARKET_{i}");
         let per_market = optional_basechain_env_alias(
             env,
-            &[jetton_names[i]],
+            &[name.as_str()],
             "liquidator loan jetton wallet",
         )?;
+        if per_market.is_some() {
+            explicit_jetton_wallet_markets.insert(i as u16);
+        }
         jetton_wallet_addresses[i] = per_market.or(generic_jetton_wallet);
     }
     let signer_hook_path = optional_path_env_alias(
@@ -481,6 +619,7 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         dry_run,
         wallet_address,
         jetton_wallet_addresses,
+        explicit_jetton_wallet_markets,
         signer_hook_path,
         signer_hook_timeout_ms,
         forward_ton_amount,
@@ -852,6 +991,9 @@ pub struct LiveTonBroadcaster {
     markets: BTreeMap<(u16, String), LiveMarketBinding>,
     jetton_wallets: BTreeMap<u16, TonAddress>,
     configured_markets: BTreeSet<u16>,
+    /// Explicitly configured optional markets (3..=31) resolved through the
+    /// ProtocolRegistry in addition to canonical 0..=2 (M1).
+    optional_market_ids: BTreeSet<u16>,
     registry_client: Option<ProtocolRegistryClient>,
     feed_provider: Arc<dyn OracleFeedProvider>,
     forward_ton_amount: u128,
@@ -943,11 +1085,36 @@ impl LiveTonBroadcaster {
             ));
         }
         let jw_map: BTreeMap<u16, TonAddress> = jetton_wallets.into_iter().collect();
+        let mut optional_market_ids: BTreeSet<u16> = market_pools
+            .iter()
+            .filter_map(|(market_id, _)| {
+                if (3..MAX_MARKET_COUNT as u16).contains(market_id) {
+                    Some(*market_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        optional_market_ids
+            .extend(explicit_optional_wallet_markets(|id| jw_map.get(&id).copied()));
         let mut markets = BTreeMap::new();
         let mut configured_markets = BTreeSet::new();
         let mut seen_pools = BTreeSet::new();
         for (market_id, pool_address) in market_pools {
-            let _ = aegis_core::liquidation::market_config(market_id)?;
+            let Some(_) = liquidator_market_config(market_id) else {
+                if market_id >= 3 {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "skipping pool for optional market {market_id}: no explicit risk/feed/decimals config (degraded fail-closed)"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(CoreError::invalid(format!(
+                    "missing explicit risk/feed/decimals config for canonical market {market_id}"
+                )));
+            };
             if !pool_address.is_basechain() {
                 return Err(CoreError::Address(format!(
                     "pool address for market {market_id} must be Basechain (wc=0)"
@@ -990,15 +1157,26 @@ impl LiveTonBroadcaster {
                 configured_markets.insert(market_id);
             }
             for market_id in jw_map.keys() {
-                if *market_id >= 3 {
+                if (*market_id as usize) >= MAX_MARKET_COUNT {
                     return Err(CoreError::invalid(format!(
-                        "jetton wallet configured for unconfigured market {market_id}"
+                        "jetton wallet configured for unsupported market {market_id}"
                     )));
                 }
+                // Optional markets 3..=31 configured with a wallet are valid in
+                // registry auto-discovery mode.
+                configured_markets.insert(*market_id);
             }
         } else {
             for market_id in jw_map.keys() {
-                if !configured_markets.contains(market_id) {
+                if (*market_id as usize) >= MAX_MARKET_COUNT {
+                    return Err(CoreError::invalid(format!(
+                        "jetton wallet configured for unsupported market {market_id}"
+                    )));
+                }
+                // Optional markets >= 3 without explicit risk config are
+                // fail-closed at pre-flight (never scored with Market 0 feeds);
+                // keeping their wallet mapping is safe (M2).
+                if *market_id < 3 && !configured_markets.contains(market_id) {
                     return Err(CoreError::invalid(format!(
                         "jetton wallet configured for unconfigured market {market_id}"
                     )));
@@ -1017,11 +1195,26 @@ impl LiveTonBroadcaster {
             markets,
             jetton_wallets: jw_map,
             configured_markets,
+            optional_market_ids,
             registry_client,
             feed_provider,
             forward_ton_amount,
             op_id_next: AtomicU64::new(seed.max(1)),
         })
+    }
+
+    /// Explicitly opts optional market ids (3..=31) into ProtocolRegistry
+    /// resolution for refund sweeps (canonical 0..=2 always resolved).
+    pub fn with_optional_markets<I>(mut self, market_ids: I) -> Self
+    where
+        I: IntoIterator<Item = u16>,
+    {
+        for market_id in market_ids {
+            if (3..MAX_MARKET_COUNT as u16).contains(&market_id) {
+                self.optional_market_ids.insert(market_id);
+            }
+        }
+        self
     }
 
     pub fn with_protocol_registry(mut self, registry_address: TonAddress) -> CoreResult<Self> {
@@ -1039,6 +1232,19 @@ impl LiveTonBroadcaster {
                 )));
             }
             self.configured_markets.insert(market_id);
+        }
+        for (market_id, jw) in &self.jetton_wallets {
+            if (*market_id as usize) >= MAX_MARKET_COUNT {
+                return Err(CoreError::invalid(format!(
+                    "jetton wallet configured for unsupported market {market_id}"
+                )));
+            }
+            if !jw.is_basechain() {
+                return Err(CoreError::Address(format!(
+                    "liquidator jetton wallet for market {market_id} must be Basechain (wc=0)"
+                )));
+            }
+            self.configured_markets.insert(*market_id);
         }
         Ok(self)
     }
@@ -1068,7 +1274,11 @@ impl LiveTonBroadcaster {
     ) -> CoreResult<(u16, aegis_core::liquidation::MarketConfig)> {
         let market_id = u16::try_from(candidate.market_id)
             .map_err(|_| CoreError::invalid("candidate marketId out of u16 range"))?;
-        let market = aegis_core::liquidation::market_config(market_id)?;
+        let market = liquidator_market_config(market_id).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "market {market_id} lacks explicit risk/feed/decimals config (fail-closed)"
+            ))
+        })?;
         if !self.configured_markets.contains(&market_id) {
             return Err(CoreError::invalid(format!(
                 "market {market_id} is not configured in LiveTonBroadcaster"
@@ -1438,7 +1648,12 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                 .or_insert((binding.pool_address, Some(*mid)));
         }
         if let Some(registry) = &self.registry_client {
-            let snapshot = registry.resolve_markets(&[0, 1, 2]).await?;
+            let snapshot = resolve_registry_markets_selected(
+                registry,
+                self.optional_market_ids.iter().copied(),
+                "aegis-liquidator",
+            )
+            .await?;
             for m in &snapshot.markets {
                 pools
                     .entry(m.active.pool_addr.to_raw_string())
@@ -1992,6 +2207,9 @@ pub struct MultiMarketScanningProvider {
     transport: Arc<dyn TonRpcTransport>,
     markets: tokio::sync::Mutex<Vec<MarketBinding>>,
     registry_client: Option<ProtocolRegistryClient>,
+    /// Explicitly configured optional markets (3..=31) resolved through the
+    /// ProtocolRegistry alongside canonical 0..=2 (M1).
+    optional_market_ids: BTreeSet<u16>,
     retired_sunset: tokio::sync::Mutex<BTreeSet<String>>,
     discovery: tokio::sync::Mutex<PositionDiscovery>,
     static_targets: Vec<PositionTarget>,
@@ -2090,10 +2308,14 @@ impl MultiMarketScanningProvider {
             ));
         }
         let mut bindings = Vec::with_capacity(market_pools.len());
+        let mut optional_market_ids: BTreeSet<u16> = BTreeSet::new();
         let mut seen_markets = BTreeSet::new();
         let mut seen_pools = BTreeSet::new();
         let mut subscriptions = Vec::with_capacity(market_pools.len());
         for (market_id, pool_address) in market_pools {
+            if (3..MAX_MARKET_COUNT as u16).contains(&market_id) {
+                optional_market_ids.insert(market_id);
+            }
             if !allow_multiple_per_market && !seen_markets.insert(market_id) {
                 return Err(CoreError::invalid(format!(
                     "duplicate market {market_id} in MultiMarketScanningProvider"
@@ -2102,7 +2324,20 @@ impl MultiMarketScanningProvider {
             if !seen_pools.insert((market_id, pool_address.to_raw_string())) {
                 continue;
             }
-            let market = aegis_core::liquidation::market_config(market_id)?;
+            let Some(market) = liquidator_market_config(market_id) else {
+                if market_id >= 3 {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "skipping risk scanning for optional market {market_id}: no explicit risk/feed/decimals config (degraded fail-closed)"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(CoreError::invalid(format!(
+                    "missing explicit risk/feed/decimals config for canonical market {market_id}"
+                )));
+            };
             if !pool_address.is_basechain() {
                 return Err(CoreError::Address(format!(
                     "pool address for market {market_id} must be Basechain (wc=0)"
@@ -2121,24 +2356,44 @@ impl MultiMarketScanningProvider {
             });
         }
         let known_markets: BTreeSet<u16> = if registry_client.is_some() {
-            (0u16..3).collect()
+            (0u16..MAX_MARKET_COUNT as u16).collect()
         } else {
             bindings.iter().map(|b| b.market.market_id).collect()
         };
-        for t in &targets {
+        let mut active_targets = Vec::with_capacity(targets.len());
+        for t in targets {
             if !known_markets.contains(&t.market_id) {
                 return Err(CoreError::invalid(format!(
                     "watchlist target market {} is not configured in provider",
                     t.market_id
                 )));
             }
-            let _ = aegis_core::liquidation::market_config(t.market_id)?;
+            if (3..MAX_MARKET_COUNT as u16).contains(&t.market_id) {
+                optional_market_ids.insert(t.market_id);
+            }
+            if liquidator_market_config(t.market_id).is_none() {
+                if t.market_id >= 3 {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "skipping watchlist target for optional market {}: no explicit risk/feed/decimals config (degraded fail-closed)",
+                            t.market_id
+                        ),
+                    );
+                    continue;
+                }
+                return Err(CoreError::invalid(format!(
+                    "missing explicit risk/feed/decimals config for canonical market {}",
+                    t.market_id
+                )));
+            }
             if !t.position_address.is_basechain() {
                 return Err(CoreError::Address(
                     "watchlist position address must be Basechain (wc=0)".to_string(),
                 ));
             }
             let _ = TonAddress::parse_basechain(&t.owner)?;
+            active_targets.push(t);
         }
         let discovery =
             PositionDiscovery::new(transport.clone(), subscriptions, discovery_config)?;
@@ -2147,9 +2402,10 @@ impl MultiMarketScanningProvider {
             transport,
             markets: tokio::sync::Mutex::new(bindings),
             registry_client,
+            optional_market_ids,
             retired_sunset: tokio::sync::Mutex::new(BTreeSet::new()),
             discovery: tokio::sync::Mutex::new(discovery),
-            static_targets: targets,
+            static_targets: active_targets,
             feed_provider,
             max_oracle_age_sec,
             max_relative_spread_wad,
@@ -2158,6 +2414,20 @@ impl MultiMarketScanningProvider {
             wallet_address: None,
             max_tracked_positions,
         })
+    }
+
+    /// Explicitly opts optional market ids (3..=31) into ProtocolRegistry
+    /// resolution in addition to canonical 0..=2 (M1).
+    pub fn with_optional_markets<I>(mut self, market_ids: I) -> Self
+    where
+        I: IntoIterator<Item = u16>,
+    {
+        for market_id in market_ids {
+            if (3..MAX_MARKET_COUNT as u16).contains(&market_id) {
+                self.optional_market_ids.insert(market_id);
+            }
+        }
+        self
     }
 
     pub fn with_min_gas_reserve_nano(mut self, min_gas_reserve_nano: u128) -> Self {
@@ -2182,12 +2452,35 @@ impl MultiMarketScanningProvider {
         let Some(client) = &self.registry_client else {
             return Ok(self.markets.lock().await.clone());
         };
-        let snapshot = client.resolve_markets(&[0, 1, 2]).await?;
+        let snapshot = resolve_registry_markets_selected(
+            client,
+            self.optional_market_ids.iter().copied(),
+            "aegis-liquidator",
+        )
+        .await?;
         let mut new_bindings = Vec::new();
         let mut subscriptions = Vec::new();
         let mut seen = BTreeSet::new();
         for m in &snapshot.markets {
-            let market = aegis_core::liquidation::market_config(m.market_id)?;
+            if (m.market_id as usize) >= MAX_MARKET_COUNT {
+                continue;
+            }
+            let Some(market) = liquidator_market_config(m.market_id) else {
+                if m.market_id >= 3 {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "skipping registry risk scan for optional market {}: no explicit risk/feed/decimals config (degraded fail-closed)",
+                            m.market_id
+                        ),
+                    );
+                    continue;
+                }
+                return Err(CoreError::invalid(format!(
+                    "missing explicit risk/feed/decimals config for canonical market {}",
+                    m.market_id
+                )));
+            };
             let active_key = (m.market_id, m.active.pool_addr.to_raw_string());
             if seen.insert(active_key) {
                 let rpc =
@@ -2820,6 +3113,7 @@ pub fn build_daemon_from_env(
                     Some(path) => load_watchlist_file(path)?,
                     None => Vec::new(),
                 };
+                let optional_market_ids = configured_optional_market_ids(config);
                 let provider: Arc<dyn LiquidationOpportunityProvider> =
                     if let Some(registry) = config.protocol_registry_address {
                         Arc::new(
@@ -2833,6 +3127,7 @@ pub fn build_daemon_from_env(
                                 config.max_relative_spread_wad,
                                 config.gas_cost_usd_wad,
                             )?
+                            .with_optional_markets(optional_market_ids.iter().copied())
                             .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
                             .with_wallet_address(config.wallet_address),
                         )
@@ -2848,6 +3143,7 @@ pub fn build_daemon_from_env(
                                 config.max_relative_spread_wad,
                                 config.gas_cost_usd_wad,
                             )?
+                            .with_optional_markets(optional_market_ids.iter().copied())
                             .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
                             .with_wallet_address(config.wallet_address),
                         )
@@ -2870,32 +3166,22 @@ pub fn build_daemon_from_env(
                         CommandBocSigner::new(signer_path)?
                             .with_timeout_ms(config.signer_hook_timeout_ms)?,
                     );
-                    let required_markets: Vec<u16> =
-                        if config.protocol_registry_address.is_some() {
-                            vec![0, 1, 2]
-                        } else {
-                            markets.iter().map(|(m, _)| *m).collect()
-                        };
-                    let mut jetton_wallets = Vec::with_capacity(required_markets.len());
-                    for market_id in required_markets {
-                        let jw = config.jetton_wallet_addresses[market_id as usize]
-                            .ok_or_else(|| {
-                                CoreError::Config(format!(
-                                    "missing liquidator jetton wallet for market {market_id}"
-                                ))
-                            })?;
-                        jetton_wallets.push((market_id, jw));
-                    }
+                    let registry_mode = config.protocol_registry_address.is_some();
+                    let jetton_wallets =
+                        required_live_jetton_wallets(config, &markets, registry_mode)?;
                     if let Some(registry) = config.protocol_registry_address {
-                        Arc::new(LiveTonBroadcaster::new_with_registry(
-                            transport.clone(),
-                            signer,
-                            wallet,
-                            registry,
-                            jetton_wallets,
-                            feeds.clone(),
-                            config.forward_ton_amount,
-                        )?)
+                        Arc::new(
+                            LiveTonBroadcaster::new_with_registry(
+                                transport.clone(),
+                                signer,
+                                wallet,
+                                registry,
+                                jetton_wallets,
+                                feeds.clone(),
+                                config.forward_ton_amount,
+                            )?
+                            .with_optional_markets(optional_market_ids.iter().copied()),
+                        )
                     } else {
                         Arc::new(LiveTonBroadcaster::new(
                             transport.clone(),
@@ -2976,12 +3262,13 @@ mod tests {
             rpc_endpoint: None,
             rpc_api_key: None,
             pool_address: None,
-            market_pool_addresses: [None, None, None],
+            market_pool_addresses: vec![None; MAX_MARKET_COUNT],
             watchlist_path: None,
             oracle_bundle_path: None,
             dry_run: true,
             wallet_address: None,
-            jetton_wallet_addresses: [None, None, None],
+            jetton_wallet_addresses: vec![None; MAX_MARKET_COUNT],
+            explicit_jetton_wallet_markets: BTreeSet::new(),
             signer_hook_path: None,
             signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
             forward_ton_amount: MIN_OP_GAS_LIQ,
@@ -4619,6 +4906,39 @@ mod tests {
         }
     }
 
+    struct LiquidatorOptionalMarketErrorTransport {
+        inner: Arc<RegistryLiquidatorTransport>,
+        fail_market: u16,
+        requested_markets: Mutex<Vec<u16>>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for LiquidatorOptionalMarketErrorTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if *address == self.inner.registry && method == "getLatestMarketVersion" {
+                if let Some(StackValue::Int(i)) = stack.first() {
+                    if let Ok(mid) = i.to_u16() {
+                        self.requested_markets.lock().unwrap().push(mid);
+                        if mid == self.fail_market {
+                            return Err(CoreError::RpcTransport(format!(
+                                "optional market {mid} RPC error"
+                            )));
+                        }
+                    }
+                }
+            }
+            self.inner.run_get_method(address, method, stack).await
+        }
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+            self.inner.send_boc(boc).await
+        }
+    }
+
     trait StackIntTestExt {
         fn int_for_test(&self) -> aegis_core::ton::stack::TonInt;
     }
@@ -4719,6 +5039,63 @@ mod tests {
         assert!(
             err.to_string().contains("B_total"),
             "expected sunset B_total refusal, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_optional_market_rpc_error_does_not_abort_canonical_scan() {
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let active0 = TonAddress::new(0, [0x11; 32]);
+        let sunset0 = TonAddress::new(0, [0x12; 32]);
+        let active1 = TonAddress::new(0, [0x21; 32]);
+        let active2 = TonAddress::new(0, [0x31; 32]);
+        let pos = TonAddress::new(0, [0x41; 32]);
+        let owner_hash = [0x51u8; 32];
+        let inner = Arc::new(RegistryLiquidatorTransport {
+            registry,
+            active0,
+            sunset0,
+            active1,
+            active2,
+            position: pos,
+            owner_hash,
+            sunset_b_total: Mutex::new(1_000_000_000_000_000_000),
+            now_ts: now as u32,
+            sends: Mutex::new(Vec::new()),
+            methods: Mutex::new(Vec::new()),
+        });
+        let transport = Arc::new(LiquidatorOptionalMarketErrorTransport {
+            inner,
+            fail_market: 3,
+            requested_markets: Mutex::new(Vec::new()),
+        });
+        let feeds = Arc::new(StaticFeedProvider::new(liquidator_feeds(now)));
+        let targets = vec![PositionTarget {
+            market_id: 0,
+            owner: owner_raw(5),
+            position_address: pos,
+        }];
+        let provider = MultiMarketScanningProvider::new_with_registry(
+            transport.clone(),
+            registry,
+            DiscoveryConfig::default(),
+            targets,
+            feeds,
+            120,
+            DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+            DEFAULT_GAS_COST_USD_WAD,
+        )
+        .unwrap()
+        .with_optional_markets([3u16]);
+        let candidates = provider.list_candidates(now).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].market_id, 0);
+        let requested = transport.requested_markets.lock().unwrap().clone();
+        assert!(requested.contains(&3), "optional market 3 must be probed");
+        assert!(
+            requested.iter().all(|id| *id <= 3),
+            "must not poll unconfigured 4..31: {requested:?}"
         );
     }
 
@@ -4896,6 +5273,150 @@ mod tests {
         assert_eq!(loan.read_uint_bits(96, 1).unwrap().low_u64(), 0);
     }
 
+    #[test]
+    fn market_id_three_optional_pools_and_wallets_are_supported() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("signer-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho bad").unwrap();
+        let feeds_path = dir.path().join("feeds.json");
+        std::fs::write(
+            &feeds_path,
+            r#"{"feeds":[{"feed_id":0,"price_wad":"1000000000000000000","sigma0_wad":"0","sample_ts":1700000000}]}"#,
+        )
+        .unwrap();
+        let mut env = live_env(dir.path(), &hook, &feeds_path);
+        env.remove("LIQUIDATOR_JETTON_WALLET_ADDRESS");
+        env.remove("POOL_ADDRESS");
+        for (i, byte) in [(0u16, "11"), (1, "22"), (2, "33"), (3, "44")] {
+            env.insert(
+                format!("POOL_ADDRESS_MARKET_{i}"),
+                format!("0:{}", byte.repeat(32)),
+            );
+            env.insert(
+                format!("LIQUIDATOR_JETTON_WALLET_MARKET_{i}"),
+                format!("0:{:064x}", 0x80u128 + i as u128),
+            );
+        }
+        let cfg = load_liquidator_config(&env).unwrap();
+        let pools = configured_market_pools(&cfg);
+        assert_eq!(pools.len(), 4);
+        assert!(pools
+            .iter()
+            .any(|(id, a)| *id == 3 && *a == TonAddress::new(0, [0x44; 32])));
+        assert!(cfg.market_pool_addresses[3].is_some());
+        assert!(cfg.jetton_wallet_addresses[3].is_some());
+        assert!(validate_live_liquidator_config(&cfg).is_ok());
+        // H2: market 3 has no explicit risk/feed/decimals config and must NOT
+        // clone Market 0's TON/USD feed ids/decimals/LLTV/IRM.
+        assert!(liquidator_market_config(3).is_none());
+        assert!(liquidator_market_config(32).is_none());
+        assert!(configured_optional_market_ids(&cfg).contains(&3));
+    }
+
+    #[test]
+    fn wallet_only_optional_market_three_is_included_in_registry_jetton_wallets() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("signer-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho bad").unwrap();
+        let feeds_path = dir.path().join("feeds.json");
+        std::fs::write(
+            &feeds_path,
+            r#"{"feeds":[{"feed_id":0,"price_wad":"1000000000000000000","sigma0_wad":"0","sample_ts":1700000000}]}"#,
+        )
+        .unwrap();
+        let mut env = live_env(dir.path(), &hook, &feeds_path);
+        env.remove("LIQUIDATOR_JETTON_WALLET_ADDRESS");
+        env.remove("POOL_ADDRESS");
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        for (i, byte) in [(0u16, "11"), (1, "22"), (2, "33"), (3, "44")] {
+            env.insert(
+                format!("LIQUIDATOR_JETTON_WALLET_MARKET_{i}"),
+                format!("0:{:064x}", 0x80u128 + i as u128),
+            );
+            let _ = byte;
+        }
+        let cfg = load_liquidator_config(&env).unwrap();
+        assert!(validate_live_liquidator_config(&cfg).is_ok());
+        assert!(cfg.jetton_wallet_addresses[3].is_some());
+        assert_eq!(
+            configured_optional_market_ids(&cfg),
+            BTreeSet::from([3u16])
+        );
+        // M2: wallet-only registry-discovered market 3 is included in the
+        // full jetton wallet map passed to LiveTonBroadcaster::new_with_registry.
+        let wallets = required_live_jetton_wallets(&cfg, &[], true).unwrap();
+        let expected_jw3 = TonAddress::new(0, {
+            let mut h = [0u8; 32];
+            h[31] = 0x83;
+            h
+        });
+        assert!(wallets.contains(&(3, expected_jw3)), "wallets: {wallets:?}");
+        assert!(wallets.iter().any(|(id, _)| *id == 0));
+        assert!(wallets.iter().any(|(id, _)| *id == 1));
+        assert!(wallets.iter().any(|(id, _)| *id == 2));
+        let http = Arc::new(MockHttpTransport::default());
+        let deps = build_daemon_from_env(&cfg, &env, http).unwrap();
+        assert!(validate_live_liquidator_config(&cfg).is_ok());
+        let _ = deps;
+    }
+
+    #[tokio::test]
+    async fn market_id_three_without_explicit_config_is_never_risk_scanned() {
+        let now = 1_700_000_000u64;
+        let transport: Arc<dyn TonRpcTransport> =
+            Arc::new(RoutingTransport::new(U256::ZERO, now as u32));
+        let feeds = Arc::new(StaticFeedProvider::new(liquidator_feeds(now)));
+        let provider = MultiMarketScanningProvider::new(
+            transport,
+            vec![
+                (0, TonAddress::new(0, [0x11; 32])),
+                (3, TonAddress::new(0, [0x44; 32])),
+            ],
+            DiscoveryConfig::default(),
+            Vec::new(),
+            feeds,
+            120,
+            DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+            DEFAULT_GAS_COST_USD_WAD,
+        )
+        .unwrap();
+        {
+            let bindings = provider.markets.lock().await;
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].market.market_id, 0);
+            assert_eq!(bindings[0].market.col_feed_id, 0);
+            assert_eq!(bindings[0].market.loan_feed_id, 1);
+            assert!(bindings.iter().all(|b| b.market.market_id != 3));
+        }
+        // Broadcaster preflight fails closed for market 3 candidates.
+        let signer = Arc::new(RecordingSigner {
+            requests: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            Arc::new(RoutingTransport::new(U256::ZERO, now as u32)),
+            signer,
+            TonAddress::new(0, [0x51; 32]),
+            vec![(0, TonAddress::new(0, [0x11; 32]))],
+            vec![(0, TonAddress::new(0, [0x61; 32]))],
+            Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+            MIN_OP_GAS_LIQ,
+        )
+        .unwrap();
+        let mut candidate = good_candidate(now, &owner_raw(0));
+        candidate.market_id = 3;
+        let err = broadcaster
+            .validate_candidate_preflight(&candidate)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("lacks explicit risk/feed/decimals config"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn sim_h8_daemon_counts_automatic_refund_sweeps() {
         struct SweepingBroadcaster;
@@ -4927,5 +5448,127 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.refunds_swept, 2);
+    }
+
+    #[tokio::test]
+    async fn h1_canonical_registry_not_found_fails_closed() {
+        struct CanonicalMissingTransport {
+            inner: Arc<RegistryLiquidatorTransport>,
+            missing_market: u16,
+        }
+        #[async_trait]
+        impl TonRpcTransport for CanonicalMissingTransport {
+            async fn run_get_method(
+                &self,
+                address: &TonAddress,
+                method: &str,
+                stack: Vec<StackValue>,
+            ) -> CoreResult<GetMethodResult> {
+                if *address == self.inner.registry && method == "getLatestMarketVersion" {
+                    if let Some(StackValue::Int(i)) = stack.first() {
+                        if i.to_u16().ok() == Some(self.missing_market) {
+                            return Ok(GetMethodResult {
+                                exit_code: 0,
+                                gas_used: None,
+                                stack: vec![
+                                    StackValue::bool(false),
+                                    StackValue::int(0),
+                                    StackValue::Slice(RegistryLiquidatorTransport::addr_boc(
+                                        &TonAddress::zero(),
+                                    )),
+                                    StackValue::int(0),
+                                    StackValue::Slice(RegistryLiquidatorTransport::addr_none_boc()),
+                                    StackValue::int(0),
+                                ],
+                            });
+                        }
+                    }
+                }
+                self.inner.run_get_method(address, method, stack).await
+            }
+            async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+                self.inner.send_boc(boc).await
+            }
+        }
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let inner = Arc::new(RegistryLiquidatorTransport {
+            registry,
+            active0: TonAddress::new(0, [0x11; 32]),
+            sunset0: TonAddress::new(0, [0x12; 32]),
+            active1: TonAddress::new(0, [0x21; 32]),
+            active2: TonAddress::new(0, [0x31; 32]),
+            position: TonAddress::new(0, [0x41; 32]),
+            owner_hash: [0x51u8; 32],
+            sunset_b_total: Mutex::new(0),
+            now_ts: now as u32,
+            sends: Mutex::new(Vec::new()),
+            methods: Mutex::new(Vec::new()),
+        });
+        let transport = Arc::new(CanonicalMissingTransport {
+            inner,
+            missing_market: 2,
+        });
+        let feeds = Arc::new(StaticFeedProvider::new(liquidator_feeds(now)));
+        let provider = MultiMarketScanningProvider::new_with_registry(
+            transport,
+            registry,
+            DiscoveryConfig::default(),
+            Vec::new(),
+            feeds,
+            120,
+            DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+            DEFAULT_GAS_COST_USD_WAD,
+        )
+        .unwrap();
+        let err = provider.list_candidates(now).await.unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "expected NotFound, got {err:?}");
+    }
+
+    #[test]
+    fn m3_generic_fallback_with_distinct_canonical_wallets_does_not_probe_optional_markets() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("signer-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho bad").unwrap();
+        let feeds_path = dir.path().join("feeds.json");
+        std::fs::write(
+            &feeds_path,
+            r#"{"feeds":[{"feed_id":0,"price_wad":"1000000000000000000","sigma0_wad":"0","sample_ts":1700000000}]}"#,
+        )
+        .unwrap();
+        let mut env = live_env(dir.path(), &hook, &feeds_path);
+        env.remove("POOL_ADDRESS");
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        let generic = format!("0:{}", "aa".repeat(32));
+        env.insert("LIQUIDATOR_JETTON_WALLET_ADDRESS".to_string(), generic.clone());
+        for i in 0u16..3 {
+            env.insert(
+                format!("LIQUIDATOR_JETTON_WALLET_MARKET_{i}"),
+                format!("0:{:064x}", 0x80u128 + i as u128),
+            );
+        }
+        let cfg = load_liquidator_config(&env).unwrap();
+        // Generic fallback still populates slot 3 for backwards compatibility,
+        // but explicit overrides only track canonical {0, 1, 2}.
+        assert_eq!(
+            cfg.jetton_wallet_addresses[3],
+            Some(TonAddress::new(0, [0xaa; 32]))
+        );
+        assert_eq!(
+            cfg.explicit_jetton_wallet_markets,
+            BTreeSet::from([0u16, 1, 2])
+        );
+        assert!(
+            configured_optional_market_ids(&cfg).is_empty(),
+            "generic fallback + distinct canonical wallets must NOT populate 3..31: {:?}",
+            configured_optional_market_ids(&cfg)
+        );
+        let wallets = required_live_jetton_wallets(&cfg, &[], true).unwrap();
+        let wallet_ids: Vec<u16> = wallets.iter().map(|(id, _)| *id).collect();
+        assert_eq!(wallet_ids, vec![0, 1, 2]);
+        assert!(validate_live_liquidator_config(&cfg).is_ok());
     }
 }

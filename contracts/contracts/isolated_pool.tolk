@@ -23,6 +23,8 @@ const ESCROW_KIND_LIQ_SEIZE: uint8 = 6;
 const ESCROW_KIND_SUPPLY_BOUNCE: uint8 = 7;
 
 const RECENT_SETTLED_TTL_SEC: uint32 = 120; // unsettled-bounce grace window for OP_JETTON_EXCESSES recovery
+const SETTLED_ARCHIVE_TTL_SEC: uint32 = 86400; // 24h hard TTL bound for settledArchive entries
+const MAX_LEGACY_BOUNCE_SCAN: int = 16; // strict iteration cap for legacy short-body bounce scans
 
 // Realistic settle-time gas floor for direct seized-collateral delivery:
 // after transfer_notification -> OP_LIQ_EXEC -> OP_LIQ_SETTLE, standard
@@ -126,7 +128,10 @@ struct PoolExtraLedgers {
     cShares: uint128
     accountedLExtra: uint128
     accountedCExtra: uint128
+    skimSeq: uint32
+    badDebtPauseBaseline: uint128
     recentSettled: map<uint64, RecentSettledEntry>
+    settledArchive: map<uint64, RecentSettledEntry>
 }
 
 struct RiskParams {
@@ -285,6 +290,7 @@ struct EscrowOutEntry {
     posCommitted: bool
     jwState: uint8
     createdAt: uint32
+    createdSkimSeq: uint32
     opId: uint64
 }
 
@@ -293,6 +299,7 @@ struct EscrowLiqEntry {
     targetOwnerHash: uint256
     amount: uint128
     opId: uint64
+    createdAt: uint32
 }
 
 struct QuarantineEntry {
@@ -315,6 +322,8 @@ struct RecentSettledEntry {
     ownerHash: uint256 // refund target hash (escrow recipientHash)
     amount: uint128
     settledAt: uint32
+    escrowKey: uint256 // actor-scoped escrow key for timeout recovery after prune
+    createdSkimSeq: uint32 // extra.skimSeq at escrow creation for SKIM backing check
 }
 
 // Actor-scoped uint256 keys (SHA256(ownerHash || opId)); values are stored as Cell to keep
@@ -558,7 +567,8 @@ fun allocateTransferTag(
             if (
                 cand != 0 &&
                 (aux.transferTags.isEmpty() || !aux.transferTags.exists(cand)) &&
-                (extra.recentSettled.isEmpty() || !extra.recentSettled.exists(cand))
+                (extra.recentSettled.isEmpty() || !extra.recentSettled.exists(cand)) &&
+                (extra.settledArchive.isEmpty() || !extra.settledArchive.exists(cand))
             ) {
                 tag = cand;
                 ok = true;
@@ -582,18 +592,43 @@ fun reservePreFunded(inValue: coins) {
 
 // Bounded pruning of stale recentSettled entries (at most 16 examined per call).
 @inline
-fun pruneRecentSettled(mutate extra: PoolExtraLedgers, nowTs: int) {
+fun pruneRecentSettled(mutate extra: PoolExtraLedgers, nowTs: int): int {
     var examined = 0;
+    var pruned = 0;
     var cur = extra.recentSettled.findFirst();
     while (cur.isFound && examined < 16) {
         val rs = cur.loadValue();
         val next = extra.recentSettled.iterateNext(cur);
         if (nowTs > (rs.settledAt as int) + (RECENT_SETTLED_TTL_SEC as int)) {
+            // M-4: move stale entries to a persistent archive instead of destroying
+            // bounce/timeout recovery data after the 120s TTL.
             extra.recentSettled.delete(rs.tag);
+            extra.settledArchive.set(rs.tag, rs);
+            pruned += 1;
         }
         cur = next;
         examined += 1;
     }
+    return pruned;
+}
+
+// Bounded incremental pruning of expired settledArchive entries (hard 24h TTL).
+@inline
+fun pruneSettledArchive(mutate extra: PoolExtraLedgers, nowTs: int, maxEntries: int): int {
+    var examined = 0;
+    var pruned = 0;
+    var cur = extra.settledArchive.findFirst();
+    while (cur.isFound && examined < maxEntries) {
+        val ae = cur.loadValue();
+        val next = extra.settledArchive.iterateNext(cur);
+        if (nowTs > (ae.settledAt as int) + (SETTLED_ARCHIVE_TTL_SEC as int)) {
+            extra.settledArchive.delete(ae.tag);
+            pruned += 1;
+        }
+        cur = next;
+        examined += 1;
+    }
+    return pruned;
 }
 
 @inline
@@ -778,7 +813,9 @@ fun tryVerifyOracleProof(proofCell: cell, expectedRoot: uint256): (bool, Verifie
 // - `enforceJump == true`: risk-increasing ops (borrow / normal collateral withdraw with debt)
 //   reject moves outside maxPriceJumpBps WITHOUT mutating stored anchors.
 // - `enforceJump == false`: risk-reducing/exit ops (liquidate, emergency exit, 0-debt withdraw)
-//   always pass and advance anchors to the verified fresh oracle prices.
+//   always pass, but ONLY advance anchors when the verified prices remain within
+//   maxPriceJumpBps of the stored anchors. Out-of-band risk-reducing prices keep prior
+//   anchors unchanged so liquidations/emergency exits cannot poison later borrows.
 fun applyPriceJumpGuards(
     mutate cfg: PoolConfigGroup,
     colPrice: int,
@@ -786,29 +823,32 @@ fun applyPriceJumpGuards(
     enforceJump: bool
 ): bool {
     var g = cfg.guards!.load();
-    if (enforceJump) {
-        val jumpBps = g.maxPriceJumpBps as int;
-        if (jumpBps > 0) {
-            val colAnchor = g.anchorColPriceWad as int;
-            if (colAnchor > 0) {
-                val colDiff = colPrice >= colAnchor ? (colPrice - colAnchor) : (colAnchor - colPrice);
-                if (colDiff * 10000 > colAnchor * jumpBps) {
-                    return false;
-                }
+    val jumpBps = g.maxPriceJumpBps as int;
+    var withinBand = true;
+    if (jumpBps > 0) {
+        val colAnchor = g.anchorColPriceWad as int;
+        if (colAnchor > 0) {
+            val colDiff = colPrice >= colAnchor ? (colPrice - colAnchor) : (colAnchor - colPrice);
+            if (colDiff * 10000 > colAnchor * jumpBps) {
+                withinBand = false;
             }
-            val loanAnchor = g.anchorLoanPriceWad as int;
-            if (loanAnchor > 0) {
-                val loanDiff = loanPrice >= loanAnchor ? (loanPrice - loanAnchor) : (loanAnchor - loanPrice);
-                if (loanDiff * 10000 > loanAnchor * jumpBps) {
-                    return false;
-                }
+        }
+        val loanAnchor = g.anchorLoanPriceWad as int;
+        if (loanAnchor > 0) {
+            val loanDiff = loanPrice >= loanAnchor ? (loanPrice - loanAnchor) : (loanAnchor - loanPrice);
+            if (loanDiff * 10000 > loanAnchor * jumpBps) {
+                withinBand = false;
             }
         }
     }
-    // Within band (or unseeded anchor == 0 / enforcement disabled): update anchors cleanly.
-    g.anchorColPriceWad = colPrice as uint128;
-    g.anchorLoanPriceWad = loanPrice as uint128;
-    cfg.guards = g.toCell();
+    if (enforceJump && !withinBand) {
+        return false;
+    }
+    if (withinBand) {
+        g.anchorColPriceWad = colPrice as uint128;
+        g.anchorLoanPriceWad = loanPrice as uint128;
+        cfg.guards = g.toCell();
+    }
     return true;
 }
 
@@ -1063,13 +1103,8 @@ fun packSimpleOp(op: uint32, opId: uint64): cell {
 // ============================================================
 
 fun onBouncedMessage(in: InMessageBounced) {
+    if (in.valueCoins < MIN_OP_GAS_BOUNCE) { return; }
     if (in.bouncedBody.remainingBitsCount() < 32) { return; }
-    var st = PoolStorage.load();
-    var cfg = loadPoolConfig(st.config);
-    val addrs = cfg.addresses.load();
-    val jettons = cfg.jettons.load();
-    val (myWc, _) = parseStdAddress(contract.getAddress());
-
     var bs = in.bouncedBody;
     val tag = bs.preloadUint(32);
     var origSlice = bs;
@@ -1087,6 +1122,24 @@ fun onBouncedMessage(in: InMessageBounced) {
         return;
     }
     val (op, opId) = parseHeader(mutate origSlice);
+    if (
+        op != OP_CREDIT_SUP &&
+        op != OP_CREDIT_COL &&
+        op != OP_BRW_COMMIT &&
+        op != OP_JETTON_TRANSFER &&
+        op != OP_REP_EXEC &&
+        op != OP_LIQ_EXEC
+    ) {
+        return;
+    }
+    val (myWc, _) = parseStdAddress(contract.getAddress());
+    val (sWc, _) = parseStdAddress(in.senderAddress);
+    if (sWc != myWc) { return; }
+
+    var st = PoolStorage.load();
+    var cfg = loadPoolConfig(st.config);
+    val addrs = cfg.addresses.load();
+    val jettons = cfg.jettons.load();
 
     var sGrp = st.state.load();
     var ledgers = sGrp.ledgers.load();
@@ -1097,7 +1150,7 @@ fun onBouncedMessage(in: InMessageBounced) {
 
     if (op == OP_CREDIT_SUP || op == OP_CREDIT_COL) {
         // Resolve actor-scoped escrowIn key. New credit bodies append ownerHash; legacy bodies
-        // (shares only) fall back to a sender-authenticated scan over escrowIn entries.
+        // (shares only) fall back to a bounded sender-authenticated scan over escrowIn entries.
         var chosenKey: uint256 = 0;
         var haveKey = false;
         var loadedShares: uint128 = 0;
@@ -1126,7 +1179,8 @@ fun onBouncedMessage(in: InMessageBounced) {
         }
         if (!haveKey) {
             var cur = esc.escrowIn.findFirst();
-            while (cur.isFound && !haveKey) {
+            var scanned = 0;
+            while (cur.isFound && !haveKey && scanned < MAX_LEGACY_BOUNCE_SCAN) {
                 val cand = cur.loadValue().load();
                 if (cand.opId == opId) {
                     val expectedPos = calcUserPosAddress(
@@ -1138,6 +1192,7 @@ fun onBouncedMessage(in: InMessageBounced) {
                     }
                 }
                 cur = esc.escrowIn.iterateNext(cur);
+                scanned += 1;
             }
         }
         if (!haveKey) { return; }
@@ -1226,9 +1281,10 @@ fun onBouncedMessage(in: InMessageBounced) {
                 }
             }
         } else {
-            // Legacy bounce body: authenticate against stored recipientHash and require key match
+            // Legacy bounce body: bounded authenticate against stored recipientHash and require key match
             var cur = esc.escrowOut.findFirst();
-            while (cur.isFound && !found) {
+            var scanned = 0;
+            while (cur.isFound && !found && scanned < MAX_LEGACY_BOUNCE_SCAN) {
                 val cand = cur.loadValue();
                 if (cand.kind == OP_KIND_BRW && !cand.posCommitted && cand.jwState == JW_STATE_PRE_JW && cand.opId == opId) {
                     val expectedPos = calcUserPosAddress(
@@ -1243,6 +1299,7 @@ fun onBouncedMessage(in: InMessageBounced) {
                     }
                 }
                 cur = esc.escrowOut.iterateNext(cur);
+                scanned += 1;
             }
         }
         if (!found) { return; }
@@ -1304,7 +1361,12 @@ fun onBouncedMessage(in: InMessageBounced) {
             return;
         }
 
-        // Recovery for spoofed OP_JETTON_EXCESSES that popped escrowOut before the real bounce arrived
+        // Recovery for spoofed OP_JETTON_EXCESSES that popped escrowOut before the real bounce arrived.
+        // Exact invariant: fresh entries live in recentSettled (keyed by tag); after TTL pruning
+        // they move to settledArchive under the same tag. Either an authenticated bounce restores
+        // EXACTLY ONE refund and deletes the entry (no second refund), or the timeout quarantine
+        // path consumes it (never auto-refunds). Successful transfers never emit a bounce, so
+        // they never receive a refund merely from retaining the recovery record.
         val rsLookup = extra.recentSettled.get(opId);
         if (rsLookup.isFound) {
             val rs = rsLookup.loadValue();
@@ -1313,9 +1375,44 @@ fun onBouncedMessage(in: InMessageBounced) {
                 : (in.senderAddress == jettons.loanJettonWallet);
             if (!jwOk || bouncedAmt != (rs.amount as int)) { return; }
             extra.recentSettled.delete(opId);
+            if (extra.settledArchive.exists(opId)) { extra.settledArchive.delete(opId); }
             if (aux.transferTags.exists(opId)) { aux.transferTags.delete(opId); }
             // accounted*Extra was already decremented when excesses popped escrowOut; addRefund restores liability.
             addRefund(mutate aux, mutate extra, rs.isCol, rs.ownerHash, rs.amount as int);
+            saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
+            return;
+        }
+        val archLookup = extra.settledArchive.get(opId);
+        if (archLookup.isFound) {
+            val ae = archLookup.loadValue();
+            val jwOk = ae.isCol
+                ? (in.senderAddress == jettons.colJettonWallet)
+                : (in.senderAddress == jettons.loanJettonWallet);
+            if (!jwOk || bouncedAmt != (ae.amount as int)) { return; }
+            extra.settledArchive.delete(opId);
+            if (extra.recentSettled.exists(opId)) { extra.recentSettled.delete(opId); }
+            if (aux.transferTags.exists(opId)) { aux.transferTags.delete(opId); }
+            // Late authenticated bounce after TTL pruning:
+            // - Collateral or entries created at the current skimSeq (no SKIM ran since creation)
+            //   still have physical backing in the relevant jetton wallet -> full refund.
+            // - Loan entries where a SKIM ran since creation (skimSeq > createdSkimSeq) may have
+            //   swept the returned tokens into rReserve: refund min(rReserve, amount) and preserve
+            //   any unrefunded residual in settledArchive with refreshed settledAt.
+            if (ae.isCol || (extra.skimSeq as int) == (ae.createdSkimSeq as int)) {
+                addRefund(mutate aux, mutate extra, ae.isCol, ae.ownerHash, ae.amount as int);
+            } else {
+                val rCut = minInt(ledgers.rReserve as int, ae.amount as int);
+                if (rCut > 0) {
+                    ledgers.rReserve = ((ledgers.rReserve as int) - rCut) as uint128;
+                    addRefund(mutate aux, mutate extra, false, ae.ownerHash, rCut);
+                }
+                if (rCut < (ae.amount as int)) {
+                    var residual = ae;
+                    residual.amount = ((ae.amount as int) - rCut) as uint128;
+                    residual.settledAt = blockchain.now() as uint32;
+                    extra.settledArchive.set(opId, residual);
+                }
+            }
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
             return;
         }
@@ -1323,22 +1420,46 @@ fun onBouncedMessage(in: InMessageBounced) {
     }
 
     if (op == OP_REP_EXEC || op == OP_LIQ_EXEC) {
-        // Bounce of Pool -> UserPosition repay/liquidation exec: resolve actor-scoped escrowLiq entry
+        // Bounce of Pool -> UserPosition repay/liquidation exec: O(1) lookup when targetOwnerHash
+        // is appended (amount+bTotal+bShares=384 for REP; amount+minSeize=256 for LIQ), with bounded
+        // legacy fallback scan otherwise.
         var key: uint256 = 0;
         var found = false;
-        var cur = esc.escrowLiq.findFirst();
-        while (cur.isFound && !found) {
-            val cand = cur.loadValue();
-            if (cand.opId == opId) {
-                val expectedPos = calcUserPosAddress(
-                    addrs.userPosCode, addrs.userPosEmptyBal, addrs.userPosEmptyAct, addrs.userPosEmptyPq, cand.targetOwnerHash
-                );
-                if (in.senderAddress == expectedPos) {
-                    key = processedOpKey(cand.targetOwnerHash, cand.opId);
-                    found = true;
+        val skipBits = op == OP_REP_EXEC ? 384 : 256;
+        if (origSlice.remainingBitsCount() >= skipBits + 256) {
+            origSlice.skipBits(skipBits);
+            val bodyTargetHash = origSlice.loadUint(256);
+            val expectedPos = calcUserPosAddress(
+                addrs.userPosCode, addrs.userPosEmptyBal, addrs.userPosEmptyAct, addrs.userPosEmptyPq, bodyTargetHash
+            );
+            if (in.senderAddress == expectedPos) {
+                val candKey = processedOpKey(bodyTargetHash, opId);
+                val candLookup = esc.escrowLiq.get(candKey);
+                if (candLookup.isFound) {
+                    val cand = candLookup.loadValue();
+                    if (cand.opId == opId && cand.targetOwnerHash == bodyTargetHash) {
+                        key = candKey;
+                        found = true;
+                    }
                 }
             }
-            cur = esc.escrowLiq.iterateNext(cur);
+        } else {
+            var cur = esc.escrowLiq.findFirst();
+            var scanned = 0;
+            while (cur.isFound && !found && scanned < MAX_LEGACY_BOUNCE_SCAN) {
+                val cand = cur.loadValue();
+                if (cand.opId == opId) {
+                    val expectedPos = calcUserPosAddress(
+                        addrs.userPosCode, addrs.userPosEmptyBal, addrs.userPosEmptyAct, addrs.userPosEmptyPq, cand.targetOwnerHash
+                    );
+                    if (in.senderAddress == expectedPos) {
+                        key = processedOpKey(cand.targetOwnerHash, cand.opId);
+                        found = true;
+                    }
+                }
+                cur = esc.escrowLiq.iterateNext(cur);
+                scanned += 1;
+            }
         }
         if (!found) { return; }
         val lookup = esc.escrowLiq.get(key);
@@ -1362,6 +1483,46 @@ fun onInternalMessage(in: InMessage) {
     if (body.isEmpty() || body.remainingBitsCount() < 96) {
         return;
     }
+    val opPre = body.preloadUint(32) as uint32;
+
+    // R-1: reject unknown opcodes and enforce calibrated ingress floors BEFORE
+    // PoolStorage.load()/loadPoolConfig(), so dust spam cannot force storage parsing.
+    if (opPre == OP_LIQ_SETTLE) {
+        assert(in.valueCoins >= MIN_OP_GAS_POOL_2PC) throw ERR_INSUFFICIENT_GAS;
+    } else if (opPre == OP_BRW_REQ) {
+        assert(in.valueCoins >= MIN_OP_GAS_POOL_2PC) throw ERR_INSUFFICIENT_GAS;
+    } else if (opPre == OP_JETTON_TRANSFER_NOTIFICATION) {
+        // NEVER throw before refunding received Jettons (gas handling is inside the safe path).
+    } else if (opPre == OP_JETTON_EXCESSES) {
+        assert(in.valueCoins >= MIN_OP_GAS_EXCESSES) throw ERR_INSUFFICIENT_GAS;
+    } else if (opPre == OP_LOCK_EXPIRED_NOTIFY) {
+        assert(in.valueCoins >= MIN_OP_GAS_LOCK_NOTIFY) throw ERR_INSUFFICIENT_GAS;
+    } else if (
+        (opPre as int) >= (OP_POOL_CLAIM_REFUND as int) &&
+        (opPre as int) <= (OP_POOL_RECOVER_SILENT_BOUNCE as int)
+    ) {
+        if (opPre == OP_POOL_CLAIM_REFUND) {
+            assert(in.valueCoins >= MIN_OP_GAS_CLAIM) throw ERR_INSUFFICIENT_GAS;
+        } else if (opPre == OP_POOL_UPDATE_ORACLE_ROOT) {
+            assert(in.valueCoins >= MIN_OP_GAS_POOL_ORACLE) throw ERR_INSUFFICIENT_GAS;
+        } else {
+            assert(in.valueCoins >= MIN_OP_GAS_POOL_ADMIN) throw ERR_INSUFFICIENT_GAS;
+        }
+    } else if (opPre == OP_BRW_RELEASE) {
+        assert(in.valueCoins >= MIN_OP_GAS_REP) throw ERR_INSUFFICIENT_GAS;
+    } else if (
+        opPre == OP_WD_COL_REQ ||
+        opPre == OP_WD_SUP_REQ ||
+        opPre == OP_CREDIT_ACK ||
+        opPre == OP_EMERGENCY_EXIT_REQ ||
+        opPre == OP_BRW_ABORT ||
+        opPre == OP_REP_SETTLE
+    ) {
+        assert(in.valueCoins >= MIN_OP_GAS_POOL_2PC) throw ERR_INSUFFICIENT_GAS;
+    } else {
+        throw 0xffff;
+    }
+
     var st = PoolStorage.load();
     val (op, opId) = parseHeader(mutate body);
 
@@ -1423,9 +1584,13 @@ fun onInternalMessage(in: InMessage) {
         var esc = st.escrows.load();
         val lookup = esc.escrowOut.get(escrowKey);
         if (!lookup.isFound) {
-            aux.transferTags.delete(opId);
-            st.aux = aux.toCell();
-            st.save();
+            // Keep tag->escrowKey while opId is tracked for bounce recovery; drop stale mappings.
+            val extra = st.state.load().extraLedgers.load();
+            if (!extra.recentSettled.exists(opId) && !extra.settledArchive.exists(opId)) {
+                aux.transferTags.delete(opId);
+                st.aux = aux.toCell();
+                st.save();
+            }
             return;
         }
         val e = lookup.loadValue();
@@ -1456,7 +1621,8 @@ fun onInternalMessage(in: InMessage) {
         var extra = sGrp.extraLedgers.load();
         val dyn = sGrp.dynamic.load();
         val nowTs = blockchain.now();
-        pruneRecentSettled(mutate extra, nowTs as int);
+        val prunedNow = pruneRecentSettled(mutate extra, nowTs as int);
+        pruneSettledArchive(mutate extra, nowTs as int, 16);
         // Record bounded-TTL bounce-recovery entry; a later authenticated OP_JETTON_TRANSFER bounce
         // restores the user's refund even if excesses was spoofed by a third party.
         extra.recentSettled.set(opId, RecentSettledEntry {
@@ -1465,7 +1631,11 @@ fun onInternalMessage(in: InMessage) {
             ownerHash: e.recipientHash,
             amount: e.amount,
             settledAt: nowTs as uint32,
+            escrowKey: escrowKey,
+            createdSkimSeq: e.createdSkimSeq,
         });
+        // Archive is populated lazily on recentSettled TTL pruning (keeps hot-path state
+        // baseline-identical for the gas guardrail; recovery survives past 120s).
         esc.escrowOut.delete(escrowKey);
         aux.transferTags.delete(opId);
         if (e.isCol) {
@@ -1503,7 +1673,18 @@ fun onInternalMessage(in: InMessage) {
 
     if (op == OP_POOL_SET_PAUSE) {
         assert(in.senderAddress == addrs.guardianAddr) throw ERR_UNAUTHORIZED;
-        st.paused = body.loadBool();
+        val newPaused = body.loadBool();
+        // R-5: on unpause, reset the bad-debt auto-pause baseline to cumulative socialized
+        // bad debt so previously handled bad debt cannot immediately re-trip the pause.
+        if (!newPaused) {
+            var sGrp = st.state.load();
+            val ledgers = sGrp.ledgers.load();
+            var extra = sGrp.extraLedgers.load();
+            extra.badDebtPauseBaseline = ledgers.badDebtSocialized;
+            sGrp.extraLedgers = extra.toCell();
+            st.state = sGrp.toCell();
+        }
+        st.paused = newPaused;
         st.save();
         return;
     }
@@ -1636,18 +1817,33 @@ fun onInternalMessage(in: InMessage) {
         val dyn = sGrp.dynamic.load();
         var aux = st.aux.load();
         val nowTs = blockchain.now();
+        var prunedTotal = 0;
         var prunePasses = 0;
         while (prunePasses < 4) {
-            pruneRecentSettled(mutate extra, nowTs as int);
+            prunedTotal += pruneRecentSettled(mutate extra, nowTs as int);
             prunePasses += 1;
         }
+        // R-2/R-3: bounded incremental archive pruning (up to 64 expired entries on SKIM).
+        // settledArchive is TTL-bounded and NEVER required to be empty for SKIM.
+        pruneSettledArchive(mutate extra, nowTs as int, 64);
         assert(
             esc.escrowIn.isEmpty() &&
             esc.escrowOut.isEmpty() &&
             esc.escrowLiq.isEmpty() &&
-            esc.quarantine.isEmpty() &&
-            extra.recentSettled.isEmpty()
+            esc.quarantine.isEmpty()
         ) throw ERR_QUARANTINE_NOT_EMPTY;
+        if (!extra.recentSettled.isEmpty()) {
+            if (prunedTotal > 0) {
+                // L-1: bounded pruning removed at most 64 stale entries this call.
+                // Persist progress and return cleanly so repeated SKIM calls drain large
+                // recentSettled maps instead of reverting all prunes on one call.
+                sGrp.extraLedgers = extra.toCell();
+                st.state = sGrp.toCell();
+                st.save();
+                return;
+            }
+            throw ERR_QUARANTINE_NOT_EMPTY;
+        }
         val excessAmount = body.loadCoins() as int;
         val actualBalanceL = body.loadCoins() as int;
         val isCol = body.loadBool();
@@ -1663,11 +1859,75 @@ fun onInternalMessage(in: InMessage) {
         assert(actualBalanceL >= requiredL) throw ERR_INSUFFICIENT_LIQUIDITY;
         // Strictly into R_reserve (never distorts S_total/S_shares or C_total/C_shares)
         ledgers.rReserve = clampUint128((ledgers.rReserve as int) + excessAmount);
+        assert((extra.skimSeq as int) < 0xffffffff) throw ERR_OVERFLOW_GUARD;
+        extra.skimSeq = ((extra.skimSeq as int) + 1) as uint32;
         sGrp.ledgers = ledgers.toCell();
         sGrp.extraLedgers = extra.toCell();
         st.state = sGrp.toCell();
         st.aux = aux.toCell();
         st.save();
+        return;
+    }
+
+    // --------------------------------------------------------
+    // 3b. Guardian-only O(1) silent-bounce recovery (strict attestation)
+    // --------------------------------------------------------
+    if (op == OP_POOL_RECOVER_SILENT_BOUNCE) {
+        assert(in.senderAddress == addrs.guardianAddr) throw ERR_UNAUTHORIZED;
+        val tag = body.loadUint(64) as uint64;
+        body.assertEnd();
+        var sGrp = st.state.load();
+        var ledgers = sGrp.ledgers.load();
+        var extra = sGrp.extraLedgers.load();
+        val dyn = sGrp.dynamic.load();
+        var esc = st.escrows.load();
+        var aux = st.aux.load();
+        var found = false;
+        var fromRecent = false;
+        var entry = RecentSettledEntry {
+            tag: 0,
+            isCol: false,
+            ownerHash: 0,
+            amount: 0,
+            settledAt: 0,
+            escrowKey: 0,
+            createdSkimSeq: 0,
+        };
+        val recLookup = extra.recentSettled.get(tag);
+        if (recLookup.isFound) {
+            entry = recLookup.loadValue();
+            extra.recentSettled.delete(tag);
+            if (extra.settledArchive.exists(tag)) { extra.settledArchive.delete(tag); }
+            fromRecent = true;
+            found = true;
+        } else {
+            val archLookup = extra.settledArchive.get(tag);
+            if (archLookup.isFound) {
+                entry = archLookup.loadValue();
+                extra.settledArchive.delete(tag);
+                if (extra.recentSettled.exists(tag)) { extra.recentSettled.delete(tag); }
+                found = true;
+            }
+        }
+        assert(found) throw ERR_DUPLICATE_OP;
+        if (aux.transferTags.exists(tag)) { aux.transferTags.delete(tag); }
+        // SKIM requires recentSettled.isEmpty(), so recentSettled entries always receive a full
+        // refund. Archived loan entries created before a SKIM (skimSeq > createdSkimSeq) are
+        // capped by live rReserve; never delete on rReserve == 0 and preserve any residual.
+        if (fromRecent || entry.isCol || (extra.skimSeq as int) == (entry.createdSkimSeq as int)) {
+            addRefund(mutate aux, mutate extra, entry.isCol, entry.ownerHash, entry.amount as int);
+        } else {
+            val rCut = minInt(ledgers.rReserve as int, entry.amount as int);
+            assert(rCut > 0) throw ERR_INSUFFICIENT_LIQUIDITY;
+            ledgers.rReserve = ((ledgers.rReserve as int) - rCut) as uint128;
+            addRefund(mutate aux, mutate extra, false, entry.ownerHash, rCut);
+            if (rCut < (entry.amount as int)) {
+                entry.amount = ((entry.amount as int) - rCut) as uint128;
+                entry.settledAt = blockchain.now() as uint32;
+                extra.settledArchive.set(tag, entry);
+            }
+        }
+        saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
         return;
     }
 
@@ -1712,6 +1972,7 @@ fun onInternalMessage(in: InMessage) {
             posCommitted: true,
             jwState: JW_STATE_SENT,
             createdAt: blockchain.now() as uint32,
+            createdSkimSeq: extra.skimSeq,
             opId: opId,
         });
         saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -1741,6 +2002,27 @@ fun onInternalMessage(in: InMessage) {
         var esc = st.escrows.load();
         val lookup = esc.escrowOut.get(opKey);
         if (!lookup.isFound) {
+            // Permissionless timeout recovery ONLY handles genuine in-flight escrowLiq entries.
+            // Settled transfers (recentSettled/settledArchive) are NEVER scanned or moved to
+            // quarantine here: recovery is strictly guardian-attested via
+            // OP_POOL_RECOVER_SILENT_BOUNCE (O(1) by tag), eliminating false-quarantine griefing.
+            val liqLookup = esc.escrowLiq.get(opKey);
+            if (liqLookup.isFound) {
+                var sGrp = st.state.load();
+                var ledgers = sGrp.ledgers.load();
+                var extra = sGrp.extraLedgers.load();
+                var dyn = sGrp.dynamic.load();
+                var aux = st.aux.load();
+                val le = liqLookup.loadValue();
+                assert(le.targetOwnerHash == ownerHash) throw ERR_UNAUTHORIZED;
+                assert(blockchain.now() >= (le.createdAt as int) + (cb.tLockSec as int)) throw ERR_LOCK_NOT_EXPIRED;
+                if ((extra.accountedLExtra as int) < (le.amount as int)) { return; }
+                esc.escrowLiq.delete(opKey);
+                extra.accountedLExtra = ((extra.accountedLExtra as int) - (le.amount as int)) as uint128;
+                addRefund(mutate aux, mutate extra, false, le.payerHash, le.amount as int);
+                saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
+                return;
+            }
             return;
         }
         val e = lookup.loadValue();
@@ -1953,13 +2235,13 @@ fun onInternalMessage(in: InMessage) {
             var targetAddr = fromAddr;
             if (fwd.remainingBitsCount() > 0) {
                 if (fwd.remainingBitsCount() < 267) {
-                    addRefund(mutate aux, mutate extra, !isLoanWallet, fromHash, amount);
+                    addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                     saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                     return;
                 }
                 val (tOk, tAddr) = tryLoadStdAddressSafe(mutate fwd);
                 if (!tOk) {
-                    addRefund(mutate aux, mutate extra, !isLoanWallet, fromHash, amount);
+                    addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                     saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                     return;
                 }
@@ -1967,24 +2249,24 @@ fun onInternalMessage(in: InMessage) {
             }
             val (targetWc, targetHash) = parseStdAddress(targetAddr);
             if (targetWc != myWc) {
-                addRefund(mutate aux, mutate extra, !isLoanWallet, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             if (!isLoanWallet) {
-                addRefund(mutate aux, mutate extra, true, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             val opKey = processedOpKey(targetHash, userOpId);
             if (aux.processedOps.exists(opKey)) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             accrueIrm(mutate ledgers, mutate dyn, cfg.params);
             if (esc.escrowLiq.exists(opKey)) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
@@ -1995,6 +2277,7 @@ fun onInternalMessage(in: InMessage) {
                 targetOwnerHash: targetHash,
                 amount: amount as uint128,
                 opId: userOpId,
+                createdAt: blockchain.now() as uint32,
             });
             extra.accountedLExtra = clampUint128((extra.accountedLExtra as int) + amount);
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2005,6 +2288,7 @@ fun onInternalMessage(in: InMessage) {
                 .storeUint(amount as uint128, 128)
                 .storeUint(ledgers.bTotal, 128)
                 .storeUint(ledgers.bShares, 128)
+                .storeUint(targetHash, 256)
                 .endCell();
             val repMsg = createMessage({
                 bounce: BounceMode.RichBounce,
@@ -2019,33 +2303,48 @@ fun onInternalMessage(in: InMessage) {
         }
 
         if (subop == SUBOP_LIQUIDATE) {
-            if (!isLoanWallet || fwd.remainingBitsCount() < 267 || fwd.remainingRefsCount() < 1) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+            // C-1: split wallet-side authentication from malformed-payload checks.
+            // Collateral Jettons received by the col wallet must ALWAYS be refunded as C,
+            // never merged into the loan-asset refundL ledger.
+            if (!isLoanWallet) {
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
+                saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
+                return;
+            }
+            // R-8: enforce documented 0.15 TON liquidation notification floor;
+            // underfunded liquidations refund safely instead of running out of gas after receipt.
+            if ((in.valueCoins as int) < (MIN_OP_GAS_LIQ as int)) {
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
+                saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
+                return;
+            }
+            if (fwd.remainingBitsCount() < 267 || fwd.remainingRefsCount() < 1) {
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             val (tOk, targetAddr) = tryLoadStdAddressSafe(mutate fwd);
             if (!tOk) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             val (minOk, minSeize) = tryLoadCoinsSafe(mutate fwd);
             if (!minOk || fwd.remainingRefsCount() < 1) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             val dualProofCell = fwd.loadRef();
             val (targetWc, targetHash) = parseStdAddress(targetAddr);
             if (targetWc != myWc) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
             val opKey = processedOpKey(targetHash, userOpId);
             if (aux.processedOps.exists(opKey)) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
@@ -2064,7 +2363,7 @@ fun onInternalMessage(in: InMessage) {
                 }
             }
             if (!oracleOk) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
@@ -2072,7 +2371,7 @@ fun onInternalMessage(in: InMessage) {
             aux.processedOps.set(opKey, 1);
             aux.processedCount = ((aux.processedCount as int) + 1) as uint32;
             if (esc.escrowLiq.exists(opKey)) {
-                addRefund(mutate aux, mutate extra, false, fromHash, amount);
+                addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
@@ -2081,6 +2380,7 @@ fun onInternalMessage(in: InMessage) {
                 targetOwnerHash: targetHash,
                 amount: amount as uint128,
                 opId: userOpId,
+                createdAt: blockchain.now() as uint32,
             });
             extra.accountedLExtra = clampUint128((extra.accountedLExtra as int) + amount);
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2115,6 +2415,7 @@ fun onInternalMessage(in: InMessage) {
                 .storeUint(userOpId, 64)
                 .storeUint(amount as uint128, 128)
                 .storeUint(minSeize as uint128, 128)
+                .storeUint(targetHash, 256)
                 .storeRef(liqParams)
                 .storeRef(poolSnap)
                 .endCell();
@@ -2269,15 +2570,18 @@ fun onInternalMessage(in: InMessage) {
                 }
             }
 
-            // EWMA Circuit Breaker check (independent L / C series, oracle-independent for C)
+            // EWMA Circuit Breaker check (independent L / C series, oracle-independent for C).
+            // M-3: OP_EMERGENCY_EXIT_REQ skips the trip gate (checkTrip=false) but still
+            // updates the EWMA cleanly; oracle/HF checks above are unchanged.
             if (!reject) {
                 val cb = params.cb.load();
+                val exitExempt = op == OP_EMERGENCY_EXIT_REQ;
                 if (!isCol) {
-                    if (!checkAndUpdateCb(mutate dyn, ledgers, cb, outAmt, 0, true)) {
+                    if (!checkAndUpdateCb(mutate dyn, ledgers, cb, outAmt, 0, !exitExempt)) {
                         reject = true;
                     }
                 } else {
-                    if (!checkAndUpdateCbCol(mutate dyn, ledgers, cb, outAmt, 0, true)) {
+                    if (!checkAndUpdateCbCol(mutate dyn, ledgers, cb, outAmt, 0, !exitExempt)) {
                         reject = true;
                     }
                 }
@@ -2319,6 +2623,7 @@ fun onInternalMessage(in: InMessage) {
                 posCommitted: true,
                 jwState: JW_STATE_SENT,
                 createdAt: blockchain.now() as uint32,
+                createdSkimSeq: extra.skimSeq,
                 opId: opId,
             });
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2432,6 +2737,7 @@ fun onInternalMessage(in: InMessage) {
                 posCommitted: false,
                 jwState: JW_STATE_PRE_JW,
                 createdAt: blockchain.now() as uint32,
+                createdSkimSeq: extra.skimSeq,
                 opId: opId,
             });
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2614,9 +2920,8 @@ fun onInternalMessage(in: InMessage) {
             addRefund(mutate aux, mutate extra, false, liqEntry.payerHash, refundAmt);
 
             // 2-Tier Bad Debt Shield (Tier 1: R_reserve, Tier 2: isolated S_total; NEVER zero S_shares!)
-            val preSocializationSTotal = ledgers.sTotal as int;
-            var socializedBadDebt = 0;
             if (badDebtShares > 0) {
+                val preSocializationSTotal = ledgers.sTotal as int;
                 // If wiping the last borrower's shares, socialize 100% of remaining bTotal (no ghost debt)
                 val d = badDebtShares >= (ledgers.bShares as int)
                     ? (ledgers.bTotal as int)
@@ -2633,25 +2938,32 @@ fun onInternalMessage(in: InMessage) {
                     val dSActual = minInt(dS, ledgers.sTotal as int);
                     ledgers.sTotal = ((ledgers.sTotal as int) - dSActual) as uint128;
                     ledgers.badDebtSocialized = ((ledgers.badDebtSocialized as int) + dSActual) as uint128;
-                    socializedBadDebt = dSActual;
                     if (ledgers.sTotal == 0) {
                         st.haltedInsolvent = true;
+                    }
+                    // R-5: Optional Bad-Debt Auto-Pause measured from resettable
+                    // extra.badDebtPauseBaseline (updated on OP_POOL_SET_PAUSE(false)), so
+                    // split liquidations accumulate identically and previously handled bad debt
+                    // does not re-trip the pause after a guardian unpause.
+                    if (dSActual > 0 && cfg.guards != null) {
+                        val g = cfg.guards!.load();
+                        val pauseBps = g.badDebtAutoPauseBps as int;
+                        val badDebtDelta = (ledgers.badDebtSocialized as int) > (extra.badDebtPauseBaseline as int)
+                            ? ((ledgers.badDebtSocialized as int) - (extra.badDebtPauseBaseline as int))
+                            : 0;
+                        if (
+                            pauseBps > 0 &&
+                            badDebtDelta * 10000 > (preSocializationSTotal + (badDebtDelta - dSActual)) * pauseBps
+                        ) {
+                            st.paused = true;
+                        }
                     }
                 }
             }
 
-            // Optional Bad-Debt Auto-Pause: triggered only when socialized bad debt
-            // strictly exceeds pre-socialization S_total * badDebtAutoPauseBps / 10000.
-            if (socializedBadDebt > 0 && cfg.guards != null) {
-                val g = cfg.guards!.load();
-                val pauseBps = g.badDebtAutoPauseBps as int;
-                if (pauseBps > 0 && socializedBadDebt * 10000 > preSocializationSTotal * pauseBps) {
-                    st.paused = true;
-                }
-            }
-
             // Collateral seize + protocol bonus cut -> Guardian pull-claimable refundC
-            val sendAmt = seizeAmt > feeCol ? (seizeAmt - feeCol) : 0;
+            // assert(feeCol <= seizeAmt) above guarantees sendAmt >= 0.
+            val sendAmt = seizeAmt - feeCol;
             val canDirectSend = (in.valueCoins as int) >= (LIQ_SETTLE_DIRECT_GAS as int);
             var seizeTag: uint64 = 0;
             if (seizeCs > 0 || seizeAmt > 0) {
@@ -2677,6 +2989,7 @@ fun onInternalMessage(in: InMessage) {
                             posCommitted: true,
                             jwState: JW_STATE_SENT,
                             createdAt: blockchain.now() as uint32,
+                            createdSkimSeq: extra.skimSeq,
                             opId: opId,
                         });
                     } else {
@@ -2957,6 +3270,33 @@ get fun getRecentSettledCount(): int {
     val st = PoolStorage.load();
     val extra = st.state.load().extraLedgers.load();
     return countMapEntries(extra.recentSettled);
+}
+
+get fun getSettledArchiveEntry(tag: uint64): (bool, bool, uint256, uint128, uint32, uint32) {
+    val st = PoolStorage.load();
+    val extra = st.state.load().extraLedgers.load();
+    val res = extra.settledArchive.get(tag);
+    if (!res.isFound) {
+        return (false, false, 0, 0, 0, 0);
+    }
+    val ae = res.loadValue();
+    return (true, ae.isCol, ae.ownerHash, ae.amount, ae.settledAt, ae.createdSkimSeq);
+}
+
+get fun getSettledArchiveCount(): int {
+    val st = PoolStorage.load();
+    val extra = st.state.load().extraLedgers.load();
+    return countMapEntries(extra.settledArchive);
+}
+
+get fun getSkimSeq(): uint32 {
+    val st = PoolStorage.load();
+    return st.state.load().extraLedgers.load().skimSeq;
+}
+
+get fun getBadDebtPauseBaseline(): uint128 {
+    val st = PoolStorage.load();
+    return st.state.load().extraLedgers.load().badDebtPauseBaseline;
 }
 
 get fun getJettonWallets(): (address, address, bool) {

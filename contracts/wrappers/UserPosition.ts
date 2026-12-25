@@ -86,6 +86,7 @@ export function buildEmptyUserPosData(poolAddr: Address, ownerHash: bigint): Cel
     .storeInt(0, 32)   // networkId
     .storeUint(0, 256) // tep911BackupHash
     .storeRef(emptySlots)
+    .storeBit(false)   // retiredRoots map<uint256, bool>
     .endCell();
   return beginCell()
     .storeBit(false)

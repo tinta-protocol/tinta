@@ -365,6 +365,8 @@ pub struct UserAccountRecord {
     pub positions: Vec<UserPositionRecord>,
 }
 
+/// Dynamic off-chain market ceiling: markets 0..=31 are supported.
+pub const MAX_MARKET_COUNT: usize = 32;
 /// Hard upper bound on persisted real poll snapshots per market (high-res ring).
 pub const MAX_HISTORY_POINTS_PER_MARKET: usize = 2_048;
 /// Ticks within this window update the latest snapshot in place so timestamps
@@ -517,7 +519,9 @@ impl IndexerState {
         };
         let mut snapshots: Vec<(u16, MarketHistoryPoint)> = Vec::new();
         for market in &self.markets {
-            let Ok(cfg) = aegis_core::liquidation::market_config(market.market_id) else {
+            let Some(cfg) = market_config_for_offchain(market.market_id) else {
+                // No explicit risk/feed/decimals config (optional market >= 3):
+                // never value TVL/history using Market 0's feeds.
                 continue;
             };
             let Some(&loan_price_usd) = prices.get(&cfg.loan_feed_id) else {
@@ -623,6 +627,62 @@ fn update_hourly_history_bucket(history: &mut Vec<MarketHistoryPoint>, point: &M
     true
 }
 
+/// Explicit off-chain market config lookup supporting markets 0..=31.
+///
+/// Only canonical markets `0..=2` have an authoritative risk/feed/decimals
+/// config in `aegis_core::liquidation::market_config`. Optional markets
+/// `>= 3` MUST NOT inherit Market 0's TON/USD feed ids/decimals/LLTV/IRM by
+/// cloning: when no explicit config exists they return `None`, which makes
+/// callers fail closed (skip risk scoring, dual-proof generation, and TVL
+/// valuation) while still allowing empty/placeholder telemetry (H2).
+pub fn market_config_for_offchain(
+    market_id: u16,
+) -> Option<aegis_core::liquidation::MarketConfig> {
+    if market_id as usize >= MAX_MARKET_COUNT {
+        return None;
+    }
+    aegis_core::liquidation::market_config(market_id).ok()
+}
+
+/// Returns a zero-TVL live telemetry placeholder for `market_id` (0..=31).
+pub fn create_empty_market_telemetry(market_id: u16) -> MarketTelemetry {
+    let mut m = default_market_telemetry(market_id);
+    m.s_total = "0".to_string();
+    m.s_shares = "0".to_string();
+    m.b_total = "0".to_string();
+    m.b_shares = "0".to_string();
+    m.r_reserve = "0".to_string();
+    m.bad_debt_socialized = "0".to_string();
+    m.c_total = "0".to_string();
+    m.c_shares = "0".to_string();
+    m.utilization_pct = 0.0;
+    m.ewma_outflow_wad = "0".to_string();
+    m.tvl_ref_ema_wad = "0".to_string();
+    m.cb_gamma_pct = 0.0;
+    m.cb_utilization_pct = 0.0;
+    m.quarantined_count = 0;
+    m.quarantine_amount_loan = "0".to_string();
+    m.oracle_age_sec = 0;
+    m.halted_insolvent = false;
+    m.paused = false;
+    m.max_supply_cap = "0".to_string();
+    m.max_col_cap = "0".to_string();
+    m.sunset_mode = false;
+    m.registry_status = None;
+    m.registry_version = None;
+    m.successor_addr = None;
+    m.code_hash = None;
+    m.migration_deadline = None;
+    m.max_price_jump_bps = None;
+    m.anchor_col_price_wad = None;
+    m.anchor_loan_price_wad = None;
+    m.max_single_borrow = None;
+    m.max_single_withdraw = None;
+    m.bad_debt_auto_pause_bps = None;
+    m.security_guards = None;
+    m
+}
+
 fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
     match market_id {
         0 => MarketTelemetry {
@@ -721,7 +781,7 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
         },
-        _ => MarketTelemetry {
+        2 => MarketTelemetry {
             market_id: 2,
             name: "tsTON / GRAM".to_string(),
             col_symbol: "tsTON".to_string(),
@@ -769,50 +829,84 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
         },
+        _ => MarketTelemetry {
+            market_id,
+            name: format!("Market {market_id}"),
+            col_symbol: "COL".to_string(),
+            loan_symbol: "LOAN".to_string(),
+            lltv_pct: 0.0,
+            s_total: "0".to_string(),
+            s_shares: "0".to_string(),
+            b_total: "0".to_string(),
+            b_shares: "0".to_string(),
+            r_reserve: "0".to_string(),
+            bad_debt_socialized: "0".to_string(),
+            c_total: "0".to_string(),
+            c_shares: "0".to_string(),
+            utilization_pct: 0.0,
+            ewma_outflow_wad: "0".to_string(),
+            tvl_ref_ema_wad: "0".to_string(),
+            cb_gamma_pct: 0.0,
+            cb_utilization_pct: 0.0,
+            quarantined_count: 0,
+            quarantine_amount_loan: "0".to_string(),
+            oracle_age_sec: 0,
+            halted_insolvent: false,
+            paused: false,
+            max_supply_cap: "0".to_string(),
+            max_col_cap: "0".to_string(),
+            sunset_mode: false,
+            registry_status: None,
+            registry_version: None,
+            successor_addr: None,
+            code_hash: None,
+            migration_deadline: None,
+            max_price_jump_bps: None,
+            anchor_col_price_wad: None,
+            anchor_loan_price_wad: None,
+            max_single_borrow: None,
+            max_single_withdraw: None,
+            bad_debt_auto_pause_bps: None,
+            security_guards: None,
+            loan_jetton_master: None,
+            loan_jetton_wallet_code_boc_base64: None,
+            loan_jetton_layout: None,
+            loan_jetton_has_silent_bounce_flag: None,
+            col_jetton_master: None,
+            col_jetton_wallet_code_boc_base64: None,
+            col_jetton_layout: None,
+            col_jetton_has_silent_bounce_flag: None,
+        },
     }
 }
 
 /// Clean live startup state: 3 zero-TVL markets, zero accounts, no demo
 /// fixtures (SIM-H6). `INDEXER_DEMO_SEED=true` opts into the demo state instead.
+impl IndexerState {
+    /// Ensures telemetry entries exist for dynamically configured market ids
+    /// (0..=31) while keeping existing entries untouched. Returns true when
+    /// new entries were appended.
+    pub fn ensure_markets_for_ids(&mut self, market_ids: &[u16]) -> bool {
+        let mut changed = false;
+        for &market_id in market_ids {
+            if market_id as usize >= MAX_MARKET_COUNT {
+                continue;
+            }
+            if !self.markets.iter().any(|m| m.market_id == market_id) {
+                self.markets.push(create_empty_market_telemetry(market_id));
+                changed = true;
+            }
+        }
+        if changed {
+            self.markets.sort_by_key(|m| m.market_id);
+        }
+        changed
+    }
+}
+
 pub fn create_empty_live_indexer_state(now_ts: u64) -> IndexerState {
     let markets: Vec<MarketTelemetry> = (0u16..3)
-        .map(|market_id| {
-            let mut m = default_market_telemetry(market_id);
-            m.s_total = "0".to_string();
-            m.s_shares = "0".to_string();
-            m.b_total = "0".to_string();
-            m.b_shares = "0".to_string();
-            m.r_reserve = "0".to_string();
-            m.bad_debt_socialized = "0".to_string();
-            m.c_total = "0".to_string();
-            m.c_shares = "0".to_string();
-            m.utilization_pct = 0.0;
-            m.ewma_outflow_wad = "0".to_string();
-            m.tvl_ref_ema_wad = "0".to_string();
-            m.cb_gamma_pct = 0.0;
-            m.cb_utilization_pct = 0.0;
-            m.quarantined_count = 0;
-            m.quarantine_amount_loan = "0".to_string();
-            m.oracle_age_sec = 0;
-            m.halted_insolvent = false;
-            m.paused = false;
-            m.max_supply_cap = "0".to_string();
-            m.max_col_cap = "0".to_string();
-            m.sunset_mode = false;
-            m.registry_status = None;
-            m.registry_version = None;
-            m.successor_addr = None;
-            m.code_hash = None;
-            m.migration_deadline = None;
-            m.max_price_jump_bps = None;
-            m.anchor_col_price_wad = None;
-            m.anchor_loan_price_wad = None;
-            m.max_single_borrow = None;
-            m.max_single_withdraw = None;
-            m.bad_debt_auto_pause_bps = None;
-            m.security_guards = None;
-            m
-        })
+        .map(create_empty_market_telemetry)
         .collect();
     IndexerState {
         started_at_ms: now_ts.saturating_mul(1000),
@@ -946,16 +1040,29 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
             "indexer accounts map exceeds hard cap {MAX_ACCOUNTS_HARD_CAP}"
         )));
     }
-    if state.markets.len() != 3 {
+    if state.markets.len() < 3 || state.markets.len() > MAX_MARKET_COUNT {
         return Err(CoreError::invalid(format!(
-            "indexer state must contain 3 markets, got {}",
+            "indexer state must contain 3..={MAX_MARKET_COUNT} markets, got {}",
             state.markets.len()
         )));
     }
+    let mut seen_market_ids = std::collections::BTreeSet::new();
     for (i, m) in state.markets.iter().enumerate() {
-        if m.market_id as usize != i {
+        if m.market_id as usize >= MAX_MARKET_COUNT {
             return Err(CoreError::invalid(format!(
-                "market entry {i} has unexpected marketId {}",
+                "market entry {i} has unsupported marketId {}",
+                m.market_id
+            )));
+        }
+        if !seen_market_ids.insert(m.market_id) {
+            return Err(CoreError::invalid(format!(
+                "duplicate marketId {} in indexer state",
+                m.market_id
+            )));
+        }
+        if i > 0 && state.markets[i - 1].market_id >= m.market_id {
+            return Err(CoreError::invalid(format!(
+                "market entries must be sorted by marketId (entry {i} has {})",
                 m.market_id
             )));
         }
@@ -989,20 +1096,37 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
             }
         }
     }
+    for required in 0u16..3 {
+        if !seen_market_ids.contains(&required) {
+            return Err(CoreError::invalid(format!(
+                "indexer state missing required canonical market {required}"
+            )));
+        }
+    }
     if state.epoch_root_hex.len() > 128 || state.epoch_id.len() > 32 {
         return Err(CoreError::invalid("indexer epoch metadata exceeds bounds"));
     }
-    if state.market_history.len() > 3 {
+    if state.market_history.len() > MAX_MARKET_COUNT {
         return Err(CoreError::invalid(format!(
             "indexer market history has unexpected market count {}",
             state.market_history.len()
         )));
     }
-    if state.market_history_hourly.len() > 3 {
+    if state.market_history_hourly.len() > MAX_MARKET_COUNT {
         return Err(CoreError::invalid(format!(
             "indexer hourly market history has unexpected market count {}",
             state.market_history_hourly.len()
         )));
+    }
+    if state
+        .market_history
+        .keys()
+        .chain(state.market_history_hourly.keys())
+        .any(|id| *id as usize >= MAX_MARKET_COUNT)
+    {
+        return Err(CoreError::invalid(
+            "indexer market history contains unsupported marketId",
+        ));
     }
     for (market_id, points) in &state.market_history {
         validate_history_points(
@@ -1445,6 +1569,79 @@ mod tests {
         ] {
             assert!(json.get(key).is_some(), "missing {key}");
         }
+    }
+
+    #[test]
+    fn market_id_three_is_supported_without_remapping_to_market_two() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        assert!(state.ensure_markets_for_ids(&[3]));
+        assert_eq!(state.markets.len(), 4);
+        validate_indexer_state(&state).unwrap();
+        let m3 = state.markets.iter().find(|m| m.market_id == 3).unwrap();
+        assert_eq!(m3.market_id, 3);
+        assert_eq!(m3.name, "Market 3");
+        assert_ne!(m3.name, "tsTON / GRAM");
+        // H2: optional market 3 has no explicit risk/feed/decimals config and
+        // must fail closed instead of cloning Market 0's TON/USD feed ids.
+        let cfg2 = market_config_for_offchain(2).expect("canonical market 2 config");
+        assert_eq!(cfg2.market_id, 2);
+        assert_eq!(cfg2.loan_feed_id, 0);
+        assert!(market_config_for_offchain(3).is_none());
+        assert!(market_config_for_offchain(32).is_none());
+
+        // Empty/placeholder telemetry for market 3 remains safe, but history
+        // valuation must NEVER use Market 0's feed ids (0/1) for market 3.
+        {
+            let m3 = state.markets.iter_mut().find(|m| m.market_id == 3).unwrap();
+            m3.s_total = "1000000".to_string();
+            m3.utilization_pct = 50.0;
+        }
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 1.0);
+        prices.insert(1, 1.0);
+        prices.insert(2, 1.0);
+        assert!(state.record_market_history_snapshot(1_700_000_000, Some(&prices)));
+        assert!(!state.market_history.contains_key(&3));
+        assert!(!state.market_history_hourly.contains_key(&3));
+        assert!(state.market_history.contains_key(&0));
+        assert!(state.market_history.contains_key(&1));
+        assert!(state.market_history.contains_key(&2));
+        validate_indexer_state(&state).unwrap();
+
+        // Duplicate/unsupported/non-canonical-missing states are rejected.
+        let mut bad_dup = state.clone();
+        bad_dup.markets.push(create_empty_market_telemetry(3));
+        assert!(validate_indexer_state(&bad_dup).is_err());
+        let mut bad_missing = create_empty_live_indexer_state(1_700_000_000);
+        bad_missing.markets.pop();
+        assert!(validate_indexer_state(&bad_missing).is_err());
+        let mut bad_range = state.clone();
+        bad_range.markets.push(create_empty_market_telemetry(32));
+        assert!(validate_indexer_state(&bad_range).is_err());
+    }
+
+    #[test]
+    fn market_id_three_without_explicit_config_is_never_scored_with_market_zero_feeds() {
+        // H2 regression: market 3 picks up no risk/feed/decimals config from
+        // market 0, so with only feed 0/1 prices available it must not be
+        // scored or assigned a TVL/history point.
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        assert!(state.ensure_markets_for_ids(&[3]));
+        let m3 = state.markets.iter_mut().find(|m| m.market_id == 3).unwrap();
+        m3.s_total = "1000000".to_string();
+        m3.utilization_pct = 50.0;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 1.0);
+        prices.insert(1, 1.0);
+        assert!(state.record_market_history_snapshot(1_700_000_000, Some(&prices)));
+        assert!(!state.market_history.contains_key(&3));
+        assert!(!state.market_history_hourly.contains_key(&3));
+        assert!(state.market_history.contains_key(&0));
+        assert!(state.market_history.contains_key(&1));
+        assert!(state.market_history.contains_key(&2));
+        let m3 = state.markets.iter().find(|m| m.market_id == 3).unwrap();
+        assert_eq!(m3.tvl_ref_ema_wad, "0");
+        validate_indexer_state(&state).unwrap();
     }
 
     #[test]

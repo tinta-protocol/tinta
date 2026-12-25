@@ -35,7 +35,8 @@ const DEBT_EPSILON = 1e-12;
 const HEALTH_FACTOR_NO_DEBT = 1e12;
 const MAX_WALLET_ADDRESS_LENGTH = 128;
 const WALLET_ADDRESS_PATTERN = /^[A-Za-z0-9:_-]+$/;
-const WALLET_BALANCE_KEYS = ['ton', 'usdt', 'tston'] as const;
+const WALLET_BALANCE_KEYS = ['ton', 'usdt', 'tston', 'ston'] as const;
+const DEFAULT_DEMO_STON_BALANCE = 100;
 
 export interface LocalTestPosition {
   marketId: number;
@@ -50,6 +51,7 @@ export interface LocalTestLedgerState {
   ton: number;
   usdt: number;
   tston: number;
+  ston: number;
   positions: Record<number, LocalTestPosition>;
 }
 
@@ -115,9 +117,10 @@ function gteWithTolerance(available: number, requested: number): boolean {
 function walletKeyForSymbol(symbol: unknown): WalletBalanceKey | null {
   if (typeof symbol !== 'string') return null;
   const normalized = symbol.trim().toUpperCase();
-  if (normalized === 'TON') return 'ton';
+  if (normalized === 'TON' || normalized === 'GRAM') return 'ton';
   if (normalized === 'USDT') return 'usdt';
   if (normalized === 'TSTON') return 'tston';
+  if (normalized === 'STON') return 'ston';
   return null;
 }
 
@@ -141,6 +144,7 @@ export function createInitialLocalTestLedger(): LocalTestLedgerState {
     ton: 5000,
     usdt: 10000,
     tston: 1500,
+    ston: DEFAULT_DEMO_STON_BALANCE,
     positions: {
       0: {
         marketId: 0,
@@ -192,6 +196,10 @@ function cloneLedgerState(state: LocalTestLedgerState): LocalTestLedgerState {
     ton: nonNegativeNumber(source.ton),
     usdt: nonNegativeNumber(source.usdt),
     tston: nonNegativeNumber(source.tston),
+    ston:
+      source.ston === undefined
+        ? DEFAULT_DEMO_STON_BALANCE
+        : nonNegativeNumber(source.ston),
     positions,
   };
 }
@@ -253,7 +261,13 @@ function normalizeLedgerState(raw: unknown): LocalTestLedgerState | null {
   const ton = raw.ton;
   const usdt = raw.usdt;
   const tston = raw.tston;
-  if (!isNonNegativeFinite(ton) || !isNonNegativeFinite(usdt) || !isNonNegativeFinite(tston)) {
+  const ston = raw.ston === undefined ? DEFAULT_DEMO_STON_BALANCE : raw.ston;
+  if (
+    !isNonNegativeFinite(ton) ||
+    !isNonNegativeFinite(usdt) ||
+    !isNonNegativeFinite(tston) ||
+    !isNonNegativeFinite(ston)
+  ) {
     return null;
   }
   if (!isPlainRecord(raw.positions)) return null;
@@ -267,7 +281,7 @@ function normalizeLedgerState(raw: unknown): LocalTestLedgerState | null {
     positions[marketId] = position;
   }
   if (!positions[0] || !positions[1] || !positions[2]) return null;
-  return { ton, usdt, tston, positions };
+  return { ton, usdt, tston, ston, positions };
 }
 
 export function loadLocalTestLedger(
@@ -604,7 +618,7 @@ export function computeLiquidationMetrics(params: {
 // ---------------------------------------------------------------------------
 
 function walletBalanceOf(
-  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston'> | null | undefined,
+  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston' | 'ston'> | null | undefined,
   symbol: string
 ): number {
   if (!balances || typeof balances !== 'object') return 0;
@@ -614,7 +628,7 @@ function walletBalanceOf(
 }
 
 function spendableWalletBalance(
-  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston'> | null | undefined,
+  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston' | 'ston'> | null | undefined,
   symbol: string
 ): { amount: number; gasReservedTon?: number } {
   const key = walletKeyForSymbol(symbol);
@@ -630,7 +644,7 @@ function spendableWalletBalance(
 }
 
 export function getAvailableActionBalance(params: {
-  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston'> | null;
+  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston' | 'ston'> | null;
   position: { colTokens: number; supTokens: number; debtTokens: number } | null;
   market: Pick<MarketTelemetry, 'marketId' | 'colSymbol' | 'loanSymbol' | 'lltvPct'>;
   action: string;
@@ -1066,11 +1080,18 @@ const FALLBACK_TOKEN_PRICE_USD: Readonly<Record<string, number>> = {
   TON: 5.0,
   TSTON: 5.4,
   USDT: 1.0,
+  STON: 0.3,
 };
 
 function fallbackTokenPriceUsd(symbol: string): number {
   const normalized = symbol.trim().toUpperCase();
-  return FALLBACK_TOKEN_PRICE_USD[normalized] ?? 0;
+  const canonical =
+    normalized === 'GRAM' || normalized === 'WTON'
+      ? 'TON'
+      : normalized === 'LST'
+        ? 'TSTON'
+        : normalized;
+  return FALLBACK_TOKEN_PRICE_USD[canonical] ?? 0;
 }
 
 function liveTokenPriceUsd(
@@ -1079,10 +1100,14 @@ function liveTokenPriceUsd(
 ): number | null {
   if (!snapshot || typeof snapshot !== 'object') return null;
   const normalized = symbol.trim().toUpperCase();
+  if (normalized === 'STON') {
+    const price = snapshot.stonUsd ?? snapshot.STON?.priceUsd;
+    return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
+  }
   const entry =
-    normalized === 'TON'
+    normalized === 'TON' || normalized === 'GRAM'
       ? snapshot.TON
-      : normalized === 'TSTON'
+      : normalized === 'TSTON' || normalized === 'LST'
         ? snapshot.tsTON
         : normalized === 'USDT'
           ? snapshot.USDT
@@ -1198,28 +1223,54 @@ export function buildLocalTestAccountRecord(
     : {};
   const marketList: readonly MarketTelemetry[] = Array.isArray(markets) ? markets : [];
 
-  const positions: UserPositionRecord[] = [0, 1, 2].map((marketId) => {
+  // Canonical 0..2 always emit placeholder entries; additional markets 3..31
+  // are included only when present in market telemetry or local ledger positions.
+  const marketIds = new Set<number>([0, 1, 2]);
+  for (const entry of marketList) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      Number.isInteger(entry.marketId) &&
+      entry.marketId >= 0 &&
+      entry.marketId <= 31
+    ) {
+      marketIds.add(entry.marketId);
+    }
+  }
+  for (const rawKey of Object.keys(positionsSource)) {
+    if (!/^[0-9]+$/.test(rawKey)) continue;
+    const id = Number(rawKey);
+    if (Number.isInteger(id) && id >= 0 && id <= 31) {
+      marketIds.add(id);
+    }
+  }
+  const orderedMarketIds = Array.from(marketIds).sort((a, b) => a - b);
+
+  const positions: UserPositionRecord[] = orderedMarketIds.map((marketId) => {
     const defaults = LOCAL_TEST_MARKET_DEFAULTS[marketId];
     const market =
       marketList.find(
         (entry) => entry && typeof entry === 'object' && entry.marketId === marketId
       ) ?? null;
 
-    const rawName = market && typeof market.name === 'string' ? market.name.trim() : '';
-    const marketName = rawName.length > 0 ? rawName.slice(0, 64) : defaults.name;
     const colSymbol =
       market && typeof market.colSymbol === 'string' && market.colSymbol.trim().length > 0
         ? market.colSymbol.trim()
-        : defaults.colSymbol;
+        : defaults?.colSymbol ?? 'COLLATERAL';
     const loanSymbol =
       market && typeof market.loanSymbol === 'string' && market.loanSymbol.trim().length > 0
         ? market.loanSymbol.trim()
-        : defaults.loanSymbol;
+        : defaults?.loanSymbol ?? 'LOAN';
+    const rawName = market && typeof market.name === 'string' ? market.name.trim() : '';
+    const marketName =
+      rawName.length > 0
+        ? rawName.slice(0, 64)
+        : defaults?.name ?? `${colSymbol} / ${loanSymbol}`;
     const lltvRaw = market ? market.lltvPct : undefined;
     const lltvPct =
       typeof lltvRaw === 'number' && Number.isFinite(lltvRaw) && lltvRaw > 0
         ? lltvRaw
-        : defaults.lltvPct;
+        : defaults?.lltvPct ?? 0;
 
     const rawPosition = positionsSource[marketId] as Partial<LocalTestPosition> | undefined;
     const colTokens = nonNegativeNumber(rawPosition?.colTokens);

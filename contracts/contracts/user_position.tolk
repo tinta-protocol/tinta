@@ -46,6 +46,7 @@ struct PosPqAuth {
     networkId: int32
     tep911BackupHash: uint256
     slots: Cell<FourSlots>
+    retiredRoots: map<uint256, bool>
 }
 
 struct PendingReleaseEntry {
@@ -218,8 +219,7 @@ fun onExternalMessage(inMsg: slice) {
 }
 
 fun onBouncedMessage(in: InMessageBounced) {
-    var st = UserPosStorage.load();
-    if (in.senderAddress != st.poolAddr) { return; }
+    if (in.valueCoins < MIN_OP_GAS_BOUNCE) { return; }
     if (in.bouncedBody.remainingBitsCount() < 32) { return; }
     var bs = in.bouncedBody;
     val tag = bs.preloadUint(32);
@@ -238,6 +238,20 @@ fun onBouncedMessage(in: InMessageBounced) {
         return;
     }
     val (op, opId) = parseHeader(mutate origSlice);
+    if (
+        op != OP_WD_COL_REQ &&
+        op != OP_WD_SUP_REQ &&
+        op != OP_EMERGENCY_EXIT_REQ &&
+        op != OP_BRW_REQ &&
+        op != OP_REP_SETTLE &&
+        op != OP_LIQ_SETTLE
+    ) {
+        // Includes OP_BRW_RELEASE (retained in pendingReleaseOps) and unknown ops.
+        return;
+    }
+
+    var st = UserPosStorage.load();
+    if (in.senderAddress != st.poolAddr) { return; }
 
     if (op == OP_WD_COL_REQ) {
         // Failed withdraw returns pendingWdCol -> colShares, NEVER touches debtShares
@@ -301,11 +315,6 @@ fun onBouncedMessage(in: InMessageBounced) {
         return;
     }
 
-    if (op == OP_BRW_RELEASE) {
-        // Retain entry in pendingReleaseOps so anyone can call OP_POS_RETRY_RELEASE
-        return;
-    }
-
     if (op == OP_REP_SETTLE) {
         // Only sent with RichBounce: rollback debtShares burned
         if (origSlice.remainingBitsCount() >= 384) {
@@ -341,10 +350,62 @@ fun onBouncedMessage(in: InMessageBounced) {
 fun onInternalMessage(in: InMessage) {
     var body = in.body;
     if (body.isEmpty() || body.remainingBitsCount() < 96) {
+        return; // Allow plain TON funding top-ups and short text comments
+    }
+    if (body.preloadUint(32) == 0) {
+        return; // Allow standard TON text-comment top-ups (op == 0)
+    }
+    val op = body.loadUint(32) as uint32;
+
+    // R-1: reject unknown opcodes + enforce calibrated floors BEFORE UserPosStorage.load().
+    if (
+        op == OP_POS_INIT ||
+        op == OP_POS_WITHDRAW_COL ||
+        op == OP_POS_WITHDRAW_SUP ||
+        op == OP_POS_BORROW ||
+        op == OP_POS_ROTATE_ROOT ||
+        op == OP_POS_EMERGENCY_EXIT ||
+        op == OP_POS_RETRY_RELEASE ||
+        op == OP_POS_RECOVER_LOCK ||
+        op == OP_CREDIT_SUP ||
+        op == OP_CREDIT_COL ||
+        op == OP_WD_ACK ||
+        op == OP_WD_NACK ||
+        op == OP_BRW_COMMIT ||
+        op == OP_BRW_NACK ||
+        op == OP_BRW_RELEASE ||
+        op == OP_REP_EXEC ||
+        op == OP_LIQ_EXEC
+    ) {
+        // recognized
+    } else {
+        throw 0xffff;
+    }
+    if (op == OP_POS_INIT) {
+        assert(in.valueCoins >= MIN_OP_GAS_POS_INIT) throw ERR_INSUFFICIENT_GAS;
+    } else if (
+        op == OP_POS_WITHDRAW_COL ||
+        op == OP_POS_WITHDRAW_SUP ||
+        op == OP_POS_BORROW ||
+        op == OP_POS_ROTATE_ROOT ||
+        op == OP_POS_EMERGENCY_EXIT
+    ) {
+        assert(in.valueCoins >= MIN_OP_GAS_USER) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_POS_RETRY_RELEASE) {
+        assert(in.valueCoins >= MIN_OP_GAS_RETRY) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_POS_RECOVER_LOCK) {
+        assert(in.valueCoins >= MIN_OP_GAS_REP) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_BRW_RELEASE) {
+        assert(in.valueCoins >= MIN_OP_GAS_CONFIRM) throw ERR_INSUFFICIENT_GAS;
+    } else {
+        assert(in.valueCoins >= MIN_OP_GAS_POS_2PC) throw ERR_INSUFFICIENT_GAS;
+    }
+    if (body.remainingBitsCount() < 64) {
         return;
     }
+    val opId = body.loadUint(64) as uint64;
+
     var st = UserPosStorage.load();
-    val (op, opId) = parseHeader(mutate body);
 
     // --------------------------------------------------------
     // 1. One-time PQ root initialization (from ownerHash only)
@@ -360,6 +421,7 @@ fun onInternalMessage(in: InMessage) {
         val networkId = body.loadInt(32) as int32;
         val tep911BackupHash = body.loadUint(256) as uint256;
         assert(height >= 2 && height <= 16) throw ERR_INVALID_PARAM;
+        assert(xmssRoot != 0 && pkSeed != 0) throw ERR_INVALID_PARAM;
         st.initialized = true;
         st.pqAuth = PosPqAuth {
             xmssRoot: xmssRoot,
@@ -368,6 +430,7 @@ fun onInternalMessage(in: InMessage) {
             networkId: networkId,
             tep911BackupHash: tep911BackupHash,
             slots: emptyFourSlots().toCell(),
+            retiredRoots: [],
         }.toCell();
         st.save();
         return;
@@ -581,6 +644,10 @@ fun onInternalMessage(in: InMessage) {
             // LOCK-INDEPENDENT: ignores activeOp
             val payAmount = body.loadUint(128) as int;
             val minSeize = body.loadUint(128) as int;
+            if (body.remainingBitsCount() >= 256) {
+                val targetOwnerHash = body.loadUint(256);
+                assert(targetOwnerHash == st.ownerHash) throw ERR_UNAUTHORIZED;
+            }
             var pSlice = body.loadRef().beginParse();
             val colPriceLowWad = pSlice.loadUint(128);
             val loanPriceHighWad = pSlice.loadUint(128);
@@ -777,8 +844,11 @@ fun onInternalMessage(in: InMessage) {
         val validUntil = body.loadUint(32) as uint32;
         val sigCell = body.loadRef();
         assert(newHeight >= 2 && newHeight <= 16) throw ERR_INVALID_PARAM;
+        assert(newXmssRoot != 0 && newPkSeed != 0) throw ERR_INVALID_PARAM;
         val prevPq = st.pqAuth.load();
-        assert(!(prevPq.xmssRoot == newXmssRoot && prevPq.pkSeed == newPkSeed)) throw ERR_INVALID_PARAM;
+        // M-2: never rotate to the current root or any previously retired root.
+        assert(newXmssRoot != prevPq.xmssRoot) throw ERR_INVALID_PARAM;
+        assert(!prevPq.retiredRoots.exists(newXmssRoot)) throw ERR_INVALID_PARAM;
         val payloadHash = sha256_1b_u(
             beginCell()
                 .storeUint(op, 32)
@@ -789,6 +859,8 @@ fun onInternalMessage(in: InMessage) {
                 .storeUint(newTep911Hash, 256)
         );
         verifyAndConsumePq(mutate st, leafIdx, validUntil, payloadHash, sigCell);
+        var retired = prevPq.retiredRoots;
+        retired.set(prevPq.xmssRoot, true);
         st.pqAuth = PosPqAuth {
             xmssRoot: newXmssRoot,
             pkSeed: newPkSeed,
@@ -796,6 +868,7 @@ fun onInternalMessage(in: InMessage) {
             networkId: prevPq.networkId,
             tep911BackupHash: newTep911Hash,
             slots: emptyFourSlots().toCell(),
+            retiredRoots: retired,
         }.toCell();
         st.save();
         return;

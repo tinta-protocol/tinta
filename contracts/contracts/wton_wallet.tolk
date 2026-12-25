@@ -57,8 +57,17 @@ fun storeEitherForwardPayload(mutate b: builder, fwdSlice: slice) {
     var tmp = fwdSlice;
     val isRef = tmp.loadBool();
     if (isRef) {
-        b.storeBool(true);
-        b.storeRef(tmp.loadRef());
+        if (tmp.remainingRefsCount() < 1) {
+            b.storeBool(false);
+            return;
+        }
+        val c = tmp.loadRef();
+        if (c.beginParse().isEmpty()) {
+            b.storeBool(false);
+        } else {
+            b.storeBool(true);
+            b.storeRef(c);
+        }
         return;
     }
     if (tmp.remainingBitsCount() <= 120 && tmp.remainingRefsCount() <= 2) {
@@ -71,36 +80,61 @@ fun storeEitherForwardPayload(mutate b: builder, fwdSlice: slice) {
 }
 
 fun onBouncedMessage(in: InMessageBounced) {
+    if (in.valueCoins < MIN_OP_GAS_BOUNCE) { return; }
     var bs = in.bouncedBody;
     if (bs.remainingBitsCount() < 32) { return; }
     val tag = bs.preloadUint(32);
     var origSlice = bs;
+    var isRich = false;
     if (tag == 0xfffffffe) {
-        // RichBounce (used for burn notifications): guard minimal header and
-        // unwrap the original body cell.
+        // RichBounce (used for internal_transfer and burn notifications): guard
+        // minimal header and unwrap the original body cell.
         if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
         var rb = bs;
         rb.loadUint(32);
         val originalBody = rb.loadRef();
         origSlice = originalBody.beginParse();
+        isRich = true;
     } else {
         origSlice.skipBouncedPrefix();
     }
     if (origSlice.remainingBitsCount() < 32) { return; }
     val op = origSlice.loadUint(32);
+    if (op != OP_JETTON_INTERNAL_TRANSFER && op != OP_JETTON_BURN_NOTIFICATION) { return; }
     if (op == OP_JETTON_INTERNAL_TRANSFER) {
+        // R-10: bounced internal_transfer must be a RichBounce emitted by THIS wallet's
+        // owner and carry the trailing destination-owner ref; sender must be the
+        // deterministic destination wTON wallet under the same master.
+        if (!isRich) { return; }
         if (origSlice.remainingBitsCount() < 64 + 4) { return; }
         val _queryId = origSlice.loadUint(64);
-        val amount = origSlice.loadCoins();
+        val amtLen = origSlice.preloadUint(4) as int;
+        if (origSlice.remainingBitsCount() < 4 + amtLen * 8) { return; }
+        origSlice.skipBits(4);
+        val amount = amtLen == 0 ? 0 : origSlice.loadUint(amtLen * 8) as int;
+        if (amount <= 0) { return; }
+        if (origSlice.remainingBitsCount() < 267 || origSlice.preloadUint(3) != 4) { return; }
+        val fromAddr = origSlice.loadAddress();
+        if (origSlice.remainingRefsCount() < 1) { return; }
+        var refScan = origSlice;
+        while (refScan.remainingRefsCount() > 1) {
+            val _skipRef = refScan.loadRef();
+        }
+        var destRefSlice = refScan.loadRef().beginParse();
+        if (destRefSlice.remainingBitsCount() < 267 || destRefSlice.preloadUint(3) != 4) { return; }
+        val destOwner = destRefSlice.loadAddress();
+        val (myWc, _) = parseStdAddress(contract.getAddress());
+        val (sWc, _) = parseStdAddress(in.senderAddress);
+        if (sWc != myWc) { return; }
         var st = WtonWalletStorage.load();
-        st.balance += amount;
+        if (fromAddr != st.owner) { return; }
+        val expectedDestWallet = calcWtonWalletAutoDeploy(destOwner, st.master, st.walletCode, myWc).calculateAddress();
+        if (in.senderAddress != expectedDestWallet) { return; }
+        st.balance = ((st.balance as int) + amount) as coins;
         st.save();
         return;
     }
     if (op == OP_JETTON_BURN_NOTIFICATION) {
-        var st = WtonWalletStorage.load();
-        // Only the master may bounce a failed burn notification back to this wallet.
-        if (in.senderAddress != st.master) { return; }
         if (origSlice.remainingBitsCount() < 64 + 4) { return; }
         val _queryId = origSlice.loadUint(64);
         // Safe VarUInteger 16 amount parse (never throw on malformed bounce body).
@@ -113,6 +147,9 @@ fun onBouncedMessage(in: InMessageBounced) {
         // Original notification must have been emitted for this wallet's owner.
         if (origSlice.remainingBitsCount() < 267 || origSlice.preloadUint(3) != 4) { return; }
         val senderAddr = origSlice.loadAddress();
+        var st = WtonWalletStorage.load();
+        // Only the master may bounce a failed burn notification back to this wallet.
+        if (in.senderAddress != st.master) { return; }
         if (senderAddr != st.owner) { return; }
         st.balance = ((st.balance as int) + amount) as coins;
         st.save();
@@ -124,8 +161,21 @@ fun onInternalMessage(in: InMessage) {
     if (body.isEmpty()) {
         return;
     }
-
+    if (body.remainingBitsCount() < 32) {
+        return;
+    }
     val op = body.loadUint(32);
+
+    // R-1: reject unknown opcodes and enforce calibrated ingress floors BEFORE Storage.load().
+    if (op == OP_JETTON_TRANSFER) {
+        assert(in.valueCoins >= MIN_OP_GAS_WTON_WALLET) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_JETTON_INTERNAL_TRANSFER) {
+        assert(in.valueCoins >= MIN_OP_GAS_WTON_INTERNAL) throw ERR_INSUFFICIENT_GAS;
+    } else if (op == OP_JETTON_BURN) {
+        assert(in.valueCoins >= MIN_OP_GAS_WTON_WALLET) throw ERR_INSUFFICIENT_GAS;
+    } else {
+        throw 0xffff;
+    }
 
     // Standard TEP-74 transfer -> internal_transfer
     if (op == OP_JETTON_TRANSFER) {
@@ -143,7 +193,10 @@ fun onInternalMessage(in: InMessage) {
 
         val fwdFee = in.originalForwardFee;
         val fwdCount: int = (forwardTonAmount as int) > 0 ? 2 : 1;
-        assert((in.valueCoins as int) > (forwardTonAmount as int) + fwdCount * (fwdFee as int) + (GAS_CONSUMPTION as int)) throw 709;
+        assert(
+            (in.valueCoins as int) >
+            (forwardTonAmount as int) + fwdCount * (fwdFee as int) + (GAS_CONSUMPTION as int) + (MIN_OP_GAS_WTON_INTERNAL as int)
+        ) throw 709;
 
         st.balance -= amount;
         st.save();
@@ -155,12 +208,28 @@ fun onInternalMessage(in: InMessage) {
             .storeAddress(st.owner)
             .storeAddressOpt(responseDest)
             .storeCoins(forwardTonAmount);
-        storeEitherForwardPayload(mutate intBody, fwdPayload);
+        // H-1: ALWAYS canonicalize forward_payload as Either.right (1 ref cell) before
+        // appending the trailing destination metadata ref, so the receiver never mistakes
+        // the trailing ref for an inline/empty forward payload.
+        var fwdCell: cell = beginCell().endCell();
+        if (!fwdPayload.isEmpty()) {
+            var tmp = fwdPayload;
+            val isRef = tmp.loadBool();
+            if (isRef) {
+                fwdCell = tmp.loadRef();
+            } else {
+                fwdCell = beginCell().storeSlice(tmp).endCell();
+            }
+        }
+        intBody = intBody.storeBool(true).storeRef(fwdCell);
+        // R-10: bind destination owner as trailing ref so authenticated RichBounce
+        // recovery can verify the bouncing sender is the deterministic destination wallet.
+        intBody = intBody.storeRef(beginCell().storeAddress(destination).endCell());
 
         val (myWc, _) = parseStdAddress(contract.getAddress());
         val toWallet = calcWtonWalletAutoDeploy(destination, st.master, st.walletCode, myWc);
         val msg = createMessage({
-            bounce: BounceMode.Only256BitsOfBody,
+            bounce: BounceMode.RichBounce,
             value: 0,
             dest: toWallet,
             body: intBody.endCell(),
@@ -249,7 +318,7 @@ fun onInternalMessage(in: InMessage) {
         val minStor = MIN_TONS_FOR_STORAGE as int;
         val storageFee = balanceBefore < minStor ? (minStor - balanceBefore) : 0;
         val remaining = msgValueInit - storageFee - (GAS_CONSUMPTION as int);
-        assert(remaining > 0) throw 709;
+        assert(remaining >= (MIN_OP_GAS_WTON_BURN_NOTIFY as int)) throw 709;
 
         st.balance -= amount;
         st.save();

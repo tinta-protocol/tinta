@@ -139,7 +139,40 @@ export function deriveAlerts(state: IndexerState, nowTs = Math.floor(Date.now() 
   return alerts;
 }
 
-export function createDefaultIndexerState(nowTs = Math.floor(Date.now() / 1000)): IndexerState {
+export function createEmptyMarketTelemetry(marketId: number): MarketTelemetry {
+  const cfg = ALL_MARKETS.find((m) => m.marketId === marketId);
+  return {
+    marketId,
+    name: cfg?.name ?? `Market ${marketId}`,
+    colSymbol: cfg?.colSymbol ?? 'COL',
+    loanSymbol: cfg?.loanSymbol ?? 'LOAN',
+    lltvPct: 0,
+    sTotal: '0',
+    bTotal: '0',
+    rReserve: '0',
+    badDebtSocialized: '0',
+    utilizationPct: 0,
+    ewmaOutflowWad: '0',
+    tvlRefEmaWad: '0',
+    cbGammaPct: 0,
+    cbUtilizationPct: 0,
+    quarantinedCount: 0,
+    quarantineAmountLoan: '0',
+    oracleAgeSec: 0,
+    haltedInsolvent: false,
+    paused: false,
+  };
+}
+
+export interface CreateDefaultIndexerStateOptions {
+  /** Optional extra market ids (e.g. 3..31) to append as empty telemetry. */
+  extraMarketIds?: number[];
+}
+
+export function createDefaultIndexerState(
+  nowTs = Math.floor(Date.now() / 1000),
+  opts: CreateDefaultIndexerStateOptions = {}
+): IndexerState {
   const markets: MarketTelemetry[] = ALL_MARKETS.map((cfg) => {
     if (cfg.marketId === 0) {
       return {
@@ -187,28 +220,46 @@ export function createDefaultIndexerState(nowTs = Math.floor(Date.now() / 1000))
         paused: false,
       };
     }
+    if (cfg.marketId === 2) {
+      return {
+        marketId: 2,
+        name: cfg.name,
+        colSymbol: cfg.colSymbol,
+        loanSymbol: cfg.loanSymbol,
+        lltvPct: 94,
+        sTotal: '520000000000000',
+        bTotal: '465000000000000',
+        rReserve: '2400000000000',
+        badDebtSocialized: '0',
+        utilizationPct: 89.42,
+        ewmaOutflowWad: ((WAD * 6n) / 100n).toString(),
+        tvlRefEmaWad: (WAD * 100n).toString(),
+        cbGammaPct: 20,
+        cbUtilizationPct: 30.0,
+        quarantinedCount: 0,
+        quarantineAmountLoan: '0',
+        oracleAgeSec: 12,
+        haltedInsolvent: false,
+        paused: false,
+      };
+    }
+    // Unknown market configs keep their own marketId (never silently route to 2).
     return {
-      marketId: 2,
+      ...createEmptyMarketTelemetry(cfg.marketId),
       name: cfg.name,
       colSymbol: cfg.colSymbol,
       loanSymbol: cfg.loanSymbol,
-      lltvPct: 94,
-      sTotal: '520000000000000',
-      bTotal: '465000000000000',
-      rReserve: '2400000000000',
-      badDebtSocialized: '0',
-      utilizationPct: 89.42,
-      ewmaOutflowWad: ((WAD * 6n) / 100n).toString(),
-      tvlRefEmaWad: (WAD * 100n).toString(),
-      cbGammaPct: 20,
-      cbUtilizationPct: 30.0,
-      quarantinedCount: 0,
-      quarantineAmountLoan: '0',
-      oracleAgeSec: 12,
-      haltedInsolvent: false,
-      paused: false,
     };
   });
+
+  const seen = new Set(markets.map((m) => m.marketId));
+  for (const id of opts.extraMarketIds ?? []) {
+    if (!Number.isInteger(id) || id < 0 || id > 31) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    markets.push(createEmptyMarketTelemetry(id));
+  }
+  markets.sort((a, b) => a.marketId - b.marketId);
 
   const sampleAddr = 'UQDemoAegisPQ0000000000000000000000000000000001';
   return {

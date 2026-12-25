@@ -511,7 +511,132 @@ export interface StonFiSpotAdapterOptions extends CommonAdapterOptions {
   baseDecimals: number;
   quoteDecimals: number;
   poolAddress?: string;
+  /** When true, allow selecting stableswap/weighted_stableswap pools even when
+   * `poolAddress` is not explicitly pinned. Defaults to false because reserve
+   * ratios do not represent marginal price in stableswap pools. */
+  allowStableSwap?: boolean;
+  /** Alias for `allowStableSwap`. */
+  allowStableswap?: boolean;
   baseUrl?: string;
+}
+
+function isStonFiStableSwapPool(pool: Record<string, unknown>): boolean {
+  const looksStable = (s: string): boolean => {
+    const v = s.trim().toLowerCase();
+    return v.includes('stableswap') || v.includes('stable_swap');
+  };
+  for (const key of ['pool_type', 'poolType', 'type', 'kind']) {
+    const v = pool[key];
+    if (typeof v === 'string' && looksStable(v)) return true;
+  }
+  if (Array.isArray(pool.tags)) {
+    for (const tag of pool.tags) {
+      if (typeof tag !== 'string') continue;
+      const t = tag.trim().toLowerCase();
+      if (t.startsWith('pool:type:') && looksStable(t.slice('pool:type:'.length))) {
+        return true;
+      }
+      if (looksStable(t)) return true;
+    }
+  }
+  return false;
+}
+
+function parsePositiveDecimalScore(raw: unknown): bigint | null {
+  const parse = (): bigint | null => {
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || raw <= 0) return null;
+      try {
+        return parseDecimalToWad(raw, 'score');
+      } catch {
+        return null;
+      }
+    }
+    if (typeof raw === 'string') {
+      try {
+        return parseDecimalToWad(raw, 'score');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+  const v = parse();
+  // L4: bound lp_total_supply_usd score to uint128 (matches Rust sources.rs).
+  return v !== null && v > 0n && v <= MAX_U128 ? v : null;
+}
+
+function parseStonFiReserveU128(raw: unknown): bigint | null {
+  try {
+    const v = parseUintString(raw, 'reserve');
+    return v <= MAX_U128 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasValidStonFiReserves(pool: Record<string, unknown>): boolean {
+  // Discard zero, overflow, or malformed reserve pools BEFORE deepest-pool selection.
+  const r0 = parseStonFiReserveU128(pool.reserve0);
+  const r1 = parseStonFiReserveU128(pool.reserve1);
+  return r0 !== null && r1 !== null && r0 > 0n && r1 > 0n;
+}
+
+function matchesStonFiPairOrder(
+  pool: Record<string, unknown>,
+  baseAsset: string,
+  quoteAsset: string
+): boolean {
+  const token0 = typeof pool.token0_address === 'string' ? pool.token0_address.trim() : '';
+  const token1 = typeof pool.token1_address === 'string' ? pool.token1_address.trim() : '';
+  return (
+    (token0 === baseAsset && token1 === quoteAsset) ||
+    (token1 === baseAsset && token0 === quoteAsset)
+  );
+}
+
+function stonFiReserveDepthProduct(pool: Record<string, unknown>): bigint {
+  const r0 = parseStonFiReserveU128(pool.reserve0);
+  const r1 = parseStonFiReserveU128(pool.reserve1);
+  if (r0 === null || r1 === null || r0 <= 0n || r1 <= 0n) return 0n;
+  return r0 * r1;
+}
+
+function selectDeepestStonFiPool(
+  candidates: Record<string, unknown>[]
+): Record<string, unknown> {
+  if (candidates.length <= 1) return candidates[0];
+  let anyUsdTvl = false;
+  const scored = candidates.map((pool) => {
+    const usdTvl = parsePositiveDecimalScore(pool.lp_total_supply_usd);
+    if (usdTvl !== null) anyUsdTvl = true;
+    return {
+      pool,
+      usdTvl,
+      reserveDepth: stonFiReserveDepthProduct(pool),
+    };
+  });
+  let best = scored[0];
+  let bestScore: bigint;
+  if (anyUsdTvl) {
+    bestScore = best.usdTvl ?? 0n;
+    for (const s of scored.slice(1)) {
+      const score = s.usdTvl ?? 0n;
+      if (score > bestScore) {
+        best = s;
+        bestScore = score;
+      }
+    }
+  } else {
+    bestScore = best.reserveDepth;
+    for (const s of scored.slice(1)) {
+      if (s.reserveDepth > bestScore) {
+        best = s;
+        bestScore = s.reserveDepth;
+      }
+    }
+  }
+  return best.pool;
 }
 
 export function createStonFiSpotAdapter(
@@ -527,6 +652,8 @@ export function createStonFiSpotAdapter(
   pow10(opts.baseDecimals, 'baseDecimals');
   pow10(opts.quoteDecimals, 'quoteDecimals');
   normalizeBounds(opts);
+  const pinnedPool = opts.poolAddress !== undefined;
+  const allowStableSwap = opts.allowStableSwap === true || opts.allowStableswap === true;
 
   return {
     sourceId,
@@ -538,17 +665,40 @@ export function createStonFiSpotAdapter(
       if (!isRecord(json) || !Array.isArray(json.pool_list)) {
         throw new Error(`${sourceId}: missing pool_list`);
       }
-      const candidates = json.pool_list.filter(
+      const matchingCandidates = json.pool_list.filter(
         (e): e is Record<string, unknown> =>
           isRecord(e) &&
           e.is_locked !== true &&
           e.deprecated !== true &&
-          (opts.poolAddress === undefined || e.address === opts.poolAddress)
+          (opts.poolAddress === undefined || e.address === opts.poolAddress) &&
+          (pinnedPool || allowStableSwap || !isStonFiStableSwapPool(e))
       );
+      // Discard zero, overflow, malformed reserve, or mismatched token-pair pools
+      // BEFORE deepest-pool selection (pinned pools still validate directly below).
+      const candidates = pinnedPool
+        ? matchingCandidates
+        : matchingCandidates.filter(
+            (p) => matchesStonFiPairOrder(p, baseAsset, quoteAsset) && hasValidStonFiReserves(p)
+          );
       if (candidates.length === 0) {
+        if (!pinnedPool) {
+          const pairMatched = matchingCandidates.filter((p) =>
+            matchesStonFiPairOrder(p, baseAsset, quoteAsset)
+          );
+          if (
+            pairMatched.length > 0 &&
+            pairMatched.every((p) => {
+              const r0 = parseStonFiReserveU128(p.reserve0);
+              const r1 = parseStonFiReserveU128(p.reserve1);
+              return r0 !== null && r1 !== null && (r0 === 0n || r1 === 0n);
+            })
+          ) {
+            throw new Error(`${sourceId}: pool has zero/negative reserves`);
+          }
+        }
         throw new Error(`${sourceId}: no matching STON.fi pool`);
       }
-      const pool = candidates[0];
+      const pool = pinnedPool ? candidates[0] : selectDeepestStonFiPool(candidates);
       const token0 = typeof pool.token0_address === 'string' ? pool.token0_address.trim() : '';
       const token1 = typeof pool.token1_address === 'string' ? pool.token1_address.trim() : '';
       let baseIdx: 0 | 1;
@@ -558,6 +708,8 @@ export function createStonFiSpotAdapter(
 
       const r0 = parseUintString(pool.reserve0, `${sourceId}.reserve0`);
       const r1 = parseUintString(pool.reserve1, `${sourceId}.reserve1`);
+      if (r0 > MAX_U128) throw new Error(`${sourceId}: reserve0 exceeds uint128`);
+      if (r1 > MAX_U128) throw new Error(`${sourceId}: reserve1 exceeds uint128`);
       const reserveBase = baseIdx === 0 ? r0 : r1;
       const reserveQuote = baseIdx === 0 ? r1 : r0;
       const priceWad = ratioToWad(
@@ -625,14 +777,32 @@ export function createDeDustSpotAdapter(
         maxResponseBytes: opts.maxResponseBytes ?? DEDUST_MAX_RESPONSE_BYTES,
       });
       if (!Array.isArray(json)) throw new Error(`${sourceId}: malformed pool array`);
-      const pool = json.find((entry): entry is Record<string, unknown> => {
+      const pinnedPool = opts.poolAddress !== undefined;
+      const matchingPools = json.filter((entry): entry is Record<string, unknown> => {
         if (!isRecord(entry)) return false;
         if (opts.poolAddress !== undefined && entry.address !== opts.poolAddress) return false;
         if (!Array.isArray(entry.assets) || entry.assets.length !== 2) return false;
-        const hasBase = entry.assets.some((a) => assetMatches(a, opts.baseAsset));
-        const hasQuote = entry.assets.some((a) => assetMatches(a, opts.quoteAsset));
-        return hasBase && hasQuote;
+        const baseIdx = entry.assets.findIndex((a) => assetMatches(a, opts.baseAsset));
+        const quoteIdx = entry.assets.findIndex((a) => assetMatches(a, opts.quoteAsset));
+        return baseIdx >= 0 && quoteIdx >= 0 && baseIdx !== quoteIdx;
       });
+      let pool: Record<string, unknown> | undefined;
+      if (pinnedPool) {
+        pool = matchingPools[0];
+      } else {
+        let bestDepth = 0n;
+        for (const entry of matchingPools) {
+          if (!Array.isArray(entry.reserves) || entry.reserves.length !== 2) continue;
+          const r0 = parseStonFiReserveU128(entry.reserves[0]);
+          const r1 = parseStonFiReserveU128(entry.reserves[1]);
+          if (r0 === null || r1 === null || r0 <= 0n || r1 <= 0n) continue;
+          const depth = r0 * r1;
+          if (depth > bestDepth) {
+            bestDepth = depth;
+            pool = entry;
+          }
+        }
+      }
       if (!pool) throw new Error(`${sourceId}: no matching DeDust pool`);
       const assets = pool.assets as unknown[];
       const baseIdx = assets.findIndex((a) => assetMatches(a, opts.baseAsset));
@@ -645,6 +815,8 @@ export function createDeDustSpotAdapter(
       }
       const reserveBase = parseUintString(pool.reserves[baseIdx], `${sourceId}.reserveBase`);
       const reserveQuote = parseUintString(pool.reserves[quoteIdx], `${sourceId}.reserveQuote`);
+      if (reserveBase > MAX_U128) throw new Error(`${sourceId}: reserveBase exceeds uint128`);
+      if (reserveQuote > MAX_U128) throw new Error(`${sourceId}: reserveQuote exceeds uint128`);
       const priceWad = ratioToWad(
         reserveBase,
         reserveQuote,

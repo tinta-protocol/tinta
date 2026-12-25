@@ -134,8 +134,11 @@ export function oracleEpochConfigToCell(config: OracleEpochConfig): Cell {
     );
   }
   const signersDict = Dictionary.empty(Dictionary.Keys.Uint(8), Dictionary.Values.Cell());
+  const retiredRootsDict = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Bool());
   for (const s of config.signers) {
     signersDict.set(s.signerId, packSignerRecordCell(s));
+    // R-7: seed initial signer roots as already retired so they can never be re-added later.
+    retiredRootsDict.set(toBigInt256(s.xmssRoot), true);
   }
   const poolsDict = Dictionary.empty(Dictionary.Keys.Uint(8), Dictionary.Values.Address());
   if (config.pools) {
@@ -153,7 +156,7 @@ export function oracleEpochConfigToCell(config: OracleEpochConfig): Cell {
     .storeUint(toBigInt256(config.epochPriceRoot ?? 0n), 256)
     .storeDict(signersDict)
     .storeDict(poolsDict)
-    .storeBit(false) // retiredRoots map<uint256, bool>
+    .storeDict(retiredRootsDict)
     .endCell();
 }
 

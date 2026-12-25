@@ -170,6 +170,11 @@ export function getTxMarketConfig(marketId: number): TxMarketConfig {
   return cfg;
 }
 
+function isNativeGramSymbol(symbol: string): boolean {
+  const normalized = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+  return normalized === 'TON' || normalized === 'GRAM';
+}
+
 export type TxAction =
   | 'supply'
   | 'deposit_col'
@@ -223,14 +228,25 @@ export function isDirectPoolAction(action: TxAction): boolean {
 
 /**
  * Pure eligibility check for 1-click native GRAM -> wTON wrap + Pool deposit:
- *   - Market 0 (TON collat / USDT loan): deposit_col uses native GRAM collateral
- *   - Market 2 (tsTON / GRAM loan): supply and repay use native GRAM loan asset
- * Market 1 (tsTON / USDT) has no native GRAM leg.
+ *   - native GRAM collateral (colSymbol TON): deposit_col uses native GRAM
+ *   - native GRAM loan (loanSymbol TON): supply and repay use native GRAM
+ * Derived from the market config metadata so it stays identical for markets
+ * 0/1/2 without hardcoding market ids.
  */
 export function canUseOneClickWtonWrap(marketId: number, action: TxAction): boolean {
   if (!Number.isInteger(marketId)) return false;
-  if (marketId === 0) return action === 'deposit_col';
-  if (marketId === 2) return action === 'supply' || action === 'repay';
+  let market: TxMarketConfig;
+  try {
+    market = getTxMarketConfig(marketId);
+  } catch {
+    return false;
+  }
+  const colSymbol = market.colSymbol.trim().toUpperCase();
+  const loanSymbol = market.loanSymbol.trim().toUpperCase();
+  if (colSymbol === 'TON' || colSymbol === 'GRAM') return action === 'deposit_col';
+  if (loanSymbol === 'TON' || loanSymbol === 'GRAM') {
+    return action === 'supply' || action === 'repay';
+  }
   return false;
 }
 
@@ -1187,9 +1203,13 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     throw new RangeError(`Unsupported action: ${String(params.action)}`);
   }
   const action = params.action;
-  // L4: one-click wTON wrap + collateral deposit is valid only for Market 0
-  // (TON/wTON collateral); markets 1/2 use different collateral jettons.
-  if (action === 'wton_wrap' && params.oneClickDepositCol === true && params.marketId !== 0) {
+  // L4: one-click wTON wrap + collateral deposit is valid only for a market
+  // whose collateral metadata is native GRAM/TON; other collateral jettons differ.
+  if (
+    action === 'wton_wrap' &&
+    params.oneClickDepositCol === true &&
+    !isNativeGramSymbol(market.colSymbol)
+  ) {
     throw new RangeError(
       'oneClickDepositCol is only supported for Market 0 (TON wTON collateral)'
     );

@@ -1,0 +1,750 @@
+//! Async TonAPI pool-transaction fetcher with paginated `before_lt` backfill,
+//! incremental `last_seen_lt` live sync, polite pacing, retry/backoff and
+//! injectable [`HttpTransport`] for fully offline tests.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use aegis_core::http::{validate_https_url, HttpRequest, HttpTransport};
+use aegis_core::{CoreError, CoreResult};
+use serde::Deserialize;
+use tokio::time::Instant;
+
+use crate::decoder::{decode_swap_transaction, DecodeError, DecodedSwap, RawTonTransaction};
+use crate::pools::OhlcvPoolConfig;
+
+/// Default TonAPI base URL.
+pub const TONAPI_BASE_URL: &str = "https://tonapi.io";
+/// Default per-request timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+/// Default page size (TonAPI supports up to 1000; 100 keeps responses < 1 MiB).
+pub const DEFAULT_PAGE_LIMIT: usize = 100;
+/// Maximum accepted page size for a single request.
+pub const MAX_PAGE_LIMIT: usize = 1000;
+/// Default retry attempts for transient HTTP errors / 429 / 5xx.
+pub const DEFAULT_RETRY_ATTEMPTS: usize = 3;
+/// Default base backoff delay in milliseconds (multiplied by 2^attempt).
+pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 1_500;
+/// Default polite minimum spacing between TonAPI requests (live pacing).
+pub const DEFAULT_MIN_REQUEST_SPACING_MS: u64 = 500;
+/// Hard bound for max pages requested in one sync call.
+pub const MAX_SYNC_PAGES: usize = 1000;
+
+/// Fetcher configuration.
+#[derive(Clone, Debug)]
+pub struct TonApiFetcherConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub timeout_ms: u64,
+    pub page_limit: usize,
+    pub min_request_spacing_ms: u64,
+    pub retry_attempts: usize,
+    pub retry_base_delay_ms: u64,
+}
+
+impl Default for TonApiFetcherConfig {
+    fn default() -> Self {
+        Self {
+            base_url: TONAPI_BASE_URL.to_string(),
+            api_key: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            page_limit: DEFAULT_PAGE_LIMIT,
+            min_request_spacing_ms: DEFAULT_MIN_REQUEST_SPACING_MS,
+            retry_attempts: DEFAULT_RETRY_ATTEMPTS,
+            retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
+/// One fetched TonAPI transactions page plus cursor helpers.
+#[derive(Clone, Debug)]
+pub struct TonApiPage {
+    pub transactions: Vec<RawTonTransaction>,
+    pub requested_before_lt: Option<u64>,
+    pub limit: usize,
+}
+
+impl TonApiPage {
+    pub fn is_empty(&self) -> bool {
+        self.transactions.is_empty()
+    }
+
+    pub fn newest_lt(&self) -> Option<u64> {
+        self.transactions.iter().map(|tx| tx.lt).max()
+    }
+
+    pub fn oldest_lt(&self) -> Option<u64> {
+        self.transactions.iter().map(|tx| tx.lt).min()
+    }
+
+    /// Cursor to pass as `before_lt` for the next (older) page.
+    pub fn next_before_lt(&self) -> Option<u64> {
+        self.oldest_lt()
+    }
+}
+
+/// Result of a paginated `before_lt` backfill.
+#[derive(Clone, Debug, Default)]
+pub struct BackfillOutcome {
+    /// Decoded swaps sorted ascending by `(utime, lt, tx_hash)`.
+    pub swaps: Vec<DecodedSwap>,
+    pub pages_fetched: usize,
+    pub transactions_seen: usize,
+    pub swaps_decoded: usize,
+    pub rejected: usize,
+    pub ignored_non_swap: usize,
+    pub reject_reasons: BTreeMap<String, usize>,
+    /// Oldest observed transaction lt; pass as `before_lt` for the next chunk.
+    pub next_before_lt: Option<u64>,
+    /// `true` when history ended (empty/short page) within this call.
+    pub exhausted: bool,
+}
+
+/// Result of an incremental newest-first sync bounded by `last_seen_lt`.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalOutcome {
+    /// Decoded swaps with `lt > previous last_seen_lt`, sorted ascending.
+    pub swaps: Vec<DecodedSwap>,
+    pub pages_fetched: usize,
+    pub transactions_seen: usize,
+    pub new_transactions: usize,
+    pub swaps_decoded: usize,
+    pub rejected: usize,
+    pub ignored_non_swap: usize,
+    pub reject_reasons: BTreeMap<String, usize>,
+    /// Advanced cursor (max observed lt, never decreases).
+    pub last_seen_lt: Option<u64>,
+    /// `true` when a page reached a transaction at/below the previous cursor.
+    pub reached_previous_cursor: bool,
+    /// `true` when account history ended (empty/short page) within this call.
+    pub exhausted: bool,
+}
+
+#[derive(Deserialize)]
+struct TonApiTransactionsResponse {
+    #[serde(default)]
+    transactions: Vec<RawTonTransaction>,
+}
+
+/// Async TonAPI client generic over [`HttpTransport`].
+pub struct TonApiClient<T: HttpTransport> {
+    transport: T,
+    config: TonApiFetcherConfig,
+    last_request_at: Option<Instant>,
+}
+
+impl<T: HttpTransport> TonApiClient<T> {
+    /// Create a client with the default live configuration.
+    pub fn new(transport: T) -> Self {
+        Self::with_config(transport, TonApiFetcherConfig::default())
+    }
+
+    /// Create a client with explicit configuration.
+    pub fn with_config(transport: T, config: TonApiFetcherConfig) -> Self {
+        Self {
+            transport,
+            config,
+            last_request_at: None,
+        }
+    }
+
+    pub fn config(&self) -> &TonApiFetcherConfig {
+        &self.config
+    }
+
+    /// Borrow the underlying transport (useful for tests/inspection).
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    fn endpoint_url(
+        &self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> CoreResult<String> {
+        validate_pool_address(pool_address)?;
+        let base = self.config.base_url.trim_end_matches('/');
+        validate_https_url(base, "TonAPI base_url", true)?;
+        let mut url =
+            format!("{base}/v2/blockchain/accounts/{pool_address}/transactions?limit={limit}");
+        if let Some(before) = before_lt {
+            url.push_str(&format!("&before_lt={before}"));
+        }
+        validate_https_url(&url, "TonAPI request URL", true)?;
+        Ok(url)
+    }
+
+    async fn pace(&mut self) {
+        let spacing = self.config.min_request_spacing_ms;
+        if spacing == 0 {
+            return;
+        }
+        if let Some(last) = self.last_request_at {
+            let spacing = Duration::from_millis(spacing);
+            let elapsed = last.elapsed();
+            if elapsed < spacing {
+                tokio::time::sleep(spacing - elapsed).await;
+            }
+        }
+        self.last_request_at = Some(Instant::now());
+    }
+
+    async fn backoff(&self, attempt: usize) {
+        let base_ms = self.config.retry_base_delay_ms;
+        if base_ms == 0 {
+            return;
+        }
+        let shift = attempt.min(10) as u32;
+        let delay = base_ms.saturating_mul(1u64 << shift);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
+    /// Fetch one page of pool transactions (newest first) with retry/backoff
+    /// on 429/5xx/timeouts/transport errors and polite request pacing.
+    pub async fn fetch_page(
+        &mut self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> CoreResult<TonApiPage> {
+        if limit == 0 || limit > MAX_PAGE_LIMIT {
+            return Err(CoreError::invalid(format!(
+                "TonAPI page limit must be in 1..={MAX_PAGE_LIMIT}"
+            )));
+        }
+        if self.config.timeout_ms == 0 || self.config.timeout_ms > 120_000 {
+            return Err(CoreError::invalid(
+                "TonAPI timeout_ms must be in (0, 120000]",
+            ));
+        }
+        let url = self.endpoint_url(pool_address, before_lt, limit)?;
+        let mut request =
+            HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
+        if let Some(key) = self.config.api_key.as_deref() {
+            let key = key.trim();
+            if !key.is_empty() {
+                request = request.header("authorization", format!("Bearer {key}"));
+            }
+        }
+        let attempts = self.config.retry_attempts.max(1);
+        let mut last_error: Option<CoreError> = None;
+        for attempt in 0..attempts {
+            self.pace().await;
+            match self.transport.send(request.clone()).await {
+                Ok(response) => {
+                    if response.status == 200 {
+                        let parsed: TonApiTransactionsResponse =
+                            serde_json::from_slice(&response.body).map_err(|e| {
+                                CoreError::Json(format!(
+                                    "failed to parse TonAPI transactions response: {e}"
+                                ))
+                            })?;
+                        return Ok(TonApiPage {
+                            transactions: parsed.transactions,
+                            requested_before_lt: before_lt,
+                            limit,
+                        });
+                    }
+                    if response.status == 429 {
+                        last_error = Some(CoreError::RateLimited { retry_after_sec: 1 });
+                    } else if (500..=599).contains(&response.status) {
+                        last_error = Some(CoreError::Http(format!(
+                            "TonAPI HTTP {} (server error)",
+                            response.status
+                        )));
+                    } else {
+                        return Err(CoreError::Http(format!(
+                            "TonAPI HTTP {} for pool request",
+                            response.status
+                        )));
+                    }
+                }
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        CoreError::Timeout(_) | CoreError::Http(_) | CoreError::RateLimited { .. }
+                    );
+                    if !retryable {
+                        return Err(err);
+                    }
+                    last_error = Some(err);
+                }
+            }
+            if attempt + 1 < attempts {
+                self.backoff(attempt).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CoreError::Http("TonAPI request failed".to_string())))
+    }
+
+    /// Paginated `before_lt` backfill: starts at `before_lt` (or newest when
+    /// `None`) and walks older pages until `max_pages`, an empty/short page, or
+    /// an error. Decodes every pool transaction with the clean-room decoder.
+    pub async fn backfill_pool(
+        &mut self,
+        market: &OhlcvPoolConfig,
+        before_lt: Option<u64>,
+        max_pages: usize,
+    ) -> CoreResult<BackfillOutcome> {
+        let limit = self.config.page_limit;
+        if limit == 0 || limit > MAX_PAGE_LIMIT {
+            return Err(CoreError::invalid(format!(
+                "TonAPI page_limit must be in 1..={MAX_PAGE_LIMIT}"
+            )));
+        }
+        let mut outcome = BackfillOutcome {
+            next_before_lt: before_lt,
+            ..Default::default()
+        };
+        if max_pages == 0 {
+            return Ok(outcome);
+        }
+        let pages_to_fetch = max_pages.min(MAX_SYNC_PAGES);
+        let mut cursor = before_lt;
+        for _ in 0..pages_to_fetch {
+            let page = self.fetch_page(&market.pool_address, cursor, limit).await?;
+            outcome.pages_fetched += 1;
+            let count = page.transactions.len();
+            if count == 0 {
+                outcome.exhausted = true;
+                break;
+            }
+            outcome.transactions_seen += count;
+            for tx in &page.transactions {
+                record_decoding(
+                    market,
+                    tx,
+                    &mut outcome.swaps,
+                    &mut outcome.rejected,
+                    &mut outcome.ignored_non_swap,
+                    &mut outcome.reject_reasons,
+                );
+            }
+            let min_lt = page.oldest_lt().unwrap_or(0);
+            let next_cursor = match cursor {
+                Some(prev) if min_lt >= prev => min_lt.saturating_sub(1),
+                _ => min_lt,
+            };
+            cursor = Some(next_cursor);
+            outcome.next_before_lt = cursor;
+            if count < limit {
+                outcome.exhausted = true;
+                break;
+            }
+        }
+        outcome.swaps.sort_by(|a, b| {
+            (a.utime, a.lt, a.tx_hash.as_str()).cmp(&(b.utime, b.lt, b.tx_hash.as_str()))
+        });
+        outcome.swaps_decoded = outcome.swaps.len();
+        Ok(outcome)
+    }
+
+    /// Incremental newest-first live sync bounded by `last_seen_lt`.
+    ///
+    /// Walks backwards from the newest page until a transaction with
+    /// `lt <= last_seen_lt` is observed (or `max_pages`/history end), decoding
+    /// only transactions with `lt > last_seen_lt`. Non-swap and rejected
+    /// transactions still advance `last_seen_lt` so overlapping windows are not
+    /// refetched. When `last_seen_lt` is `None`, up to `max_pages` newest pages
+    /// are returned (callers normally pass `Some(1)` for bootstrap).
+    pub async fn sync_incremental_pool(
+        &mut self,
+        market: &OhlcvPoolConfig,
+        last_seen_lt: Option<u64>,
+        max_pages: usize,
+    ) -> CoreResult<IncrementalOutcome> {
+        let limit = self.config.page_limit;
+        if limit == 0 || limit > MAX_PAGE_LIMIT {
+            return Err(CoreError::invalid(format!(
+                "TonAPI page_limit must be in 1..={MAX_PAGE_LIMIT}"
+            )));
+        }
+        let mut outcome = IncrementalOutcome {
+            last_seen_lt,
+            ..Default::default()
+        };
+        if max_pages == 0 {
+            return Ok(outcome);
+        }
+        let pages_to_fetch = max_pages.min(MAX_SYNC_PAGES);
+        let mut before: Option<u64> = None;
+        for _ in 0..pages_to_fetch {
+            let page = self.fetch_page(&market.pool_address, before, limit).await?;
+            outcome.pages_fetched += 1;
+            let count = page.transactions.len();
+            if count == 0 {
+                outcome.exhausted = true;
+                if last_seen_lt.is_some() {
+                    outcome.reached_previous_cursor = true;
+                }
+                break;
+            }
+            outcome.transactions_seen += count;
+            if let Some(newest) = page.newest_lt() {
+                outcome.last_seen_lt = Some(outcome.last_seen_lt.map_or(newest, |c| c.max(newest)));
+            }
+            let mut reached = false;
+            for tx in &page.transactions {
+                if let Some(cursor) = last_seen_lt {
+                    if tx.lt <= cursor {
+                        reached = true;
+                        continue;
+                    }
+                }
+                outcome.new_transactions += 1;
+                record_decoding(
+                    market,
+                    tx,
+                    &mut outcome.swaps,
+                    &mut outcome.rejected,
+                    &mut outcome.ignored_non_swap,
+                    &mut outcome.reject_reasons,
+                );
+            }
+            if reached {
+                outcome.reached_previous_cursor = true;
+                break;
+            }
+            if count < limit {
+                outcome.exhausted = true;
+                if last_seen_lt.is_some() {
+                    outcome.reached_previous_cursor = true;
+                }
+                break;
+            }
+            let min_lt = page.oldest_lt().unwrap_or(0);
+            let next_before = match before {
+                Some(prev) if min_lt >= prev => min_lt.saturating_sub(1),
+                _ => min_lt,
+            };
+            before = Some(next_before);
+        }
+        outcome.swaps.sort_by(|a, b| {
+            (a.utime, a.lt, a.tx_hash.as_str()).cmp(&(b.utime, b.lt, b.tx_hash.as_str()))
+        });
+        outcome.swaps_decoded = outcome.swaps.len();
+        Ok(outcome)
+    }
+}
+
+fn validate_pool_address(pool_address: &str) -> CoreResult<()> {
+    if pool_address.is_empty()
+        || pool_address.len() > 128
+        || !pool_address
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '+' | '='))
+    {
+        return Err(CoreError::invalid(
+            "invalid pool address for TonAPI request",
+        ));
+    }
+    Ok(())
+}
+
+fn record_decoding(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    swaps: &mut Vec<DecodedSwap>,
+    rejected: &mut usize,
+    ignored_non_swap: &mut usize,
+    reject_reasons: &mut BTreeMap<String, usize>,
+) {
+    match decode_swap_transaction(market, tx) {
+        Ok(swap) => swaps.push(swap),
+        Err(DecodeError::NotSwap) => *ignored_non_swap += 1,
+        Err(err) => {
+            *rejected += 1;
+            *reject_reasons.entry(err.code().to_string()).or_insert(0) += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use aegis_core::http::{HttpResponse, HttpTransport};
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use crate::pools::pool_by_market_id;
+
+    // Real live raw bodies (v2 GRAM/USDT) shared with integration tests.
+    use crate::test_fixtures as common;
+
+    struct MockTransport {
+        responses: Mutex<VecDeque<CoreResult<HttpResponse>>>,
+        requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<CoreResult<HttpResponse>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<HttpRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for MockTransport {
+        async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+            self.requests.lock().unwrap().push(request);
+            let mut queue = self.responses.lock().unwrap();
+            match queue.pop_front() {
+                Some(resp) => resp,
+                None => Err(CoreError::Http("mock transport exhausted".to_string())),
+            }
+        }
+    }
+
+    fn ok_json(body: serde_json::Value) -> CoreResult<HttpResponse> {
+        Ok(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&body).unwrap(),
+            headers: vec![],
+        })
+    }
+
+    fn test_config() -> TonApiFetcherConfig {
+        TonApiFetcherConfig {
+            base_url: "https://tonapi.example".to_string(),
+            api_key: None,
+            timeout_ms: 5_000,
+            page_limit: 2,
+            min_request_spacing_ms: 0,
+            retry_attempts: 3,
+            retry_base_delay_ms: 0,
+        }
+    }
+
+    fn sample_tx_json(
+        hash: &str,
+        lt: u64,
+        utime: u64,
+        in_raw: &str,
+        out_raw: &str,
+    ) -> serde_json::Value {
+        json!({
+            "hash": hash,
+            "lt": lt,
+            "utime": utime,
+            "success": true,
+            "aborted": false,
+            "compute_phase": {"skipped": false, "success": true, "exit_code": 0},
+            "action_phase": {"success": true, "result_code": 0, "skipped_actions": 0},
+            "in_msg": {
+                "msg_type": "int_msg",
+                "bounced": false,
+                "op_code": "0x6664de2a",
+                "raw_body": in_raw
+            },
+            "out_msgs": [
+                {"op_code": "0x63381632", "raw_body": ""},
+                {"op_code": "0x657b54f5", "raw_body": out_raw}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn backfill_paginates_with_before_lt_and_decodes_pages() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx_new = sample_tx_json(
+            common::V2_SELL_GRAM_TX_HASH,
+            common::V2_SELL_GRAM_LT,
+            common::V2_SELL_GRAM_UTIME,
+            common::V2_SELL_GRAM_IN_RAW,
+            common::V2_SELL_GRAM_PAY_TO_RAW,
+        );
+        let tx_old = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        let mut tx_older = tx_old.clone();
+        tx_older["lt"] = json!(common::V2_BUY_GRAM_LT - 1000);
+        let older_lt = common::V2_BUY_GRAM_LT - 1000;
+        // Page 1: 2 txs; page 2: 1 older tx (short page -> exhausted).
+        let transport = MockTransport::new(vec![
+            ok_json(json!({"transactions": [tx_new, tx_old]})),
+            ok_json(json!({"transactions": [tx_older]})),
+        ]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        let out = client.backfill_pool(&market, None, 5).await.unwrap();
+        assert_eq!(out.pages_fetched, 2);
+        assert_eq!(out.transactions_seen, 3);
+        assert_eq!(out.swaps_decoded, 3);
+        assert_eq!(out.rejected, 0);
+        assert!(out.exhausted);
+        assert_eq!(out.next_before_lt, Some(older_lt));
+        // Sorted ascending by (utime, lt).
+        assert_eq!(out.swaps[0].lt, older_lt);
+        assert_eq!(out.swaps[1].lt, common::V2_BUY_GRAM_LT);
+        assert_eq!(out.swaps[2].lt, common::V2_SELL_GRAM_LT);
+        let reqs = client.transport().requests();
+        assert!(reqs[0].url.contains("limit=2"));
+        assert!(!reqs[0].url.contains("before_lt="));
+        assert!(reqs[1]
+            .url
+            .contains(&format!("before_lt={}", common::V2_BUY_GRAM_LT)));
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .iter()
+                .find(|(k, _)| k == "accept")
+                .map(|(_, v)| v.as_str()),
+            Some("application/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_resumes_from_explicit_before_lt_cursor() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            500,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        let transport = MockTransport::new(vec![ok_json(json!({"transactions": [tx]}))]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        let out = client.backfill_pool(&market, Some(9_999), 1).await.unwrap();
+        assert_eq!(out.pages_fetched, 1);
+        assert_eq!(out.swaps_decoded, 1);
+        let reqs = client.transport().requests();
+        assert!(reqs[0].url.contains("before_lt=9999"));
+        assert_eq!(out.next_before_lt, Some(500));
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_stops_at_last_seen_lt_and_advances_cursor() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx_new = sample_tx_json(
+            common::V2_SELL_GRAM_TX_HASH,
+            common::V2_SELL_GRAM_LT,
+            common::V2_SELL_GRAM_UTIME,
+            common::V2_SELL_GRAM_IN_RAW,
+            common::V2_SELL_GRAM_PAY_TO_RAW,
+        );
+        let tx_old = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        let transport =
+            MockTransport::new(vec![ok_json(json!({"transactions": [tx_new, tx_old]}))]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        let cursor = common::V2_BUY_GRAM_LT;
+        let out = client
+            .sync_incremental_pool(&market, Some(cursor), 5)
+            .await
+            .unwrap();
+        assert_eq!(out.pages_fetched, 1);
+        assert_eq!(out.transactions_seen, 2);
+        assert_eq!(out.new_transactions, 1);
+        assert_eq!(out.swaps_decoded, 1);
+        assert_eq!(out.swaps[0].lt, common::V2_SELL_GRAM_LT);
+        assert!(out.reached_previous_cursor);
+        assert_eq!(out.last_seen_lt, Some(common::V2_SELL_GRAM_LT));
+        let reqs = client.transport().requests();
+        assert!(!reqs[0].url.contains("before_lt="));
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_walks_pages_when_cursor_is_older_than_first_page() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx_new = sample_tx_json(
+            common::V2_SELL_GRAM_TX_HASH,
+            common::V2_SELL_GRAM_LT,
+            common::V2_SELL_GRAM_UTIME,
+            common::V2_SELL_GRAM_IN_RAW,
+            common::V2_SELL_GRAM_PAY_TO_RAW,
+        );
+        let tx_old = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        // Page 1 has 2 txs both above cursor; page 2 reaches cursor.
+        let transport = MockTransport::new(vec![
+            ok_json(json!({"transactions": [tx_new.clone(), tx_new]})),
+            ok_json(json!({"transactions": [tx_old]})),
+        ]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        let out = client
+            .sync_incremental_pool(&market, Some(common::V2_BUY_GRAM_LT.saturating_sub(5)), 5)
+            .await
+            .unwrap();
+        assert_eq!(out.pages_fetched, 2);
+        assert!(out.reached_previous_cursor);
+        let reqs = client.transport().requests();
+        assert!(reqs[1]
+            .url
+            .contains(&format!("before_lt={}", common::V2_SELL_GRAM_LT)));
+    }
+
+    #[tokio::test]
+    async fn fetcher_retries_429_and_adds_api_key_header() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 429,
+                body: b"rate limited".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(json!({"transactions": [tx]})),
+        ]);
+        let mut cfg = test_config();
+        cfg.api_key = Some("test-key".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let out = client.backfill_pool(&market, None, 1).await.unwrap();
+        assert_eq!(out.swaps_decoded, 1);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .map(|(_, v)| v.as_str()),
+            Some("Bearer test-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetcher_rejects_invalid_limits_and_addresses_without_transport_calls() {
+        let transport = MockTransport::new(vec![]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        assert!(client.fetch_page("pool", None, 0).await.is_err());
+        assert!(client
+            .fetch_page("pool", None, MAX_PAGE_LIMIT + 1)
+            .await
+            .is_err());
+        assert!(client.fetch_page("../evil", None, 10).await.is_err());
+        assert!(client.transport().requests().is_empty());
+    }
+}

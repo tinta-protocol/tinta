@@ -3,7 +3,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { runTolkCompiler } from '@ton/tolk-js';
 import { Blockchain, SandboxContract, TreasuryContract } from '@ton/sandbox';
-import { Address, beginCell, Cell, contractAddress } from '@ton/core';
+import { Address, beginCell, Cell, contractAddress, Dictionary } from '@ton/core';
 import {
   ErrorCodes,
   MARKET_TON_USDT,
@@ -25,7 +25,13 @@ import {
   WtonWallet,
   buildWtonBurnBody,
   deriveWtonWalletAddress,
+  wtonWalletInitData,
 } from '../wrappers/WtonWallet';
+import { OracleEpoch } from '../wrappers/OracleEpoch';
+import {
+  DEFAULT_TIMELOCK_DELAY,
+  GuardianTimelock,
+} from '../wrappers/GuardianTimelock';
 import {
   IsolatedPool,
   packDepositColForwardPayload,
@@ -575,22 +581,26 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
     wtonWallet: Cell;
     pool: Cell;
     pos: Cell;
+    oracle: Cell;
+    guardian: Cell;
     jettonMaster: Cell;
     jettonWallet: Cell;
   };
 
   beforeAll(async () => {
-    const [registry, wtonMaster, wtonWallet, pool, pos, jettonMaster, jettonWallet] =
+    const [registry, wtonMaster, wtonWallet, pool, pos, oracle, guardian, jettonMaster, jettonWallet] =
       await Promise.all([
         compileTolk('contracts/protocol_registry.tolk'),
         compileTolk('contracts/wton_master.tolk'),
         compileTolk('contracts/wton_wallet.tolk'),
         compileTolk('contracts/isolated_pool.tolk'),
         compileTolk('contracts/user_position.tolk'),
+        compileTolk('contracts/oracle_epoch.tolk'),
+        compileTolk('contracts/guardian_timelock.tolk'),
         compileTolk('contracts/test/mock_jetton_master.tolk'),
         compileTolk('contracts/test/mock_jetton_wallet.tolk'),
       ]);
-    codes = { registry, wtonMaster, wtonWallet, pool, pos, jettonMaster, jettonWallet };
+    codes = { registry, wtonMaster, wtonWallet, pool, pos, oracle, guardian, jettonMaster, jettonWallet };
   });
 
   // -------------------------------------------------------------------------
@@ -2953,8 +2963,9 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const payerRefAfter = await pool.getPendingRefund(payerHash);
       const guardianRefAfter = await pool.getPendingRefund(guardianHash);
       guardsNow = await pool.getSecurityGuards();
-      expect(guardsNow.anchorColPriceWad).toBe(pExt);
-      expect(guardsNow.anchorLoanPriceWad).toBe(currentLoanPriceWad);
+      // R-9: out-of-band risk-reducing ops preserve prior anchors.
+      expect(guardsNow.anchorColPriceWad).toBe(guardsAnchor.anchorColPriceWad);
+      expect(guardsNow.anchorLoanPriceWad).toBe(guardsAnchor.anchorLoanPriceWad);
       expect((await pool.getEscrowCounts()).escrowLiq).toBe(0);
       expect((await pool.getEscrowCounts()).escrowOut).toBe(0);
 
@@ -3005,8 +3016,18 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       expect(carolColAfter - carolColBefore).toBe(outAmt);
       expect(stExAfter.cTotal).toBe(stExBefore.cTotal - outAmt);
       guardsNow = await pool.getSecurityGuards();
-      expect(guardsNow.anchorColPriceWad).toBe(pExt);
-      expect(guardsNow.anchorLoanPriceWad).toBe(currentLoanPriceWad);
+      expect(guardsNow.anchorColPriceWad).toBe(guardsAnchor.anchorColPriceWad);
+      expect(guardsNow.anchorLoanPriceWad).toBe(guardsAnchor.anchorLoanPriceWad);
+      // Guardian re-anchors to the new genuine price regime for subsequent fuzz steps.
+      await pool.sendSetSecurityGuards(guardian.getSender(), 80_000_000n, {
+        opId: nextOp(),
+        maxPriceJumpBps: guardsNow.maxPriceJumpBps,
+        anchorColPriceWad: pExt,
+        anchorLoanPriceWad: currentLoanPriceWad,
+        maxSingleBorrow: guardsNow.maxSingleBorrow,
+        maxSingleWithdraw: guardsNow.maxSingleWithdraw,
+        badDebtAutoPauseBps: guardsNow.badDebtAutoPauseBps,
+      });
       coverage.emergencyExitAdvance += 1;
 
       currentColPriceWad = pExt;
@@ -3067,7 +3088,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
         bc,
         poolLoanJW,
         pool.address,
-        105_000_000n,
+        300_000_000n,
         notifBody
       );
       expect(txExitCode(notifTx)).toBe(0);
@@ -3107,8 +3128,17 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const payerRefAfter = await pool.getPendingRefund(payerHash);
       const guardianRefAfter = await pool.getPendingRefund(guardianHash);
       const guardsAfter = await pool.getSecurityGuards();
-      expect(guardsAfter.anchorColPriceWad).toBe(pExt);
-      expect(guardsAfter.anchorLoanPriceWad).toBe(currentLoanPriceWad);
+      expect(guardsAfter.anchorColPriceWad).toBe(guardsAnchor.anchorColPriceWad);
+      expect(guardsAfter.anchorLoanPriceWad).toBe(guardsAnchor.anchorLoanPriceWad);
+      await pool.sendSetSecurityGuards(guardian.getSender(), 80_000_000n, {
+        opId: nextOp(),
+        maxPriceJumpBps: guardsAfter.maxPriceJumpBps,
+        anchorColPriceWad: pExt,
+        anchorLoanPriceWad: currentLoanPriceWad,
+        maxSingleBorrow: guardsAfter.maxSingleBorrow,
+        maxSingleWithdraw: guardsAfter.maxSingleWithdraw,
+        badDebtAutoPauseBps: guardsAfter.badDebtAutoPauseBps,
+      });
 
       const seizeAmt = stBefore.cTotal - stAfter.cTotal;
       expect(seizeAmt).toBeGreaterThan(0n);
@@ -3423,6 +3453,479 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const balances = await pool.getRefundBalances(a.hash);
       expect(pending.refundL).toBe(balances.refundL);
       expect(pending.refundC).toBe(balances.refundC);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. R-1 universal ingress floor + fast unknown-opcode rejection (all 7)
+  // -------------------------------------------------------------------------
+  it('R-1: 1-nano unknown-op and low-value spam reverts cheaply before Storage.load across all 7 contracts without draining reserves', async () => {
+    const bc = await Blockchain.create();
+    bc.now = BASE_NOW;
+    const deployer = await bc.treasury('r1-deployer');
+    const guardian = await bc.treasury('r1-guardian');
+    const oracleAdmin = await bc.treasury('r1-oracle');
+    const user = await bc.treasury('r1-user');
+    const relayer = await bc.treasury('r1-relayer');
+
+    const pool = bc.openContract(
+      IsolatedPool.createFromConfig(
+        {
+          market: MARKET_TON_USDT,
+          guardianAddr: guardian.address,
+          oracleAddr: oracleAdmin.address,
+          deployerAddr: deployer.address,
+          userPosCode: codes.pos,
+          initialLastAccrualTs: BASE_NOW,
+          initialRStarWad: 100_000_000_000_000_000n,
+        },
+        codes.pool
+      )
+    );
+    await pool.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const pos = bc.openContract(
+      UserPosition.createFromConfig(
+        { poolAddr: pool.address, ownerHash: addrHashBigInt(user.address) },
+        codes.pos
+      )
+    );
+    await pos.sendInit(user.getSender(), 100_000_000n, {
+      opId: 1n,
+      xmssRoot: 12345n,
+      pkSeed: 67890n,
+      height: 4,
+      networkId: NETWORK_ID,
+      tep911BackupHash: 0n,
+    });
+    expect((await pos.getPositionState()).initialized).toBe(true);
+
+    const oracle = bc.openContract(
+      OracleEpoch.createFromConfig(
+        {
+          guardianAddr: guardian.address,
+          networkId: NETWORK_ID,
+          threshold: 1,
+          signers: [],
+        },
+        codes.oracle
+      )
+    );
+    await oracle.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const guardianContract = bc.openContract(
+      GuardianTimelock.createFromConfig(
+        {
+          networkId: NETWORK_ID,
+          threshold: 1,
+          delaySec: DEFAULT_TIMELOCK_DELAY,
+          signers: [],
+        },
+        codes.guardian
+      )
+    );
+    await guardianContract.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const registry = bc.openContract(
+      ProtocolRegistry.createFromConfig(
+        {
+          guardianAddr: guardian.address,
+          oracleAddr: oracleAdmin.address,
+          wtonMasterAddr: deployer.address,
+          minClientVersion: 1,
+        },
+        codes.registry
+      )
+    );
+    await registry.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const wtonMaster = bc.openContract(
+      WtonMaster.createFromConfig(
+        {
+          content: beginCell().storeStringTail('wTON').endCell(),
+          walletCode: codes.wtonWallet,
+        },
+        codes.wtonMaster
+      )
+    );
+    await wtonMaster.sendDeploy(deployer.getSender(), 100_000_000n);
+
+    const wtonWalletData = wtonWalletInitData(user.address, wtonMaster.address, codes.wtonWallet);
+    const wtonWalletAddr = contractAddress(0, { code: codes.wtonWallet, data: wtonWalletData });
+    await deployer.send({
+      to: wtonWalletAddr,
+      value: 100_000_000n,
+      init: { code: codes.wtonWallet, data: wtonWalletData },
+      body: beginCell().endCell(),
+    });
+
+    const targets = [
+      {
+        name: 'isolated_pool',
+        addr: pool.address,
+        lowOp: Opcodes.LOCK_EXPIRED_NOTIFY,
+        lowBody: beginCell().storeUint(Opcodes.LOCK_EXPIRED_NOTIFY, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'oracle_epoch',
+        addr: oracle.address,
+        lowOp: Opcodes.ORACLE_ROTATE_SIGNER,
+        lowBody: beginCell().storeUint(Opcodes.ORACLE_ROTATE_SIGNER, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'guardian_timelock',
+        addr: guardianContract.address,
+        lowOp: Opcodes.GOV_EXECUTE,
+        lowBody: beginCell().storeUint(Opcodes.GOV_EXECUTE, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'user_position',
+        addr: pos.address,
+        lowOp: Opcodes.POS_INIT,
+        lowBody: beginCell().storeUint(Opcodes.POS_INIT, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'protocol_registry',
+        addr: registry.address,
+        lowOp: Opcodes.REG_SET_STATUS,
+        lowBody: beginCell().storeUint(Opcodes.REG_SET_STATUS, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'wton_master',
+        addr: wtonMaster.address,
+        lowOp: Opcodes.WTON_WRAP,
+        lowBody: beginCell().storeUint(Opcodes.WTON_WRAP, 32).storeUint(1n, 64).endCell(),
+      },
+      {
+        name: 'wton_wallet',
+        addr: wtonWalletAddr,
+        lowOp: Opcodes.JETTON_TRANSFER,
+        lowBody: beginCell().storeUint(Opcodes.JETTON_TRANSFER, 32).storeUint(1n, 64).endCell(),
+      },
+    ];
+
+    for (const t of targets) {
+      // (1) True 1-nanoTON dust: TON skips compute (no-gas) and the reserve is not drained.
+      const before = await getTonBalance(bc, t.addr);
+      for (let i = 0; i < 8; i++) {
+        const spamBody = beginCell()
+          .storeUint(0xdeadbeef, 32)
+          .storeUint(BigInt(100 + i), 64)
+          .endCell();
+        const res = await sendRawInternal(bc, relayer.address, t.addr, 1n, spamBody);
+        const tx = findTx(res.transactions, t.addr, 0xdeadbeef);
+        expect(tx).toBeDefined();
+        const phase = (tx!.description as any).computePhase;
+        expect((tx!.description as any).aborted).toBe(true);
+        expect(phase.type === 'skipped' || txExitCode(tx!) === 0xffff).toBe(true);
+      }
+      const lowRes1n = await sendRawInternal(bc, relayer.address, t.addr, 1n, t.lowBody);
+      const lowTx1n = findTx(lowRes1n.transactions, t.addr, t.lowOp);
+      expect(lowTx1n).toBeDefined();
+      expect((lowTx1n!.description as any).aborted).toBe(true);
+      const after = await getTonBalance(bc, t.addr);
+      expect(before - after).toBeLessThanOrEqual(1_000_000n);
+
+      // (2) Dust value sufficient to run compute (0.001 TON): unknown op reverts before
+      // Storage.load() (cheap gas) and low-value known op returns ERR_INSUFFICIENT_GAS (206).
+      const dustValue = 1_000_000n;
+      const spamBody = beginCell()
+        .storeUint(0xdeadbeef, 32)
+        .storeUint(777n, 64)
+        .endCell();
+      const spamRes = await sendRawInternal(bc, relayer.address, t.addr, dustValue, spamBody);
+      const spamTx = findTx(spamRes.transactions, t.addr, 0xdeadbeef);
+      expect(spamTx).toBeDefined();
+      expect(txExitCode(spamTx!)).toBe(0xffff);
+      expect((spamTx!.description as any).computePhase.gasUsed).toBeLessThanOrEqual(10_000n);
+
+      const lowRes = await sendRawInternal(bc, relayer.address, t.addr, dustValue, t.lowBody);
+      const lowTx = findTx(lowRes.transactions, t.addr, t.lowOp);
+      expect(lowTx).toBeDefined();
+      expect(txExitCode(lowTx!)).toBe(ErrorCodes.ERR_INSUFFICIENT_GAS);
+      expect((lowTx!.description as any).computePhase.gasUsed).toBeLessThanOrEqual(10_000n);
+      const afterDust = await getTonBalance(bc, t.addr);
+      expect(after - afterDust).toBeLessThanOrEqual(10_000_000n);
+
+      // Empty-body plain TON top-up remains free (accepted with exit code 0).
+      const topup = await sendRawInternal(bc, relayer.address, t.addr, 1_000_000n, beginCell().endCell());
+      const topupTx = findTx(topup.transactions, t.addr);
+      expect(topupTx).toBeDefined();
+      expect(txExitCode(topupTx!)).toBe(0);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. H-2 + M-4 + M-5 + L-6 regression suite
+  // -------------------------------------------------------------------------
+  it('H-2/M-4/M-5/L-6: dust bounce rejection (5 contracts), excesses floor, short text-comment top-ups, and persisted struct cell bounds', async () => {
+    const bc = await Blockchain.create();
+    bc.now = BASE_NOW;
+    const deployer = await bc.treasury('h2-deployer');
+    const guardian = await bc.treasury('h2-guardian');
+    const oracleAdmin = await bc.treasury('h2-oracle');
+    const user = await bc.treasury('h2-user');
+    const attacker = await bc.treasury('h2-attacker');
+
+    const pool = bc.openContract(
+      IsolatedPool.createFromConfig(
+        {
+          market: MARKET_TON_USDT,
+          guardianAddr: guardian.address,
+          oracleAddr: oracleAdmin.address,
+          deployerAddr: deployer.address,
+          userPosCode: codes.pos,
+          initialLastAccrualTs: BASE_NOW,
+          initialRStarWad: 100_000_000_000_000_000n,
+        },
+        codes.pool
+      )
+    );
+    await pool.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const pos = bc.openContract(
+      UserPosition.createFromConfig(
+        { poolAddr: pool.address, ownerHash: addrHashBigInt(user.address) },
+        codes.pos
+      )
+    );
+    await pos.sendInit(user.getSender(), 100_000_000n, {
+      opId: 1n,
+      xmssRoot: 12345n,
+      pkSeed: 67890n,
+      height: 4,
+      networkId: NETWORK_ID,
+      tep911BackupHash: 0n,
+    });
+
+    const guardianContract = bc.openContract(
+      GuardianTimelock.createFromConfig(
+        {
+          networkId: NETWORK_ID,
+          threshold: 1,
+          delaySec: DEFAULT_TIMELOCK_DELAY,
+          signers: [],
+        },
+        codes.guardian
+      )
+    );
+    await guardianContract.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const registry = bc.openContract(
+      ProtocolRegistry.createFromConfig(
+        {
+          guardianAddr: guardian.address,
+          oracleAddr: oracleAdmin.address,
+          wtonMasterAddr: deployer.address,
+          minClientVersion: 1,
+        },
+        codes.registry
+      )
+    );
+    await registry.sendDeploy(deployer.getSender(), 300_000_000n);
+
+    const wtonMaster = bc.openContract(
+      WtonMaster.createFromConfig(
+        {
+          content: beginCell().storeStringTail('wTON').endCell(),
+          walletCode: codes.wtonWallet,
+        },
+        codes.wtonMaster
+      )
+    );
+    await wtonMaster.sendDeploy(deployer.getSender(), 100_000_000n);
+
+    const wtonWalletData = wtonWalletInitData(user.address, wtonMaster.address, codes.wtonWallet);
+    const wtonWalletAddr = contractAddress(0, { code: codes.wtonWallet, data: wtonWalletData });
+    await deployer.send({
+      to: wtonWalletAddr,
+      value: 100_000_000n,
+      init: { code: codes.wtonWallet, data: wtonWalletData },
+      body: beginCell().endCell(),
+    });
+
+    // H-2: 1-nanoTON & 0.001 TON dust bounces + forged-body bounces across all 5 handlers
+    const bounceTargets = [
+      { name: 'isolated_pool', addr: pool.address },
+      { name: 'guardian_timelock', addr: guardianContract.address },
+      { name: 'user_position', addr: pos.address },
+      { name: 'wton_master', addr: wtonMaster.address },
+      { name: 'wton_wallet', addr: wtonWalletAddr },
+    ];
+    const forgedRich = makeRichBounceBody(
+      beginCell().storeUint(0xdeadbeef, 32).storeUint(999n, 64).endCell()
+    );
+    for (const t of bounceTargets) {
+      const before = await getTonBalance(bc, t.addr);
+      // 1-nanoTON dust bounce
+      const b1 = await sendRawInternal(bc, attacker.address, t.addr, 1n, forgedRich, { bounced: true });
+      const tx1 = findTx(b1.transactions, t.addr);
+      expect(tx1).toBeDefined();
+      const phase1 = (tx1!.description as any).computePhase;
+      expect(phase1.type === 'skipped' || phase1.exitCode === 0).toBe(true);
+
+      // 0.001 TON dust bounce (< MIN_OP_GAS_BOUNCE = 0.002 TON)
+      const bDust = await sendRawInternal(bc, attacker.address, t.addr, 1_000_000n, forgedRich, { bounced: true });
+      const txDust = findTx(bDust.transactions, t.addr);
+      expect(txDust).toBeDefined();
+      expect(txExitCode(txDust!)).toBe(0);
+      expect((txDust!.description as any).computePhase.gasUsed).toBeLessThanOrEqual(10_000n);
+
+      // Forged unknown-op bounce with full gas exits cleanly before Storage.load()
+      const bFull = await sendRawInternal(bc, attacker.address, t.addr, 50_000_000n, forgedRich, { bounced: true });
+      const txFull = findTx(bFull.transactions, t.addr);
+      expect(txFull).toBeDefined();
+      expect(txExitCode(txFull!)).toBe(0);
+      expect((txFull!.description as any).computePhase.gasUsed).toBeLessThanOrEqual(10_000n);
+
+      const after = await getTonBalance(bc, t.addr);
+      expect(before - after).toBeLessThanOrEqual(1_000_000n);
+    }
+
+    // M-4: OP_JETTON_EXCESSES below MIN_OP_GAS_EXCESSES (0.002 TON) reverts with ERR_INSUFFICIENT_GAS
+    const exBody = beginCell().storeUint(Opcodes.JETTON_EXCESSES, 32).storeUint(42n, 64).endCell();
+    const exDust = await sendRawInternal(bc, attacker.address, pool.address, 1_000_000n, exBody);
+    const exTx = findTx(exDust.transactions, pool.address, Opcodes.JETTON_EXCESSES);
+    expect(exTx).toBeDefined();
+    expect(txExitCode(exTx!)).toBe(ErrorCodes.ERR_INSUFFICIENT_GAS);
+    expect((exTx!.description as any).computePhase.gasUsed).toBeLessThanOrEqual(10_000n);
+
+    // M-5: Short text-comment top-ups (op == 0 and < 96 bits) accepted on UserPosition & ProtocolRegistry
+    const textComment = beginCell().storeUint(0, 32).storeStringTail('topup for storage reserve').endCell();
+    const shortBody = beginCell().storeUint(0x1234, 16).endCell();
+    for (const addr of [pos.address, registry.address]) {
+      const rText = await sendRawInternal(bc, user.address, addr, 10_000_000n, textComment);
+      expect(txExitCode(findTx(rText.transactions, addr)!)).toBe(0);
+      const rShort = await sendRawInternal(bc, user.address, addr, 10_000_000n, shortBody);
+      expect(txExitCode(findTx(rShort.transactions, addr)!)).toBe(0);
+    }
+
+    // L-6: Explicit cell bit/ref-count assertions (<= 1023 bits, <= 4 refs) for all persisted structs
+    const checkCellBounds = (label: string, c: Cell) => {
+      expect({ label, bits: c.bits.length }).toEqual({
+        label,
+        bits: c.bits.length <= 1023 ? c.bits.length : -1,
+      });
+      expect({ label, refs: c.refs.length }).toEqual({
+        label,
+        refs: c.refs.length <= 4 ? c.refs.length : -1,
+      });
+      for (const r of c.refs) {
+        checkCellBounds(`${label}->ref`, r);
+      }
+    };
+    const maxU256 = (1n << 256n) - 1n;
+    const maxU128 = (1n << 128n) - 1n;
+    const maxU64 = (1n << 64n) - 1n;
+    const maxAddr = new Address(0, Buffer.alloc(32, 0xff));
+
+    // Inline hashmap values inside 256-bit key Dictionary (worst-case 256-bit key label)
+    const escrowOutCell = beginCell()
+      .storeBit(true)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU128, 128)
+      .storeUint(0xff, 8)
+      .storeBit(true)
+      .storeUint(0xff, 8)
+      .storeUint(0xffffffff, 32)
+      .storeUint(0xffffffff, 32)
+      .storeUint(maxU64, 64)
+      .endCell();
+    const escrowOutDict = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Cell());
+    escrowOutDict.set(0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210n, escrowOutCell);
+    const outLeaf = beginCell().storeDictDirect(escrowOutDict).endCell();
+    // Verify raw inline leaf (value bits + 256-bit key + label overhead) fits strictly <= 1023 bits
+    expect(escrowOutCell.bits.length + 256 + 16).toBeLessThanOrEqual(1023);
+    checkCellBounds('EscrowOutEntry(inline)', escrowOutCell);
+    checkCellBounds('EscrowOutEntry(dict)', outLeaf);
+
+    const escrowLiqCell = beginCell()
+      .storeUint(maxU256, 256)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU64, 64)
+      .storeUint(0xffffffff, 32)
+      .endCell();
+    expect(escrowLiqCell.bits.length + 256 + 16).toBeLessThanOrEqual(1023);
+    checkCellBounds('EscrowLiqEntry(inline)', escrowLiqCell);
+
+    const escrowInCell = beginCell()
+      .storeBit(true)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU64, 64)
+      .endCell();
+    checkCellBounds('EscrowInEntry', escrowInCell);
+
+    const quarantineCell = beginCell()
+      .storeBit(true)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU128, 128)
+      .storeUint(0xff, 8)
+      .storeBit(true)
+      .storeUint(0xff, 8)
+      .storeUint(0xffffffff, 32)
+      .storeUint(maxU64, 64)
+      .endCell();
+    checkCellBounds('QuarantineEntry', quarantineCell);
+
+    const recentSettledCell = beginCell()
+      .storeUint(maxU64, 64)
+      .storeBit(true)
+      .storeUint(maxU256, 256)
+      .storeUint(maxU128, 128)
+      .storeUint(0xffffffff, 32)
+      .storeUint(maxU256, 256)
+      .storeUint(0xffffffff, 32)
+      .endCell();
+    expect(recentSettledCell.bits.length + 64 + 16).toBeLessThanOrEqual(1023);
+    checkCellBounds('RecentSettledEntry', recentSettledCell);
+
+    const securityGuardsCell = beginCell()
+      .storeUint(0xffff, 16)
+      .storeUint(maxU128, 128)
+      .storeUint(maxU128, 128)
+      .storeCoins((1n << 120n) - 1n)
+      .storeCoins((1n << 120n) - 1n)
+      .storeUint(0xffff, 16)
+      .endCell();
+    checkCellBounds('SecurityGuards', securityGuardsCell);
+
+    const queuedTxCell = beginCell()
+      .storeAddress(maxAddr)
+      .storeRef(beginCell().endCell())
+      .storeUint(0xffffffff, 32)
+      .storeCoins((1n << 120n) - 1n)
+      .storeBit(true)
+      .storeBit(true)
+      .storeUint(0xffffffff, 32)
+      .endCell();
+    checkCellBounds('QueuedTx', queuedTxCell);
+
+    const marketVersionCell = beginCell()
+      .storeAddress(maxAddr)
+      .storeUint(0xff, 8)
+      .storeBit(true)
+      .storeAddress(maxAddr)
+      .storeUint(maxU256, 256)
+      .storeUint(0xffffffff, 32)
+      .storeUint(0xffffffff, 32)
+      .endCell();
+    checkCellBounds('MarketVersionEntry', marketVersionCell);
+
+    const poolStateCell = (await bc.getContract(pool.address)).accountState;
+    if (poolStateCell?.type === 'active' && poolStateCell.state.data) {
+      checkCellBounds('PoolStorage', poolStateCell.state.data);
+    }
+    const posStateCell = (await bc.getContract(pos.address)).accountState;
+    if (posStateCell?.type === 'active' && posStateCell.state.data) {
+      checkCellBounds('UserPosStorage', posStateCell.state.data);
     }
   });
 });

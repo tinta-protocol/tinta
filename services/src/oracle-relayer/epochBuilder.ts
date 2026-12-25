@@ -226,6 +226,12 @@ export interface BuildEpochBundleOptions {
    * epochs cannot silently omit a feed.
    */
   requiredFeedIds?: number[];
+  /**
+   * Optional extra feed ids (>= 3) that may be included in the epoch tree when
+   * their adapter set met `minSources`. Missing optional feeds never fail the
+   * bundle; canonical feeds remain strictly mandatory.
+   */
+  extraFeedIds?: number[];
 }
 
 const CANONICAL_FEED_IDS: readonly number[] = Object.values(FEED_IDS)
@@ -259,6 +265,30 @@ export function buildEpochBundle(
     requiredFeeds.push(feedId);
   }
 
+  const extraSeen = new Set<number>();
+  if (opts.extraFeedIds !== undefined) {
+    if (!Array.isArray(opts.extraFeedIds)) {
+      throw new Error('extraFeedIds must be an array of feed ids');
+    }
+    for (const id of opts.extraFeedIds) {
+      const feedId = validateFeedId(id, 'extraFeedIds[]');
+      if (feedId < 3) {
+        throw new Error(`extraFeedIds must be >= 3, got ${feedId}`);
+      }
+      if (requiredSeen.has(feedId)) {
+        throw new Error(`extraFeedId must not be a required feedId: ${feedId}`);
+      }
+      if (extraSeen.has(feedId)) {
+        throw new Error(`Duplicate extra oracle feedId: ${feedId}`);
+      }
+      extraSeen.add(feedId);
+    }
+  }
+
+  // L3: enforce feedId ∈ canonical ∪ extraFeedIds (matches Rust
+  // `verify_feed_coverage`). Any unexpected feed id is rejected before hashing.
+  const allowedFeedIds = new Set<number>([...CANONICAL_FEED_IDS, ...extraSeen]);
+
   const seenFeeds = new Set<number>();
   const leaves: OraclePriceLeaf[] = [];
   for (const f of feeds) {
@@ -267,6 +297,9 @@ export function buildEpochBundle(
       throw new Error('Reserved padding feedId 0xffff is not allowed');
     }
     const feedId = validateFeedId(f.feedId);
+    if (!allowedFeedIds.has(feedId)) {
+      throw new Error(`Unexpected non-canonical oracle feedId: ${feedId}`);
+    }
     if (seenFeeds.has(feedId)) {
       throw new Error(`Duplicate oracle feedId: ${feedId}`);
     }

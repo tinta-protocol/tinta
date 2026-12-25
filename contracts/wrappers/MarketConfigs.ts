@@ -51,6 +51,7 @@ export const Opcodes = {
   POOL_SET_JETTON_WALLETS: 0xae300007,
   POOL_SET_CAPS: 0xae300008,
   POOL_SET_SECURITY_GUARDS: 0xae300009,
+  POOL_RECOVER_SILENT_BOUNCE: 0xae30000a,
 
   // ProtocolRegistry
   REG_REGISTER_MARKET: 0xae610801,
@@ -183,7 +184,9 @@ export const MARKET_TON_USDT: MarketConfig = {
   rMaxWad: 3_000_000_000_000_000_000n,
   alphaBwWad: 2_000_000_000_000_000_000n,
   alphaLiqWad: 1_000_000_000_000_000_000n,
-  gammaOracleWad: 20_000_000_000_000_000n,
+  // R-6: 0.00025 WAD/s sigma growth. At age = tMaxLiq - 1 = 119s the multiplier is
+  // exp(0.02975) ~= 1.0302, so realistic sigma0=0.01 WAD stays inside deltaMaxLiqWad.
+  gammaOracleWad: 250_000_000_000_000n,
   tMaxBw: 60,
   tMaxLiq: 120,
   deltaMaxLiqWad: 20_000_000_000_000_000n,
@@ -222,7 +225,7 @@ export const MARKET_TSTON_USDT: MarketConfig = {
   rMaxWad: 3_000_000_000_000_000_000n,
   alphaBwWad: 2_000_000_000_000_000_000n,
   alphaLiqWad: 1_000_000_000_000_000_000n,
-  gammaOracleWad: 20_000_000_000_000_000n,
+  gammaOracleWad: 250_000_000_000_000n,
   tMaxBw: 60,
   tMaxLiq: 120,
   deltaMaxLiqWad: 15_000_000_000_000_000n,
@@ -261,7 +264,7 @@ export const MARKET_TSTON_TON: MarketConfig = {
   rMaxWad: 2_000_000_000_000_000_000n,
   alphaBwWad: 2_000_000_000_000_000_000n,
   alphaLiqWad: 1_000_000_000_000_000_000n,
-  gammaOracleWad: 15_000_000_000_000_000n,
+  gammaOracleWad: 250_000_000_000_000n,
   tMaxBw: 60,
   tMaxLiq: 120,
   deltaMaxLiqWad: 10_000_000_000_000_000n,

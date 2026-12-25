@@ -107,8 +107,42 @@ fun onInternalMessage(in: InMessage) {
     if (body.isEmpty()) {
         return; // Allow plain TON funding top-ups
     }
+    if (body.remainingBitsCount() < 32) {
+        return;
+    }
+    val op = body.loadUint(32) as uint32;
 
-    val (op, opId) = parseHeader(mutate body);
+    // R-1: reject unknown opcodes immediately before Storage.load().
+    if (op != OP_ORACLE_UPDATE_EPOCH && op != OP_ORACLE_ROTATE_SIGNER) {
+        throw 0xffff;
+    }
+    if (op == OP_ORACLE_UPDATE_EPOCH) {
+        assert(in.valueCoins >= MIN_OP_GAS_ORACLE_BASE) throw ERR_INSUFFICIENT_GAS;
+    } else {
+        assert(in.valueCoins >= MIN_OP_GAS_ORACLE_ADMIN) throw ERR_INSUFFICIENT_GAS;
+    }
+    if (body.remainingBitsCount() < 64) {
+        return;
+    }
+    val opId = body.loadUint(64) as uint64;
+
+    // H-1: reject zero/dust-value WOTS spam before Storage.load()/verifyWotsC256.
+    // Empty-body plain TON top-ups already returned above and remain free.
+    if (op == OP_ORACLE_UPDATE_EPOCH) {
+        // Fixed prefix after 96-bit header: newEpoch(64) + epochTs(32) + root(256) + sigCount(8)
+        if (body.remainingBitsCount() < 64 + 32 + 256 + 8) {
+            throw ERR_INVALID_PARAM;
+        }
+        var gasView = body;
+        gasView.skipBits(64 + 32 + 256);
+        val sigCount = gasView.loadUint(8) as int;
+        if (sigCount <= 32) {
+            assert(
+                (in.valueCoins as int) >= (MIN_OP_GAS_ORACLE_BASE as int) + sigCount * (MIN_OP_GAS_WOTS_PER_SIG as int)
+            ) throw ERR_INSUFFICIENT_GAS;
+        }
+    }
+
     var st = OracleStorage.load();
 
     if (op == OP_ORACLE_UPDATE_EPOCH) {
@@ -245,6 +279,7 @@ fun onInternalMessage(in: InMessage) {
             val pkSeed = body.loadUint(256);
             val height = body.loadUint(8) as uint8;
             assert(height >= 2 && height <= 16) throw ERR_INVALID_PARAM;
+            assert(xmssRoot != 0 && pkSeed != 0) throw ERR_INVALID_PARAM;
             // Reject any previously registered/retired root, even under a different signerId
             assert(!st.retiredRoots.exists(xmssRoot)) throw ERR_INVALID_PARAM;
 

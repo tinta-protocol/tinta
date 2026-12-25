@@ -140,8 +140,14 @@ export function guardianTimelockConfigToCell(config: GuardianTimelockConfig): Ce
     );
   }
   const signersDict = Dictionary.empty(Dictionary.Keys.Uint(8), Dictionary.Values.Cell());
+  const retiredRootsDict = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Bool());
   for (const s of config.signers) {
     signersDict.set(s.signerId, packSignerRecordCell(s));
+    // R-7: seed initial signer roots as already retired so they can never be re-added later.
+    const rootBig = typeof s.xmssRoot === 'bigint'
+      ? s.xmssRoot
+      : BigInt('0x' + s.xmssRoot.toString('hex'));
+    retiredRootsDict.set(rootBig, true);
   }
   const marketsDict = Dictionary.empty(Dictionary.Keys.Uint(8), Dictionary.Values.Address());
   if (config.markets) {
@@ -159,7 +165,7 @@ export function guardianTimelockConfigToCell(config: GuardianTimelockConfig): Ce
     .storeDict(signersDict)
     .storeDict(marketsDict)
     .storeDict(queueDict)
-    .storeBit(false) // retiredRoots map<uint256, bool>
+    .storeDict(retiredRootsDict)
     .storeUint(0, 64) // pendingExecTxId
     .storeUint(0, 256) // pendingExecTargetHash
     .storeUint(0, 256) // pendingExecPayloadHash

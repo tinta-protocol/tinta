@@ -1,32 +1,28 @@
 /**
- * Aegis TON-PQ — Live 3-source TON / tsTON / USDT prices & historical charts.
+ * Aegis TON-PQ — Live spot prices & unified GeckoTerminal OHLCV chart history.
  *
- * Public, CORS-enabled, key-free endpoints:
- *   - TonAPI rates + rates/chart (TON, USDT, tsTON)
- *   - STON.fi v1 assets (TON, tsTON DEX prices)
- *   - DeFiLlama coins prices/chart (TON, tsTON current + chart fallback)
+ * Current spot prices (CORS-enabled, key-free):
+ *   - TonAPI rates (TON, USDT, tsTON, STON)
+ *   - STON.fi v1 assets (TON, tsTON, STON DEX prices)
+ *   - DeFiLlama coins prices/current (TON, tsTON current fallback)
+ *   - TonAPI account/jetton balances (wallet balances)
  *
- * Design:
- *   - Parallel source fetches via Promise.allSettled with per-request
- *     AbortController timeouts (default 5000 ms).
- *   - Exact median across valid finite positive readings per token.
- *   - USDT peg fallback (1.0) when no live USDT reading is available.
- *   - In-memory TTL cache (prices 25s, history 60s per market/timeframe) with
- *     in-flight deduplication for default fetch calls.
- *   - Token-level chart cache/in-flight dedupe (provider+token+timeframe) so
- *     concurrent markets share identical provider fetches.
- *   - Market 2 (tsTON/TON) fetches both legs from DeFiLlama first and falls
- *     back to both legs from TonAPI; ratio legs never mix providers.
- *   - Markets 0/1 (TON/USDT, tsTON/USDT) prefer DeFiLlama deterministically for
- *     multi-day windows (7d/30d/90d/1y and aliases) when it covers the window,
- *     so rate limits can never flip sparkline shape between providers; intraday
- *     (and 24h) stays TonAPI-first with DeFiLlama fallback.
+ * Historical charts (ONE source for Trade, Swap and Markets sparklines):
+ *   - GeckoTerminal STON.fi v2 OHLCV `/networks/ton/pools/{address}/ohlcv/...`
+ *     for canonical lending markets 0..2 and dedicated swap pair pools.
+ *     `price` is the candle close; OHLC + volume are carried through when present.
+ *   - 5-minute TTL cache keyed by `(marketId, timeframe)` for lending markets
+ *     and `swap:${pairId}:${timeframe}` for swap pairs + in-flight dedupe so
+ *     Markets 7d sparklines are reused directly by Trade 7D without colliding
+ *     with real multi-market IDs >= 3.
+ *   - Serial 350ms-paced request queue with one 1200ms HTTP 429 retry for
+ *     default browser fetches; bypassed when a custom `fetchImpl` is injected.
  *   - Pure data module (Node-safe, no DOM dependencies, no API keys).
  */
 
 import { canonicalizeTonAddress } from './walletAdapter';
 
-export type LiveTokenSymbol = 'TON' | 'tsTON' | 'USDT';
+export type LiveTokenSymbol = 'TON' | 'tsTON' | 'USDT' | 'STON';
 export type WalletBalancesNetwork = 'mainnet' | 'testnet';
 export type PriceTimeframe =
   | '1m'
@@ -49,6 +45,8 @@ export interface WalletTokenBalances {
   ton: number;
   usdt: number;
   tston: number;
+  /** Optional STON.fi jetton balance; omitted for legacy payloads with no STON jetton. */
+  ston?: number | null;
   source: 'tonapi';
   fetchedAtSec: number;
 }
@@ -67,6 +65,10 @@ export interface LiveMarketPricesSnapshot {
   TON: LiveTokenPrice;
   tsTON: LiveTokenPrice;
   USDT: LiveTokenPrice;
+  /** Optional STON.fi STON USD price; omitted when the STON leg is unavailable. */
+  stonUsd?: number;
+  /** Optional STON token price entry (mirrors `stonUsd`). */
+  STON?: LiveTokenPrice;
   tstonPerTon: number;
   sourcesUsed: string[];
   fetchedAtSec: number;
@@ -74,7 +76,12 @@ export interface LiveMarketPricesSnapshot {
 
 export interface HistoricalPricePoint {
   timestampSec: number;
+  /** Candle close (or line value), always finite and positive. */
   price: number;
+  open?: number;
+  high?: number;
+  low?: number;
+  volumeUsd?: number;
 }
 
 export interface LivePriceHistoryResult {
@@ -92,29 +99,34 @@ const MAX_TIMEOUT_MS = 120_000;
 const MAX_RESPONSE_TEXT_LENGTH = 8_000_000;
 
 const SNAPSHOT_TTL_MS = 25_000;
-const HISTORY_TTL_MS = 60_000;
-const TOKEN_CHART_TTL_MS = 60_000;
+const GECKOTERMINAL_HISTORY_TTL_MS = 5 * 60_000;
 const WALLET_BALANCES_TTL_MS = 20_000;
-const MAX_HISTORY_POINTS = 96;
+const GECKOTERMINAL_MIN_REQUEST_SPACING_MS = 350;
+const GECKOTERMINAL_RETRY_DELAY_MS = 1_200;
 
 const TON_MASTER = 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c';
 const USDT_MASTER = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs';
 const TSTON_MASTER = 'EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav';
+const STON_MASTER = 'EQA2kCVNwVsil2EM2mB0SkXytxCqQjS4mttjDpnXmwG9T6bO';
 const USDT_RAW_ADDRESS =
   '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe';
 const TSTON_RAW_ADDRESS =
   '0:bdf3fa8098d129b54b4f73b5bac5d1e1fd91eb054169c3916dfc8ccd536d1000';
+const STON_RAW_ADDRESS =
+  '0:3690254dc15b2297610cda60744a45f2b710aa4234b89adb630e99d79b01bd4f';
 const TONAPI_MAINNET_BASE = 'https://tonapi.io';
 const TONAPI_TESTNET_BASE = 'https://testnet.tonapi.io';
 const WALLET_DEFAULT_DECIMALS = 9;
 const USDT_FALLBACK_DECIMALS = 6;
 const TSTON_FALLBACK_DECIMALS = 9;
+const STON_FALLBACK_DECIMALS = 9;
 
 const TONAPI_RATES_URL =
-  `https://tonapi.io/v2/rates?tokens=ton,${USDT_MASTER},${TSTON_MASTER}&currencies=usd`;
+  `https://tonapi.io/v2/rates?tokens=ton,${USDT_MASTER},${TSTON_MASTER},${STON_MASTER}&currencies=usd`;
 
 const STONFI_TON_URL = `https://api.ston.fi/v1/assets/${TON_MASTER}`;
 const STONFI_TSTON_URL = `https://api.ston.fi/v1/assets/${TSTON_MASTER}`;
+const STONFI_STON_URL = `https://api.ston.fi/v1/assets/${STON_MASTER}`;
 
 const DEFILLAMA_TON_COIN = 'coingecko:the-open-network';
 const DEFILLAMA_TSTON_COIN = `ton:${TSTON_MASTER}`;
@@ -125,6 +137,7 @@ const SOURCE_TONAPI = 'tonapi';
 const SOURCE_STONFI = 'stonfi';
 const SOURCE_DEFILLAMA = 'defillama';
 const SOURCE_PEG_FALLBACK = 'peg-fallback';
+const SOURCE_GECKOTERMINAL = 'geckoterminal';
 
 const SOURCE_ORDER: readonly string[] = [
   SOURCE_TONAPI,
@@ -133,57 +146,82 @@ const SOURCE_ORDER: readonly string[] = [
   SOURCE_PEG_FALLBACK,
 ];
 
-interface TimeframeSpec {
-  durationSec: number;
-  llamaSpan: number;
-  llamaPeriod: string;
+interface GeckoTerminalPoolSpec {
+  /** STON.fi v2 pool address on TON mainnet. */
+  address: string;
+  /** `usd` for USD-quoted pairs, `token` for GRAM-quoted pairs. */
+  currency: 'usd' | 'token';
+  /** `quote`/`base` orientation verified live against GeckoTerminal meta+close. */
+  token: 'base' | 'quote';
 }
 
-// Line-chart time windows (NOT candlestick bar widths): every key spans the
-// intuitive wall-clock window users expect, with a provider-friendly sampling
-// cadence covering the entire window from `now - durationSec` to `now`.
-const TIMEFRAME_SPECS: Readonly<Record<PriceTimeframe, TimeframeSpec>> = {
-  '1m': { durationSec: 3600, llamaSpan: 60, llamaPeriod: '1m' },
-  '5m': { durationSec: 5 * 3600, llamaSpan: 60, llamaPeriod: '5m' },
-  '15m': { durationSec: 16 * 3600, llamaSpan: 64, llamaPeriod: '15m' },
-  '30m': { durationSec: 24 * 3600, llamaSpan: 48, llamaPeriod: '30m' },
-  '1h': { durationSec: 3_600, llamaSpan: 60, llamaPeriod: '1m' },
-  '4h': { durationSec: 4 * 3_600, llamaSpan: 48, llamaPeriod: '5m' },
-  '24h': { durationSec: 86_400, llamaSpan: 48, llamaPeriod: '30m' },
-  '1d': { durationSec: 86_400, llamaSpan: 48, llamaPeriod: '30m' },
-  '7d': { durationSec: 7 * 86_400, llamaSpan: 56, llamaPeriod: '3h' },
-  '1w': { durationSec: 7 * 86_400, llamaSpan: 56, llamaPeriod: '3h' },
-  '30d': { durationSec: 30 * 86_400, llamaSpan: 60, llamaPeriod: '12h' },
-  '1M': { durationSec: 30 * 86_400, llamaSpan: 60, llamaPeriod: '12h' },
-  '90d': { durationSec: 90 * 86_400, llamaSpan: 90, llamaPeriod: '1d' },
-  '1y': { durationSec: 365 * 86_400, llamaSpan: 73, llamaPeriod: '5d' },
+interface GeckoTerminalTimeframeSpec {
+  resolution: 'minute' | 'hour' | 'day';
+  aggregate: number;
+  limit: number;
+}
+
+// Canonical lending markets 0..2 ONLY (so real multi-market IDs >= 3 never
+// silently inherit STON/USDT or STON/GRAM swap pool history):
+//   0 GRAM/USDT  -> USD price (pool base TON)        currency=usd&token=quote
+//   1 tsTON/USDT -> USD price (pool base tsTON)      currency=usd&token=quote
+//   2 tsTON/GRAM -> ratio in GRAM (pool TON/tsTON)   currency=token&token=base
+const GECKOTERMINAL_MARKET_POOLS: readonly GeckoTerminalPoolSpec[] = [
+  {
+    address: 'EQCGScrZe1xbyWqWDvdI6mzP-GAcAWFv6ZXuaJOuSqemxku4',
+    currency: 'usd',
+    token: 'quote',
+  },
+  {
+    address: 'EQAFtMZmka_ki1em2CeWcYKZiia5IHeHzs2c9ll4cmSAePdX',
+    currency: 'usd',
+    token: 'quote',
+  },
+  {
+    address: 'EQBjiBVhFLQVCMS8mKMA3gS823m9Xeu9aXiZUYD4TP8GDvui',
+    currency: 'token',
+    token: 'base',
+  },
+];
+
+// Dedicated STON.fi v2 swap pair pools, namespaced separately from lending
+// market IDs (`swap:${pairId}:${timeframe}`). `tsTON/STON` has no direct pool
+// and intentionally returns null.
+const GECKOTERMINAL_SWAP_POOLS: Readonly<Record<string, GeckoTerminalPoolSpec>> = {
+  'GRAM/USDT': GECKOTERMINAL_MARKET_POOLS[0]!,
+  'tsTON/USDT': GECKOTERMINAL_MARKET_POOLS[1]!,
+  'tsTON/GRAM': GECKOTERMINAL_MARKET_POOLS[2]!,
+  'STON/USDT': {
+    address: 'EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO',
+    currency: 'usd',
+    token: 'quote',
+  },
+  'STON/GRAM': {
+    address: 'EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt',
+    currency: 'token',
+    token: 'base',
+  },
 };
 
-// DeFiLlama covers these windows for both TON and tsTON (~98-99% span on
-// live probes: 56/60/90/73 points), so a deterministic DeFiLlama-first policy
-// removes TonAPI 429 provider flips. Short intraday windows stay TonAPI-first
-// because DeFiLlama tsTON is empty/sparse there, and 24h tsTON was observed as
-// sparse/variable (5-22 points, 65-92% span).
-const DEFILLAMA_FIRST_USD_TIMEFRAMES: ReadonlySet<PriceTimeframe> = new Set<PriceTimeframe>([
-  '7d',
-  '1w',
-  '30d',
-  '1M',
-  '90d',
-  '1y',
-]);
-const PREFERRED_CHART_MIN_COVERAGE_RATIO = 0.75;
+const GECKOTERMINAL_API_BASE = 'https://api.geckoterminal.com/api/v2';
 
-type ChartToken = 'TON' | 'tsTON';
-
-interface TokenChartSpec {
-  tonApiToken: string;
-  defiLlamaCoin: string;
-}
-
-const CHART_TOKEN_SPECS: Readonly<Record<ChartToken, TokenChartSpec>> = {
-  TON: { tonApiToken: 'ton', defiLlamaCoin: DEFILLAMA_TON_COIN },
-  tsTON: { tonApiToken: TSTON_MASTER, defiLlamaCoin: DEFILLAMA_TSTON_COIN },
+const GECKOTERMINAL_TIMEFRAME_SPECS: Readonly<
+  Record<PriceTimeframe, GeckoTerminalTimeframeSpec>
+> = {
+  '1m': { resolution: 'minute', aggregate: 1, limit: 60 },
+  '5m': { resolution: 'minute', aggregate: 5, limit: 60 },
+  '15m': { resolution: 'minute', aggregate: 15, limit: 64 },
+  '30m': { resolution: 'minute', aggregate: 15, limit: 96 },
+  '1h': { resolution: 'minute', aggregate: 1, limit: 60 },
+  '4h': { resolution: 'minute', aggregate: 5, limit: 48 },
+  '24h': { resolution: 'minute', aggregate: 15, limit: 96 },
+  '1d': { resolution: 'minute', aggregate: 15, limit: 96 },
+  '7d': { resolution: 'hour', aggregate: 1, limit: 168 },
+  '1w': { resolution: 'hour', aggregate: 1, limit: 168 },
+  '30d': { resolution: 'hour', aggregate: 4, limit: 180 },
+  '1M': { resolution: 'hour', aggregate: 4, limit: 180 },
+  '90d': { resolution: 'day', aggregate: 1, limit: 90 },
+  '1y': { resolution: 'day', aggregate: 1, limit: 365 },
 };
 
 // ---------------------------------------------------------------------------
@@ -200,22 +238,13 @@ interface CachedHistory {
   cachedAtMs: number;
 }
 
-interface TokenChartResult {
-  points: HistoricalPricePoint[];
-  source: string;
-}
-
-interface CachedTokenChart {
-  result: TokenChartResult;
-  cachedAtMs: number;
-}
-
 let snapshotCache: CachedSnapshot | null = null;
 let snapshotInFlight: Promise<LiveMarketPricesSnapshot | null> | null = null;
 const historyCache = new Map<string, CachedHistory>();
 const historyInFlight = new Map<string, Promise<LivePriceHistoryResult | null>>();
-const tokenChartCache = new Map<string, CachedTokenChart>();
-const tokenChartInFlight = new Map<string, Promise<TokenChartResult | null>>();
+const historyRequestSeq = new Map<string, number>();
+let geckoTerminalPacingTail: Promise<void> = Promise.resolve();
+let geckoTerminalLastRequestAtMs = 0;
 interface CachedWalletBalances {
   balances: WalletTokenBalances;
   cachedAtMs: number;
@@ -254,6 +283,20 @@ function parsePositiveNumber(raw: unknown): number | null {
     return null;
   }
   return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function parseNonNegativeNumber(raw: unknown): number | null {
+  let value: number;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (typeof raw === 'string') {
+    const normalized = raw.trim().replace(/\u2212/g, '-');
+    if (normalized.length === 0) return null;
+    value = Number(normalized);
+  } else {
+    return null;
+  }
+  return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function parseSignedPercent(raw: unknown): number | null {
@@ -348,6 +391,7 @@ function readJettonDecimals(jetton: Record<string, unknown>, fallback: number): 
 interface WalletJettonMasterMatcher {
   usdt: Set<string>;
   tston: Set<string>;
+  ston: Set<string>;
 }
 
 function normalizeJettonAddressKey(address: string): string {
@@ -369,11 +413,13 @@ function addJettonMaster(target: Set<string>, master: string | null | undefined)
 function buildWalletJettonMasterMatcher(
   network: WalletBalancesNetwork,
   usdtMaster?: string | null,
-  tstonMaster?: string | null
+  tstonMaster?: string | null,
+  stonMaster?: string | null
 ): WalletJettonMasterMatcher {
   const matcher: WalletJettonMasterMatcher = {
     usdt: new Set<string>(),
     tston: new Set<string>(),
+    ston: new Set<string>(),
   };
   // Built-in masters are Mainnet-only; Testnet jettons must come from the
   // caller / indexer market telemetry so Mainnet balances are never matched.
@@ -382,20 +428,24 @@ function buildWalletJettonMasterMatcher(
     addJettonMaster(matcher.usdt, USDT_MASTER);
     addJettonMaster(matcher.tston, TSTON_RAW_ADDRESS);
     addJettonMaster(matcher.tston, TSTON_MASTER);
+    addJettonMaster(matcher.ston, STON_RAW_ADDRESS);
+    addJettonMaster(matcher.ston, STON_MASTER);
   }
   addJettonMaster(matcher.usdt, usdtMaster);
   addJettonMaster(matcher.tston, tstonMaster);
+  addJettonMaster(matcher.ston, stonMaster);
   return matcher;
 }
 
 function matchWalletJettonToken(
   address: string,
   matcher: WalletJettonMasterMatcher
-): 'usdt' | 'tston' | null {
+): 'usdt' | 'tston' | 'ston' | null {
   const normalized = normalizeJettonAddressKey(address);
   if (!normalized) return null;
   if (matcher.usdt.has(normalized)) return 'usdt';
   if (matcher.tston.has(normalized)) return 'tston';
+  if (matcher.ston.has(normalized)) return 'ston';
   return null;
 }
 
@@ -409,12 +459,14 @@ function parseTonApiAccountTonBalance(json: unknown): number | null {
 function parseTonApiJettonBalances(
   json: unknown,
   matcher: WalletJettonMasterMatcher
-): { usdt: number; tston: number } | null {
+): { usdt: number; tston: number; ston: number; hasSton: boolean } | null {
   if (!isRecord(json)) return null;
   const rawBalances = getField(json, 'balances');
   if (!Array.isArray(rawBalances)) return null;
   let usdt = 0;
   let tston = 0;
+  let ston = 0;
+  let hasSton = false;
   for (const entry of rawBalances) {
     if (!isRecord(entry)) continue;
     const jetton = getField(entry, 'jetton');
@@ -423,19 +475,25 @@ function parseTonApiJettonBalances(
     if (typeof address !== 'string') continue;
     const token = matchWalletJettonToken(address, matcher);
     if (!token) continue;
+    if (token === 'ston') hasSton = true;
     const raw = parseNonNegativeRawAmount(getField(entry, 'balance'));
     if (raw === null) continue;
     if (token === 'usdt') {
       const value = rawAmountToUnits(raw, readJettonDecimals(jetton, USDT_FALLBACK_DECIMALS));
       if (value !== null && Number.isFinite(usdt + value)) usdt += value;
-    } else {
+    } else if (token === 'tston') {
       const value = rawAmountToUnits(raw, readJettonDecimals(jetton, TSTON_FALLBACK_DECIMALS));
       if (value !== null && Number.isFinite(tston + value)) tston += value;
+    } else {
+      const value = rawAmountToUnits(raw, readJettonDecimals(jetton, STON_FALLBACK_DECIMALS));
+      if (value !== null && Number.isFinite(ston + value)) ston += value;
     }
   }
   return {
     usdt: Number.isFinite(usdt) && usdt >= 0 ? usdt : 0,
     tston: Number.isFinite(tston) && tston >= 0 ? tston : 0,
+    ston: Number.isFinite(ston) && ston >= 0 ? ston : 0,
+    hasSton,
   };
 }
 
@@ -454,6 +512,7 @@ interface TonApiRatesParsed {
   TON: TonApiRateInfo;
   tsTON: TonApiRateInfo;
   USDT: TonApiRateInfo;
+  STON: TonApiRateInfo;
 }
 
 interface DefiLlamaCurrentParsed {
@@ -494,6 +553,9 @@ function parseTonApiRates(json: unknown): TonApiRatesParsed | null {
     TON: parseTonApiRateEntry(getField(rates, 'TON')),
     tsTON: parseTonApiRateEntry(getField(rates, TSTON_MASTER)),
     USDT: parseTonApiRateEntry(getField(rates, USDT_MASTER)),
+    STON: parseTonApiRateEntry(
+      getField(rates, STON_MASTER) ?? getField(rates, STON_RAW_ADDRESS)
+    ),
   };
 }
 
@@ -661,32 +723,51 @@ async function performFetchLiveMarketPrices(options?: {
   timeoutMs?: number;
   forceRefresh?: boolean;
   fetchImpl?: typeof fetch;
+  /** Opt-in STON.fi `/v1/assets/...` STON leg. Defaults on for ambient production fetches. */
+  includeSton?: boolean;
 }): Promise<LiveMarketPricesSnapshot | null> {
   const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
   const fetchImpl = options?.fetchImpl;
+  const includeSton =
+    options?.includeSton === true ||
+    (options?.includeSton === undefined && fetchImpl === undefined);
 
-  const results = await Promise.allSettled([
+  const requests: Array<Promise<unknown>> = [
     fetchJsonWithTimeout(TONAPI_RATES_URL, timeoutMs, fetchImpl).then(parseTonApiRates),
     fetchJsonWithTimeout(STONFI_TON_URL, timeoutMs, fetchImpl).then(parseStonFiAssetPrice),
     fetchJsonWithTimeout(STONFI_TSTON_URL, timeoutMs, fetchImpl).then(parseStonFiAssetPrice),
     fetchJsonWithTimeout(DEFILLAMA_CURRENT_URL, timeoutMs, fetchImpl).then(parseDefiLlamaCurrent),
-  ]);
+  ];
+  if (includeSton) {
+    requests.push(
+      fetchJsonWithTimeout(STONFI_STON_URL, timeoutMs, fetchImpl).then(parseStonFiAssetPrice)
+    );
+  }
+  const results = await Promise.allSettled(requests);
 
-  const [tonApiRes, stonTonRes, stonTstonRes, llamaRes] = results;
+  const [tonApiRes, stonTonRes, stonTstonRes, llamaRes, stonStonRes] = results;
 
   const tonCandidates: PriceCandidate[] = [];
   const tstonCandidates: PriceCandidate[] = [];
   const usdtCandidates: PriceCandidate[] = [];
+  const stonCandidates: PriceCandidate[] = [];
 
   let tonInfo: TonApiRateInfo = emptyRateInfo();
   let tstonInfo: TonApiRateInfo = emptyRateInfo();
   let usdtInfo: TonApiRateInfo = emptyRateInfo();
+  let stonInfo: TonApiRateInfo = emptyRateInfo();
 
   if (tonApiRes.status === 'fulfilled' && tonApiRes.value) {
-    const parsed = tonApiRes.value;
+    const parsed = tonApiRes.value as TonApiRatesParsed;
     tonInfo = parsed.TON;
     tstonInfo = parsed.tsTON;
     usdtInfo = parsed.USDT;
+    if (parsed.STON) {
+      stonInfo = parsed.STON;
+      if (parsed.STON.price !== null) {
+        stonCandidates.push({ source: SOURCE_TONAPI, price: parsed.STON.price });
+      }
+    }
     if (parsed.TON.price !== null) {
       tonCandidates.push({ source: SOURCE_TONAPI, price: parsed.TON.price });
     }
@@ -699,14 +780,22 @@ async function performFetchLiveMarketPrices(options?: {
   }
 
   if (stonTonRes.status === 'fulfilled' && stonTonRes.value !== null) {
-    tonCandidates.push({ source: SOURCE_STONFI, price: stonTonRes.value });
+    tonCandidates.push({ source: SOURCE_STONFI, price: stonTonRes.value as number });
   }
   if (stonTstonRes.status === 'fulfilled' && stonTstonRes.value !== null) {
-    tstonCandidates.push({ source: SOURCE_STONFI, price: stonTstonRes.value });
+    tstonCandidates.push({ source: SOURCE_STONFI, price: stonTstonRes.value as number });
+  }
+  if (
+    stonStonRes &&
+    stonStonRes.status === 'fulfilled' &&
+    stonStonRes.value !== null &&
+    stonStonRes.value !== undefined
+  ) {
+    stonCandidates.push({ source: SOURCE_STONFI, price: stonStonRes.value as number });
   }
 
   if (llamaRes.status === 'fulfilled' && llamaRes.value) {
-    const parsed = llamaRes.value;
+    const parsed = llamaRes.value as DefiLlamaCurrentParsed;
     if (parsed.TON !== null) {
       tonCandidates.push({ source: SOURCE_DEFILLAMA, price: parsed.TON });
     }
@@ -718,6 +807,7 @@ async function performFetchLiveMarketPrices(options?: {
   const tonMedian = computeMedian(tonCandidates);
   const tstonMedian = computeMedian(tstonCandidates);
   const usdtMedian = computeMedian(usdtCandidates);
+  const stonMedian = computeMedian(stonCandidates);
 
   // Both legs are required for a coherent snapshot (including tstonPerTon).
   if (!tonMedian || !tstonMedian) return null;
@@ -770,37 +860,89 @@ async function performFetchLiveMarketPrices(options?: {
     };
   }
 
+  const stonPrice: LiveTokenPrice | null = stonMedian
+    ? {
+        symbol: 'STON',
+        priceUsd: stonMedian.price,
+        diff24hPct: stonInfo.diff24h,
+        diff7dPct: stonInfo.diff7d,
+        diff30dPct: stonInfo.diff30d,
+        sources: stonMedian.sources,
+        updatedAtSec: nowSec,
+      }
+    : null;
+
   const sourcesUsed = orderedSourcesUsed([
     ...tonPrice.sources,
     ...tstonPrice.sources,
     ...usdtPrice.sources,
+    ...(stonPrice ? stonPrice.sources : []),
   ]);
 
   return {
     TON: tonPrice,
     tsTON: tstonPrice,
     USDT: usdtPrice,
+    ...(stonPrice
+      ? { stonUsd: stonPrice.priceUsd, STON: stonPrice }
+      : {}),
     tstonPerTon,
     sourcesUsed,
     fetchedAtSec: nowSec,
   };
 }
 
+/**
+ * Best-effort STON.fi `/v1/assets/{STON}` USD price lookup. Returns `null` on
+ * timeout, HTTP error, or malformed payload so callers can stay offline-safe.
+ */
+export async function fetchStonUsdPrice(options?: {
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<number | null> {
+  try {
+    const json = await fetchJsonWithTimeout(
+      STONFI_STON_URL,
+      resolveTimeoutMs(options?.timeoutMs),
+      options?.fetchImpl
+    );
+    return parseStonFiAssetPrice(json);
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Historical chart helpers
+// Historical chart helpers — unified GeckoTerminal (STON.fi v2) OHLCV
 // ---------------------------------------------------------------------------
 
+function isFinitePositiveNumber(raw: unknown): raw is number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0;
+}
+
 function normalizePoints(points: readonly HistoricalPricePoint[]): HistoricalPricePoint[] {
-  const sorted = points
-    .filter(
-      (point) =>
-        Number.isFinite(point.timestampSec) &&
-        point.timestampSec > 0 &&
-        Number.isFinite(point.price) &&
-        point.price > 0
-    )
-    .map((point) => ({ timestampSec: point.timestampSec, price: point.price }))
-    .sort((a, b) => a.timestampSec - b.timestampSec);
+  const sorted: HistoricalPricePoint[] = [];
+  for (const point of points) {
+    if (!point) continue;
+    if (!Number.isFinite(point.timestampSec) || point.timestampSec <= 0) continue;
+    if (!Number.isFinite(point.price) || point.price <= 0) continue;
+    const normalized: HistoricalPricePoint = {
+      timestampSec: point.timestampSec,
+      price: point.price,
+    };
+    if (isFinitePositiveNumber(point.open)) normalized.open = point.open;
+    if (isFinitePositiveNumber(point.high)) normalized.high = point.high;
+    if (isFinitePositiveNumber(point.low)) normalized.low = point.low;
+    if (
+      typeof point.volumeUsd === 'number' &&
+      Number.isFinite(point.volumeUsd) &&
+      point.volumeUsd >= 0
+    ) {
+      normalized.volumeUsd = point.volumeUsd;
+    }
+    sorted.push(normalized);
+  }
+  sorted.sort((a, b) => a.timestampSec - b.timestampSec);
   // Deduplicate equal provider timestamps (keep the last reading for that
   // second) so charts never receive duplicate x values.
   const deduped: HistoricalPricePoint[] = [];
@@ -815,535 +957,188 @@ function normalizePoints(points: readonly HistoricalPricePoint[]): HistoricalPri
   return deduped;
 }
 
-function parseTonApiChart(json: unknown): HistoricalPricePoint[] {
+function parseGeckoTerminalOhlcv(json: unknown): HistoricalPricePoint[] {
   if (!isRecord(json)) return [];
-  const rawPoints = getField(json, 'points');
-  if (!Array.isArray(rawPoints)) return [];
+  const data = getField(json, 'data');
+  if (!isRecord(data)) return [];
+  const attributes = getField(data, 'attributes');
+  if (!isRecord(attributes)) return [];
+  const rawList = getField(attributes, 'ohlcv_list');
+  if (!Array.isArray(rawList)) return [];
   const points: HistoricalPricePoint[] = [];
-  for (const rawPoint of rawPoints) {
-    if (!Array.isArray(rawPoint) || rawPoint.length < 2) continue;
-    const tuple = rawPoint as unknown[];
+  for (const rawRow of rawList) {
+    if (!Array.isArray(rawRow) || rawRow.length < 5) continue;
+    const tuple = rawRow as unknown[];
     const timestampSec = parseTimestampSecValue(tuple[0]);
-    const price = parsePositiveNumber(tuple[1]);
-    if (timestampSec !== null && price !== null) {
-      points.push({ timestampSec, price });
-    }
+    const open = parsePositiveNumber(tuple[1]);
+    const high = parsePositiveNumber(tuple[2]);
+    const low = parsePositiveNumber(tuple[3]);
+    const close = parsePositiveNumber(tuple[4]);
+    const volumeUsd = tuple.length >= 6 ? parseNonNegativeNumber(tuple[5]) : null;
+    if (timestampSec === null || close === null) continue;
+    const point: HistoricalPricePoint = { timestampSec, price: close };
+    if (open !== null) point.open = open;
+    if (high !== null) point.high = high;
+    if (low !== null) point.low = low;
+    if (volumeUsd !== null) point.volumeUsd = volumeUsd;
+    points.push(point);
   }
   return normalizePoints(points);
 }
 
-function parseDefiLlamaChart(json: unknown, coinKey: string): HistoricalPricePoint[] {
-  if (!isRecord(json)) return [];
-  const coins = getField(json, 'coins');
-  if (!isRecord(coins)) return [];
-  const coinEntry = getField(coins, coinKey);
-  if (!isRecord(coinEntry)) return [];
-  const rawPrices = getField(coinEntry, 'prices');
-  if (!Array.isArray(rawPrices)) return [];
-  const points: HistoricalPricePoint[] = [];
-  for (const rawPoint of rawPrices) {
-    if (!isRecord(rawPoint)) continue;
-    const timestampSec = parseTimestampSecValue(getField(rawPoint, 'timestamp'));
-    const price = parsePositiveNumber(getField(rawPoint, 'price'));
-    if (timestampSec !== null && price !== null) {
-      points.push({ timestampSec, price });
-    }
-  }
-  return normalizePoints(points);
-}
-
-function buildTonApiChartUrl(
-  token: string,
-  startSec: number,
-  endSec: number
-): string {
-  return (
-    `https://tonapi.io/v2/rates/chart?token=${token}` +
-    `&currency=usd&start_date=${startSec}&end_date=${endSec}`
-  );
-}
-
-function buildDefiLlamaChartUrl(
-  coinKey: string,
-  startSec: number,
-  span: number,
-  period: string
-): string {
-  const coinPath = encodeURIComponent(coinKey).replace(/%3A/gi, ':');
-  return (
-    `https://coins.llama.fi/chart/${coinPath}` +
-    `?start=${startSec}&span=${span}&period=${period}`
-  );
-}
-
-type ChartProvider = 'tonapi' | 'defillama';
-
-interface TokenChartFetchOptions {
-  timeoutMs: number;
-  forceRefresh: boolean;
-  fetchImpl?: typeof fetch;
-}
-
-function tokenChartCacheKey(
-  provider: ChartProvider,
-  token: ChartToken,
-  timeframe: PriceTimeframe
-): string {
-  return `${provider}:${token}:${timeframe}`;
-}
-
-async function performTokenChartProviderFetch(
-  provider: ChartProvider,
-  token: ChartToken,
-  spec: TimeframeSpec,
-  startSec: number,
-  endSec: number,
-  timeoutMs: number,
-  fetchImpl?: typeof fetch
-): Promise<TokenChartResult | null> {
-  const chartSpec = CHART_TOKEN_SPECS[token];
-  try {
-    if (provider === 'defillama') {
-      const json = await fetchJsonWithTimeout(
-        buildDefiLlamaChartUrl(
-          chartSpec.defiLlamaCoin,
-          startSec,
-          spec.llamaSpan,
-          spec.llamaPeriod
-        ),
-        timeoutMs,
-        fetchImpl
-      );
-      const points = parseDefiLlamaChart(json, chartSpec.defiLlamaCoin);
-      if (points.length > 0) {
-        return { points, source: SOURCE_DEFILLAMA };
-      }
-      return null;
-    }
-
-    const json = await fetchJsonWithTimeout(
-      buildTonApiChartUrl(chartSpec.tonApiToken, startSec, endSec),
-      timeoutMs,
-      fetchImpl
-    );
-    const points = parseTonApiChart(json);
-    if (points.length > 0) {
-      return { points, source: SOURCE_TONAPI };
-    }
-  } catch {
-    // Provider failed; caller decides whether to retry or fall back.
-  }
-  return null;
-}
-
-async function fetchTokenChartForProvider(
-  provider: ChartProvider,
-  token: ChartToken,
-  timeframe: PriceTimeframe,
-  spec: TimeframeSpec,
-  startSec: number,
-  endSec: number,
-  options: TokenChartFetchOptions
-): Promise<TokenChartResult | null> {
-  const key = tokenChartCacheKey(provider, token, timeframe);
-  if (!options.forceRefresh) {
-    const cached = tokenChartCache.get(key);
-    if (cached) {
-      const ageMs = Date.now() - cached.cachedAtMs;
-      if (Number.isFinite(ageMs) && ageMs < TOKEN_CHART_TTL_MS) {
-        return cached.result;
-      }
-      tokenChartCache.delete(key);
-    }
-    const existing = tokenChartInFlight.get(key);
-    if (existing) return existing;
-  }
-
-  const generation = cacheGeneration;
-  const task = (async (): Promise<TokenChartResult | null> => {
-    try {
-      const result = await performTokenChartProviderFetch(
-        provider,
-        token,
-        spec,
-        startSec,
-        endSec,
-        options.timeoutMs,
-        options.fetchImpl
-      );
-      if (result && generation === cacheGeneration) {
-        tokenChartCache.set(key, { result, cachedAtMs: Date.now() });
-      }
-      return result;
-    } catch {
-      return null;
-    }
-  })();
-
-  if (!options.forceRefresh) {
-    tokenChartInFlight.set(key, task);
-    const clearInFlight = () => {
-      if (tokenChartInFlight.get(key) === task) tokenChartInFlight.delete(key);
-    };
-    task.then(clearInFlight, clearInFlight);
-  }
-
-  return task;
-}
-
-async function fetchTokenChartWithRetry(
-  provider: ChartProvider,
-  token: ChartToken,
-  timeframe: PriceTimeframe,
-  spec: TimeframeSpec,
-  startSec: number,
-  endSec: number,
-  options: TokenChartFetchOptions
-): Promise<TokenChartResult | null> {
-  const first = await fetchTokenChartForProvider(
-    provider,
-    token,
-    timeframe,
-    spec,
-    startSec,
-    endSec,
-    options
-  );
-  if (first) return first;
-  // One retry keeps a transient 429/network blip from flipping the chart to
-  // the fallback provider on the next render/reload.
-  return fetchTokenChartForProvider(
-    provider,
-    token,
-    timeframe,
-    spec,
-    startSec,
-    endSec,
-    options
-  );
-}
-
-function hasMinimumChartPoints(
-  chart: TokenChartResult | null,
-  minPoints: number
-): chart is TokenChartResult {
-  return chart !== null && chart.points.length >= minPoints;
-}
-
-function maxChartTailLagSec(spec: TimeframeSpec): number {
-  // DeFiLlama chart sampling cadence and tail lag scale with the window:
-  // long windows may trail by hours (1y 36h, 90d 18h, 30d/1M 12h, 7d/1w 6h);
-  // intraday/24h windows must stay within two buckets or one hour.
-  if (spec.durationSec >= 365 * 86_400) return 36 * 3_600;
-  if (spec.durationSec >= 90 * 86_400) return 18 * 3_600;
-  if (spec.durationSec >= 30 * 86_400) return 12 * 3_600;
-  if (spec.durationSec >= 7 * 86_400) return 6 * 3_600;
-  const cadenceSec = spec.durationSec / Math.max(1, spec.llamaSpan);
-  return Math.min(3_600, Math.max(2 * cadenceSec, 300));
-}
-
-function hasSufficientChartCoverage(
-  chart: TokenChartResult | null,
-  spec: TimeframeSpec,
-  endSec: number
-): chart is TokenChartResult {
-  if (!chart || chart.points.length < 2) return false;
-  const first = chart.points[0].timestampSec;
-  const last = chart.points[chart.points.length - 1].timestampSec;
-  if (!Number.isFinite(first) || !Number.isFinite(last)) return false;
-  if (last - first < spec.durationSec * PREFERRED_CHART_MIN_COVERAGE_RATIO) return false;
-  if (Number.isFinite(endSec)) {
-    const maxLagSec = maxChartTailLagSec(spec);
-    if (endSec - last > maxLagSec) return false;
-  }
-  return true;
-}
-
-async function fetchTokenUsdChartForMarket(
-  token: ChartToken,
-  timeframe: PriceTimeframe,
-  spec: TimeframeSpec,
-  startSec: number,
-  endSec: number,
-  options: TokenChartFetchOptions
-): Promise<TokenChartResult | null> {
-  // Multi-day windows (markets 0/1): DeFiLlama has stable full-window coverage
-  // for both TON and tsTON, so prefer it deterministically to avoid shape
-  // flips when TonAPI rate-limits. Fall back to TonAPI when coverage or tail
-  // recency is short; if TonAPI also 429s keep the best >=2-point DeFiLlama
-  // series so charts never go blank.
-  if (DEFILLAMA_FIRST_USD_TIMEFRAMES.has(timeframe)) {
-    const defiLlama = await fetchTokenChartWithRetry(
-      'defillama',
-      token,
-      timeframe,
-      spec,
-      startSec,
-      endSec,
-      options
-    );
-    if (hasSufficientChartCoverage(defiLlama, spec, endSec)) return defiLlama;
-    const tonApi = await fetchTokenChartWithRetry(
-      'tonapi',
-      token,
-      timeframe,
-      spec,
-      startSec,
-      endSec,
-      options
-    );
-    if (hasMinimumChartPoints(tonApi, 2)) return tonApi;
-    if (hasMinimumChartPoints(defiLlama, 2)) return defiLlama;
+function getGeckoTerminalPoolSpec(marketId: number): GeckoTerminalPoolSpec | null {
+  if (
+    !Number.isInteger(marketId) ||
+    marketId < 0 ||
+    marketId >= GECKOTERMINAL_MARKET_POOLS.length
+  ) {
     return null;
   }
+  return GECKOTERMINAL_MARKET_POOLS[marketId] ?? null;
+}
 
-  // Intraday / 24h single-token charts: TonAPI has the densest coverage
-  // (DeFiLlama tsTON is empty/sparse on short spans), so TonAPI stays primary
-  // with one retry before DeFiLlama fallback. A degenerate 1-point fallback is
-  // rejected instead of rendering a zero-span chart.
-  const primary = await fetchTokenChartWithRetry(
-    'tonapi',
-    token,
-    timeframe,
-    spec,
-    startSec,
-    endSec,
-    options
+function getGeckoTerminalSwapPoolSpec(pairId: string): GeckoTerminalPoolSpec | null {
+  if (typeof pairId !== 'string') return null;
+  const trimmed = pairId.trim();
+  if (!Object.prototype.hasOwnProperty.call(GECKOTERMINAL_SWAP_POOLS, trimmed)) {
+    return null;
+  }
+  return GECKOTERMINAL_SWAP_POOLS[trimmed] ?? null;
+}
+
+function buildGeckoTerminalOhlcvUrl(
+  pool: GeckoTerminalPoolSpec,
+  spec: GeckoTerminalTimeframeSpec
+): string {
+  const address = encodeURIComponent(pool.address);
+  return (
+    `${GECKOTERMINAL_API_BASE}/networks/ton/pools/${address}/ohlcv/${spec.resolution}` +
+    `?aggregate=${spec.aggregate}&limit=${spec.limit}` +
+    `&currency=${pool.currency}&token=${pool.token}`
   );
-  if (hasMinimumChartPoints(primary, 2)) return primary;
-  const fallback = await fetchTokenChartForProvider(
-    'defillama',
-    token,
-    timeframe,
-    spec,
-    startSec,
-    endSec,
-    options
-  );
-  if (hasMinimumChartPoints(fallback, 2)) return fallback;
-  if (hasMinimumChartPoints(primary, 2)) return primary;
-  return null;
 }
 
-async function fetchPairRatioChart(
-  timeframe: PriceTimeframe,
-  spec: TimeframeSpec,
-  startSec: number,
-  endSec: number,
-  options: TokenChartFetchOptions
-): Promise<TokenChartResult | null> {
-  // Market 2 (tsTON/TON): prefer DeFiLlama's real market ratio over TonAPI's
-  // staking-index staircase, always taking BOTH legs from the same provider.
-  // Both legs must cover the window and end near `endSec`; otherwise try
-  // TonAPI (with one retry), then keep the best >=2-point DeFiLlama ratio
-  // series as a non-blank last resort.
-  const periodSec = spec.durationSec / spec.llamaSpan;
-  const [defiTston, defiTon] = await Promise.all([
-    fetchTokenChartWithRetry('defillama', 'tsTON', timeframe, spec, startSec, endSec, options),
-    fetchTokenChartWithRetry('defillama', 'TON', timeframe, spec, startSec, endSec, options),
-  ]);
-  const defiLlamaLegsFresh =
-    hasSufficientChartCoverage(defiTston, spec, endSec) &&
-    hasSufficientChartCoverage(defiTon, spec, endSec);
-  if (defiLlamaLegsFresh) {
-    const points = buildRatioSeries(defiTston.points, defiTon.points, { periodSec });
-    if (points.length >= 2) {
-      return { points, source: SOURCE_DEFILLAMA };
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class CacheClearedError extends Error {
+  constructor() {
+    super('Live prices cache cleared');
+    this.name = 'CacheClearedError';
+  }
+}
+
+function enqueueGeckoTerminalFetch<T>(
+  task: () => Promise<T>,
+  generation: number
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    if (generation !== cacheGeneration) {
+      throw new CacheClearedError();
     }
-  }
-
-  const [tonApiTston, tonApiTon] = await Promise.all([
-    fetchTokenChartWithRetry('tonapi', 'tsTON', timeframe, spec, startSec, endSec, options),
-    fetchTokenChartWithRetry('tonapi', 'TON', timeframe, spec, startSec, endSec, options),
-  ]);
-  if (hasMinimumChartPoints(tonApiTston, 1) && hasMinimumChartPoints(tonApiTon, 1)) {
-    const points = buildRatioSeries(tonApiTston.points, tonApiTon.points, { periodSec });
-    if (points.length >= 2) return { points, source: SOURCE_TONAPI };
-  }
-
-  if (hasMinimumChartPoints(defiTston, 1) && hasMinimumChartPoints(defiTon, 1)) {
-    const points = buildRatioSeries(defiTston.points, defiTon.points, { periodSec });
-    if (points.length >= 2) return { points, source: SOURCE_DEFILLAMA };
-  }
-  return null;
-}
-
-function interpolateDenominatorPrice(
-  sortedPoints: readonly HistoricalPricePoint[],
-  targetSec: number,
-  maxGapSec: number
-): number | null {
-  const count = sortedPoints.length;
-  if (count === 0) return null;
-  const first = sortedPoints[0];
-  const last = sortedPoints[count - 1];
-  if (targetSec <= first.timestampSec) {
-    const distance = first.timestampSec - targetSec;
-    if (maxGapSec > 0 && distance >= maxGapSec) return null;
-    return first.price;
-  }
-  if (targetSec >= last.timestampSec) {
-    const distance = targetSec - last.timestampSec;
-    if (maxGapSec > 0 && distance >= maxGapSec) return null;
-    return last.price;
-  }
-  let low = 0;
-  let high = count - 1;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (sortedPoints[mid].timestampSec < targetSec) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  const after = sortedPoints[low];
-  const before = sortedPoints[low - 1];
-  if (after.timestampSec === targetSec) return after.price;
-  const bracketSpan = after.timestampSec - before.timestampSec;
-  if (!(bracketSpan > 0) || !Number.isFinite(bracketSpan)) return null;
-  if (maxGapSec > 0 && bracketSpan > maxGapSec) return null;
-  const ratio = (targetSec - before.timestampSec) / bracketSpan;
-  if (!Number.isFinite(ratio)) return null;
-  const price = before.price + (after.price - before.price) * ratio;
-  return Number.isFinite(price) && price > 0 ? price : null;
-}
-
-function estimateMedianChartSpacing(
-  numeratorPoints: readonly HistoricalPricePoint[],
-  denominatorPoints: readonly HistoricalPricePoint[]
-): number | null {
-  const gaps: number[] = [];
-  for (const series of [numeratorPoints, denominatorPoints]) {
-    for (let i = 1; i < series.length; i += 1) {
-      const gap = series[i].timestampSec - series[i - 1].timestampSec;
-      if (Number.isFinite(gap) && gap > 0) gaps.push(gap);
-    }
-  }
-  if (gaps.length === 0) return null;
-  gaps.sort((a, b) => a - b);
-  // Lower median: robust to a single large provider hole while staying
-  // anchored to the leg's real sampling cadence.
-  return gaps[Math.floor((gaps.length - 1) / 2)] ?? null;
-}
-
-function buildRatioSeries(
-  numeratorPoints: readonly HistoricalPricePoint[],
-  denominatorPoints: readonly HistoricalPricePoint[],
-  options?: { periodSec?: number }
-): HistoricalPricePoint[] {
-  const numerator = normalizePoints(numeratorPoints);
-  const denominator = normalizePoints(denominatorPoints);
-  if (numerator.length === 0 || denominator.length === 0) return [];
-  const periodSec =
-    typeof options?.periodSec === 'number' && Number.isFinite(options.periodSec) && options.periodSec > 0
-      ? options.periodSec
-      : 0;
-  const medianSpacing = estimateMedianChartSpacing(numerator, denominator);
-  // Reject nearest-leg alignments that are multiple sampling periods away
-  // (e.g. a numerator tail beyond the denominator's coverage) so the ratio
-  // series never silently carries stale endpoints.
-  const maxGapSec = Math.max(
-    medianSpacing !== null ? 3 * medianSpacing : 0,
-    periodSec * 2
-  );
-  const points: HistoricalPricePoint[] = [];
-  for (const numeratorPoint of numerator) {
-    const denominatorPrice = interpolateDenominatorPrice(
-      denominator,
-      numeratorPoint.timestampSec,
-      maxGapSec
+    const now = Date.now();
+    const waitMs = Math.max(
+      0,
+      geckoTerminalLastRequestAtMs + GECKOTERMINAL_MIN_REQUEST_SPACING_MS - now
     );
-    if (denominatorPrice === null || !Number.isFinite(denominatorPrice) || denominatorPrice <= 0) {
-      continue;
+    if (waitMs > 0) await delayMs(waitMs);
+    // Re-check immediately BEFORE calling fetch so queued requests are aborted
+    // without touching the network if clearLivePricesCache() ran while waiting.
+    if (generation !== cacheGeneration) {
+      throw new CacheClearedError();
     }
-    const ratio = numeratorPoint.price / denominatorPrice;
-    if (!Number.isFinite(ratio) || ratio <= 0) continue;
-    points.push({ timestampSec: numeratorPoint.timestampSec, price: ratio });
-  }
-  return normalizePoints(points);
+    geckoTerminalLastRequestAtMs = Date.now();
+    return task();
+  };
+  const result = geckoTerminalPacingTail.then(run, run);
+  geckoTerminalPacingTail = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
 }
 
-function downsamplePoints(
-  points: readonly HistoricalPricePoint[],
-  maxPoints = MAX_HISTORY_POINTS
-): HistoricalPricePoint[] {
-  const total = points.length;
-  if (total === 0 || maxPoints <= 0) return [];
-  if (total <= maxPoints) return points.slice();
-  if (maxPoints === 1) return [points[0]];
-
-  const lastIndex = total - 1;
-  const sampled: HistoricalPricePoint[] = [];
-  let previousIndex = -1;
-  for (let i = 0; i < maxPoints; i += 1) {
-    let index = Math.round((i * lastIndex) / (maxPoints - 1));
-    if (index <= previousIndex) index = previousIndex + 1;
-    if (index > lastIndex) index = lastIndex;
-    if (index !== previousIndex) {
-      sampled.push(points[index]);
-      previousIndex = index;
-    }
-  }
-  if (sampled.length === 0) return [points[0], points[lastIndex]];
-  return sampled;
+function isHttp429Error(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const status = (error as { status?: unknown }).status;
+  if (status === 429) return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === 'string' && /^HTTP 429\b/.test(message);
 }
 
-async function performFetchLivePairPriceHistory(
-  marketId: number,
+async function fetchGeckoTerminalJson(
+  url: string,
+  timeoutMs: number,
+  generation: number,
+  fetchImpl?: typeof fetch
+): Promise<unknown> {
+  // Default browser fetches are serialized through the pacing queue (350ms
+  // minimum spacing) and back off 1200ms before retrying a single HTTP 429.
+  // Injected test fetchers bypass pacing/backoff so Jest stays fast.
+  const useDefaultPacing = fetchImpl === undefined;
+  const maxAttempts = 2;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (generation !== cacheGeneration) {
+      throw new CacheClearedError();
+    }
+    try {
+      if (useDefaultPacing) {
+        return await enqueueGeckoTerminalFetch(
+          () => fetchJsonWithTimeout(url, timeoutMs),
+          generation
+        );
+      }
+      return await fetchJsonWithTimeout(url, timeoutMs, fetchImpl);
+    } catch (error) {
+      if (error instanceof CacheClearedError || generation !== cacheGeneration) {
+        throw error;
+      }
+      lastError = error;
+      if (attempt + 1 < maxAttempts && isHttp429Error(error)) {
+        if (useDefaultPacing) await delayMs(GECKOTERMINAL_RETRY_DELAY_MS);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+async function performFetchPoolPriceHistory(
+  pool: GeckoTerminalPoolSpec,
   timeframe: PriceTimeframe,
-  spec: TimeframeSpec,
+  spec: GeckoTerminalTimeframeSpec,
+  generation: number,
   options?: {
     timeoutMs?: number;
     forceRefresh?: boolean;
     fetchImpl?: typeof fetch;
+    throwOnError?: boolean;
   }
 ): Promise<LivePriceHistoryResult | null> {
   const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
-  const fetchImpl = options?.fetchImpl;
-  const forceRefresh = options?.forceRefresh === true;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const endSec = nowSec;
-  const startSec = nowSec - spec.durationSec;
-  const chartOptions: TokenChartFetchOptions = { timeoutMs, forceRefresh, fetchImpl };
-
-  let points: HistoricalPricePoint[] = [];
-  let source = '';
-
-  if (marketId === 0 || marketId === 1) {
-    const token: ChartToken = marketId === 0 ? 'TON' : 'tsTON';
-    const chart = await fetchTokenUsdChartForMarket(
-      token,
-      timeframe,
-      spec,
-      startSec,
-      endSec,
-      chartOptions
+  try {
+    const json = await fetchGeckoTerminalJson(
+      buildGeckoTerminalOhlcvUrl(pool, spec),
+      timeoutMs,
+      generation,
+      options?.fetchImpl
     );
-    if (!chart) return null;
-    points = chart.points;
-    source = chart.source;
-  } else {
-    const ratioChart = await fetchPairRatioChart(
+    const points = parseGeckoTerminalOhlcv(json);
+    if (points.length === 0) return null;
+    return {
+      points,
+      source: SOURCE_GECKOTERMINAL,
       timeframe,
-      spec,
-      startSec,
-      endSec,
-      chartOptions
-    );
-    if (!ratioChart) return null;
-    points = ratioChart.points;
-    source = ratioChart.source;
+    };
+  } catch (error) {
+    if (options?.throwOnError && !(error instanceof CacheClearedError)) {
+      throw error;
+    }
+    return null;
   }
-
-  const normalized = normalizePoints(points);
-  if (normalized.length === 0) return null;
-
-  return {
-    points: downsamplePoints(normalized, MAX_HISTORY_POINTS),
-    source,
-    timeframe,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,6 +1149,7 @@ export async function fetchLiveMarketPrices(options?: {
   timeoutMs?: number;
   forceRefresh?: boolean;
   fetchImpl?: typeof fetch;
+  includeSton?: boolean;
 }): Promise<LiveMarketPricesSnapshot | null> {
   const forceRefresh = options?.forceRefresh === true;
 
@@ -1391,59 +1187,65 @@ export async function fetchLiveMarketPrices(options?: {
   return task;
 }
 
-export async function fetchLivePairPriceHistory(
-  marketId: number,
-  timeframe: PriceTimeframe,
-  options?: {
-    timeoutMs?: number;
-    forceRefresh?: boolean;
-    fetchImpl?: typeof fetch;
-  }
-): Promise<LivePriceHistoryResult | null> {
-  if (marketId !== 0 && marketId !== 1 && marketId !== 2) return null;
-  if (
-    typeof timeframe !== 'string' ||
-    !Object.prototype.hasOwnProperty.call(TIMEFRAME_SPECS, timeframe)
-  ) {
-    return null;
-  }
-  const spec = TIMEFRAME_SPECS[timeframe];
-  if (!spec) return null;
+export interface FetchPriceHistoryOptions {
+  timeoutMs?: number;
+  forceRefresh?: boolean;
+  fetchImpl?: typeof fetch;
+  /** When true, real HTTP/timeout/network failures reject instead of resolving null. */
+  throwOnError?: boolean;
+}
 
-  const key = `${marketId}:${timeframe}`;
+async function fetchCachedPoolPriceHistory(
+  key: string,
+  pool: GeckoTerminalPoolSpec,
+  timeframe: PriceTimeframe,
+  spec: GeckoTerminalTimeframeSpec,
+  options?: FetchPriceHistoryOptions
+): Promise<LivePriceHistoryResult | null> {
   const forceRefresh = options?.forceRefresh === true;
+  const throwOnError = options?.throwOnError === true;
 
   if (!forceRefresh) {
     const cached = historyCache.get(key);
     if (cached) {
       const ageMs = Date.now() - cached.cachedAtMs;
-      if (Number.isFinite(ageMs) && ageMs < HISTORY_TTL_MS) {
+      if (Number.isFinite(ageMs) && ageMs < GECKOTERMINAL_HISTORY_TTL_MS) {
         return cached.result;
       }
       historyCache.delete(key);
     }
   }
 
-  const useInFlightDedupe = !forceRefresh && options?.fetchImpl === undefined;
+  const useInFlightDedupe = !forceRefresh && !throwOnError;
   if (useInFlightDedupe) {
     const existing = historyInFlight.get(key);
     if (existing) return existing;
   }
 
   const generation = cacheGeneration;
+  const requestSeq = (historyRequestSeq.get(key) ?? 0) + 1;
+  historyRequestSeq.set(key, requestSeq);
   const task = (async (): Promise<LivePriceHistoryResult | null> => {
     try {
-      const result = await performFetchLivePairPriceHistory(
-        marketId,
+      const result = await performFetchPoolPriceHistory(
+        pool,
         timeframe,
         spec,
+        generation,
         options
       );
-      if (result && generation === cacheGeneration) {
+      if (
+        result &&
+        generation === cacheGeneration &&
+        historyRequestSeq.get(key) === requestSeq
+      ) {
         historyCache.set(key, { result, cachedAtMs: Date.now() });
       }
       return result;
-    } catch {
+    } catch (error) {
+      if (throwOnError && !(error instanceof CacheClearedError)) {
+        throw error;
+      }
       return null;
     }
   })();
@@ -1459,15 +1261,67 @@ export async function fetchLivePairPriceHistory(
   return task;
 }
 
-export interface WalletJettonMasters {
-  usdtMaster: string | null;
-  tstonMaster: string | null;
+export async function fetchLivePairPriceHistory(
+  marketId: number,
+  timeframe: PriceTimeframe,
+  options?: FetchPriceHistoryOptions
+): Promise<LivePriceHistoryResult | null> {
+  const pool = getGeckoTerminalPoolSpec(marketId);
+  if (!pool) return null;
+  if (
+    typeof timeframe !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(GECKOTERMINAL_TIMEFRAME_SPECS, timeframe)
+  ) {
+    return null;
+  }
+  const spec = GECKOTERMINAL_TIMEFRAME_SPECS[timeframe];
+  if (!spec) return null;
+  return fetchCachedPoolPriceHistory(`${marketId}:${timeframe}`, pool, timeframe, spec, options);
 }
 
 /**
- * Extracts USDT / tsTON jetton master addresses from live indexer market
+ * Fetches STON.fi v2 OHLCV history for a Swap pair ID (namespaced under
+ * `swap:${pairId}:${timeframe}` so it never collides with canonical lending
+ * market IDs). Unsupported pairs such as `'tsTON/STON'` return `null` cleanly
+ * even when `throwOnError: true`.
+ */
+export async function fetchSwapPairPriceHistory(
+  pairId: string,
+  timeframe: PriceTimeframe,
+  options?: FetchPriceHistoryOptions
+): Promise<LivePriceHistoryResult | null> {
+  const pool = getGeckoTerminalSwapPoolSpec(pairId);
+  if (!pool) return null;
+  if (
+    typeof timeframe !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(GECKOTERMINAL_TIMEFRAME_SPECS, timeframe)
+  ) {
+    return null;
+  }
+  const spec = GECKOTERMINAL_TIMEFRAME_SPECS[timeframe];
+  if (!spec) return null;
+  return fetchCachedPoolPriceHistory(
+    `swap:${pairId.trim()}:${timeframe}`,
+    pool,
+    timeframe,
+    spec,
+    options
+  );
+}
+
+export interface WalletJettonMasters {
+  usdtMaster: string | null;
+  tstonMaster: string | null;
+  /** Present only when a loaded market uses STON with a jetton master. */
+  stonMaster?: string;
+}
+
+/**
+ * Extracts USDT / tsTON / STON jetton master addresses from live indexer market
  * telemetry so Testnet wallet-balance lookups match the deployed jettons
- * instead of hardcoded Mainnet masters.
+ * instead of hardcoded Mainnet masters. `stonMaster` is omitted when no
+ * loaded market uses STON so legacy `{ usdtMaster, tstonMaster }` payloads
+ * stay byte-compatible.
  */
 export function resolveWalletJettonMasters(
   markets: ReadonlyArray<{
@@ -1479,6 +1333,7 @@ export function resolveWalletJettonMasters(
 ): WalletJettonMasters {
   let usdtMaster: string | null = null;
   let tstonMaster: string | null = null;
+  let stonMaster: string | null = null;
   for (const market of markets ?? []) {
     if (!market) continue;
     const colSymbol =
@@ -1501,8 +1356,26 @@ export function resolveWalletJettonMasters(
     ) {
       tstonMaster = market.colJettonMaster.trim();
     }
+    if (
+      stonMaster === null &&
+      colSymbol === 'STON' &&
+      typeof market.colJettonMaster === 'string' &&
+      market.colJettonMaster.trim().length > 0
+    ) {
+      stonMaster = market.colJettonMaster.trim();
+    }
+    if (
+      stonMaster === null &&
+      loanSymbol === 'STON' &&
+      typeof market.loanJettonMaster === 'string' &&
+      market.loanJettonMaster.trim().length > 0
+    ) {
+      stonMaster = market.loanJettonMaster.trim();
+    }
   }
-  return { usdtMaster, tstonMaster };
+  return stonMaster !== null
+    ? { usdtMaster, tstonMaster, stonMaster }
+    : { usdtMaster, tstonMaster };
 }
 
 export async function fetchWalletTokenBalances(
@@ -1514,6 +1387,7 @@ export async function fetchWalletTokenBalances(
     network?: WalletBalancesNetwork;
     usdtMaster?: string | null;
     tstonMaster?: string | null;
+    stonMaster?: string | null;
   }
 ): Promise<WalletTokenBalances | null> {
   if (typeof address !== 'string') return null;
@@ -1530,11 +1404,13 @@ export async function fetchWalletTokenBalances(
   const matcher = buildWalletJettonMasterMatcher(
     network,
     options?.usdtMaster,
-    options?.tstonMaster
+    options?.tstonMaster,
+    options?.stonMaster
   );
   const key =
     `${network}|${Array.from(matcher.usdt).sort().join(',')}|` +
-    `${Array.from(matcher.tston).sort().join(',')}|${trimmed}`;
+    `${Array.from(matcher.tston).sort().join(',')}|` +
+    `${Array.from(matcher.ston).sort().join(',')}|${trimmed}`;
   const forceRefresh = options?.forceRefresh === true;
 
   if (!forceRefresh) {
@@ -1576,11 +1452,15 @@ export async function fetchWalletTokenBalances(
 
       let usdt = 0;
       let tston = 0;
+      let ston = 0;
+      let hasSton = false;
       if (jettonsRes.status === 'fulfilled') {
         const parsedJettons = parseTonApiJettonBalances(jettonsRes.value, matcher);
         if (parsedJettons !== null) {
           usdt = parsedJettons.usdt;
           tston = parsedJettons.tston;
+          ston = parsedJettons.ston;
+          hasSton = parsedJettons.hasSton;
         }
       }
 
@@ -1592,6 +1472,9 @@ export async function fetchWalletTokenBalances(
         source: 'tonapi',
         fetchedAtSec: Math.floor(Date.now() / 1000),
       };
+      // Keep the legacy payload shape for wallets with no STON jetton entry;
+      // populate `ston` only when a canonical STON master matched.
+      if (hasSton) balances.ston = ston;
 
       if (generation === cacheGeneration) {
         walletBalancesCache.set(key, { balances, cachedAtMs: Date.now() });
@@ -1629,8 +1512,7 @@ export function clearLivePricesCache(): void {
   snapshotInFlight = null;
   historyCache.clear();
   historyInFlight.clear();
-  tokenChartCache.clear();
-  tokenChartInFlight.clear();
+  historyRequestSeq.clear();
   walletBalancesCache.clear();
   walletBalancesInFlight.clear();
 }

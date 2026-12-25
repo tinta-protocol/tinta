@@ -30,6 +30,9 @@ import {
 export const DEFAULT_LOCAL_API_BASE_URL = 'http://127.0.0.1:8080';
 export const DEFAULT_API_TIMEOUT_MS = 8_000;
 export const MAX_RESPONSE_TEXT_LENGTH = 2_000_000;
+/** Highest supported marketId (extensible 0..31 window, not a 3-market cap). */
+export const MAX_MARKET_ID = 31;
+export const MAX_MARKETS = MAX_MARKET_ID + 1;
 
 // D2: remember indexer base URLs whose /history endpoint is explicitly
 // unsupported (HTTP 405/501) so the 12s polling loop never repeats the request.
@@ -270,6 +273,9 @@ export interface MarketTelemetry {
   name: string;
   colSymbol: string;
   loanSymbol: string;
+  /** Optional indexer-supplied token decimals (metadata-driven, defaults by symbol). */
+  colDecimals?: number;
+  loanDecimals?: number;
   lltvPct: number;
   sTotal: string;
   sShares?: string;
@@ -1108,7 +1114,11 @@ export function parseHealthResponse(raw: unknown): HealthResponse {
 
 export function parseMarketTelemetry(raw: unknown, context = 'market telemetry'): MarketTelemetry {
   if (!isPlainObject(raw)) schemaFail(context, 'expected an object');
-  const marketId = requireNumberField(raw, 'marketId', context, { min: 0, max: 2, integer: true });
+  const marketId = requireNumberField(raw, 'marketId', context, {
+    min: 0,
+    max: MAX_MARKET_ID,
+    integer: true,
+  });
   const parsed: MarketTelemetry = {
     marketId,
     name: requireStringField(raw, 'name', context, 1, 64),
@@ -1139,6 +1149,18 @@ export function parseMarketTelemetry(raw: unknown, context = 'market telemetry')
     exclusiveMin: true,
   });
   if (oraclePriceUsd !== undefined) parsed.oraclePriceUsd = oraclePriceUsd;
+  const colDecimals = optionalFiniteField(raw, 'colDecimals', context, {
+    min: 0,
+    max: 18,
+    integer: true,
+  });
+  if (colDecimals !== undefined) parsed.colDecimals = colDecimals;
+  const loanDecimals = optionalFiniteField(raw, 'loanDecimals', context, {
+    min: 0,
+    max: 18,
+    integer: true,
+  });
+  if (loanDecimals !== undefined) parsed.loanDecimals = loanDecimals;
   const pairPrice = optionalFiniteField(raw, 'pairPrice', context, {
     min: 0,
     exclusiveMin: true,
@@ -1282,22 +1304,40 @@ export function parseMarketsResponse(raw: unknown): MarketsResponse {
     epochId === '0'
   );
   if (!Array.isArray(raw.markets)) schemaFail(label, 'markets must be an array');
-  if (raw.markets.length !== 3) {
-    schemaFail(label, `markets must contain exactly 3 markets (got ${raw.markets.length})`);
+  if (raw.markets.length < 3) {
+    schemaFail(
+      label,
+      `markets must contain at least 3 markets (exactly 3 markets for the V2 baseline; got ${raw.markets.length})`
+    );
+  }
+  if (raw.markets.length > MAX_MARKETS) {
+    schemaFail(label, `markets must contain at most ${MAX_MARKETS} markets (got ${raw.markets.length})`);
   }
   const markets = raw.markets.map((entry, index) =>
     parseMarketTelemetry(entry, `market[${index}]`)
   );
-  const ids = new Set(markets.map((m) => m.marketId));
+  const ids = new Set<number>();
+  for (const market of markets) {
+    if (ids.has(market.marketId)) {
+      schemaFail(label, `duplicate marketId ${market.marketId}`);
+    }
+    ids.add(market.marketId);
+  }
   for (const expected of [0, 1, 2]) {
-    if (!ids.has(expected)) schemaFail(label, `missing marketId ${expected}`);
+    if (!ids.has(expected)) {
+      schemaFail(label, `missing marketId ${expected}`);
+    }
   }
   return { epochId, epochTs, epochRootHex, markets };
 }
 
 export function parseRegistryMarket(raw: unknown, context = 'registry market'): RegistryMarket {
   if (!isPlainObject(raw)) schemaFail(context, 'expected an object');
-  const marketId = requireNumberField(raw, 'marketId', context, { min: 0, max: 2, integer: true });
+  const marketId = requireNumberField(raw, 'marketId', context, {
+    min: 0,
+    max: MAX_MARKET_ID,
+    integer: true,
+  });
   const activeVersion = requireNumberField(raw, 'activeVersion', context, {
     min: 0,
     max: 0xffff,
@@ -1375,8 +1415,11 @@ export function parseProtocolRegistryResponse(raw: unknown): ProtocolRegistryRes
     allowEmpty: true,
   });
   if (!Array.isArray(raw.markets)) schemaFail(label, 'markets must be an array');
-  if (raw.markets.length > 3) {
-    schemaFail(label, `markets must contain at most 3 markets (got ${raw.markets.length})`);
+  if (raw.markets.length > MAX_MARKETS) {
+    schemaFail(
+      label,
+      `markets must contain at most ${MAX_MARKETS} markets (got ${raw.markets.length})`
+    );
   }
   const markets = raw.markets.map((entry, index) =>
     parseRegistryMarket(entry, `registry market[${index}]`)
@@ -1432,7 +1475,11 @@ export function parseDeviceSlotTelemetry(
 export function parseUserPositionRecord(raw: unknown, context = 'position'): UserPositionRecord {
   if (!isPlainObject(raw)) schemaFail(context, 'expected an object');
   const parsed: UserPositionRecord = {
-    marketId: requireNumberField(raw, 'marketId', context, { min: 0, max: 2, integer: true }),
+    marketId: requireNumberField(raw, 'marketId', context, {
+      min: 0,
+      max: MAX_MARKET_ID,
+      integer: true,
+    }),
     marketName: requireStringField(raw, 'marketName', context, 1, 64),
     colAmount: requireDecimalAmountString(raw, 'colAmount', context),
     supAmount: requireDecimalAmountString(raw, 'supAmount', context),
@@ -1699,8 +1746,8 @@ export function parseMarketPositionsPayload(
   marketId: number,
   raw: unknown
 ): UserPositionRecord[] {
-  if (marketId < 0 || marketId > 2 || !Number.isInteger(marketId)) {
-    throw new RangeError('marketId must be 0, 1 or 2');
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+    throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
   }
   let list: unknown;
   if (Array.isArray(raw)) {
@@ -1747,10 +1794,11 @@ function buildDemoOracleProofCell(feedId: number, priceWad: bigint, sampleTs: nu
 }
 
 export function buildDemoOracleDualProof(marketId: number): OracleDualProof {
-  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-    throw new RangeError('marketId must be 0, 1 or 2');
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+    throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
   }
-  const feeds = DEMO_MARKET_FEEDS[marketId]!;
+  const feeds = DEMO_MARKET_FEEDS[marketId];
+  if (!feeds) throw new RangeError(`Unknown demo marketId ${String(marketId)}`);
   const sampleTs = DEMO_HEALTH.epochTs;
   const colPriceWad = DEMO_ORACLE_PRICES_WAD[feeds.col]!;
   const loanPriceWad = DEMO_ORACLE_PRICES_WAD[feeds.loan]!;
@@ -1775,14 +1823,14 @@ export function parseOracleDualProofResponse(
   expectedMarketId: number,
   raw: unknown
 ): OracleDualProof {
-  if (!Number.isInteger(expectedMarketId) || expectedMarketId < 0 || expectedMarketId > 2) {
-    throw new RangeError('marketId must be 0, 1 or 2');
+  if (!Number.isInteger(expectedMarketId) || expectedMarketId < 0 || expectedMarketId > MAX_MARKET_ID) {
+    throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
   }
   if (!isPlainObject(raw)) schemaFail('oracle proof response', 'expected an object');
   const label = 'oracle proof response';
   const marketId = requireNumberField(raw, 'marketId', label, {
     min: 0,
-    max: 2,
+    max: MAX_MARKET_ID,
     integer: true,
   });
   if (marketId !== expectedMarketId) {
@@ -2043,8 +2091,8 @@ export class AegisIndexerClient implements IndexerClient {
   }
 
   async getMarket(marketId: number): Promise<MarketTelemetry> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     return parseMarketTelemetry(
       await this.requestJson(`/api/v1/markets/${marketId}`),
@@ -2060,8 +2108,8 @@ export class AegisIndexerClient implements IndexerClient {
   }
 
   async getMarketPositions(marketId: number, _owner?: string): Promise<MarketPositionsResponse> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     try {
       const payload = await this.requestJson(`/api/v1/markets/${marketId}/positions`);
@@ -2130,8 +2178,8 @@ export class AegisIndexerClient implements IndexerClient {
   }
 
   async fetchOracleDualProof(marketId: number): Promise<OracleDualProof> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     const raw = await this.requestJson(`/api/v1/oracle/proof/${marketId}`);
     return parseOracleDualProofResponse(marketId, raw);
@@ -2141,8 +2189,8 @@ export class AegisIndexerClient implements IndexerClient {
     marketId: number,
     timeframe: string
   ): Promise<MarketHistoryPoint[] | null> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     if (
       typeof timeframe !== 'string' ||
@@ -2244,8 +2292,8 @@ export class DemoIndexerClient implements IndexerClient {
   }
 
   async getMarket(marketId: number): Promise<MarketTelemetry> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     const found = DEMO_MARKETS.find((m) => m.marketId === marketId);
     if (!found) {
@@ -2268,8 +2316,8 @@ export class DemoIndexerClient implements IndexerClient {
   }
 
   async getMarketPositions(marketId: number, owner?: string): Promise<MarketPositionsResponse> {
-    if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) {
-      throw new RangeError('marketId must be 0, 1 or 2');
+    if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) {
+      throw new RangeError(`marketId must be an integer in 0..${MAX_MARKET_ID}`);
     }
     if (owner !== undefined) {
       const account = await this.getPositions(owner);
@@ -2452,6 +2500,45 @@ export const DEFAULT_MARKET_RSTAR_APR_PCT: Readonly<Record<number, number>> = Ob
   2: 10.7,
 });
 
+/**
+ * Normalize wire/display token aliases for price/decimals lookups. `GRAM` and
+ * `WTON` are presentation aliases of the native TON leg.
+ */
+export function normalizeMarketTokenSymbol(raw: unknown): string {
+  const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (upper === 'GRAM' || upper === 'WTON') return 'TON';
+  return upper;
+}
+
+/** Resolve token decimals from telemetry metadata (USDT/USDe -> 6, else 9). */
+export function resolveTokenDecimals(symbol: unknown, metadata?: unknown): number {
+  if (
+    typeof metadata === 'number' &&
+    Number.isInteger(metadata) &&
+    metadata >= 0 &&
+    metadata <= 18
+  ) {
+    return metadata;
+  }
+  const normalized = normalizeMarketTokenSymbol(symbol);
+  if (normalized === 'USDT' || normalized === 'USDE') return 6;
+  return 9;
+}
+
+export function resolveMarketColDecimals(
+  market: { colSymbol?: unknown; colDecimals?: unknown } | null | undefined
+): number {
+  if (!market) return 9;
+  return resolveTokenDecimals(market.colSymbol, market.colDecimals);
+}
+
+export function resolveMarketLoanDecimals(
+  market: { loanSymbol?: unknown; loanDecimals?: unknown } | null | undefined
+): number {
+  if (!market) return 9;
+  return resolveTokenDecimals(market.loanSymbol, market.loanDecimals);
+}
+
 function unitsToFiniteNumber(units: bigint, decimals: number): number {
   const scale = 10n ** BigInt(decimals);
   const whole = units / scale;
@@ -2464,12 +2551,25 @@ export function computeMarketMetrics(
   market: MarketTelemetry,
   options?: MarketMetricsOptions | OracleFreshnessMode | string | null
 ): MarketMetrics {
-  const loanDecimals = market.marketId === 2 ? 9 : 6;
-  const prices = DEFAULT_ORACLE_PRICES[market.marketId] ?? DEFAULT_ORACLE_PRICES[0];
-  const colPriceUsd = market.oraclePriceUsd ?? prices.col;
-  const loanPriceUsd = prices.loan;
+  const loanSymbol =
+    typeof market.loanSymbol === 'string' ? market.loanSymbol.trim().toUpperCase() : '';
+  const loanDecimals = resolveMarketLoanDecimals(market);
+  const knownPrices = DEFAULT_ORACLE_PRICES[market.marketId];
+  // M4: unknown markets (marketId >= 3) must never silently inherit Market 0's
+  // TON/USDT $5/$1 oracle defaults. Use explicit telemetry or neutral defaults.
+  const loanPriceUsd = knownPrices
+    ? knownPrices.loan
+    : loanSymbol === 'USDT'
+      ? 1
+      : 0;
+  const defaultColPriceUsd = knownPrices
+    ? knownPrices.col
+    : market.pairPrice !== undefined && loanPriceUsd > 0
+      ? market.pairPrice * loanPriceUsd
+      : 0;
+  const colPriceUsd = market.oraclePriceUsd ?? defaultColPriceUsd;
   const pairPrice =
-    market.pairPrice ?? (loanPriceUsd > 0 ? colPriceUsd / loanPriceUsd : colPriceUsd);
+    market.pairPrice ?? (loanPriceUsd > 0 ? colPriceUsd / loanPriceUsd : 0);
 
   let tvlLoanUnits = 0n;
   let borrowedLoanUnits = 0n;

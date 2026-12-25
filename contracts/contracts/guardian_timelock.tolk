@@ -212,16 +212,16 @@ fun onExternalMessage(inMsg: slice) {
 
 fun onBouncedMessage(in: InMessageBounced) {
     // Roll back q.executed if a timelocked external target call bounced (transient target failure)
-    var st = GuardianStorage.load();
-    if (st.pendingExecTxId == 0) { return; }
-    if (in.bouncedBody.remainingBitsCount() < 32) { return; }
+    if (in.valueCoins < MIN_OP_GAS_BOUNCE) { return; }
     var bs = in.bouncedBody;
+    if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
     val tag = bs.preloadUint(32);
     if (tag != 0xfffffffe) { return; }
-    if (bs.remainingBitsCount() < 32 + 8 + 32 || bs.remainingRefsCount() < 2) { return; }
     var rb = bs;
     rb.loadUint(32);
     val originalBody = rb.loadRef();
+    var st = GuardianStorage.load();
+    if (st.pendingExecTxId == 0) { return; }
     val (_, senderHash) = parseStdAddress(in.senderAddress);
     if (senderHash != st.pendingExecTargetHash) { return; }
     if (originalBody.hash() != st.pendingExecPayloadHash) { return; }
@@ -242,13 +242,73 @@ fun onBouncedMessage(in: InMessageBounced) {
     return;
 }
 
+@inline
+fun preloadGovSigCount(op: uint32, body: slice): int {
+    var s = body;
+    if (op == OP_GOV_PAUSE_NOW || op == OP_GOV_UNPAUSE) {
+        val _target = s.loadAddress();
+        return s.loadUint(8) as int;
+    }
+    if (op == OP_GOV_QUEUE) {
+        val _target = s.loadAddress();
+        val _value = s.loadCoins();
+        s.skipBits(32);
+        return s.loadUint(8) as int;
+    }
+    if (op == OP_GOV_CANCEL) {
+        s.skipBits(64);
+        return s.loadUint(8) as int;
+    }
+    if (op == OP_GOV_REGISTER_MARKET) {
+        s.skipBits(8);
+        val _pool = s.loadAddress();
+        return s.loadUint(8) as int;
+    }
+    if (op == OP_GOV_ROTATE_GUARDIAN) {
+        s.skipBits(8);
+        return s.loadUint(8) as int;
+    }
+    return 0;
+}
+
 fun onInternalMessage(in: InMessage) {
     var body = in.body;
     if (body.isEmpty()) {
         return; // Allow plain TON funding top-ups
     }
+    if (body.remainingBitsCount() < 32) {
+        return;
+    }
+    val op = body.loadUint(32) as uint32;
 
-    val (op, opId) = parseHeader(mutate body);
+    // R-1: reject unknown opcodes immediately before Storage.load().
+    val knownGovOp =
+        op == OP_GOV_PAUSE_NOW ||
+        op == OP_GOV_UNPAUSE ||
+        op == OP_GOV_QUEUE ||
+        op == OP_GOV_EXECUTE ||
+        op == OP_GOV_CANCEL ||
+        op == OP_GOV_REGISTER_MARKET ||
+        op == OP_GOV_ROTATE_GUARDIAN;
+    if (!knownGovOp) {
+        throw 0xffff;
+    }
+    // H-1: reject zero/dust-value WOTS spam before Storage.load()/verifyWotsC256.
+    // Empty-body plain TON top-ups already returned above and remain free.
+    assert(in.valueCoins >= MIN_OP_GAS_GOV_BASE) throw ERR_INSUFFICIENT_GAS;
+    if (body.remainingBitsCount() < 64) {
+        return;
+    }
+    val opId = body.loadUint(64) as uint64;
+    if (op != OP_GOV_EXECUTE) {
+        val sigCount = preloadGovSigCount(op, body);
+        if (sigCount <= 32) {
+            assert(
+                (in.valueCoins as int) >= (MIN_OP_GAS_GOV_BASE as int) + sigCount * (MIN_OP_GAS_WOTS_PER_SIG as int)
+            ) throw ERR_INSUFFICIENT_GAS;
+        }
+    }
+
     var st = GuardianStorage.load();
 
     if (op == OP_GOV_PAUSE_NOW) {
@@ -387,6 +447,7 @@ fun onInternalMessage(in: InMessage) {
                     val pkSeed = actionSlice.loadUint(256);
                     val height = actionSlice.loadUint(8) as uint8;
                     assert(height >= 2 && height <= 16) throw ERR_INVALID_PARAM;
+                    assert(xmssRoot != 0 && pkSeed != 0) throw ERR_INVALID_PARAM;
                     assert(!st.retiredRoots.exists(xmssRoot)) throw ERR_INVALID_PARAM;
                     val existing = st.signers.get(signerId);
                     if (existing.isFound) {

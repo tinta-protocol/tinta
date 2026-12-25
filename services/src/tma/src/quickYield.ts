@@ -7,7 +7,7 @@
  * extrapolating the pre-deposit APR over an arbitrary amount.
  */
 
-import type { MarketMetrics, MarketTelemetry } from './apiClient';
+import { resolveMarketLoanDecimals, type MarketMetrics, type MarketTelemetry } from './apiClient';
 import {
   computeIrmRates,
   deriveRStarAprPct,
@@ -43,7 +43,7 @@ export function projectQuickYield(
   metrics: MarketMetrics,
   depositTokens: number
 ): QuickYieldProjection {
-  const loanDecimals = market.marketId === 2 ? 9 : 6;
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const suppliedTokens = finitePositive(unitsToNumber(metrics.tvlLoanUnits, loanDecimals));
   const borrowedTokens = finitePositive(unitsToNumber(metrics.borrowedLoanUnits, loanDecimals));
   const deposit = finitePositive(depositTokens);

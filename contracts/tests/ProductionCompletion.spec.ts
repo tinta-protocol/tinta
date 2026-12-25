@@ -1496,6 +1496,82 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     expect(attackerAfter).toBeLessThan(attackerBefore); // only paid gas/value, no unlocked TON
   });
 
+  it('R-10: wTON wallet reinternal_transfer bounce validates RichBounce sender against deterministic destination wallet', async () => {
+    const bc = await Blockchain.create();
+    bc.now = 1_766_200_000;
+    const deployer = await bc.treasury('r10-deployer');
+    const alice = await bc.treasury('r10-alice');
+    const bob = await bc.treasury('r10-bob');
+    const attacker = await bc.treasury('r10-attacker');
+    const walletCode = codes.wtonWallet;
+    const wtonMaster = bc.openContract(
+      WtonMaster.createFromConfig(
+        { content: beginCell().storeStringTail('wTON').endCell(), walletCode },
+        codes.wtonMaster
+      )
+    );
+    await wtonMaster.sendDeploy(deployer.getSender(), 100_000_000n);
+    const aliceWalletAddr = deriveWtonWalletAddress(alice.address, wtonMaster.address, walletCode);
+    const bobWalletAddr = deriveWtonWalletAddress(bob.address, wtonMaster.address, walletCode);
+    await wtonMaster.sendWrap(alice.getSender(), 10n * pow10(9) + 40_000_000n, {
+      queryId: 1n,
+      recipient: alice.address,
+      mintAmount: 10n * pow10(9),
+    });
+    await wtonMaster.sendWrap(bob.getSender(), 1n * pow10(9) + 40_000_000n, {
+      queryId: 2n,
+      recipient: bob.address,
+      mintAmount: 1n * pow10(9),
+    });
+    const { WtonWallet } = require('../wrappers/WtonWallet');
+    const aliceWallet = bc.openContract(WtonWallet.createFromAddress(aliceWalletAddr));
+    const before = (await aliceWallet.getWalletData()).balance;
+    expect(before).toBe(10n * pow10(9));
+
+    const bounceAmount = 1n * pow10(9);
+    const intBody = beginCell()
+      .storeUint(Opcodes.JETTON_INTERNAL_TRANSFER, 32)
+      .storeUint(77n, 64)
+      .storeCoins(bounceAmount)
+      .storeAddress(alice.address)
+      .storeAddress(alice.address)
+      .storeCoins(0n)
+      .storeBit(false)
+      .storeRef(beginCell().storeAddress(bob.address).endCell())
+      .endCell();
+
+    // Wrong sender (attacker) ignored.
+    const fake = await bc.sendMessage(
+      makeInternalRaw(attacker.address, aliceWalletAddr, 50_000_000n, makeRichBounceBody(intBody), true) as any
+    );
+    expect(findExitCode(fake.transactions, aliceWalletAddr)).toBe(0);
+    expect((await aliceWallet.getWalletData()).balance).toBe(before);
+
+    // Wrong original fromAddr (not this wallet's owner) ignored even from destination wallet.
+    const wrongFromBody = beginCell()
+      .storeUint(Opcodes.JETTON_INTERNAL_TRANSFER, 32)
+      .storeUint(77n, 64)
+      .storeCoins(bounceAmount)
+      .storeAddress(attacker.address)
+      .storeAddress(alice.address)
+      .storeCoins(0n)
+      .storeBit(false)
+      .storeRef(beginCell().storeAddress(bob.address).endCell())
+      .endCell();
+    const wrongFrom = await bc.sendMessage(
+      makeInternalRaw(bobWalletAddr, aliceWalletAddr, 50_000_000n, makeRichBounceBody(wrongFromBody), true) as any
+    );
+    expect(findExitCode(wrongFrom.transactions, aliceWalletAddr)).toBe(0);
+    expect((await aliceWallet.getWalletData()).balance).toBe(before);
+
+    // Authentic RichBounce from deterministic destination wallet restores balance once.
+    const good = await bc.sendMessage(
+      makeInternalRaw(bobWalletAddr, aliceWalletAddr, 50_000_000n, makeRichBounceBody(intBody), true) as any
+    );
+    expect(findExitCode(good.transactions, aliceWalletAddr)).toBe(0);
+    expect((await aliceWallet.getWalletData()).balance).toBe(before + bounceAmount);
+  });
+
   it('AUD1-M4/L2: wTON mint/burn bounce recovery, exact 0.05 reserve burn, bounded forward payload, and addr_none admin', async () => {
     const bc = await Blockchain.create();
     bc.now = 1_766_200_000;
@@ -1769,5 +1845,163 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('H-1: OP_JETTON_TRANSFER and OP_WTON_WRAP never leak trailing destination/recipient ref into OP_JETTON_TRANSFER_NOTIFICATION', async () => {
+    const bc = await Blockchain.create();
+    const deployer = await bc.treasury('h1-deployer');
+    const alice = await bc.treasury('h1-alice');
+    const bob = await bc.treasury('h1-bob');
+    const walletCode = await compileTolk('contracts/wton_wallet.tolk');
+    const masterCode = await compileTolk('contracts/wton_master.tolk');
+    const master = bc.openContract(
+      WtonMaster.createFromConfig(
+        { content: buildWtonMasterContentCell(), walletCode },
+        masterCode
+      )
+    );
+    await master.sendDeploy(deployer.getSender(), 100_000_000n);
+
+    const bobWalletAddr = deriveWtonWalletAddress(bob.address, master.address, walletCode);
+    const aliceWalletAddr = deriveWtonWalletAddress(alice.address, master.address, walletCode);
+
+    const extractBobNotif = (txs: any[]) => {
+      const bobHash = BigInt('0x' + bob.address.hash.toString('hex'));
+      for (const tx of txs) {
+        if (tx.address !== bobHash) continue;
+        const body = tx.inMessage?.body;
+        if (!body) continue;
+        const s = body.beginParse();
+        if (s.remainingBits < 32) continue;
+        if (s.loadUint(32) !== Opcodes.JETTON_TRANSFER_NOTIFICATION) continue;
+        const _qid = s.loadUintBig(64);
+        const _amt = s.loadCoins();
+        const _from = s.loadAddress();
+        return s;
+      }
+      throw new Error('OP_JETTON_TRANSFER_NOTIFICATION to bob not found');
+    };
+
+    const nestedRefPayload = beginCell()
+      .storeUint(0xaa, 8)
+      .storeRef(beginCell().storeUint(0xbbcc, 16).endCell())
+      .endCell();
+    const inlinePayloadCell = beginCell().storeUint(0x42, 8).storeUint(0xdeadbeef, 32).endCell();
+
+    // --- Part A: OP_WTON_WRAP (empty, small/inline cell, ref cell with nested ref) ---
+    {
+      const amt = 1n * pow10(9);
+      const wrapEmpty = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+        queryId: 101n,
+        recipient: bob.address,
+        mintAmount: amt,
+        forwardTonAmount: 50_000_000n,
+      });
+      expect(findExitCode(wrapEmpty.transactions, master.address, Opcodes.WTON_WRAP)).toBe(0);
+      const ns = extractBobNotif(wrapEmpty.transactions);
+      expect(ns.loadBit()).toBe(false);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    {
+      const amt = 1n * pow10(9);
+      const wrapInline = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+        queryId: 102n,
+        recipient: bob.address,
+        mintAmount: amt,
+        forwardTonAmount: 50_000_000n,
+        forwardPayload: inlinePayloadCell,
+      });
+      expect(findExitCode(wrapInline.transactions, master.address, Opcodes.WTON_WRAP)).toBe(0);
+      const ns = extractBobNotif(wrapInline.transactions);
+      expect(ns.loadBit()).toBe(true);
+      expect(ns.loadRef().hash().equals(inlinePayloadCell.hash())).toBe(true);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    {
+      const amt = 1n * pow10(9);
+      const wrapRef = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+        queryId: 103n,
+        recipient: bob.address,
+        mintAmount: amt,
+        forwardTonAmount: 50_000_000n,
+        forwardPayload: nestedRefPayload,
+      });
+      expect(findExitCode(wrapRef.transactions, master.address, Opcodes.WTON_WRAP)).toBe(0);
+      const ns = extractBobNotif(wrapRef.transactions);
+      expect(ns.loadBit()).toBe(true);
+      expect(ns.loadRef().hash().equals(nestedRefPayload.hash())).toBe(true);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+
+    // --- Part B: OP_JETTON_TRANSFER (empty, inline, ref) ---
+    await master.sendWrap(alice.getSender(), 10n * pow10(9) + 40_000_000n, {
+      queryId: 200n,
+      recipient: alice.address,
+      mintAmount: 10n * pow10(9),
+      forwardTonAmount: 0n,
+    });
+    const sendAliceTransfer = async (queryId: bigint, bodyTail: (b: ReturnType<typeof beginCell>) => Cell) => {
+      const b = beginCell()
+        .storeUint(Opcodes.JETTON_TRANSFER, 32)
+        .storeUint(queryId, 64)
+        .storeCoins(1n * pow10(9))
+        .storeAddress(bob.address)
+        .storeAddress(alice.address)
+        .storeBit(false) // custom_payload = null
+        .storeCoins(50_000_000n);
+      const body = bodyTail(b);
+      return alice.send({ to: aliceWalletAddr, value: 150_000_000n, body });
+    };
+
+    // (a) empty payload (no Either bit at all)
+    {
+      const res = await sendAliceTransfer(201n, (b) => b.endCell());
+      expect(findExitCode(res.transactions, aliceWalletAddr, Opcodes.JETTON_TRANSFER)).toBe(0);
+      const ns = extractBobNotif(res.transactions);
+      expect(ns.loadBit()).toBe(false);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    // (a2) explicit Either.left empty (b{0})
+    {
+      const res = await sendAliceTransfer(202n, (b) => b.storeBit(false).endCell());
+      expect(findExitCode(res.transactions, aliceWalletAddr, Opcodes.JETTON_TRANSFER)).toBe(0);
+      const ns = extractBobNotif(res.transactions);
+      expect(ns.loadBit()).toBe(false);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    // (b) inline payload
+    {
+      const res = await sendAliceTransfer(203n, (b) =>
+        b.storeBit(false).storeUint(0x11, 8).storeUint(42n, 64).endCell()
+      );
+      expect(findExitCode(res.transactions, aliceWalletAddr, Opcodes.JETTON_TRANSFER)).toBe(0);
+      const ns = extractBobNotif(res.transactions);
+      expect(ns.loadBit()).toBe(true);
+      const pSlice = ns.loadRef().beginParse();
+      expect(pSlice.loadUint(8)).toBe(0x11);
+      expect(pSlice.loadUintBig(64)).toBe(42n);
+      expect(pSlice.remainingBits).toBe(0);
+      expect(pSlice.remainingRefs).toBe(0);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    // (c) ref payload (with nested ref)
+    {
+      const res = await sendAliceTransfer(204n, (b) =>
+        b.storeBit(true).storeRef(nestedRefPayload).endCell()
+      );
+      expect(findExitCode(res.transactions, aliceWalletAddr, Opcodes.JETTON_TRANSFER)).toBe(0);
+      const ns = extractBobNotif(res.transactions);
+      expect(ns.loadBit()).toBe(true);
+      expect(ns.loadRef().hash().equals(nestedRefPayload.hash())).toBe(true);
+      expect(ns.remainingBits).toBe(0);
+      expect(ns.remainingRefs).toBe(0);
+    }
+    expect((await bc.openContract(WtonMaster.createFromAddress(master.address)).getWalletAddress(bob.address)).equals(bobWalletAddr)).toBe(true);
   });
 });

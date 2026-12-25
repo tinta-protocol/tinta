@@ -12,7 +12,7 @@ import {
   isPreviewRegistry,
   shouldShowRegistryExplorer,
 } from '../registryStatus';
-import { el } from './dom';
+import { el, buildArrowSvg } from './dom';
 
 export interface RegistryNoticeState {
   registryConfigured?: boolean | null;
@@ -47,7 +47,8 @@ export function buildRegistryExplorerLinksRow(
   row.id = 'registry-explorer-links';
   row.append(el('span', 'micro-label registry-explorer-title', 'VERIFIED CONTRACTS'));
   for (const link of links) {
-    const anchor = el('a', 'registry-explorer-link', `${link.label} ↗`);
+    const anchor = el('a', 'registry-explorer-link', link.label);
+    anchor.append(buildArrowSvg('up-right'));
     anchor.href = link.url;
     anchor.target = '_blank';
     anchor.rel = 'noopener noreferrer';

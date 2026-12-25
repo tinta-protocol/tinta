@@ -15,6 +15,7 @@
 import type { Cell } from '@ton/core';
 import {
   DEMO_REGISTRY_UPGRADE,
+  MAX_MARKET_ID,
   ProtocolRegistryResponse,
   RegistryMarket,
 } from './apiClient';
@@ -131,8 +132,15 @@ export function verifyRegistryMarket(
   if (!market || typeof market !== 'object') {
     throw new MigrationPanelError('Registry market entry is missing', 'invalid_market');
   }
-  if (!Number.isInteger(market.marketId) || market.marketId < 0 || market.marketId > 2) {
-    throw new MigrationPanelError('Registry marketId must be 0, 1 or 2', 'invalid_market');
+  if (
+    !Number.isInteger(market.marketId) ||
+    market.marketId < 0 ||
+    market.marketId > MAX_MARKET_ID
+  ) {
+    throw new MigrationPanelError(
+      `Registry marketId must be an integer in 0..${MAX_MARKET_ID}`,
+      'invalid_market'
+    );
   }
   if (!Number.isInteger(market.sunsetVersion) || market.sunsetVersion < 1) {
     throw new MigrationPanelError('sunsetVersion must be >= 1 for a V1 sunset market', 'invalid_market');
@@ -428,6 +436,12 @@ export function buildMigrationStep1ExitTx(
     params.demoMode === false ||
     (asset !== 'repay' && liveMode);
   const verified = verifyRegistryMarket(params.registryMarket, { liveMode: poolLiveMode });
+  if (verified.marketId > 2) {
+    throw new MigrationPanelError(
+      'Execution unavailable for this market yet',
+      'invalid_market'
+    );
+  }
   if (typeof params.amount !== 'bigint' || params.amount <= 0n) {
     throw new MigrationPanelError('Exit amount must be a positive bigint', 'invalid_amount');
   }
@@ -547,6 +561,12 @@ export function buildMigrationStep2DepositTx(
   }
   const liveMode = params.liveMode === true || params.demoMode === false;
   const verified = verifyRegistryMarket(params.registryMarket, { liveMode });
+  if (verified.marketId > 2) {
+    throw new MigrationPanelError(
+      'Execution unavailable for this market yet',
+      'invalid_market'
+    );
+  }
   const asset = params.asset;
   if (asset !== 'col' && asset !== 'sup') {
     throw new MigrationPanelError(

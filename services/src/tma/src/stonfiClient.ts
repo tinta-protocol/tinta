@@ -16,7 +16,7 @@ import './bufferShim';
 import { Address, Cell, type ContractProvider, type SenderArguments } from '@ton/core';
 import { Client, dexFactory, fromUnits, toUnits } from '@ston-fi/sdk';
 
-export type StonFiTokenId = 'GRAM' | 'USDT' | 'tsTON';
+export type StonFiTokenId = 'GRAM' | 'USDT' | 'tsTON' | 'STON';
 
 export interface StonFiToken {
   readonly symbol: StonFiTokenId;
@@ -49,6 +49,14 @@ export const STONFI_TOKENS: Readonly<Record<StonFiTokenId, StonFiToken>> = {
     legacySymbol: 'tsTON',
     name: 'Tonstakers TON',
     address: 'EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav',
+    decimals: 9,
+    isNative: false,
+  },
+  STON: {
+    symbol: 'STON',
+    legacySymbol: 'STON',
+    name: 'STON.fi',
+    address: 'EQA2kCVNwVsil2EM2mB0SkXytxCqQjS4mttjDpnXmwG9T6bO',
     decimals: 9,
     isNative: false,
   },
@@ -252,10 +260,10 @@ function parseBasechainAddress(value: unknown, field: string): Address {
 }
 
 function lookupToken(value: unknown, field: string): StonFiToken {
-  if (value === 'GRAM' || value === 'USDT' || value === 'tsTON') {
+  if (value === 'GRAM' || value === 'USDT' || value === 'tsTON' || value === 'STON') {
     return STONFI_TOKENS[value];
   }
-  throw new Error(`Unsupported ${field}: expected one of GRAM, USDT, tsTON`);
+  throw new Error(`Unsupported ${field}: expected one of GRAM, USDT, tsTON, STON`);
 }
 
 function assertSupportedRouterVersion(majorVersion: number, minorVersion: number): void {

@@ -61,7 +61,7 @@ impl Default for AggregatorOptions {
             future_skew_sec: 5,
             sigma_floor_wad: 1_000_000_000_000_000, // 10 bps
             outlier_k: 3,
-            gamma_oracle_wad: 20_000_000_000_000_000, // 2% per year-ish per-second expansion
+            gamma_oracle_wad: 250_000_000_000_000, // R-6: 0.00025 WAD/s per-second expansion
             alpha_wad: WAD,
             min_sources: 3, // H-8 hardened default
         }
@@ -274,33 +274,73 @@ pub fn aggregate_feed(
     })
 }
 
-/// Verifies all 3 canonical feeds (`TON/USD`, `USDT/USD`, `tsTON/USD`) are
-/// present exactly once and no sentinel/duplicate feed is included.
-pub fn verify_canonical_feed_coverage(feeds: &[AggregatedFeed]) -> CoreResult<()> {
-    if feeds.len() != CANONICAL_FEED_IDS.len() {
-        return Err(CoreError::Protocol(format!(
-            "expected exactly {} canonical feeds, got {}",
-            CANONICAL_FEED_IDS.len(),
-            feeds.len()
-        )));
-    }
-    for expected in CANONICAL_FEED_IDS {
-        let count = feeds.iter().filter(|f| f.feed_id == expected).count();
-        if count != 1 {
+fn validate_feed_coverage(
+    feeds: &[AggregatedFeed],
+    allowed_extra: Option<&[u16]>,
+) -> CoreResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for f in feeds {
+        if f.feed_id == FEED_ID_SENTINEL {
             return Err(CoreError::Protocol(format!(
-                "canonical feed {expected} coverage invalid (count={count})"
+                "unexpected non-canonical feed id {}",
+                f.feed_id
             )));
         }
-    }
-    for f in feeds {
-        if f.feed_id == FEED_ID_SENTINEL || !CANONICAL_FEED_IDS.contains(&f.feed_id) {
+        if !seen.insert(f.feed_id) {
+            return Err(CoreError::Protocol(format!(
+                "duplicate feed id {} in epoch bundle",
+                f.feed_id
+            )));
+        }
+        let canonical = CANONICAL_FEED_IDS.contains(&f.feed_id);
+        let extra_ok = match allowed_extra {
+            Some(extra) => f.feed_id >= 3 && extra.contains(&f.feed_id),
+            None => f.feed_id >= 3,
+        };
+        if !canonical && !extra_ok {
             return Err(CoreError::Protocol(format!(
                 "unexpected non-canonical feed id {}",
                 f.feed_id
             )));
         }
     }
+    for expected in CANONICAL_FEED_IDS {
+        if !seen.contains(&expected) {
+            return Err(CoreError::Protocol(format!(
+                "canonical feed {expected} coverage invalid (count=0)"
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Verifies all 3 canonical feeds (`TON/USD`, `USDT/USD`, `tsTON/USD`) are
+/// present exactly once. Optional extra feed ids `>= 3` are allowed and must
+/// be unique; sentinel feed id `0xffff` is always rejected.
+pub fn verify_canonical_feed_coverage(feeds: &[AggregatedFeed]) -> CoreResult<()> {
+    validate_feed_coverage(feeds, None)
+}
+
+/// Verifies canonical feeds 0..2 are present exactly once and that any extra
+/// feed ids present are in the explicit optional allowlist (all `>= 3`).
+pub fn verify_feed_coverage(
+    feeds: &[AggregatedFeed],
+    extra_feed_ids: &[u16],
+) -> CoreResult<()> {
+    let mut seen_extra = std::collections::BTreeSet::new();
+    for &id in extra_feed_ids {
+        if id == FEED_ID_SENTINEL || id < 3 {
+            return Err(CoreError::Protocol(format!(
+                "optional extra feed id {id} must be in 3..=65534"
+            )));
+        }
+        if !seen_extra.insert(id) {
+            return Err(CoreError::Protocol(format!(
+                "duplicate optional extra feed id {id}"
+            )));
+        }
+    }
+    validate_feed_coverage(feeds, Some(extra_feed_ids))
 }
 
 #[cfg(test)]
@@ -480,5 +520,17 @@ mod tests {
         assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(3)]).is_err());
         assert!(verify_canonical_feed_coverage(&[mk(0), mk(0), mk(2)]).is_err());
         assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(0xffff)]).is_err());
+        // Optional extra feeds >= 3 are included in addition to all canonical feeds.
+        let with_extra = vec![mk(0), mk(1), mk(2), mk(3)];
+        assert!(verify_canonical_feed_coverage(&with_extra).is_ok());
+        assert!(verify_feed_coverage(&with_extra, &[3]).is_ok());
+        assert!(verify_feed_coverage(&all, &[3]).is_ok());
+        assert!(verify_feed_coverage(&with_extra, &[]).is_err());
+        assert!(verify_feed_coverage(&with_extra, &[3, 3]).is_err());
+        assert!(verify_feed_coverage(&all, &[2]).is_err());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(2), mk(0xffff)]).is_err());
+        assert!(verify_canonical_feed_coverage(&[mk(0), mk(1), mk(2), mk(3), mk(3)]).is_err());
+        // Extra-only epoch without canonical feeds is still rejected.
+        assert!(verify_feed_coverage(&[mk(0), mk(1), mk(3)], &[3]).is_err());
     }
 }

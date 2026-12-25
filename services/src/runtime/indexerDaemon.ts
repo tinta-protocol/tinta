@@ -19,6 +19,7 @@ import {
 } from '../alerts/notifier';
 import {
   createDefaultIndexerState,
+  createEmptyMarketTelemetry,
   createIndexerServer,
   IndexerState,
   MarketTelemetry,
@@ -55,7 +56,8 @@ export interface IndexerDaemonConfig {
   healthcheckPath: string | null;
   rpcEndpoint: string | null;
   rpcApiKey: string | null;
-  poolAddresses: [string, string, string] | null;
+  /** Dense marketId-indexed pool addresses (0..31); entries may be null for gaps. */
+  poolAddresses: Array<string | null> | null;
   epochMaxAgeSec: number;
   minGasReserveNano: bigint;
 }
@@ -105,32 +107,33 @@ export function loadIndexerDaemonConfig(env: EnvMap = process.env): IndexerDaemo
 
   const rpcRaw = env.RPC_ENDPOINT?.trim();
   const rpcEndpoint = rpcRaw ? parseUrlEnv(env, 'RPC_ENDPOINT') : null;
-  const addressNames = [
-    'POOL_ADDRESS_MARKET_0',
-    'POOL_ADDRESS_MARKET_1',
-    'POOL_ADDRESS_MARKET_2',
-  ] as const;
+  const MAX_MARKET_ID = 31;
+  const addressNames = Array.from({ length: MAX_MARKET_ID + 1 }, (_, i) => `POOL_ADDRESS_MARKET_${i}`);
   const addressValues = addressNames.map((n) => env[n]?.trim() ?? '');
   const anyAddress = addressValues.some((v) => v.length > 0);
-  const allAddresses = addressValues.every((v) => v.length > 0);
-  if (anyAddress && !allAddresses) {
+  const coreAddresses = [0, 1, 2].every((i) => addressValues[i].length > 0);
+  if (anyAddress && !coreAddresses) {
     throw new Error(
       'POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set'
     );
   }
-  if (rpcEndpoint && !allAddresses) {
+  if (rpcEndpoint && !anyAddress) {
     throw new Error('RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2');
   }
-  if (!rpcEndpoint && allAddresses) {
+  if (!rpcEndpoint && anyAddress) {
     throw new Error('POOL_ADDRESS_MARKET_0..2 require RPC_ENDPOINT');
   }
-  const poolAddresses: [string, string, string] | null = allAddresses
-    ? ([
-        parsePoolAddress(addressValues[0], addressNames[0]),
-        parsePoolAddress(addressValues[1], addressNames[1]),
-        parsePoolAddress(addressValues[2], addressNames[2]),
-      ] as [string, string, string])
-    : null;
+  let poolAddresses: Array<string | null> | null = null;
+  if (anyAddress) {
+    const dense: Array<string | null> = [];
+    for (let i = 0; i <= MAX_MARKET_ID; i++) {
+      const configured = i < addressValues.length ? addressValues[i] : '';
+      dense.push(configured ? parsePoolAddress(configured, addressNames[i]) : null);
+    }
+    // Trim trailing nulls so the default 0..2 shape remains [a0, a1, a2].
+    while (dense.length > 0 && dense[dense.length - 1] === null) dense.pop();
+    poolAddresses = dense;
+  }
   const rpcApiKey = env.RPC_API_KEY?.trim() || null;
   if (rpcApiKey && rpcApiKey.length > 512) throw new Error('RPC_API_KEY is too long');
 
@@ -194,8 +197,9 @@ export interface TelemetryUpdate {
   gasReserveNano: bigint;
 }
 
-function createRpcTelemetryFetcher(
-  config: IndexerDaemonConfig
+export function createRpcTelemetryFetcher(
+  config: IndexerDaemonConfig,
+  logger: DaemonLogger = consoleLogger
 ): (nowTs: number) => Promise<{ updates: TelemetryUpdate[]; gas: GasAlertSnapshot[] }> {
   if (!config.rpcEndpoint || !config.poolAddresses) {
     throw new Error('RPC telemetry fetcher requires rpcEndpoint and poolAddresses');
@@ -205,21 +209,26 @@ function createRpcTelemetryFetcher(
     apiKey: config.rpcApiKey ?? undefined,
   });
   const transport = createTonClientTransport(client);
-  const rpcs = config.poolAddresses.map(
-    (poolAddress) => new AegisTonRpc({ transport, poolAddress })
+  const poolEntries: Array<{ marketId: number; poolAddress: string }> = [];
+  config.poolAddresses.forEach((poolAddress, idx) => {
+    if (poolAddress) poolEntries.push({ marketId: idx, poolAddress });
+  });
+  const rpcs = poolEntries.map(
+    ({ poolAddress }) => new AegisTonRpc({ transport, poolAddress })
   );
 
   return async (nowTs: number) => {
     const updates: TelemetryUpdate[] = [];
     const gas: GasAlertSnapshot[] = [];
-    await Promise.all(
+    const results = await Promise.allSettled(
       rpcs.map(async (rpc, idx) => {
+        const { marketId, poolAddress } = poolEntries[idx];
         const [pool, oracle, escrow, cb, balance] = await Promise.all([
           rpc.getPoolState(),
           rpc.getOracleState(),
           rpc.getEscrowCounts(),
           rpc.getCircuitBreakerState(),
-          client.getBalance(Address.parse(config.poolAddresses![idx])),
+          client.getBalance(Address.parse(poolAddress)),
         ]);
         const threshold =
           cb.tvlRefEma > 0n ? (cb.tvlRefEma * cb.cbGammaWad) / WAD : 0n;
@@ -231,38 +240,55 @@ function createRpcTelemetryFetcher(
             : oracle.epochTs === 0
               ? 86_400
               : 0;
-        updates.push({
-          marketId: idx,
-          patch: {
-            sTotal: pool.sTotal.toString(),
-            bTotal: pool.bTotal.toString(),
-            rReserve: pool.rReserve.toString(),
-            badDebtSocialized: pool.badDebtSocialized.toString(),
-            haltedInsolvent: pool.haltedInsolvent,
-            paused: pool.paused,
-            utilizationPct: ratioPct(pool.bTotal, pool.sTotal),
-            ewmaOutflowWad: cb.outflowEwma.toString(),
-            tvlRefEmaWad: cb.tvlRefEma.toString(),
-            cbGammaPct: ratioPct(cb.cbGammaWad, WAD),
-            cbUtilizationPct,
-            quarantinedCount: escrow.quarantine,
-            oracleAgeSec,
-          },
-          oracle,
-          gasReserveNano: balance,
-        });
-        gas.push({
-          account: `pool-${idx}`,
-          gasReserveNano: balance,
-          minGasReserveNano: config.minGasReserveNano,
-        });
+        return {
+          update: {
+            marketId,
+            patch: {
+              sTotal: pool.sTotal.toString(),
+              bTotal: pool.bTotal.toString(),
+              rReserve: pool.rReserve.toString(),
+              badDebtSocialized: pool.badDebtSocialized.toString(),
+              haltedInsolvent: pool.haltedInsolvent,
+              paused: pool.paused,
+              utilizationPct: ratioPct(pool.bTotal, pool.sTotal),
+              ewmaOutflowWad: cb.outflowEwma.toString(),
+              tvlRefEmaWad: cb.tvlRefEma.toString(),
+              cbGammaPct: ratioPct(cb.cbGammaWad, WAD),
+              cbUtilizationPct,
+              quarantinedCount: escrow.quarantine,
+              oracleAgeSec,
+            },
+            oracle,
+            gasReserveNano: balance,
+          } satisfies TelemetryUpdate,
+          gas: {
+            account: `pool-${marketId}`,
+            gasReserveNano: balance,
+            minGasReserveNano: config.minGasReserveNano,
+          } satisfies GasAlertSnapshot,
+        };
       })
     );
+    for (let idx = 0; idx < results.length; idx++) {
+      const res = results[idx];
+      const { marketId } = poolEntries[idx];
+      if (res.status === 'fulfilled') {
+        updates.push(res.value.update);
+        gas.push(res.value.gas);
+      } else if (marketId >= 3) {
+        const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+        logger.warn(
+          `[aegis-indexer] optional market ${marketId} pool telemetry read failed: ${msg} — skipping optional market`
+        );
+      } else {
+        throw res.reason;
+      }
+    }
     return { updates, gas };
   };
 }
 
-function assertIndexerStateShape(state: unknown): asserts state is IndexerState {
+export function assertIndexerStateShape(state: unknown): asserts state is IndexerState {
   if (!state || typeof state !== 'object') {
     throw new Error('Invalid indexer checkpoint: not an object');
   }
@@ -275,15 +301,37 @@ function assertIndexerStateShape(state: unknown): asserts state is IndexerState 
     !Number.isFinite(s.epochTs) ||
     typeof s.epochRootHex !== 'string' ||
     !Array.isArray(s.markets) ||
-    s.markets.length !== ALL_MARKETS.length ||
+    s.markets.length < ALL_MARKETS.length ||
+    s.markets.length > 32 ||
     !s.accounts ||
     typeof s.accounts !== 'object' ||
     Array.isArray(s.accounts)
   ) {
     throw new Error('Invalid indexer checkpoint schema');
   }
+  const seen = new Set<number>();
+  let prevId = -1;
   for (const m of s.markets as unknown[]) {
-    if (!m || typeof m !== 'object') throw new Error('Invalid indexer checkpoint market');
+    if (!m || typeof m !== 'object' || Array.isArray(m)) {
+      throw new Error('Invalid indexer checkpoint market');
+    }
+    const marketId = (m as Record<string, unknown>).marketId;
+    if (typeof marketId !== 'number' || !Number.isInteger(marketId) || marketId < 0 || marketId > 31) {
+      throw new Error(`Invalid indexer checkpoint marketId: ${String(marketId)}`);
+    }
+    if (seen.has(marketId)) {
+      throw new Error(`Duplicate indexer checkpoint marketId: ${marketId}`);
+    }
+    if (marketId <= prevId) {
+      throw new Error(`Indexer checkpoint markets must be strictly ascending (got ${marketId} after ${prevId})`);
+    }
+    seen.add(marketId);
+    prevId = marketId;
+  }
+  for (const canonical of ALL_MARKETS) {
+    if (!seen.has(canonical.marketId)) {
+      throw new Error(`Indexer checkpoint missing canonical marketId: ${canonical.marketId}`);
+    }
   }
 }
 
@@ -307,10 +355,28 @@ export async function runIndexerDaemon(
   const logger = deps.logger ?? consoleLogger;
   const nowFn = deps.nowFn ?? (() => Math.floor(Date.now() / 1000));
   const store = deps.store ?? new CheckpointStore<IndexerState>(config.checkpointPath);
+  const configuredMarketIds: number[] = [];
+  if (config.poolAddresses) {
+    config.poolAddresses.forEach((addr, marketId) => {
+      if (addr) configuredMarketIds.push(marketId);
+    });
+  }
   let state = await store.loadOrDefault(() =>
-    createDefaultIndexerState(nowFn())
+    createDefaultIndexerState(nowFn(), { extraMarketIds: configuredMarketIds })
   );
   assertIndexerStateShape(state);
+  let addedMarkets = false;
+  for (const marketId of configuredMarketIds) {
+    if (!state.markets.some((m) => m.marketId === marketId)) {
+      state.markets.push(createEmptyMarketTelemetry(marketId));
+      addedMarkets = true;
+    }
+  }
+  if (addedMarkets) {
+    state.markets.sort((a, b) => a.marketId - b.marketId);
+    assertIndexerStateShape(state);
+    await store.save(state);
+  }
 
   const dispatcher =
     deps.dispatcher !== undefined
@@ -322,7 +388,7 @@ export async function runIndexerDaemon(
   const fetcher =
     deps.fetchTelemetry ??
     (config.rpcEndpoint && config.poolAddresses
-      ? createRpcTelemetryFetcher(config)
+      ? createRpcTelemetryFetcher(config, logger)
       : null);
 
   const server = createIndexerServer(state, { corsOrigin: config.corsOrigin });

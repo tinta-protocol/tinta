@@ -3,7 +3,7 @@
 //! keystore is configured, unsigned bundle/payload-hash checkpointing otherwise,
 //! injectable broadcasting and graceful shutdown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,8 +28,8 @@ use aegis_core::keystore::{
     MessageFields, SecretVec, SignatureJson,
 };
 use aegis_core::oracle::aggregator::{
-    aggregate_feed, verify_canonical_feed_coverage, AggregatedFeed, AggregatorOptions,
-    CANONICAL_FEED_IDS, FEED_ID_TON, FEED_ID_TSTON, FEED_ID_USDT,
+    aggregate_feed, verify_canonical_feed_coverage, verify_feed_coverage, AggregatedFeed,
+    AggregatorOptions, CANONICAL_FEED_IDS, FEED_ID_TON, FEED_ID_TSTON, FEED_ID_USDT,
 };
 use aegis_core::oracle::sources::{
     collect_quotes, system_now_sec, AdapterOptions, BinanceAdapter, BinancePriceField,
@@ -42,7 +42,7 @@ use aegis_core::ton::payloads::{
     compute_oracle_epoch_payload_hash_with_inline_pools, pack_address_list_cell,
     OracleEpochUpdateParams, QuorumSigEntry,
 };
-use aegis_core::ton::registry::ProtocolRegistryClient;
+use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
 use aegis_core::ton::rpc::{
     AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
 };
@@ -70,6 +70,9 @@ pub struct OracleRelayerConfig {
     pub future_skew_sec: u64,
     pub source_timeout_ms: u64,
     pub min_sources: usize,
+    /// Optional extra feed ids (>= 3). They are aggregated best-effort and
+    /// never block canonical feeds 0..2 when degraded.
+    pub extra_feed_ids: Vec<u16>,
     pub start_epoch_id: u64,
     pub pyth_base_url: String,
     pub pyth_api_key: Option<String>,
@@ -185,6 +188,52 @@ fn validate_ton_address_env(raw: &str, name: &str) -> CoreResult<String> {
     let addr = TonAddress::parse_basechain(raw.trim())
         .map_err(|e| CoreError::Config(format!("Environment variable {name}: {e}")))?;
     Ok(addr.to_friendly(true, false))
+}
+
+fn parse_extra_feed_ids_env(env: &EnvMap) -> CoreResult<Vec<u16>> {
+    let raw = env
+        .get("ORACLE_EXTRA_FEED_IDS")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !t.chars().all(|c| c.is_ascii_digit()) {
+            return Err(CoreError::Config(
+                "ORACLE_EXTRA_FEED_IDS must be comma-separated feed ids >= 3".to_string(),
+            ));
+        }
+        let id: u32 = t.parse().map_err(|_| {
+            CoreError::Config(
+                "ORACLE_EXTRA_FEED_IDS contains an out-of-range feed id".to_string(),
+            )
+        })?;
+        if !(3..=0xfffe).contains(&id) {
+            return Err(CoreError::Config(
+                "ORACLE_EXTRA_FEED_IDS entries must be in [3, 65534]".to_string(),
+            ));
+        }
+        let id = id as u16;
+        if !seen.insert(id) {
+            return Err(CoreError::Config(format!(
+                "ORACLE_EXTRA_FEED_IDS contains duplicate feed id {id}"
+            )));
+        }
+        if out.len() >= 32 {
+            return Err(CoreError::Config(
+                "ORACLE_EXTRA_FEED_IDS exceeds max 32 entries".to_string(),
+            ));
+        }
+        out.push(id);
+    }
+    Ok(out)
 }
 
 fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>> {
@@ -408,6 +457,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
     // pair-divergence rejection); single-source MIN_SOURCES=1 is forbidden
     // for signing/broadcasting (AUD2-L2).
     let min_sources = parse_u64_env(env, "MIN_SOURCES", 3, 2, 32)? as usize;
+    let extra_feed_ids = parse_extra_feed_ids_env(env)?;
     let start_epoch_raw = parse_non_negative_bigint_env(env, "ORACLE_START_EPOCH_ID", 1)?;
     if start_epoch_raw == 0 || start_epoch_raw > u64::MAX as u128 {
         return Err(CoreError::Config(
@@ -680,6 +730,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         future_skew_sec,
         source_timeout_ms,
         min_sources,
+        extra_feed_ids,
         start_epoch_id,
         pyth_base_url: parse_url_env(
             env,
@@ -700,7 +751,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
             .get("BINANCE_TON_SYMBOL")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "TONUSDT".to_string()),
+            .unwrap_or_else(|| "GRAMUSDT".to_string()),
         binance_usdt_symbol: env
             .get("BINANCE_USDT_SYMBOL")
             .map(|s| s.trim().to_string())
@@ -711,7 +762,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
             .get("OKX_TON_INST_ID")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "TON-USDT".to_string()),
+            .unwrap_or_else(|| "GRAM-USDT".to_string()),
         okx_usdt_inst_id: env
             .get("OKX_USDT_INST_ID")
             .map(|s| s.trim().to_string())
@@ -1050,6 +1101,27 @@ pub fn build_epoch_bundle(
     feeds: &[AggregatedFeed],
 ) -> CoreResult<EpochBundle> {
     verify_canonical_feed_coverage(feeds)?;
+    build_epoch_bundle_inner(epoch_id, epoch_ts, feeds)
+}
+
+/// Builds an epoch bundle containing canonical feeds 0..2 plus optional extra
+/// feeds restricted to `extra_feed_ids` (all >= 3). A missing optional feed is
+/// allowed; canonical coverage stays strictly mandatory.
+pub fn build_epoch_bundle_with_extra_feeds(
+    epoch_id: u64,
+    epoch_ts: u32,
+    feeds: &[AggregatedFeed],
+    extra_feed_ids: &[u16],
+) -> CoreResult<EpochBundle> {
+    verify_feed_coverage(feeds, extra_feed_ids)?;
+    build_epoch_bundle_inner(epoch_id, epoch_ts, feeds)
+}
+
+fn build_epoch_bundle_inner(
+    epoch_id: u64,
+    epoch_ts: u32,
+    feeds: &[AggregatedFeed],
+) -> CoreResult<EpochBundle> {
     let mut sorted = feeds.to_vec();
     sorted.sort_by_key(|f| f.feed_id);
     let leaves: Vec<OraclePriceLeaf> = sorted
@@ -1734,6 +1806,10 @@ impl EpochBroadcaster for ToncenterEpochBroadcaster {
 // Oracle relayer daemon
 // ============================================================================
 
+/// Default overall wall-clock budget for optional extra feeds (`>= 3`) so
+/// slow or hanging optional feeds never stall canonical `[0, 1, 2]` signing.
+pub const DEFAULT_OPTIONAL_FEED_DEADLINE_MS: u64 = 5_000;
+
 pub struct OracleDaemon {
     config: OracleRelayerConfig,
     adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
@@ -1741,6 +1817,11 @@ pub struct OracleDaemon {
     signers: Vec<Arc<OracleSigner>>,
     broadcaster: Arc<dyn EpochBroadcaster>,
     registry_client: Option<ProtocolRegistryClient>,
+    /// Explicitly configured optional markets (3..=31) resolved through the
+    /// ProtocolRegistry alongside canonical 0..=2 (M1).
+    optional_market_ids: BTreeSet<u16>,
+    /// Overall wall-clock deadline for collecting optional extra feeds (`>= 3`).
+    optional_feed_deadline: std::time::Duration,
     state: Option<OracleCheckpointV1>,
 }
 
@@ -1759,8 +1840,32 @@ impl OracleDaemon {
             signers: signer.into_iter().collect(),
             broadcaster,
             registry_client: None,
+            optional_market_ids: BTreeSet::new(),
+            optional_feed_deadline: std::time::Duration::from_millis(
+                DEFAULT_OPTIONAL_FEED_DEADLINE_MS,
+            ),
             state: None,
         }
+    }
+
+    /// Overrides the bounded overall deadline for optional extra feeds (`>= 3`).
+    pub fn with_optional_feed_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.optional_feed_deadline = deadline;
+        self
+    }
+
+    /// Explicitly opts optional market ids (3..=31) into ProtocolRegistry
+    /// resolution in addition to canonical 0..=2 (M1).
+    pub fn with_optional_markets<I>(mut self, market_ids: I) -> Self
+    where
+        I: IntoIterator<Item = u16>,
+    {
+        for market_id in market_ids {
+            if (3..32).contains(&market_id) {
+                self.optional_market_ids.insert(market_id);
+            }
+        }
+        self
     }
 
     /// Installs a multi-signer quorum (ORACLE_QUORUM_SIGNERS_JSON).
@@ -1796,7 +1901,20 @@ impl OracleDaemon {
             }
         }
         if let Some(client) = &self.registry_client {
-            let snapshot = client.resolve_markets(&[0, 1, 2]).await?;
+            let mut optional_market_ids = self.optional_market_ids.clone();
+            // Extra feed ids in the market-id range act as explicit optional
+            // market hints (never poll unconfigured 3..31 ids — M1).
+            for feed_id in &self.config.extra_feed_ids {
+                if (3..32).contains(feed_id) {
+                    optional_market_ids.insert(*feed_id);
+                }
+            }
+            let snapshot = resolve_registry_markets_selected(
+                client,
+                optional_market_ids.iter().copied(),
+                "aegis-oracle",
+            )
+            .await?;
             let transport = client.transport();
             for pool in snapshot.active_pools() {
                 if seen.insert(pool.pool_addr.to_raw_string()) {
@@ -1906,6 +2024,93 @@ impl OracleDaemon {
             aggregated.push(agg);
         }
 
+        // Optional extra feeds (>= 3) are best-effort: degraded optional
+        // feeds are skipped so canonical markets 0..2 keep fail-closed quorum.
+        // Discover extra ids from config and any injected adapter map keys.
+        let mut extra_feed_ids: Vec<u16> = self
+            .config
+            .extra_feed_ids
+            .iter()
+            .copied()
+            .filter(|id| *id >= 3 && *id != 0xffff)
+            .collect();
+        for &id in self.adapters.keys() {
+            if id >= 3 && id != 0xffff && !extra_feed_ids.contains(&id) {
+                extra_feed_ids.push(id);
+            }
+        }
+        extra_feed_ids.sort_unstable();
+        extra_feed_ids.dedup();
+        let mut join_set = tokio::task::JoinSet::new();
+        for feed_id in extra_feed_ids.iter().copied() {
+            let adapters = self.adapters.get(&feed_id).cloned().unwrap_or_default();
+            if adapters.is_empty() {
+                continue;
+            }
+            let opts = AggregatorOptions {
+                now_ts: now,
+                max_age_sec: self.config.max_source_age_sec,
+                future_skew_sec: self.config.future_skew_sec,
+                min_sources: self.config.min_sources,
+                ..AggregatorOptions::default()
+            };
+            join_set.spawn(async move {
+                let collection = collect_quotes(&adapters).await;
+                let agg = aggregate_feed(feed_id, &collection.quotes, &opts);
+                (feed_id, collection.failures, agg)
+            });
+        }
+        let mut completed_optional: std::collections::BTreeMap<u16, AggregatedFeed> =
+            std::collections::BTreeMap::new();
+        if !join_set.is_empty() {
+            let deadline = tokio::time::Instant::now() + self.optional_feed_deadline;
+            loop {
+                match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                    Ok(Some(Ok((feed_id, failures, agg_res)))) => {
+                        for failure in &failures {
+                            log_warn(
+                                "aegis-oracle",
+                                &format!(
+                                    "optional feed {feed_id} source {} rejected: {}",
+                                    failure.source_id, failure.error
+                                ),
+                            );
+                        }
+                        match agg_res {
+                            Ok(agg) => {
+                                completed_optional.insert(feed_id, agg);
+                            }
+                            Err(err) => log_warn(
+                                "aegis-oracle",
+                                &format!("optional feed {feed_id} degraded: {err}"),
+                            ),
+                        }
+                    }
+                    Ok(Some(Err(join_err))) => {
+                        log_warn(
+                            "aegis-oracle",
+                            &format!("optional feed task failed: {join_err}"),
+                        );
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        log_warn(
+                            "aegis-oracle",
+                            &format!(
+                                "optional feeds exceeded {}ms deadline — aborting remaining tasks and continuing with canonical + completed feeds",
+                                self.optional_feed_deadline.as_millis()
+                            ),
+                        );
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+        for (_, agg) in completed_optional {
+            aggregated.push(agg);
+        }
+
         let next_epoch_id = {
             let next = prev
                 .last_epoch_id
@@ -1917,7 +2122,12 @@ impl OracleDaemon {
                 self.config.start_epoch_id
             }
         };
-        let bundle = build_epoch_bundle(next_epoch_id, now as u32, &aggregated)?;
+        let bundle = build_epoch_bundle_with_extra_feeds(
+            next_epoch_id,
+            now as u32,
+            &aggregated,
+            &extra_feed_ids,
+        )?;
         // Inline pool fan-out (static + ProtocolRegistry active/sunset-with-debt)
         // is bound into the signed payload hash (H2/H3 fix).
         let effective_inline_pools = self.resolve_effective_inline_pools().await?;
@@ -2659,16 +2869,17 @@ mod tests {
             future_skew_sec: 5,
             source_timeout_ms: 5_000,
             min_sources: 3,
+            extra_feed_ids: Vec::new(),
             start_epoch_id: 1,
             pyth_base_url: "https://hermes.pyth.network".to_string(),
             pyth_api_key: None,
             pyth_ton_price_id: DEFAULT_PYTH_TON_PRICE_ID.to_string(),
             pyth_usdt_price_id: DEFAULT_PYTH_USDT_PRICE_ID.to_string(),
             binance_base_url: "https://api.binance.com".to_string(),
-            binance_ton_symbol: "TONUSDT".to_string(),
+            binance_ton_symbol: "GRAMUSDT".to_string(),
             binance_usdt_symbol: "USDCUSDT".to_string(),
             okx_base_url: "https://www.okx.com".to_string(),
-            okx_ton_inst_id: "TON-USDT".to_string(),
+            okx_ton_inst_id: "GRAM-USDT".to_string(),
             okx_usdt_inst_id: "USDT-USDC".to_string(),
             stonfi_base_url: "https://api.ston.fi".to_string(),
             stonfi_ton_asset: DEFAULT_TON_ASSET.to_string(),
@@ -2792,6 +3003,72 @@ mod tests {
         let cp2 = daemon.run_cycle(Some(1_700_000_030)).await.unwrap();
         assert_eq!(cp2.last_epoch_id, 2);
         assert_eq!(cp2.cycle_count, 2);
+    }
+
+    #[tokio::test]
+    async fn optional_extra_feeds_are_included_when_healthy_and_skipped_when_degraded() {
+        let dir = tempdir().unwrap();
+        let mut config = base_config(dir.path());
+        config.extra_feed_ids = vec![3];
+        let mut adapters = fixed_adapters(1_700_000_000);
+        adapters.insert(
+            3,
+            vec![
+                Arc::new(FixedAdapter {
+                    id: "extra-a".to_string(),
+                    price: 1_000_000_000_000_000_000,
+                    sigma: 10_000_000_000_000_000,
+                    ts: 1_700_000_000,
+                }),
+                Arc::new(FixedAdapter {
+                    id: "extra-b".to_string(),
+                    price: 1_001_000_000_000_000_000,
+                    sigma: 10_000_000_000_000_000,
+                    ts: 1_700_000_000,
+                }),
+                Arc::new(FixedAdapter {
+                    id: "extra-c".to_string(),
+                    price: 999_000_000_000_000_000,
+                    sigma: 10_000_000_000_000_000,
+                    ts: 1_700_000_000,
+                }),
+            ],
+        );
+        let broadcaster = Arc::new(NoopBroadcaster);
+        let mut daemon = OracleDaemon::new(config.clone(), adapters, None, broadcaster.clone());
+        let cp = daemon.run_cycle(Some(1_700_000_000)).await.unwrap();
+        assert_eq!(cp.feeds.len(), 4);
+        let bundle = cp.last_unsigned_bundle.as_ref().unwrap();
+        assert_eq!(bundle.leaves.len(), 4);
+        assert!(bundle.leaves.iter().any(|l| l.feed_id == 3));
+        assert!(bundle.proofs.iter().any(|p| p.feed_id == 3));
+
+        // Degraded optional feed (1 source < min_sources=3) must not halt
+        // canonical markets 0..2.
+        let dir2 = tempdir().unwrap();
+        let mut config2 = base_config(dir2.path());
+        config2.extra_feed_ids = vec![3];
+        let mut adapters2 = fixed_adapters(1_700_000_000);
+        adapters2.insert(
+            3,
+            vec![Arc::new(FixedAdapter {
+                id: "extra-only".to_string(),
+                price: 1_000_000_000_000_000_000,
+                sigma: 10_000_000_000_000_000,
+                ts: 1_700_000_000,
+            })],
+        );
+        let mut daemon2 = OracleDaemon::new(config2, adapters2, None, broadcaster);
+        let cp2 = daemon2.run_cycle(Some(1_700_000_000)).await.unwrap();
+        assert_eq!(cp2.feeds.len(), 3);
+        assert_eq!(cp2.last_unsigned_bundle.as_ref().unwrap().leaves.len(), 3);
+        assert!(cp2
+            .last_unsigned_bundle
+            .as_ref()
+            .unwrap()
+            .leaves
+            .iter()
+            .all(|l| l.feed_id < 3));
     }
 
     #[tokio::test]
@@ -2936,6 +3213,23 @@ mod tests {
         assert_eq!(cfg_default.min_sources, 3);
         assert_eq!(cfg_default.poll_interval_ms, 30_000);
         assert_eq!(cfg_default.start_epoch_id, 1);
+        assert_eq!(cfg_default.binance_ton_symbol, "GRAMUSDT");
+        assert_eq!(cfg_default.okx_ton_inst_id, "GRAM-USDT");
+        assert!(cfg_default.extra_feed_ids.is_empty());
+        // Optional extra feed ids config parsing + validation.
+        let mut extra_env = EnvMap::new();
+        extra_env.insert("ORACLE_EXTRA_FEED_IDS".to_string(), "3, 7".to_string());
+        assert_eq!(
+            load_oracle_relayer_config(&extra_env)
+                .unwrap()
+                .extra_feed_ids,
+            vec![3, 7]
+        );
+        let mut bad_extra = EnvMap::new();
+        bad_extra.insert("ORACLE_EXTRA_FEED_IDS".to_string(), "2".to_string());
+        assert!(load_oracle_relayer_config(&bad_extra).is_err());
+        bad_extra.insert("ORACLE_EXTRA_FEED_IDS".to_string(), "3,3".to_string());
+        assert!(load_oracle_relayer_config(&bad_extra).is_err());
         // Masterchain inline pool rejected (T-08).
         let mut bad = EnvMap::new();
         bad.insert("ORACLE_INLINE_POOLS".to_string(), format!("-1:{:064x}", 1));
@@ -3091,6 +3385,8 @@ mod tests {
         active: [TonAddress; 3],
         sunset: TonAddress,
         sunset_b_total: Mutex<u128>,
+        requested_markets: Mutex<Vec<u16>>,
+        fail_markets: Mutex<Vec<u16>>,
     }
 
     impl RegistryOracleTransport {
@@ -3173,6 +3469,12 @@ mod tests {
                             StackValue::Int(i) => i.to_u16().unwrap(),
                             _ => return Err(CoreError::Protocol("bad market id".to_string())),
                         };
+                        self.requested_markets.lock().unwrap().push(market_id);
+                        if self.fail_markets.lock().unwrap().contains(&market_id) {
+                            return Err(CoreError::RpcTransport(format!(
+                                "optional market {market_id} RPC error"
+                            )));
+                        }
                         return ok(match market_id {
                             0 => Self::latest(&self.active[0], Some(&self.sunset)),
                             1 => Self::latest(&self.active[1], None),
@@ -3276,6 +3578,8 @@ mod tests {
             active,
             sunset,
             sunset_b_total: Mutex::new(1_000_000),
+            requested_markets: Mutex::new(Vec::new()),
+            fail_markets: Mutex::new(Vec::new()),
         });
         let broadcaster = Arc::new(RecordingBroadcaster {
             submissions: Mutex::new(Vec::new()),
@@ -3330,6 +3634,53 @@ mod tests {
         assert_eq!(cp2.last_payload_hash_hex, hex::encode(expected_hash_no_sunset));
         assert_eq!(bundle2.payload_hash_hex, hex::encode(expected_hash_no_sunset));
         assert_ne!(cp1.last_payload_hash_hex, cp2.last_payload_hash_hex);
+    }
+
+    #[tokio::test]
+    async fn registry_optional_market_rpc_error_is_degraded_and_canonical_epoch_succeeds() {
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let active = [
+            TonAddress::new(0, [0x11; 32]),
+            TonAddress::new(0, [0x21; 32]),
+            TonAddress::new(0, [0x31; 32]),
+        ];
+        let sunset = TonAddress::new(0, [0x12; 32]);
+        let mut config = base_config(dir.path());
+        config.protocol_registry_address = Some(registry);
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        config.inline_pools = Vec::new();
+        config.extra_feed_ids = vec![3];
+        let transport = Arc::new(RegistryOracleTransport {
+            registry,
+            active,
+            sunset,
+            sunset_b_total: Mutex::new(1_000_000),
+            requested_markets: Mutex::new(Vec::new()),
+            fail_markets: Mutex::new(vec![3]),
+        });
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config,
+            fixed_adapters(now as u32),
+            None,
+            broadcaster,
+        )
+        .with_registry_transport(transport.clone())
+        .unwrap();
+        let cp = daemon.run_cycle(Some(now)).await.unwrap();
+        assert_eq!(cp.last_epoch_id, 1);
+        let requested = transport.requested_markets.lock().unwrap().clone();
+        assert!(requested.contains(&3), "optional market 3 must be probed");
+        assert!(
+            requested.iter().all(|id| *id <= 3),
+            "must not poll unconfigured 4..31: {requested:?}"
+        );
+        assert!(requested.contains(&0) && requested.contains(&1) && requested.contains(&2));
     }
 
     #[test]
@@ -3963,5 +4314,168 @@ mod tests {
         let err = aegis_core::load_feed_snapshots_from_file(&dir.path().join("missing.json"))
             .unwrap_err();
         assert!(err.to_string().contains("ORACLE_BUNDLE_PATH"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn h1_canonical_registry_not_found_fails_closed() {
+        struct CanonicalMissingOracleTransport {
+            inner: Arc<RegistryOracleTransport>,
+            missing_market: u16,
+        }
+        #[async_trait]
+        impl TonRpcTransport for CanonicalMissingOracleTransport {
+            async fn run_get_method(
+                &self,
+                address: &TonAddress,
+                method: &str,
+                stack: Vec<aegis_core::ton::stack::StackValue>,
+            ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+                use aegis_core::ton::stack::{GetMethodResult, StackValue};
+                if *address == self.inner.registry && method == "getLatestMarketVersion" {
+                    if let Some(StackValue::Int(i)) = stack.first() {
+                        if i.to_u16().ok() == Some(self.missing_market) {
+                            return Ok(GetMethodResult {
+                                exit_code: 0,
+                                gas_used: None,
+                                stack: vec![
+                                    StackValue::bool(false),
+                                    StackValue::int(0),
+                                    StackValue::Slice(RegistryOracleTransport::slice_boc(
+                                        &TonAddress::zero(),
+                                    )),
+                                    StackValue::int(0),
+                                    StackValue::Slice(RegistryOracleTransport::none_boc()),
+                                    StackValue::int(0),
+                                ],
+                            });
+                        }
+                    }
+                }
+                self.inner.run_get_method(address, method, stack).await
+            }
+            async fn send_boc(&self, boc: &[u8]) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+                self.inner.send_boc(boc).await
+            }
+        }
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let mut config = base_config(dir.path());
+        config.protocol_registry_address = Some(registry);
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        config.inline_pools = Vec::new();
+        let inner = Arc::new(RegistryOracleTransport {
+            registry,
+            active: [
+                TonAddress::new(0, [0x11; 32]),
+                TonAddress::new(0, [0x21; 32]),
+                TonAddress::new(0, [0x31; 32]),
+            ],
+            sunset: TonAddress::new(0, [0x12; 32]),
+            sunset_b_total: Mutex::new(0),
+            requested_markets: Mutex::new(Vec::new()),
+            fail_markets: Mutex::new(Vec::new()),
+        });
+        let transport = Arc::new(CanonicalMissingOracleTransport {
+            inner,
+            missing_market: 1,
+        });
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config,
+            fixed_adapters(now as u32),
+            None,
+            broadcaster,
+        )
+        .with_registry_transport(transport)
+        .unwrap();
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "expected NotFound, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn m6_slow_optional_extra_feed_does_not_stall_canonical_bundle() {
+        struct SlowAdapter {
+            source_id: String,
+            delay: std::time::Duration,
+            price_wad: u128,
+            sample_ts: u32,
+        }
+        #[async_trait]
+        impl PriceSourceAdapter for SlowAdapter {
+            fn source_id(&self) -> &str {
+                &self.source_id
+            }
+            async fn fetch_quote(&self) -> CoreResult<aegis_core::oracle::aggregator::PriceQuote> {
+                tokio::time::sleep(self.delay).await;
+                Ok(aegis_core::oracle::aggregator::PriceQuote {
+                    source_id: self.source_id.clone(),
+                    price_wad: self.price_wad,
+                    sigma_wad: 1_000_000_000_000_000,
+                    sample_ts: self.sample_ts,
+                })
+            }
+        }
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_000u64;
+        let mut config = base_config(dir.path());
+        config.extra_feed_ids = vec![3, 4];
+        config.min_sources = 2;
+        let mut adapters = fixed_adapters(now as u32);
+        // Feed 3 hangs for 10s; feed 4 completes immediately.
+        adapters.insert(
+            3,
+            vec![
+                Arc::new(SlowAdapter {
+                    source_id: "hang-a".to_string(),
+                    delay: std::time::Duration::from_secs(10),
+                    price_wad: aegis_core::math::WAD,
+                    sample_ts: now as u32,
+                }),
+                Arc::new(SlowAdapter {
+                    source_id: "hang-b".to_string(),
+                    delay: std::time::Duration::from_secs(10),
+                    price_wad: aegis_core::math::WAD,
+                    sample_ts: now as u32,
+                }),
+            ],
+        );
+        adapters.insert(
+            4,
+            vec![
+                Arc::new(SlowAdapter {
+                    source_id: "fast-a".to_string(),
+                    delay: std::time::Duration::ZERO,
+                    price_wad: aegis_core::math::WAD / 2,
+                    sample_ts: now as u32,
+                }),
+                Arc::new(SlowAdapter {
+                    source_id: "fast-b".to_string(),
+                    delay: std::time::Duration::ZERO,
+                    price_wad: aegis_core::math::WAD / 2,
+                    sample_ts: now as u32,
+                }),
+            ],
+        );
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(config, adapters, None, broadcaster)
+            .with_optional_feed_deadline(std::time::Duration::from_millis(120));
+        let start = std::time::Instant::now();
+        let cp = daemon.run_cycle(Some(now)).await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "slow optional feed stalled canonical cycle for {elapsed:?}"
+        );
+        assert_eq!(cp.last_epoch_id, 1);
+        let mut feed_ids: Vec<u16> = cp.feeds.iter().map(|f| f.feed_id).collect();
+        feed_ids.sort_unstable();
+        assert_eq!(feed_ids, vec![0, 1, 2, 4]);
     }
 }

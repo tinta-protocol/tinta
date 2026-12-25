@@ -538,6 +538,17 @@ img, svg, canvas { max-width: 100%; }
   transform: rotate(180deg);
   opacity: 1;
 }
+.ink-arrow {
+  width: 11px;
+  height: 11px;
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -1px;
+  color: currentColor;
+}
+.ink-arrow.ink-arrow-right {
+  transform: rotate(45deg);
+}
 .markets-table .btn-glass.sm {
   border: none;
   background: #1f2430;
@@ -1382,24 +1393,23 @@ progress.bar.danger::-moz-progress-bar { background: var(--danger); }
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   min-width: 28px; height: 28px; width: auto; padding: 0 6px;
   border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(8, 9, 12, 0.42);
+  border: none;
+  background: #191d26;
   color: var(--fg-soft);
   font-family: var(--mono); font-size: 11px; font-weight: 600; line-height: 1;
   white-space: nowrap; cursor: pointer;
-  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+  transition: background-color 0.14s, color 0.14s;
 }
+.ink-gear { width: 15px; height: 15px; display: block; flex-shrink: 0; color: currentColor; }
 .chart-icon-btn:not(:has(svg)) { padding: 0 8px; width: auto; }
 .chart-icon-btn:hover:not(:disabled),
 .chart-icon-btn:focus-visible {
-  color: #ffffff; background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff; background: #252b38;
 }
 .chart-icon-btn.active,
 .chart-icon-btn[aria-expanded="true"],
 .chart-icon-btn[aria-pressed="true"] {
-  color: #ffffff; background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff; background: #2c3342;
 }
 .chart-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 

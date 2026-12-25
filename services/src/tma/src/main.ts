@@ -56,19 +56,24 @@ import {
   IndexerApiError,
   IndexerClient,
   loadRegistryStatus,
+  MAX_MARKET_ID,
   MarketMetrics,
   MarketTelemetry,
   MarketsResponse,
+  normalizeMarketTokenSymbol,
   ProtocolRegistryResponse,
   RegistryMarket,
   resolveDefaultApiBaseUrl,
   resolveDefaultNetworkMode,
   resolveMainnetApiBaseUrl,
+  resolveMarketColDecimals,
+  resolveMarketLoanDecimals,
   resolveTestnetApiBaseUrl,
   UserAccountRecord,
   UserPositionRecord,
 } from './apiClient';
 import { projectQuickYield } from './quickYield';
+import { buildArrowSvg } from './app/dom';
 import {
   buildRegistryExplorerLinksRow,
   buildRegistryPreviewNotice,
@@ -212,6 +217,14 @@ function button(label: string, className = 'btn', id?: string): HTMLButtonElemen
   b.type = 'button';
   if (id) b.id = id;
   return b;
+}
+
+function appendArrowTo<T extends HTMLElement>(
+  node: T,
+  direction: 'up-right' | 'right' = 'up-right'
+): T {
+  node.append(buildArrowSvg(direction));
+  return node;
 }
 
 function textInput(
@@ -1894,10 +1907,16 @@ async function handleBuildMigrationStep1(): Promise<void> {
       );
       return;
     }
-    const cfg = getTxMarketConfig(market.marketId);
+    if (verified.marketId > 2) {
+      state.migrationError = ui(
+        'Исполнение для этого рынка пока недоступно',
+        'Execution unavailable for this market yet'
+      );
+      return;
+    }
     const asset = state.migrationStep1Asset;
-    const decimals = asset === 'col' ? cfg.colDecimals : cfg.loanDecimals;
-    const symbol = displayTokenSymbol(asset === 'col' ? cfg.colSymbol : cfg.loanSymbol);
+    const decimals = asset === 'col' ? marketColDecimals(market.marketId) : marketLoanDecimals(market.marketId);
+    const symbol = displayTokenSymbol(marketSymbolForId(market.marketId, asset === 'col' ? 'col' : 'loan'));
     const parsed = parseDecimalUnits(state.migrationStep1Amount, decimals);
     if (parsed === null || parsed <= 0n) {
       state.migrationError = ui(
@@ -1952,10 +1971,10 @@ async function handleBuildMigrationStep1(): Promise<void> {
           let totalShares = 0n;
           if (record) {
             if (asset === 'col') {
-              totalAssets = parseIndexedUnits(record.colAmount, cfg.colDecimals);
+              totalAssets = parseIndexedUnits(record.colAmount, marketColDecimals(market.marketId));
               totalShares = parseShareString(record.colShares) ?? 0n;
             } else {
-              totalAssets = parseIndexedUnits(record.supAmount, cfg.loanDecimals);
+              totalAssets = parseIndexedUnits(record.supAmount, marketLoanDecimals(market.marketId));
               totalShares = parseShareString(record.supplyShares) ?? 0n;
             }
           }
@@ -1979,7 +1998,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
           }
         }
 
-        const hasDebt = asset === 'col' && positionHasDebt(record, cfg.loanDecimals);
+        const hasDebt = asset === 'col' && positionHasDebt(record, marketLoanDecimals(market.marketId));
         let proof: import('./apiClient').OracleDualProof | null = null;
         if (asset === 'col' && hasDebt) {
           const proofResult = await fetchOracleProofIfNeeded(market.marketId, 'withdraw_col', true);
@@ -2211,10 +2230,16 @@ async function handleBuildMigrationStep2(): Promise<void> {
       );
       return;
     }
-    const cfg = getTxMarketConfig(market.marketId);
+    if (market.marketId > 2) {
+      state.migrationError = ui(
+        'Исполнение для этого рынка пока недоступно',
+        'Execution unavailable for this market yet'
+      );
+      return;
+    }
     const asset = state.migrationStep2Asset;
-    const decimals = asset === 'col' ? cfg.colDecimals : cfg.loanDecimals;
-    const symbol = displayTokenSymbol(asset === 'col' ? cfg.colSymbol : cfg.loanSymbol);
+    const decimals = asset === 'col' ? marketColDecimals(market.marketId) : marketLoanDecimals(market.marketId);
+    const symbol = displayTokenSymbol(marketSymbolForId(market.marketId, asset === 'col' ? 'col' : 'loan'));
     const parsed = parseDecimalUnits(state.migrationStep2Amount, decimals);
     if (parsed === null || parsed <= 0n) {
       state.migrationError = ui(
@@ -2457,11 +2482,12 @@ function currentMarket(): MarketTelemetry | null {
 function resolveLiveTokenPriceUsd(symbol: string): number | null {
   const snapshot = state.livePrices;
   if (!snapshot) return null;
-  const normalized = symbol.trim().toLowerCase();
+  const normalized = normalizeMarketTokenSymbol(symbol);
   let price: number | undefined;
-  if (normalized === 'ton') price = snapshot.TON?.priceUsd;
-  else if (normalized === 'tston') price = snapshot.tsTON?.priceUsd;
-  else if (normalized === 'usdt') price = snapshot.USDT?.priceUsd;
+  if (normalized === 'TON') price = snapshot.TON?.priceUsd;
+  else if (normalized === 'TSTON') price = snapshot.tsTON?.priceUsd;
+  else if (normalized === 'USDT') price = snapshot.USDT?.priceUsd;
+  else if (normalized === 'STON') price = snapshot.stonUsd ?? snapshot.STON?.priceUsd;
   return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
 }
 
@@ -2807,17 +2833,71 @@ async function makeBuildParams(opts: {
         : {}),
       ...(wtonMasterAddress ? { wtonMasterAddress } : {}),
       oneClickDepositCol:
-        action === 'wton_wrap' && state.oneClickDepositCol && market.marketId === 0,
+        action === 'wton_wrap' && state.oneClickDepositCol && isNativeGramMarketSymbol(market.colSymbol),
     },
   };
 }
 
 function marketColDecimals(marketId: number): number {
-  return getTxMarketConfig(marketId).colDecimals;
+  const market = sortedMarkets().find((m) => m.marketId === marketId);
+  if (market) return resolveMarketColDecimals(market);
+  try {
+    return getTxMarketConfig(marketId).colDecimals;
+  } catch {
+    return 9;
+  }
 }
 
 function marketLoanDecimals(marketId: number): number {
-  return getTxMarketConfig(marketId).loanDecimals;
+  const market = sortedMarkets().find((m) => m.marketId === marketId);
+  if (market) return resolveMarketLoanDecimals(market);
+  try {
+    return getTxMarketConfig(marketId).loanDecimals;
+  } catch {
+    return 9;
+  }
+}
+
+function marketSymbolForId(marketId: number, side: 'col' | 'loan'): string {
+  const market = sortedMarkets().find((m) => m.marketId === marketId);
+  if (market) return side === 'col' ? market.colSymbol : market.loanSymbol;
+  try {
+    const cfg = getTxMarketConfig(marketId);
+    return side === 'col' ? cfg.colSymbol : cfg.loanSymbol;
+  } catch {
+    return side === 'col' ? 'COLLATERAL' : 'LOAN';
+  }
+}
+
+function marketHfTargetWadFor(marketId: number): bigint | null {
+  try {
+    return getTxMarketConfig(marketId).hfTargetWad;
+  } catch {
+    return null;
+  }
+}
+
+function safeDefaultPoolAddressRaw(marketId: number): string {
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return '';
+  try {
+    return getDefaultPoolAddress(marketId).toRawString();
+  } catch {
+    return '';
+  }
+}
+
+function safeDefaultUserPositionAddressRaw(marketId: number): string {
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return '';
+  try {
+    return getDefaultUserPositionAddress(marketId).toRawString();
+  } catch {
+    return '';
+  }
+}
+
+function isNativeGramMarketSymbol(symbol: unknown): boolean {
+  const normalized = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+  return normalized === 'TON' || normalized === 'GRAM';
 }
 
 function actionAsset(action: TxAction, isCol: boolean): 'col' | 'loan' {
@@ -2856,7 +2936,8 @@ function parseShareString(raw: string | undefined): bigint | null {
 }
 
 function buildUiSnapshot(market: MarketTelemetry): UiSnapshot {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = resolveMarketColDecimals(market);
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const metrics = currentMetrics(market);
   const record = currentPositionRecord();
   const sTotal = safeBigIntString(market.sTotal);
@@ -2873,7 +2954,7 @@ function buildUiSnapshot(market: MarketTelemetry): UiSnapshot {
       ? parsedCTotal
       : sTotal > 0n
         ? sTotal
-        : convertAssetsToShares(10n ** BigInt(cfg.colDecimals), 0n, 0n);
+        : convertAssetsToShares(10n ** BigInt(colDecimals), 0n, 0n);
   const cShares =
     parseShareString(market.cShares) ??
     (cTotal > 0n ? convertAssetsToShares(cTotal, 0n, 0n) : 0n);
@@ -2886,15 +2967,15 @@ function buildUiSnapshot(market: MarketTelemetry): UiSnapshot {
     sTotal,
     sShares,
   };
-  const colUnits = record ? parseIndexedUnits(record.colAmount, cfg.colDecimals) : 0n;
+  const colUnits = record ? parseIndexedUnits(record.colAmount, colDecimals) : 0n;
   const pendingColUnits = record
-    ? parseIndexedUnits(record.pendingWdCol, cfg.colDecimals)
+    ? parseIndexedUnits(record.pendingWdCol, colDecimals)
     : 0n;
-  const supUnits = record ? parseIndexedUnits(record.supAmount, cfg.loanDecimals) : 0n;
+  const supUnits = record ? parseIndexedUnits(record.supAmount, loanDecimals) : 0n;
   const pendingSupUnits = record
-    ? parseIndexedUnits(record.pendingWdSup, cfg.loanDecimals)
+    ? parseIndexedUnits(record.pendingWdSup, loanDecimals)
     : 0n;
-  const debtUnits = record ? parseIndexedUnits(record.debtAmount, cfg.loanDecimals) : 0n;
+  const debtUnits = record ? parseIndexedUnits(record.debtAmount, loanDecimals) : 0n;
   // Prefer the indexer's real share counts (AUD2-L5); fall back to synthetic
   // 1e6 share scaling only for demo fixtures / older indexers without fields.
   const position: SimPositionState = {
@@ -2999,9 +3080,10 @@ function simulateForState(
   }
 }
 
-function hfClassFromWad(hfWad: bigint, hfTargetWad: bigint): string {
+function hfClassFromWad(hfWad: bigint, hfTargetWad: bigint | null): string {
   if (hfWad >= HF_INFINITY_WAD / 2n) return 'ok';
   if (hfWad < WAD) return 'danger';
+  if (hfTargetWad === null) return '';
   if (hfWad < hfTargetWad) return 'warn';
   return 'ok';
 }
@@ -3655,7 +3737,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     hero_sub_1: 'Займы и доходность на TON без кастодиана.',
     hero_sub_2: 'Постквантовая подпись прямо в браузере.',
     hero_cta_terminal: 'Открыть терминал',
-    hero_cta_github: 'GitHub ↗',
+    hero_cta_github: 'GitHub',
     metric_tvl: 'TVL протокола',
     metric_borrowed: 'В ЗАЙМАХ',
     metric_markets: 'Рынков',
@@ -3740,7 +3822,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     th_util: 'Загрузка',
     th_status: 'Статус',
     th_action: 'Действие',
-    row_supply: 'Внести ↗',
+    row_supply: 'Внести',
     fig01_eyebrow: 'СТАВКИ ПУЛА',
     fig01_title: 'Кривая ставок',
     fig01_kink: 'Излом',
@@ -3754,7 +3836,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
       'Соберите payload, проверьте Health Factor и подпишите транзакцию в браузере.',
     builder_eyebrow: 'СДЕЛКА',
     builder_title: 'Новая операция',
-    builder_keys_locked: 'Ключи не открыты →',
+    builder_keys_locked: 'Ключи не открыты',
     builder_keys_ready: 'Ключи активны',
     market_paused: 'Пауза',
     market_sunset: 'Sunset',
@@ -3808,7 +3890,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     modal_advanced: 'Расширенные параметры',
     modal_output: 'Payload и BOC',
     modal_build: 'Собрать payload + BOC',
-    modal_sign: 'Подписать и собрать ↗',
+    modal_sign: 'Подписать и собрать',
     modal_send: 'Отправить через TON Connect',
     modal_reset: 'Сбросить черновик',
     modal_preview: 'ЖИВОЙ ПРОГНОЗ HF',
@@ -3985,7 +4067,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     hero_sub_1: 'Non-custodial lending and yield on TON.',
     hero_sub_2: 'Post-quantum signing right in your browser.',
     hero_cta_terminal: 'Open Terminal',
-    hero_cta_github: 'GitHub ↗',
+    hero_cta_github: 'GitHub',
     metric_tvl: 'Protocol TVL',
     metric_borrowed: 'TOTAL BORROWED',
     metric_markets: 'Markets',
@@ -4070,7 +4152,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     th_util: 'Utilization',
     th_status: 'Status',
     th_action: 'Action',
-    row_supply: 'Supply ↗',
+    row_supply: 'Supply',
     fig01_eyebrow: 'POOL RATES',
     fig01_title: 'Interest Rate Curve',
     fig01_kink: 'Kink',
@@ -4083,7 +4165,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     terminal_sub: 'Build the payload, check Health Factor and sign the transaction in your browser.',
     builder_eyebrow: 'TRANSACTION',
     builder_title: 'New action',
-    builder_keys_locked: 'Unlock keys →',
+    builder_keys_locked: 'Unlock keys',
     builder_keys_ready: 'Keys ready',
     market_paused: 'Paused',
     market_sunset: 'Sunset',
@@ -4137,7 +4219,7 @@ const I18N: Record<UiLang, Record<string, string>> = {
     modal_advanced: 'Advanced parameters',
     modal_output: 'Payload & BOC',
     modal_build: 'Build Payload + BOC',
-    modal_sign: 'Sign & Build ↗',
+    modal_sign: 'Sign & Build',
     modal_send: 'Send via TON Connect',
     modal_reset: 'Reset draft',
     modal_preview: 'LIVE HF PREVIEW',
@@ -4449,7 +4531,11 @@ function buildGithubOctocatSvg(): SVGSVGElement {
 
 function buildGithubButton(className = 'btn-glass btn-lg github-btn'): HTMLAnchorElement {
   const link = el('a', className);
-  link.append(buildGithubOctocatSvg(), el('span', undefined, t('hero_cta_github')));
+  link.append(
+    buildGithubOctocatSvg(),
+    el('span', undefined, t('hero_cta_github')),
+    buildArrowSvg('up-right')
+  );
   link.href = resolveGithubUrl();
   link.target = '_blank';
   link.rel = 'noopener noreferrer';
@@ -4565,21 +4651,22 @@ function resolveLiveHf(
 function positionLtvPct(market: MarketTelemetry, snapshot: UiSnapshot): number {
   const record = snapshot.record;
   if (!record) return 0;
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = resolveMarketColDecimals(market);
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const freeColTokens = unitsToNumber(
-    parseIndexedUnits(record.colAmount, cfg.colDecimals),
-    cfg.colDecimals
+    parseIndexedUnits(record.colAmount, colDecimals),
+    colDecimals
   );
   const pendingColTokens = resolvePendingWdColAssetsTokens({
     pendingWdCol: record.pendingWdCol,
-    colDecimals: cfg.colDecimals,
+    colDecimals,
     cTotal: snapshot.pool.cTotal,
     cShares: snapshot.pool.cShares,
   });
   const colTokens = freeColTokens + pendingColTokens;
   const debtTokens = unitsToNumber(
-    parseIndexedUnits(record.debtAmount, cfg.loanDecimals),
-    cfg.loanDecimals
+    parseIndexedUnits(record.debtAmount, loanDecimals),
+    loanDecimals
   );
   if (!(colTokens > 0)) return 0;
   const metrics = currentMetrics(market);
@@ -4606,7 +4693,7 @@ function aggregateKpis(): AggregateKpis {
   let hasAge = false;
   for (const market of markets) {
     const metrics = currentMetrics(market);
-    const loanDecimals = market.marketId === 2 ? 9 : 6;
+    const loanDecimals = resolveMarketLoanDecimals(market);
     tvlUsd += metrics.tvlUsd;
     borrowedUsd += unitsToNumber(metrics.borrowedLoanUnits, loanDecimals) * metrics.oracleLoanPriceUsd;
     if (Number.isFinite(market.oracleAgeSec)) {
@@ -4682,7 +4769,9 @@ function filteredSortedMarkets(): MarketTelemetry[] {
 function formatPairPrice(market: MarketTelemetry, metrics: MarketMetrics): string {
   const price = metrics.oraclePairPrice;
   if (!Number.isFinite(price) || price <= 0) return '—';
-  if (market.marketId === 2) {
+  const loanSymbol =
+    typeof market.loanSymbol === 'string' ? market.loanSymbol.trim().toUpperCase() : '';
+  if (loanSymbol.length > 0 && loanSymbol !== 'USDT' && loanSymbol !== 'USD') {
     return `${price.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`;
   }
   return price < 10 ? `$${price.toFixed(4)}` : `$${price.toFixed(2)}`;
@@ -4857,7 +4946,7 @@ function buildTerminalPreview(): HTMLElement {
     wrap.append(el('div', 'hint', t('modal_no_market')));
     return wrap;
   }
-  const cfg = getTxMarketConfig(market.marketId);
+  const hfTargetWad = marketHfTargetWadFor(market.marketId);
   const metrics = currentMetrics(market);
   const snapshot = buildUiSnapshot(market);
   const sim = simulateForState(market, snapshot);
@@ -4881,7 +4970,7 @@ function buildTerminalPreview(): HTMLElement {
     addItem(
       ui('Фактор здоровья (HF)', 'Health Factor'),
       `${formatWad(cur.healthFactorWad)} → ${formatWad(simulated.healthFactorWad)}`,
-      hfClassFromWad(simulated.healthFactorWad, cfg.hfTargetWad)
+      hfClassFromWad(simulated.healthFactorWad, hfTargetWad)
     );
   } else {
     addItem(ui('Фактор здоровья (HF)', 'Health Factor'), '—');
@@ -5237,7 +5326,8 @@ function buildNav(): HTMLElement {
       links.append(link);
     }
 
-    const cta = button(`${t('nav_cta_app')} ↗`, 'btn-ceramic nav-cta', 'navLaunchBtn');
+    const cta = button(t('nav_cta_app'), 'btn-ceramic nav-cta', 'navLaunchBtn');
+    cta.append(buildArrowSvg('up-right'));
     cta.addEventListener('click', () => {
       state.navMenuOpen = false;
       state.walletMenuOpen = false;
@@ -5473,11 +5563,13 @@ function updateHeroPreview(): void {
   const cta = document.getElementById('heroSupplyAssetBtn');
   if (cta instanceof HTMLButtonElement) {
     cta.disabled = !(Number.isFinite(amt) && amt > 0);
+    cta.replaceChildren(
+      document.createTextNode(
+        `${t('hero_supply_cta')} ${formatNumberAmount(amt)} ${loanSymbol}`
+      ),
+      buildArrowSvg('right')
+    );
   }
-  setText(
-    'heroSupplyAssetBtn',
-    `${t('hero_supply_cta')} ${formatNumberAmount(amt)} ${loanSymbol} →`
-  );
 }
 
 function buildQuickYieldCard(): HTMLElement {
@@ -5621,10 +5713,11 @@ function buildQuickYieldCard(): HTMLElement {
   card.append(utilRow);
 
   const cta = button(
-    `${t('hero_supply_cta')} ${formatNumberAmount(amt)} ${displayTokenSymbol(market.loanSymbol)} →`,
+    `${t('hero_supply_cta')} ${formatNumberAmount(amt)} ${displayTokenSymbol(market.loanSymbol)}`,
     'btn-ceramic btn-block hero-cta',
     'heroSupplyAssetBtn'
   );
+  cta.append(buildArrowSvg('right'));
   cta.disabled = !(Number.isFinite(amt) && amt > 0);
   cta.addEventListener('click', () => {
     const rawAmount = sanitizeAmountInput(state.heroAmount);
@@ -5732,7 +5825,8 @@ function buildHeroSection(): HTMLElement {
   );
 
   const ctas = el('div', 'hero-ctas');
-  const launch = button(`${t('nav_cta')} ↗`, 'btn-ceramic btn-lg', 'heroLaunchBtn');
+  const launch = button(t('nav_cta'), 'btn-ceramic btn-lg', 'heroLaunchBtn');
+  launch.append(buildArrowSvg('up-right'));
   launch.addEventListener('click', () => {
     if (typeof window !== 'undefined') {
       window.location.assign(resolveAppHref('/markets'));
@@ -5854,7 +5948,8 @@ function buildModulesSection(): HTMLElement {
       el('h3', 'module-title display', def.title),
       el('p', 'module-body', def.body)
     );
-    const cta = el('a', 'module-link', `${def.cta} →`);
+    const cta = el('a', 'module-link', def.cta);
+    cta.append(buildArrowSvg('right'));
     if (def.externalHref) {
       cta.href = def.externalHref;
       cta.target = '_blank';
@@ -6134,7 +6229,7 @@ function marketHumanSubtitle(market: MarketTelemetry): string {
 
 function buildMarketRow(market: MarketTelemetry): HTMLTableRowElement {
   const metrics = currentMetrics(market);
-  const loanDecimals = market.marketId === 2 ? 9 : 6;
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const tr = el('tr', 'market-row');
   tr.dataset.marketId = String(market.marketId);
   tr.tabIndex = 0;
@@ -6234,6 +6329,7 @@ function buildMarketRow(market: MarketTelemetry): HTMLTableRowElement {
   const actionTd = el('td');
   actionTd.className = 'action-cell';
   const supplyBtn = button(t('row_supply'), 'btn-glass sm row-supply-btn');
+  supplyBtn.append(buildArrowSvg('up-right'));
   supplyBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     openRow();
@@ -6394,7 +6490,7 @@ function buildMarketsPage(): HTMLElement[] {
 // ---------------------------------------------------------------------------
 
 function selectMarket(marketId: number): void {
-  if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
+  if (!Number.isInteger(marketId) || marketId < 0 || marketId > MAX_MARKET_ID) return;
   const list = sortedMarkets();
   if (list.length > 0 && !list.some((m) => m.marketId === marketId)) return;
   state.selectedMarketId = marketId;
@@ -6417,7 +6513,7 @@ function openTerminalModal(
 ): void {
   if (typeof opts.marketId === 'number' && Number.isInteger(opts.marketId)) {
     const list = sortedMarkets();
-    const valid = opts.marketId >= 0 && opts.marketId <= 2;
+    const valid = opts.marketId >= 0 && opts.marketId <= MAX_MARKET_ID;
     const loaded = list.length === 0 || list.some((m) => m.marketId === opts.marketId);
     if (valid && loaded) {
       state.selectedMarketId = opts.marketId;
@@ -6657,16 +6753,17 @@ function buildOutputBody(): HTMLElement {
 }
 
 function modalMaxAmount(market: MarketTelemetry): string {
-  const cfg = getTxMarketConfig(market.marketId);
+  const colDecimals = resolveMarketColDecimals(market);
+  const loanDecimals = resolveMarketLoanDecimals(market);
   const snapshot = buildUiSnapshot(market);
   const record = snapshot.record;
   const clean = (value: string): string => {
     const sanitized = sanitizeAmountInput(value);
     return sanitized && parseFloat(sanitized) > 0 ? sanitized : '';
   };
-  const col = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.colAmount, cfg.colDecimals), cfg.colDecimals)) : '';
-  const sup = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.supAmount, cfg.loanDecimals), cfg.loanDecimals)) : '';
-  const debt = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.debtAmount, cfg.loanDecimals), cfg.loanDecimals)) : '';
+  const col = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.colAmount, colDecimals), colDecimals)) : '';
+  const sup = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.supAmount, loanDecimals), loanDecimals)) : '';
+  const debt = record ? clean(formatUnitsDisplay(parseIndexedUnits(record.debtAmount, loanDecimals), loanDecimals)) : '';
   if (state.action === 'withdraw_col') return col || state.amountInput;
   if (state.action === 'withdraw_sup') return sup || state.amountInput;
   if (state.action === 'emergency_exit') return (state.exitIsCol ? col : sup) || state.amountInput;
@@ -6675,7 +6772,7 @@ function modalMaxAmount(market: MarketTelemetry): string {
     const result = simulateForState(market, snapshot).result;
     if (result) {
       const maxBorrow = clean(
-        formatUnitsDisplay(result.current.maxBorrowAtHfTarget, cfg.loanDecimals)
+        formatUnitsDisplay(result.current.maxBorrowAtHfTarget, loanDecimals)
       );
       if (maxBorrow) return maxBorrow;
     }
@@ -6684,10 +6781,10 @@ function modalMaxAmount(market: MarketTelemetry): string {
   if (state.action === 'claim_refund') {
     const refund = state.claimIsCol
       ? record?.refundC
-        ? clean(formatUnitsDisplay(parseIndexedUnits(record.refundC, cfg.colDecimals), cfg.colDecimals))
+        ? clean(formatUnitsDisplay(parseIndexedUnits(record.refundC, colDecimals), colDecimals))
         : ''
       : record?.refundL
-        ? clean(formatUnitsDisplay(parseIndexedUnits(record.refundL, cfg.loanDecimals), cfg.loanDecimals))
+        ? clean(formatUnitsDisplay(parseIndexedUnits(record.refundL, loanDecimals), loanDecimals))
         : '';
     return refund || state.amountInput;
   }
@@ -6705,7 +6802,10 @@ function buildTerminalBuilderCard(): HTMLElement {
     titleWrap,
     state.unlockedKeystore
       ? el('span', 'card-meta mono', t('builder_keys_ready'))
-      : quietRouteLink(t('builder_keys_locked'), 'vault', 'builder-unlock-keys-link')
+      : appendArrowTo(
+          quietRouteLink(t('builder_keys_locked'), 'vault', 'builder-unlock-keys-link'),
+          'right'
+        )
   );
   card.append(head);
 
@@ -6935,7 +7035,7 @@ function buildTerminalBuilderCard(): HTMLElement {
   });
   const defaultPool =
     resolveSelectedPoolAddress(market.marketId) ??
-    (state.mode === 'demo' ? getDefaultPoolAddress(market.marketId).toRawString() : '');
+    (state.mode === 'demo' ? safeDefaultPoolAddressRaw(market.marketId) : '');
   const poolInput = textInput(
     'pool-address-input',
     state.poolAddressInput,
@@ -6951,7 +7051,7 @@ function buildTerminalBuilderCard(): HTMLElement {
   });
   const defaultPos =
     resolveActivePositionRecord(market.marketId)?.positionAddress ??
-    (state.mode === 'demo' ? getDefaultUserPositionAddress(market.marketId).toRawString() : '');
+    (state.mode === 'demo' ? safeDefaultUserPositionAddressRaw(market.marketId) : '');
   const posInput = textInput(
     'userpos-address-input',
     state.userPositionAddressInput,
@@ -7060,6 +7160,7 @@ function buildTerminalBuilderCard(): HTMLElement {
     void handleBuild();
   });
   const signBtn = button(t('modal_sign'), 'btn-ceramic', 'btn-sign');
+  signBtn.append(buildArrowSvg('up-right'));
   signBtn.disabled = state.busy !== null || state.built?.signed === true;
   if (state.built?.signed === true) {
     signBtn.title = ui(
@@ -7101,21 +7202,31 @@ function buildTerminalBuilderCard(): HTMLElement {
 function buildHealthCard(market: MarketTelemetry | null): HTMLElement {
   const card = el('article', 'glass-card app-card health-card');
   card.id = 'health-card';
-  const cfg = getTxMarketConfig(market?.marketId ?? 0);
-  const hfTarget = Number(cfg.hfTargetWad) / 1e18;
+  const hfTargetWad = market ? marketHfTargetWadFor(market.marketId) : null;
+  const hfTarget = hfTargetWad === null ? null : Number(hfTargetWad) / 1e18;
   const snapshot = market ? buildUiSnapshot(market) : null;
   const live =
     market && snapshot ? resolveLiveHf(market, snapshot) : { value: null, authoritative: false };
   const hfKind =
-    live.value === null ? '' : live.value < 1 ? 'danger' : live.value < hfTarget ? 'warn' : 'ok';
+    live.value === null
+      ? ''
+      : live.value < 1
+        ? 'danger'
+        : hfTarget === null
+          ? ''
+          : live.value < hfTarget
+            ? 'warn'
+            : 'ok';
   const statusLabel =
     live.value === null
       ? ui('НЕТ ПОЗИЦИИ', 'NO POSITION')
       : live.value < 1
         ? ui('РИСК', 'RISK')
-        : live.value < hfTarget
-          ? ui('ВНИМАНИЕ', 'CAUTION')
-          : ui('БЕЗОПАСНО', 'SAFE');
+        : hfTarget === null
+          ? '—'
+          : live.value < hfTarget
+            ? ui('ВНИМАНИЕ', 'CAUTION')
+            : ui('БЕЗОПАСНО', 'SAFE');
   const statusKind =
     live.value === null ? 'neutral' : hfKind === 'ok' ? 'ok' : hfKind === 'warn' ? 'warn' : 'danger';
 
@@ -7155,8 +7266,8 @@ function buildHealthCard(market: MarketTelemetry | null): HTMLElement {
   const stress = stressSimResult(market, snapshot);
   const drop = stress?.current.liquidationDropBps ?? simNow.result?.current.liquidationDropBps ?? null;
   const ltvPct = positionLtvPct(market, snapshot);
-  const colDec = cfg.colDecimals;
-  const loanDec = cfg.loanDecimals;
+  const colDec = resolveMarketColDecimals(market);
+  const loanDec = resolveMarketLoanDecimals(market);
   const colUnits = record ? parseIndexedUnits(record.colAmount, colDec) : 0n;
   const pendingColUnits = record
     ? resolvePendingWdColAssetsUnits({
@@ -8250,7 +8361,7 @@ function buildRouteContent(): HTMLElement[] {
 
 function buildSimulatorReadout(market: MarketTelemetry, snapshot: UiSnapshot): HTMLElement {
   const wrap = el('div', 'stack');
-  const cfg = getTxMarketConfig(market.marketId);
+  const hfTargetWad = marketHfTargetWadFor(market.marketId);
   const { result, actionError, actionApplied } = simulateForState(market, snapshot);
   if (!result) {
     wrap.append(
@@ -8277,25 +8388,25 @@ function buildSimulatorReadout(market: MarketTelemetry, snapshot: UiSnapshot): H
     addSim(
       ui('HF индексера (достоверный)', 'Indexer HF (authoritative)'),
       formatWad(snapshot.authoritativeHfWad),
-      hfClassFromWad(snapshot.authoritativeHfWad, cfg.hfTargetWad)
+      hfClassFromWad(snapshot.authoritativeHfWad, hfTargetWad)
     );
   }
   addSim(
     ui('HF симулятора (прогноз)', 'Simulator HF (preview)'),
     formatWad(current.healthFactorWad),
-    hfClassFromWad(current.healthFactorWad, cfg.hfTargetWad)
+    hfClassFromWad(current.healthFactorWad, hfTargetWad)
   );
   addSim(
     ui('HF после действия (прогноз)', 'Simulated HF (preview)'),
     formatWad(simulated.healthFactorWad),
-    hfClassFromWad(simulated.healthFactorWad, cfg.hfTargetWad)
+    hfClassFromWad(simulated.healthFactorWad, hfTargetWad)
   );
   const deltaKind = simulated.healthFactorWad >= current.healthFactorWad ? 'ok' : 'danger';
   addSim('Δ HF', formatSignedWad(result.hfDeltaWad), deltaKind);
   wrap.append(grid);
 
-  const colDec = cfg.colDecimals;
-  const loanDec = cfg.loanDecimals;
+  const colDec = resolveMarketColDecimals(market);
+  const loanDec = resolveMarketLoanDecimals(market);
   const note = el('div', 'sim-note');
   const simColSymbol = displayTokenSymbol(market.colSymbol);
   const simLoanSymbol = displayTokenSymbol(market.loanSymbol);
@@ -8336,12 +8447,12 @@ function buildSimulatorReadout(market: MarketTelemetry, snapshot: UiSnapshot): H
         'error'
       )
     );
-  } else if (simulated.belowHfTarget) {
+  } else if (hfTargetWad !== null && simulated.belowHfTarget) {
     wrap.append(
       statusLine(
         ui(
-          `Симулированный HF ниже HF_target рынка (${formatWad(cfg.hfTargetWad)}).`,
-          `Simulated HF is below the market HF_target (${formatWad(cfg.hfTargetWad)}).`
+          `Симулированный HF ниже HF_target рынка (${formatWad(hfTargetWad)}).`,
+          `Simulated HF is below the market HF_target (${formatWad(hfTargetWad)}).`
         ),
         'plain'
       )

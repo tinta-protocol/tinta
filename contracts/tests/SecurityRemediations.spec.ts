@@ -64,10 +64,16 @@ import {
   addrHashBigInt,
   bufToUint256,
   hashBorrowPayload,
+  hashEmergencyExitPayload,
+  hashRotateRootPayload,
   hashWithdrawColPayload,
   packPosRecoverLock,
   packPosRetryRelease,
 } from '../wrappers/UserPosition';
+import {
+  DEFAULT_MARKET_CAPS,
+  resolveInitialSecurityGuards,
+} from '../scripts/deployTestnet';
 
 const BASE_NOW = 1_766_200_000;
 const NETWORK_ID = -239;
@@ -1917,6 +1923,26 @@ describe('Security Remediations — AEGIS C1–C3, H1–H4, M1–M7, L1/L3/L4', 
     expect(settleRes.transactions.length).toBe(1);
   });
 
+  it('R-8: SUBOP_LIQUIDATE below MIN_OP_GAS_LIQ (0.15 TON) refunds safely without creating escrowLiq', async () => {
+    const env = await setupPoolWorld();
+    const { bc, pool } = env;
+    const liq = await bc.treasury('r8-liq');
+    const liqHash = addrHashBigInt(liq.address);
+    const amt = 1_234_000n;
+    const notif = await sendRawIsolated(
+      bc,
+      env.poolLoanJW,
+      pool.address,
+      100_000_000n, // 0.10 TON < MIN_OP_GAS_LIQ 0.15 TON
+      packNotification(40n, amt, liq.address, packLiquidateFwd(40n, liq.address, 1n, beginCell().endCell()))
+    );
+    expect(exitCodeOf(findTx(notif.transactions, pool.address, Opcodes.JETTON_TRANSFER_NOTIFICATION)!)).toBe(0);
+    expect((await pool.getEscrowCounts()).escrowLiq).toBe(0);
+    expect((await pool.getEscrowCounts()).escrowOut).toBe(0);
+    expect((await pool.getEscrowCounts()).escrowIn).toBe(0);
+    expect((await pool.getRefundBalances(liqHash)).refundL).toBe(amt);
+  });
+
   it('AEGIS-M4: handles zombie 0-asset collateral debt (dust shares seized, payAmount refunded, debtShares cleared)', async () => {
     const h = await setupPosHarness();
     const { bc, dummyPool, owner, key, pos } = h;
@@ -2743,5 +2769,550 @@ describe('Security Remediations — AEGIS C1–C3, H1–H4, M1–M7, L1/L3/L4', 
       expect(st.bTotal).toBeGreaterThan(1_000_000_000n);
       expect(st.sTotal).toBeGreaterThanOrEqual(st.bTotal);
     }
+  });
+
+  it('C-1 matrix: transfer_notification never routes collateral refunds into refundL across subop/wallet/payload variants', async () => {
+    const subops = [
+      { name: 'supply', code: SubOps.SUPPLY },
+      { name: 'depositCol', code: SubOps.DEPOSIT_COL },
+      { name: 'repay', code: SubOps.REPAY },
+      { name: 'liquidate', code: SubOps.LIQUIDATE },
+    ] as const;
+    const walletSides = ['loan', 'col'] as const;
+    const variants = ['valid', 'truncated', 'wrong-wc', 'duplicate'] as const;
+    const amt = 1_000_000n;
+
+    for (const sub of subops) {
+      for (const walletSide of walletSides) {
+        for (const variant of variants) {
+          const env = await setupPoolWorld();
+          const { bc, pool } = env;
+          const alice = await bc.treasury(`c1-${sub.name}-${walletSide}-${variant}`);
+          const aliceHash = addrHashBigInt(alice.address);
+          const wrongWc = new Address(-1, alice.address.hash);
+          const opId = 900n;
+          const queryId = 1234n;
+
+          // Fund the pool Loan wallet so a bogus false-side claim would have liquidity to drain.
+          await mint(env, env.loanMaster, pool.address, 1_000_000_000n, 1n);
+
+          const buildFwd = () => {
+            if (variant === 'truncated') {
+              return beginCell().storeUint(sub.code, 8).storeUint(opId, 64).storeUint(0, 100).endCell();
+            }
+            if (sub.code === SubOps.SUPPLY) {
+              return packSupplyFwd(opId, variant === 'wrong-wc' ? wrongWc : alice.address);
+            }
+            if (sub.code === SubOps.DEPOSIT_COL) {
+              // helper uses packSupplyFwd for supply; build deposit payload explicitly
+              return beginCell()
+                .storeUint(SubOps.DEPOSIT_COL, 8)
+                .storeUint(opId, 64)
+                .storeAddress(variant === 'wrong-wc' ? wrongWc : alice.address)
+                .endCell();
+            }
+            if (sub.code === SubOps.REPAY) {
+              return packRepayFwd(opId, variant === 'wrong-wc' ? wrongWc : alice.address);
+            }
+            return packLiquidateFwd(
+              opId,
+              variant === 'wrong-wc' ? wrongWc : alice.address,
+              1n,
+              beginCell().endCell()
+            );
+          };
+
+          const walletAddr = walletSide === 'loan' ? env.poolLoanJW : env.poolColJW;
+          const sends = variant === 'duplicate' ? 2 : 1;
+          for (let i = 0; i < sends; i++) {
+            const notif = packNotification(queryId + BigInt(i), amt, alice.address, buildFwd());
+            const first = await sendFirstTxAndStop(bc, walletAddr, pool.address, 300_000_000n, notif);
+            expect(exitCodeOf(first)).toBe(0);
+          }
+
+          const rb = await pool.getRefundBalances(aliceHash);
+          if (walletSide === 'col') {
+            expect(rb.refundL).toBe(0n);
+            if (sub.name === 'depositCol' && variant === 'valid') {
+              expect(rb.refundC).toBe(0n); // valid collateral deposit accepted into escrowIn
+            } else {
+              expect(rb.refundC).toBeGreaterThan(0n);
+            }
+            // OP_POOL_CLAIM_REFUND(isCol=false) cannot drain loan liquidity using collateral refunds.
+            const balBefore = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, pool.address);
+            const claimRes = await pool.sendClaimRefund(alice.getSender(), 150_000_000n, 777n, false);
+            expect(exitCodeOf(findTx(claimRes.transactions, pool.address, Opcodes.POOL_CLAIM_REFUND)!)).toBe(
+              ErrorCodes.ERR_ZERO_AMOUNT
+            );
+            const balAfter = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, pool.address);
+            expect(balAfter).toBe(balBefore);
+          } else {
+            expect(rb.refundC).toBe(0n);
+          }
+        }
+      }
+    }
+  });
+
+  it('H-1: WOTS gas floors reject dust malformed spam early without TON drain while funded legitimate calls pass', async () => {
+    const env = await setupPoolWorld();
+    const { bc, deployer, guardian: guardianTreasury } = env;
+    const relayer = await bc.treasury('h1-relayer');
+    const oracleKeys = [0, 1].map((i) => makeKey(`h1-oracle-${i}`, 4, [0, 1, 2, 3]));
+    const guardianKeys = [0, 1].map((i) => makeKey(`h1-gov-${i}`, 4, [0, 1, 2, 3]));
+    const oracle = bc.openContract(
+      OracleEpoch.createFromConfig(
+        {
+          guardianAddr: guardianTreasury.address,
+          networkId: NETWORK_ID,
+          threshold: 2,
+          signers: oracleKeys.map((k, i) => ({
+            signerId: i,
+            xmssRoot: k.root,
+            pkSeed: k.pkSeed,
+            height: k.height,
+          })),
+        },
+        codes.oracle
+      )
+    );
+    await oracle.sendDeploy(deployer.getSender(), 2_000_000_000n);
+    const guardian = bc.openContract(
+      GuardianTimelock.createFromConfig(
+        {
+          networkId: NETWORK_ID,
+          threshold: 2,
+          delaySec: DEFAULT_TIMELOCK_DELAY,
+          signers: guardianKeys.map((k, i) => ({
+            signerId: i,
+            xmssRoot: k.root,
+            pkSeed: k.pkSeed,
+            height: k.height,
+          })),
+        },
+        codes.guardian
+      )
+    );
+    await guardian.sendDeploy(deployer.getSender(), 2_000_000_000n);
+
+    // Oracle: dust malformed WOTS spam -> early ERR_INSUFFICIENT_GAS, no contract TON drain
+    const oracleBefore = BigInt((await bc.getContract(oracle.address)).balance as any);
+    for (let i = 0; i < 8; i++) {
+      const spam = await sendRawIsolated(
+        bc,
+        relayer.address,
+        oracle.address,
+        1_000_000n,
+        beginCell().storeUint(Opcodes.ORACLE_UPDATE_EPOCH, 32).storeUint(BigInt(10 + i), 64).endCell()
+      );
+      expect(exitCodeOf(findTx(spam.transactions, oracle.address, Opcodes.ORACLE_UPDATE_EPOCH)!)).toBe(
+        ErrorCodes.ERR_INSUFFICIENT_GAS
+      );
+    }
+    const oracleAfter = BigInt((await bc.getContract(oracle.address)).balance as any);
+    expect(oracleAfter).toBeGreaterThanOrEqual(oracleBefore);
+
+    // Guardian: all quorum/handlers dust spam rejected before storage/WOTS
+    const guardianBefore = BigInt((await bc.getContract(guardian.address)).balance as any);
+    const govOps = [
+      Opcodes.GOV_PAUSE_NOW,
+      Opcodes.GOV_UNPAUSE,
+      Opcodes.GOV_QUEUE,
+      Opcodes.GOV_EXECUTE,
+      Opcodes.GOV_CANCEL,
+      Opcodes.GOV_REGISTER_MARKET,
+      Opcodes.GOV_ROTATE_GUARDIAN,
+    ];
+    for (const op of govOps) {
+      const spam = await sendRawIsolated(
+        bc,
+        relayer.address,
+        guardian.address,
+        1_000_000n,
+        beginCell().storeUint(op, 32).storeUint(1n, 64).endCell()
+      );
+      expect(exitCodeOf(findTx(spam.transactions, guardian.address, op)!)).toBe(ErrorCodes.ERR_INSUFFICIENT_GAS);
+    }
+    const guardianAfter = BigInt((await bc.getContract(guardian.address)).balance as any);
+    expect(guardianAfter).toBeGreaterThanOrEqual(guardianBefore);
+
+    // Funded legitimate oracle update passes
+    const tree = new OracleMerkleTree([
+      { feedId: 0, priceWad: 5n * WAD, sigmaWad: 10_000_000_000_000_000n, sampleTs: BASE_NOW },
+      { feedId: 1, priceWad: 1n * WAD, sigmaWad: 1_000_000_000_000_000n, sampleTs: BASE_NOW },
+    ]);
+    const payload = hashOracleEpochPayload(1n, BASE_NOW, tree.root);
+    const oracleSigs = [0, 1].map((sid) => ({
+      signerId: sid,
+      signature: oracleKeys[sid].sign(
+        0,
+        BASE_NOW + 300,
+        computeMsgHashForAddress(oracle.address, NETWORK_ID, 0, BASE_NOW + 300, payload)
+      ),
+    }));
+    const oracleOk = await oracle.sendUpdateEpoch(relayer.getSender(), 600_000_000n, {
+      opId: 1n,
+      newEpoch: 1n,
+      epochTs: BASE_NOW,
+      epochPriceRoot: tree.root,
+      sigs: oracleSigs,
+    });
+    expect(exitCodeOf(findTx(oracleOk.transactions, oracle.address, Opcodes.ORACLE_UPDATE_EPOCH)!)).toBe(0);
+
+    // Funded legitimate guardian pause passes
+    const pauseHash = hashGovPausePayload(2n, env.pool.address);
+    const pauseSigs = [0, 1].map((sid) => ({
+      signerId: sid,
+      signature: guardianKeys[sid].sign(
+        0,
+        BASE_NOW + 300,
+        computeMsgHashForAddress(guardian.address, NETWORK_ID, 0, BASE_NOW + 300, pauseHash)
+      ),
+    }));
+    const pauseOk = await guardian.sendPauseNow(relayer.getSender(), 700_000_000n, 2n, env.pool.address, pauseSigs);
+    expect(exitCodeOf(findTx(pauseOk.transactions, guardian.address, Opcodes.GOV_PAUSE_NOW)!)).toBe(0);
+
+    // UserPosition: dust malformed rotate spam rejected early; funded legitimate rotate passes
+    const owner = await bc.treasury('h1-owner');
+    const keyA = makeKey('h1-pos-a', 4, [0, 1, 2, 3]);
+    const keyB = makeKey('h1-pos-b', 4, [0]);
+    const pos = await initUserPos(env, env.pool.address, owner, keyA);
+    await owner.send({ to: pos.address, value: 2_000_000_000n, body: beginCell().endCell() });
+    const posBefore = BigInt((await bc.getContract(pos.address)).balance as any);
+    for (let i = 0; i < 8; i++) {
+      const spam = await sendRawIsolated(
+        bc,
+        owner.address,
+        pos.address,
+        1_000_000n,
+        beginCell().storeUint(Opcodes.POS_ROTATE_ROOT, 32).storeUint(BigInt(30 + i), 64).endCell()
+      );
+      expect(exitCodeOf(findTx(spam.transactions, pos.address, Opcodes.POS_ROTATE_ROOT)!)).toBe(
+        ErrorCodes.ERR_INSUFFICIENT_GAS
+      );
+    }
+    const posAfter = BigInt((await bc.getContract(pos.address)).balance as any);
+    expect(posAfter).toBeGreaterThanOrEqual(posBefore);
+
+    const rootB = bufToUint256(keyB.root);
+    const seedB = bufToUint256(keyB.pkSeed);
+    const vu = BASE_NOW + 120;
+    const rotSig = keyA.sign(
+      0,
+      vu,
+      computeMsgHashForAddress(
+        pos.address,
+        NETWORK_ID,
+        0,
+        vu,
+        hashRotateRootPayload(40n, rootB, seedB, keyB.height, 0n)
+      )
+    );
+    const rotOk = await pos.sendRotateRoot(owner.getSender(), 300_000_000n, {
+      opId: 40n,
+      newXmssRoot: rootB,
+      newPkSeed: seedB,
+      newHeight: keyB.height,
+      newTep911BackupHash: 0n,
+      sig: rotSig,
+    });
+    expect(exitCodeOf(findTx(rotOk.transactions, pos.address, Opcodes.POS_ROTATE_ROOT)!)).toBe(0);
+    expect((await pos.getPqState()).xmssRoot).toBe(rootB);
+  });
+
+  it('M-2: UserPosition rotation A->B succeeds and B->A retired-root replay is rejected with ERR_INVALID_PARAM', async () => {
+    const h = await setupPosHarness();
+    const { bc, owner, key: keyA, pos } = h;
+    const keyB = makeKey('m2-rot-b', 4, [0]);
+    const rootA = bufToUint256(keyA.root);
+    const seedA = bufToUint256(keyA.pkSeed);
+    const rootB = bufToUint256(keyB.root);
+    const seedB = bufToUint256(keyB.pkSeed);
+    const vu = BASE_NOW + 120;
+
+    const sigB = keyA.sign(
+      0,
+      vu,
+      computeMsgHashForAddress(
+        pos.address,
+        NETWORK_ID,
+        0,
+        vu,
+        hashRotateRootPayload(60n, rootB, seedB, keyB.height, 0n)
+      )
+    );
+    const rotAB = await pos.sendRotateRoot(owner.getSender(), 300_000_000n, {
+      opId: 60n,
+      newXmssRoot: rootB,
+      newPkSeed: seedB,
+      newHeight: keyB.height,
+      newTep911BackupHash: 0n,
+      sig: sigB,
+    });
+    expect(exitCodeOf(findTx(rotAB.transactions, pos.address, Opcodes.POS_ROTATE_ROOT)!)).toBe(0);
+    expect((await pos.getPqState()).xmssRoot).toBe(rootB);
+
+    const sigA = keyB.sign(
+      0,
+      vu,
+      computeMsgHashForAddress(
+        pos.address,
+        NETWORK_ID,
+        0,
+        vu,
+        hashRotateRootPayload(61n, rootA, seedA, keyA.height, 0n)
+      )
+    );
+    const rotBA = await pos.sendRotateRoot(owner.getSender(), 300_000_000n, {
+      opId: 61n,
+      newXmssRoot: rootA,
+      newPkSeed: seedA,
+      newHeight: keyA.height,
+      newTep911BackupHash: 0n,
+      sig: sigA,
+    });
+    expect(exitCodeOf(findTx(rotBA.transactions, pos.address, Opcodes.POS_ROTATE_ROOT)!)).toBe(
+      ErrorCodes.ERR_INVALID_PARAM
+    );
+    const pqAfter = await pos.getPqState();
+    expect(pqAfter.xmssRoot).toBe(rootB);
+    expect(pqAfter.slots[0].nextLeaf).toBe(0); // rejected before step-0 leaf consumed
+  });
+
+  it('M-3: OP_EMERGENCY_EXIT_REQ succeeds even when the EWMA circuit breaker would trip / already blocked a normal withdraw', async () => {
+    const env = await setupPoolWorld({ market: { ...MARKET_TON_USDT, cbGammaWad: 150_000_000_000_000_000n } });
+    const { bc, pool } = env;
+    const alice = await bc.treasury('m3-alice');
+    await mint(env, env.colMaster, alice.address, 1_000n * pow10(9), 1n);
+    await sendDepositCol(env, alice, 1_000n * pow10(9), 10n);
+    const key = makeKey('m3-alice-pos', 4, [0, 1, 2, 3]);
+    const pos = await initUserPos(env, env.pool.address, alice, key);
+    const psBefore = await pos.getPositionState();
+    expect(psBefore.colShares).toBeGreaterThan(0n);
+
+    // Normal col withdrawal (100% of TVL) trips the 15% outflow CB and returns shares via NACK.
+    const wdShares = psBefore.colShares;
+    const wdVu = bc.now! + 120;
+    const wdSig = key.sign(
+      0,
+      wdVu,
+      computeMsgHashForAddress(
+        pos.address,
+        NETWORK_ID,
+        0,
+        wdVu,
+        hashWithdrawColPayload(20n, wdShares, alice.address, 0n)
+      )
+    );
+    await pos.sendWithdrawCol(alice.getSender(), 400_000_000n, {
+      opId: 20n,
+      shares: wdShares,
+      recipient: alice.address,
+      minAssetsOut: 0n,
+      sig: wdSig,
+    });
+    const psAfterNack = await pos.getPositionState();
+    expect(psAfterNack.colShares).toBe(wdShares);
+    expect(psAfterNack.pendingWdCol).toBe(0n);
+    expect(psAfterNack.activeOpKind).toBe(0);
+
+    // Emergency exit for the same full amount bypasses the trip gate but updates EWMA cleanly.
+    const exitVu = bc.now! + 120;
+    const exitSig = key.sign(
+      1,
+      exitVu,
+      computeMsgHashForAddress(
+        pos.address,
+        NETWORK_ID,
+        1,
+        exitVu,
+        hashEmergencyExitPayload(21n, true, wdShares, alice.address, 0n)
+      )
+    );
+    const exitRes = await pos.sendEmergencyExit(alice.getSender(), 400_000_000n, {
+      opId: 21n,
+      isCol: true,
+      shares: wdShares,
+      recipient: alice.address,
+      minAssetsOut: 0n,
+      sig: exitSig,
+    });
+    expect(exitCodeOf(findTx(exitRes.transactions, pos.address, Opcodes.POS_EMERGENCY_EXIT)!)).toBe(0);
+    expect((await pos.getPositionState()).colShares).toBe(0n);
+    const colCb = await pool.getCollateralCircuitBreakerState();
+    expect(colCb.outflowEwmaCol).toBeGreaterThan(0n);
+  });
+
+  it('L-1: OP_POOL_SKIM_EXCESS incrementally drains 70 stale recentSettled entries across repeated calls', async () => {
+    const env = await setupPoolWorld();
+    const { bc, pool } = env;
+    const alice = await bc.treasury('l1-alice');
+    await mint(env, env.loanMaster, alice.address, 1_000n, 1n); // deploy alice loan wallet
+    await mint(env, env.loanMaster, pool.address, 10_000n, 2n); // back claims
+
+    for (let i = 0; i < 70; i++) {
+      const low = await sendRawIsolated(
+        bc,
+        env.poolLoanJW,
+        pool.address,
+        50_000_000n,
+        packNotification(BigInt(2000 + i), 1n, alice.address, packSupplyFwd(BigInt(2000 + i), alice.address))
+      );
+      expect(exitCodeOf(findTx(low.transactions, pool.address, Opcodes.JETTON_TRANSFER_NOTIFICATION)!)).toBe(0);
+      const claim = await pool.sendClaimRefund(alice.getSender(), 150_000_000n, BigInt(3000 + i), false);
+      expect(exitCodeOf(findTx(claim.transactions, pool.address, Opcodes.POOL_CLAIM_REFUND)!)).toBe(0);
+    }
+    expect(await pool.getRecentSettledCount()).toBe(70);
+
+    bc.now! += 121;
+    const actualL = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, pool.address);
+    const firstSkim = await pool.sendSkimExcess(
+      env.guardian.getSender(),
+      50_000_000n,
+      4001n,
+      1n,
+      actualL,
+      env.poolLoanJW,
+      false
+    );
+    expect(exitCodeOf(findTx(firstSkim.transactions, pool.address, Opcodes.POOL_SKIM_EXCESS)!)).toBe(0);
+    expect(await pool.getRecentSettledCount()).toBe(6);
+    expect(await pool.getSettledArchiveCount()).toBe(64);
+    expect((await pool.getPoolState()).rReserve).toBe(0n);
+
+    const secondSkim = await pool.sendSkimExcess(
+      env.guardian.getSender(),
+      50_000_000n,
+      4002n,
+      1n,
+      actualL,
+      env.poolLoanJW,
+      false
+    );
+    expect(exitCodeOf(findTx(secondSkim.transactions, pool.address, Opcodes.POOL_SKIM_EXCESS)!)).toBe(0);
+    expect(await pool.getRecentSettledCount()).toBe(0);
+    expect(await pool.getSettledArchiveCount()).toBe(70);
+    expect((await pool.getPoolState()).rReserve).toBe(1n);
+
+    // R-2/R-3: archive is TTL-bounded; expired entries prune incrementally (up to 64 per SKIM)
+    // without requiring settledArchive to be empty for SKIM to succeed.
+    bc.now! += 86401;
+    const thirdSkim = await pool.sendSkimExcess(
+      env.guardian.getSender(),
+      50_000_000n,
+      4003n,
+      1n,
+      actualL,
+      env.poolLoanJW,
+      false
+    );
+    expect(exitCodeOf(findTx(thirdSkim.transactions, pool.address, Opcodes.POOL_SKIM_EXCESS)!)).toBe(0);
+    expect(await pool.getSettledArchiveCount()).toBe(6);
+    const fourthSkim = await pool.sendSkimExcess(
+      env.guardian.getSender(),
+      50_000_000n,
+      4004n,
+      1n,
+      actualL,
+      env.poolLoanJW,
+      false
+    );
+    expect(exitCodeOf(findTx(fourthSkim.transactions, pool.address, Opcodes.POOL_SKIM_EXCESS)!)).toBe(0);
+    expect(await pool.getSettledArchiveCount()).toBe(0);
+  });
+
+  it('L-2: stale escrowLiq timeout recovery refunds payer to refundL and unblocks skim', async () => {
+    const env = await setupPoolWorld();
+    const { bc, pool } = env;
+    const bob = await bc.treasury('l2-bob');
+    const liq = await bc.treasury('l2-liq');
+    const bobHash = addrHashBigInt(bob.address);
+    const liqHash = addrHashBigInt(liq.address);
+    const amt = 1_000_000n;
+    await mint(env, env.loanMaster, pool.address, 5_000_000n, 1n);
+
+    const notif = await sendFirstTxAndStop(
+      bc,
+      env.poolLoanJW,
+      pool.address,
+      300_000_000n,
+      packNotification(20n, amt, liq.address, packRepayFwd(20n, bob.address))
+    );
+    expect(exitCodeOf(notif)).toBe(0);
+    expect((await pool.getEscrowCounts()).escrowLiq).toBe(1);
+
+    // Early timeout recovery rejected with ERR_LOCK_NOT_EXPIRED
+    const early = await pool.sendLockExpiredNotify(env.deployer.getSender(), 50_000_000n, 20n, bobHash);
+    expect(exitCodeOf(findTx(early.transactions, pool.address, Opcodes.LOCK_EXPIRED_NOTIFY)!)).toBe(
+      ErrorCodes.ERR_LOCK_NOT_EXPIRED
+    );
+    expect((await pool.getEscrowCounts()).escrowLiq).toBe(1);
+
+    bc.now! += 121;
+    const recover = await pool.sendLockExpiredNotify(env.deployer.getSender(), 50_000_000n, 20n, bobHash);
+    expect(exitCodeOf(findTx(recover.transactions, pool.address, Opcodes.LOCK_EXPIRED_NOTIFY)!)).toBe(0);
+    expect((await pool.getEscrowCounts()).escrowLiq).toBe(0);
+    expect((await pool.getRefundBalances(liqHash)).refundL).toBe(amt);
+    expect((await pool.getRefundBalances(liqHash)).refundC).toBe(0n);
+
+    const actualL = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, pool.address);
+    const skim = await pool.sendSkimExcess(
+      env.guardian.getSender(),
+      50_000_000n,
+      21n,
+      1n,
+      actualL,
+      env.poolLoanJW,
+      false
+    );
+    expect(exitCodeOf(findTx(skim.transactions, pool.address, Opcodes.POOL_SKIM_EXCESS)!)).toBe(0);
+
+    const before = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, liq.address);
+    const claim = await pool.sendClaimRefund(liq.getSender(), 150_000_000n, 22n, false);
+    expect(exitCodeOf(findTx(claim.transactions, pool.address, Opcodes.POOL_CLAIM_REFUND)!)).toBe(0);
+    const after = await getJettonBalance(bc, env.loanMaster, codes.jettonWallet, liq.address);
+    expect(after - before).toBe(amt);
+  });
+
+  it('M-1 deploy guards: resolveInitialSecurityGuards is calibrated non-zero and IsolatedPool.createFromConfig accepts it while legacy default stays zero', async () => {
+    const g0 = resolveInitialSecurityGuards(DEFAULT_MARKET_CAPS[0]);
+    expect(g0).toEqual({
+      maxPriceJumpBps: 2000,
+      anchorColPriceWad: 0n,
+      anchorLoanPriceWad: 0n,
+      maxSingleBorrow: 5_000n * pow10(6),
+      maxSingleWithdraw: 0n,
+      badDebtAutoPauseBps: 500,
+    });
+    const g2 = resolveInitialSecurityGuards(DEFAULT_MARKET_CAPS[2]);
+    expect(g2.maxSingleBorrow).toBe(1_000n * pow10(9));
+    expect(g2.badDebtAutoPauseBps).toBe(500);
+
+    const env = await setupPoolWorld();
+    expect(await env.pool.getSecurityGuards()).toEqual({
+      maxPriceJumpBps: 0,
+      anchorColPriceWad: 0n,
+      anchorLoanPriceWad: 0n,
+      maxSingleBorrow: 0n,
+      maxSingleWithdraw: 0n,
+      badDebtAutoPauseBps: 0,
+    });
+    const guardedPool = env.bc.openContract(
+      IsolatedPool.createFromConfig(
+        {
+          market: MARKET_TON_USDT,
+          guardianAddr: env.guardian.address,
+          oracleAddr: env.oracle.address,
+          deployerAddr: env.deployer.address,
+          userPosCode: codes.pos,
+          initialLastAccrualTs: env.bc.now!,
+          initialRStarWad: 100_000_000_000_000_000n,
+          initialSecurityGuards: g0,
+        },
+        codes.pool
+      )
+    );
+    await guardedPool.sendDeploy(env.deployer.getSender(), 300_000_000n);
+    expect(await guardedPool.getSecurityGuards()).toEqual(g0);
   });
 });

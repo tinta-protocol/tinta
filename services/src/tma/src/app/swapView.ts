@@ -1,7 +1,7 @@
 /**
  * STON.fi Swap view for the standalone Aegis Exchange App.
  *
- * Swiss two-column layout: real pair price history (TonAPI / DeFiLlama) on the left
+ * Swiss two-column layout: real pair price history (GeckoTerminal) on the left
  * (`drawPoolChart`) and a sticky `.glass-card.order-ticket-card` on the right.
  * All DOM is built through the CSP-safe helpers in `./dom`: zero markup-string
  * sinks, zero inline styles, zero external CDNs. Quotes are debounced (300 ms) and
@@ -32,7 +32,7 @@ import type {
 import type { TonConnectRequest } from '../walletAdapter';
 import { sanitizeAmountInput } from '../sanitize';
 import { buildTokenIcon } from '../tokenIcons';
-import { el, button, buildChevronSvg, setChildren } from './dom';
+import { el, button, buildArrowSvg, setChildren } from './dom';
 import { tonviewerAddressUrl } from './onchainHistory';
 import { friendlyWalletError } from './tradeView';
 import {
@@ -58,10 +58,16 @@ const SWAP_GRAM_GAS_RESERVE = 0.5;
 
 const SWAP_QUOTE_DEBOUNCE_MS = 300;
 const SWAP_SLIPPAGE_OPTIONS = [0.5, 1, 2] as const;
-const SWAP_TOKEN_IDS: readonly StonFiTokenId[] = ['GRAM', 'USDT', 'tsTON'];
+const SWAP_TOKEN_IDS: readonly StonFiTokenId[] = ['GRAM', 'USDT', 'tsTON', 'STON'];
 
 export type SwapChartTimeframe = '24h' | '7d' | '30d';
-export type SwapPairId = 'GRAM/USDT' | 'tsTON/USDT' | 'tsTON/GRAM';
+export type SwapPairId =
+  | 'GRAM/USDT'
+  | 'tsTON/USDT'
+  | 'tsTON/GRAM'
+  | 'STON/USDT'
+  | 'STON/GRAM'
+  | 'tsTON/STON';
 export type SwapUiMode = 'mainnet' | 'testnet' | 'demo';
 
 export interface SwapReceipt {
@@ -118,8 +124,9 @@ export interface SwapViewContext {
   showToast(message: string): void;
   rerender(): void;
   fetchPriceHistory(
-    marketId: number,
-    timeframe: SwapChartTimeframe
+    pairId: SwapPairId,
+    timeframe: SwapChartTimeframe,
+    options?: { throwOnError?: boolean }
   ): Promise<LivePriceHistoryResult | null>;
 }
 
@@ -127,13 +134,21 @@ interface SwapPairMeta {
   id: SwapPairId;
   base: StonFiTokenId;
   quote: StonFiTokenId;
-  marketId: number;
+  /** False when no direct STON.fi OHLCV pool exists (e.g. tsTON/STON cross). */
+  chartSupported: boolean;
 }
 
 const SWAP_PAIRS: readonly SwapPairMeta[] = [
-  { id: 'GRAM/USDT', base: 'GRAM', quote: 'USDT', marketId: 0 },
-  { id: 'tsTON/USDT', base: 'tsTON', quote: 'USDT', marketId: 1 },
-  { id: 'tsTON/GRAM', base: 'tsTON', quote: 'GRAM', marketId: 2 },
+  { id: 'GRAM/USDT', base: 'GRAM', quote: 'USDT', chartSupported: true },
+  { id: 'tsTON/USDT', base: 'tsTON', quote: 'USDT', chartSupported: true },
+  { id: 'tsTON/GRAM', base: 'tsTON', quote: 'GRAM', chartSupported: true },
+  // STON pairs use namespaced swap pool keys (`swap:${pairId}:${timeframe}`),
+  // completely decoupled from lending market IDs 0..2:
+  // STON/USDT pool EQBbsMjyLRj-xJE4eqMbtgABvPq34TF_hwiAGEAUGUb5sNGO,
+  // STON/GRAM pool EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt.
+  { id: 'STON/USDT', base: 'STON', quote: 'USDT', chartSupported: true },
+  { id: 'STON/GRAM', base: 'STON', quote: 'GRAM', chartSupported: true },
+  { id: 'tsTON/STON', base: 'tsTON', quote: 'STON', chartSupported: false },
 ];
 
 const SWAP_CHART_TIMEFRAMES: ReadonlyArray<{
@@ -178,7 +193,10 @@ export function swapPairForTokens(
       (pair.base === offer && pair.quote === ask) ||
       (pair.base === ask && pair.quote === offer)
   );
-  return found ?? SWAP_PAIRS[0]!;
+  if (!found) {
+    throw new RangeError(`Unsupported swap pair: ${offer}/${ask}`);
+  }
+  return found;
 }
 
 export function resolveSwapPairLiveRate(
@@ -191,18 +209,31 @@ export function resolveSwapPairLiveRate(
   const ton = snapshot.TON?.priceUsd;
   const tston = snapshot.tsTON?.priceUsd;
   const usdt = snapshot.USDT?.priceUsd ?? 1;
+  const ston = snapshot.stonUsd ?? snapshot.STON?.priceUsd;
   if (pairId === 'GRAM/USDT') {
     return valid(ton) && valid(usdt) ? ton / usdt : null;
   }
   if (pairId === 'tsTON/USDT') {
     return valid(tston) && valid(usdt) ? tston / usdt : null;
   }
-  return valid(tston) && valid(ton) ? tston / ton : null;
+  if (pairId === 'tsTON/GRAM') {
+    return valid(tston) && valid(ton) ? tston / ton : null;
+  }
+  if (pairId === 'STON/USDT') {
+    return valid(ston) && valid(usdt) ? ston / usdt : null;
+  }
+  if (pairId === 'STON/GRAM') {
+    return valid(ston) && valid(ton) ? ston / ton : null;
+  }
+  return valid(tston) && valid(ston) ? tston / ston : null;
 }
 
 function formatSwapPairRate(pairId: SwapPairId, rate: number | null): string {
   if (rate === null || !Number.isFinite(rate) || rate <= 0) return '—';
-  if (pairId === 'tsTON/GRAM') return `${rate.toFixed(4)} GRAM`;
+  const pair = SWAP_PAIRS.find((entry) => entry.id === pairId);
+  if (pair && pair.quote !== 'USDT') {
+    return `${rate.toFixed(4)} ${displayTokenSymbol(pair.quote)}`;
+  }
   return fmtPriceUsd(rate);
 }
 
@@ -215,7 +246,12 @@ function tokenUsdPrice(
     return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : 1;
   }
   if (!snapshot) return null;
-  const price = token === 'GRAM' ? snapshot.TON?.priceUsd : snapshot.tsTON?.priceUsd;
+  const price =
+    token === 'GRAM'
+      ? snapshot.TON?.priceUsd
+      : token === 'STON'
+        ? snapshot.stonUsd ?? snapshot.STON?.priceUsd
+        : snapshot.tsTON?.priceUsd;
   return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
 }
 
@@ -224,9 +260,12 @@ function tokenIconSymbol(token: StonFiTokenId): string {
   return token === 'GRAM' ? 'TON' : token;
 }
 
-function walletBalanceKey(token: StonFiTokenId): 'ton' | 'usdt' | 'tston' {
+function walletBalanceKey(
+  token: StonFiTokenId
+): 'ton' | 'usdt' | 'tston' | 'ston' {
   if (token === 'GRAM') return 'ton';
   if (token === 'USDT') return 'usdt';
+  if (token === 'STON') return 'ston';
   return 'tston';
 }
 
@@ -271,13 +310,13 @@ function errorMessage(err: unknown, fallback: string): string {
 }
 
 function sourceDisplay(source: string | undefined): string {
-  if (!source) return 'TonAPI / DeFiLlama';
+  if (!source) return 'STON.fi · Live';
   return source
     .split('+')
     .map((part) => {
       const normalized = part.trim().toLowerCase();
-      if (normalized === 'tonapi') return 'TonAPI';
-      if (normalized === 'defillama') return 'DeFiLlama';
+      if (normalized === 'geckoterminal') return 'STON.fi · Live';
+      if (normalized === 'stonfi') return 'STON.fi';
       if (normalized === 'demo') return 'Demo model';
       return part.trim();
     })
@@ -343,16 +382,31 @@ function historySeries(result: LivePriceHistoryResult | null): PoolChartPoint[] 
     ) {
       continue;
     }
-    points.push({
+    const mapped: PoolChartPoint = {
       timestampSec: point.timestampSec,
       tvlUsd: 0,
       netFlowUsd: 0,
-      volumeUsd: 0,
+      volumeUsd:
+        typeof point.volumeUsd === 'number' &&
+        Number.isFinite(point.volumeUsd) &&
+        point.volumeUsd >= 0
+          ? point.volumeUsd
+          : 0,
       supplyAprPct: 0,
       borrowAprPct: 0,
       priceUsd: point.price,
       utilizationPct: 0,
-    });
+    };
+    if (typeof point.open === 'number' && Number.isFinite(point.open) && point.open > 0) {
+      mapped.openUsd = point.open;
+    }
+    if (typeof point.high === 'number' && Number.isFinite(point.high) && point.high > 0) {
+      mapped.highUsd = point.high;
+    }
+    if (typeof point.low === 'number' && Number.isFinite(point.low) && point.low > 0) {
+      mapped.lowUsd = point.low;
+    }
+    points.push(mapped);
   }
   return points;
 }
@@ -477,7 +531,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
         : null;
     };
     void ctx
-      .fetchPriceHistory(pair.marketId, timeframe)
+      .fetchPriceHistory(pair.id, timeframe, { throwOnError: true })
       .then((res) => {
         if (requestGeneration !== swapHistoryGeneration || ctx.mode() !== requestMode) {
           return;
@@ -531,7 +585,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     if (fetching) {
       setChartOverlay(
         ctx.tr('Загрузка истории…', 'Loading history…'),
-        ctx.tr('Реальные цены · TonAPI / DeFiLlama', 'Real prices · TonAPI / DeFiLlama'),
+        ctx.tr('Реальные цены · STON.fi · Live', 'Real prices · STON.fi · Live'),
         true
       );
     } else if (failed && !hasValidCache) {
@@ -540,6 +594,15 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
         ctx.tr(
           'Не удалось загрузить историю цен для этой пары — повторим попытку автоматически',
           'Could not load price history for this pair — retrying automatically'
+        ),
+        true
+      );
+    } else if (!pair.chartSupported) {
+      setChartOverlay(
+        ctx.tr('Прямой график пула недоступен', 'Direct pool chart unavailable'),
+        ctx.tr(
+          'Для этой пары нет прямого пула OHLCV',
+          'No direct OHLCV pool is available for this pair'
         ),
         true
       );
@@ -655,7 +718,8 @@ function demoQuotePrice(ctx: SwapViewContext, token: StonFiTokenId): number {
   if (live !== null && Number.isFinite(live) && live > 0) return live;
   if (token === 'USDT') return 1;
   if (token === 'GRAM') return 0.74;
-  return 0.88;
+  if (token === 'tsTON') return 0.88;
+  return 0.3;
 }
 
 function decimalToUnitsString(value: number, decimals: number): string {
@@ -980,11 +1044,10 @@ function buildReceiptNode(ctx: SwapViewContext, receipt: SwapReceipt): HTMLEleme
   node.append(el('div', 'swap-receipt-title', receipt.title));
   if (receipt.detail) node.append(el('div', 'swap-receipt-detail', receipt.detail));
   if (receipt.explorerUrl) {
-    const link = el(
-      'a',
-      'swap-receipt-link',
-      receipt.explorerLabel ?? ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗')
-    );
+    const rawLabel = receipt.explorerLabel ?? ctx.tr('Открыть в Tonviewer', 'View on Tonviewer');
+    const label = rawLabel.replace(/\s*[\u2197\u2192]\s*$/u, '').trim();
+    const link = el('a', 'swap-receipt-link', label);
+    link.append(buildArrowSvg('up-right'));
     link.href = receipt.explorerUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -1325,7 +1388,7 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
       title: ctx.tr('Обмен отправлен', 'Swap sent'),
       detail: receiptDetail(simulation),
       ...(explorerUrl
-        ? { explorerUrl, explorerLabel: ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗') }
+        ? { explorerUrl, explorerLabel: ctx.tr('Открыть в Tonviewer', 'View on Tonviewer') }
         : {}),
       balanceUpdating: true,
       timeSec: Math.floor(Date.now() / 1000),
@@ -1396,7 +1459,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
     const pill = button(
       displayPairLabel(option.base, option.quote),
       `swap-pair-pill${active ? ' active' : ''}`,
-      `swap-pair-${option.marketId}`
+      `swap-pair-${option.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
     );
     pill.setAttribute('aria-pressed', active ? 'true' : 'false');
     pill.addEventListener('click', () => selectSwapPair(ctx, option));
@@ -1436,7 +1499,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
   const hoverReadout = el('span', 'swap-chart-hover-readout mono', '');
   hoverReadout.id = 'swapChartHoverReadout';
   hoverReadout.hidden = true;
-  const sourceTag = el('span', 'chart-source-tag', 'TonAPI / DeFiLlama');
+  const sourceTag = el('span', 'chart-source-tag', 'STON.fi · Live');
   sourceTag.id = 'swapChartSource';
   readout.append(pairLabel, rateEl, hoverReadout, sourceTag);
   card.append(readout);
@@ -1596,8 +1659,7 @@ function buildTokenPill(
   pill.setAttribute('aria-pressed', active ? 'true' : 'false');
   pill.append(
     buildTokenIcon(tokenIconSymbol(token), 'swap-token-icon', true),
-    el('span', undefined, displayTokenSymbol(token)),
-    buildChevronSvg('ink-chevron')
+    el('span', undefined, displayTokenSymbol(token))
   );
   pill.addEventListener('click', () => selectSwapToken(ctx, side, token));
   return pill;
@@ -1786,7 +1848,8 @@ function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
   const head = el('div', 'card-head swap-ticket-head');
   const titleWrap = el('div');
   const titleRow = el('div', 'row wrap swap-title-row');
-  const stonfiBadge = el('a', 'badge accent swap-stonfi-badge swap-stonfi-link', 'STON.fi ↗');
+  const stonfiBadge = el('a', 'badge accent swap-stonfi-badge swap-stonfi-link', 'STON.fi');
+  stonfiBadge.append(buildArrowSvg('up-right'));
   stonfiBadge.href = 'https://ston.fi';
   stonfiBadge.target = '_blank';
   stonfiBadge.rel = 'noopener noreferrer';

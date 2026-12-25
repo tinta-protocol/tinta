@@ -70,7 +70,7 @@ pub fn default_markets() -> Vec<MarketConfig> {
             u_star_wad: 850_000_000_000_000_000,
             alpha_bw_wad: 2_000_000_000_000_000_000,
             alpha_liq_wad: 1_000_000_000_000_000_000,
-            gamma_oracle_wad: 20_000_000_000_000_000,
+            gamma_oracle_wad: 250_000_000_000_000,
             t_max_bw: 60,
             t_max_liq: 120,
             delta_max_liq_wad: 20_000_000_000_000_000,
@@ -100,7 +100,7 @@ pub fn default_markets() -> Vec<MarketConfig> {
             u_star_wad: 880_000_000_000_000_000,
             alpha_bw_wad: 2_000_000_000_000_000_000,
             alpha_liq_wad: 1_000_000_000_000_000_000,
-            gamma_oracle_wad: 20_000_000_000_000_000,
+            gamma_oracle_wad: 250_000_000_000_000,
             t_max_bw: 60,
             t_max_liq: 120,
             delta_max_liq_wad: 15_000_000_000_000_000,
@@ -130,7 +130,7 @@ pub fn default_markets() -> Vec<MarketConfig> {
             u_star_wad: 920_000_000_000_000_000,
             alpha_bw_wad: 2_000_000_000_000_000_000,
             alpha_liq_wad: 1_000_000_000_000_000_000,
-            gamma_oracle_wad: 15_000_000_000_000_000,
+            gamma_oracle_wad: 250_000_000_000_000,
             t_max_bw: 60,
             t_max_liq: 120,
             delta_max_liq_wad: 10_000_000_000_000_000,
@@ -636,6 +636,13 @@ mod tests {
         assert_eq!(markets[1].loan_feed_id, 1);
         assert_eq!(markets[2].lltv_wad, 940_000_000_000_000_000);
         assert_eq!(markets[2].dust_loan_units, 10_000_000_000);
+        assert!(markets
+            .iter()
+            .all(|m| m.gamma_oracle_wad == 250_000_000_000_000));
+        assert_eq!(
+            crate::oracle::aggregator::AggregatorOptions::default().gamma_oracle_wad,
+            250_000_000_000_000
+        );
         assert!(market_config(3).is_err());
     }
 

@@ -74,11 +74,12 @@ pub use ton::registry::{
     build_gov_instant_pause_unsigned_body, build_gov_pause_preimage_cell,
     compute_gov_instant_pause_payload_hash, compute_gov_pause_now_payload_hash,
     compute_gov_pause_payload_hash, decode_jetton_data, decode_latest_market_version,
-    decode_market_version, decode_registry_info, decode_security_guards, InstantPauseProposal,
-    JettonData, LatestMarketVersion, MarketStatus, MarketVersion, ProtocolRegistryClient,
-    RegistryInfo, RegistryPool, RegistrySnapshot, ResolvedMarket, SecurityGuards, DOM_GOV,
-    OP_GOV_CANCEL, OP_GOV_EXECUTE, OP_GOV_INSTANT_PAUSE, OP_GOV_PAUSE_NOW, OP_GOV_QUEUE,
-    OP_GOV_REGISTER_MARKET, OP_GOV_ROTATE_GUARDIAN, OP_GOV_UNPAUSE,
+    decode_market_version, decode_registry_info, decode_security_guards,
+    resolve_registry_markets_selected, InstantPauseProposal, JettonData, LatestMarketVersion,
+    MarketStatus, MarketVersion, ProtocolRegistryClient, RegistryInfo, RegistryPool,
+    RegistrySnapshot, ResolvedMarket, SecurityGuards, CANONICAL_MARKET_IDS, DOM_GOV,
+    MAX_REGISTRY_MARKETS, OP_GOV_CANCEL, OP_GOV_EXECUTE, OP_GOV_INSTANT_PAUSE, OP_GOV_PAUSE_NOW,
+    OP_GOV_QUEUE, OP_GOV_REGISTER_MARKET, OP_GOV_ROTATE_GUARDIAN, OP_GOV_UNPAUSE,
 };
 pub use u256::U256;
 

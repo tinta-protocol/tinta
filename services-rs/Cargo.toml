@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/aegis-core",
+    "crates/aegis-ohlcv",
     "crates/aegis-oracle-relayer",
     "crates/aegis-liquidator",
     "crates/aegis-indexer",
@@ -16,6 +17,7 @@ description = "Aegis TON-PQ pure-Rust production backend services"
 
 [workspace.dependencies]
 aegis-core = { path = "crates/aegis-core" }
+aegis-ohlcv = { path = "crates/aegis-ohlcv" }
 aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "matched-path", "query"] }

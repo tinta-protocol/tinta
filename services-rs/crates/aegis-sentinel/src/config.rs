@@ -28,6 +28,8 @@ pub const DEFAULT_CHECKPOINT_PATH: &str = "./data/sentinel-state.json";
 /// On-chain `MIN_STORAGE_RESERVE` (0.05 TON) used as the default 1:1 wTON
 /// backing buffer.
 pub const DEFAULT_MIN_WTON_RESERVE_NANO: u128 = 50_000_000;
+/// Dynamic off-chain market ceiling: markets 0..=31 are supported.
+pub const MAX_MARKET_COUNT: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PriceMode {
@@ -45,7 +47,8 @@ pub struct SentinelConfig {
     pub healthcheck_path: Option<PathBuf>,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
-    pub pool_addresses: [Option<TonAddress>; 3],
+    /// Dynamic marketId-indexed static pools (0..=31).
+    pub pool_addresses: Vec<Option<TonAddress>>,
     pub protocol_registry_address: Option<TonAddress>,
     pub guardian_timelock_address: Option<TonAddress>,
     pub wton_master_address: Option<TonAddress>,
@@ -337,30 +340,31 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
     };
     let wton_master_address = optional_basechain_env(env, "WTON_MASTER_ADDRESS")?;
 
-    let pool_names = [
-        "POOL_ADDRESS_MARKET_0",
-        "POOL_ADDRESS_MARKET_1",
-        "POOL_ADDRESS_MARKET_2",
-    ];
+    let pool_names: Vec<String> = (0..MAX_MARKET_COUNT)
+        .map(|i| format!("POOL_ADDRESS_MARKET_{i}"))
+        .collect();
     let values: Vec<String> = pool_names
         .iter()
         .map(|n| {
-            env.get(*n)
+            env.get(n)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         })
         .collect();
     let any = values.iter().any(|v| !v.is_empty());
-    let all = values.iter().all(|v| !v.is_empty());
-    if any && !all {
+    let core_all = (0..3).all(|i| !values[i].is_empty());
+    if any && !core_all {
         return Err(CoreError::Config(
             "POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set"
                 .to_string(),
         ));
     }
-    let mut pool_addresses: [Option<TonAddress>; 3] = [None, None, None];
-    if all {
+    let mut pool_addresses: Vec<Option<TonAddress>> = vec![None; MAX_MARKET_COUNT];
+    if any {
         for (i, raw) in values.iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
             pool_addresses[i] = Some(TonAddress::parse_basechain(raw).map_err(|e| {
                 CoreError::Config(format!("Environment variable {}: {e}", pool_names[i]))
             })?);
@@ -498,7 +502,7 @@ pub fn default_test_config(dir: &std::path::Path) -> SentinelConfig {
         healthcheck_path: None,
         rpc_endpoint: Some("https://toncenter.example.com/api/v2/jsonRPC".to_string()),
         rpc_api_key: None,
-        pool_addresses: [None, None, None],
+        pool_addresses: vec![None; MAX_MARKET_COUNT],
         protocol_registry_address: None,
         guardian_timelock_address: None,
         wton_master_address: None,
@@ -610,6 +614,26 @@ mod tests {
         ]);
         let cfg = load_sentinel_config(&e).unwrap();
         assert_eq!(cfg.static_pools().len(), 3);
+        // Optional market 3..31 pools are accepted when 0..2 are present.
+        let e4 = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("POOL_ADDRESS_MARKET_0", &format!("0:{}", "11".repeat(32))),
+            ("POOL_ADDRESS_MARKET_1", &format!("0:{}", "22".repeat(32))),
+            ("POOL_ADDRESS_MARKET_2", &format!("0:{}", "33".repeat(32))),
+            ("POOL_ADDRESS_MARKET_3", &format!("0:{}", "44".repeat(32))),
+            ("POOL_ADDRESS_MARKET_31", &format!("0:{}", "55".repeat(32))),
+        ]);
+        let cfg4 = load_sentinel_config(&e4).unwrap();
+        let pools4 = cfg4.static_pools();
+        assert_eq!(pools4.len(), 5);
+        assert!(pools4.iter().any(|(id, a)| *id == 3 && *a == TonAddress::new(0, [0x44; 32])));
+        assert!(pools4.iter().any(|(id, _)| *id == 31));
+        // Extra market without required canonical 0..2 is rejected.
+        let e_extra_only = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("POOL_ADDRESS_MARKET_3", &format!("0:{}", "44".repeat(32))),
+        ]);
+        assert!(load_sentinel_config(&e_extra_only).is_err());
         assert!(load_sentinel_config(&env(&[("MAX_LST_DEPEG_BPS", "20000")])).is_err());
         assert!(load_sentinel_config(&env(&[("MAX_ORACLE_AGE_SEC", "0")])).is_err());
     }

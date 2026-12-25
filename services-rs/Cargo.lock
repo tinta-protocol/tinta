@@ -69,6 +69,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-ohlcv"
+version = "0.1.0"
+dependencies = [
+ "aegis-core",
+ "async-trait",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "aegis-oracle-relayer"
 version = "0.1.0"
 dependencies = [

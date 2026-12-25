@@ -11,7 +11,7 @@ use aegis_core::address::canonicalize_basechain;
 use aegis_core::address::TonAddress;
 use aegis_core::alerts::{create_alert_dispatcher_from_env, AlertDispatcher, GasAlertSnapshot};
 use aegis_core::checkpoint::CheckpointStore;
-use aegis_core::daemon::{log_error, log_info, run_daemon_loop};
+use aegis_core::daemon::{log_error, log_info, log_warn, run_daemon_loop};
 use aegis_core::env::{
     parse_boolean_env, parse_checkpoint_path_env, parse_healthcheck_path_env, parse_host_env,
     parse_port_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env, EnvMap,
@@ -20,12 +20,14 @@ use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::http::{HttpTransport, UreqHttpTransport};
 use aegis_core::kyt::{KytConfig, KytGateway};
 use aegis_core::oracle::sources::system_now_sec;
-use aegis_core::ton::registry::{ProtocolRegistryClient, RegistrySnapshot};
+use aegis_core::ton::registry::{
+    resolve_registry_markets_selected, ProtocolRegistryClient, RegistrySnapshot,
+};
 use aegis_core::ton::rpc::{
     AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
 };
 use aegis_core::liquidation::{
-    market_config, scan_position, FeedSnapshot, PoolStateSnapshot, PositionSnapshot,
+    scan_position, FeedSnapshot, PoolStateSnapshot, PositionSnapshot,
 };
 use aegis_core::math::{to_assets_ceil, to_assets_floor, HF_INFINITE_WAD};
 use aegis_core::oracle::bundle::{load_feed_snapshots_from_file, load_feed_snapshots_with_epoch};
@@ -42,10 +44,11 @@ use tokio::net::TcpListener;
 
 use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
 use crate::state::{
-    create_default_indexer_state, create_empty_live_indexer_state, derive_indexer_alerts,
-    validate_indexer_state, DeviceSlotTelemetry, IndexerState, MarketTelemetry,
-    OracleProofTelemetry, PositionTelemetry, PqAccountMetadata, RegistryTelemetry,
-    SecurityGuardsTelemetry, UserAccountRecord, UserPositionRecord,
+    create_default_indexer_state, create_empty_live_indexer_state, create_empty_market_telemetry,
+    derive_indexer_alerts, market_config_for_offchain, validate_indexer_state,
+    DeviceSlotTelemetry, IndexerState, MarketTelemetry, OracleProofTelemetry,
+    PositionTelemetry, PqAccountMetadata, RegistryTelemetry, SecurityGuardsTelemetry,
+    UserAccountRecord, UserPositionRecord, MAX_MARKET_COUNT,
 };
 
 // ============================================================================
@@ -66,7 +69,8 @@ pub struct IndexerConfig {
     pub min_gas_reserve_nano: u128,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
-    pub pool_addresses: Option<[TonAddress; 3]>,
+    /// Configured static `(market_id, pool_address)` pairs (markets 0..=31).
+    pub pool_addresses: Option<Vec<(u16, TonAddress)>>,
     pub rate_limit_per_sec: f64,
     pub rate_limit_burst: f64,
     pub rate_limit_max_ips: usize,
@@ -245,22 +249,20 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
             ));
         }
     }
-    let names = [
-        "POOL_ADDRESS_MARKET_0",
-        "POOL_ADDRESS_MARKET_1",
-        "POOL_ADDRESS_MARKET_2",
-    ];
+    let names: Vec<String> = (0..MAX_MARKET_COUNT)
+        .map(|i| format!("POOL_ADDRESS_MARKET_{i}"))
+        .collect();
     let values: Vec<String> = names
         .iter()
         .map(|n| {
-            env.get(*n)
+            env.get(n)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         })
         .collect();
     let any = values.iter().any(|v| !v.is_empty());
-    let all = values.iter().all(|v| !v.is_empty());
-    if any && !all {
+    let core_all = (0..3).all(|i| !values[i].is_empty());
+    if any && !core_all {
         return Err(CoreError::Config(
             "POOL_ADDRESS_MARKET_0, POOL_ADDRESS_MARKET_1 and POOL_ADDRESS_MARKET_2 must all be set"
                 .to_string(),
@@ -276,22 +278,28 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
             "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
         ));
     }
-    if rpc_endpoint.is_some() && !all && protocol_registry_address.is_none() {
+    if rpc_endpoint.is_some() && !any && protocol_registry_address.is_none() {
         return Err(CoreError::Config(
             "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS".to_string(),
         ));
     }
-    if rpc_endpoint.is_none() && all {
+    if rpc_endpoint.is_none() && any {
         return Err(CoreError::Config(
             "POOL_ADDRESS_MARKET_0..2 require RPC_ENDPOINT".to_string(),
         ));
     }
-    let pool_addresses = if all {
-        Some([
-            TonAddress::parse_basechain(&values[0])?,
-            TonAddress::parse_basechain(&values[1])?,
-            TonAddress::parse_basechain(&values[2])?,
-        ])
+    let pool_addresses = if any {
+        let mut pairs = Vec::new();
+        for (i, raw) in values.iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            let addr = TonAddress::parse_basechain(raw).map_err(|e| {
+                CoreError::Config(format!("Environment variable {}: {e}", names[i]))
+            })?;
+            pairs.push((i as u16, addr));
+        }
+        Some(pairs)
     } else {
         None
     };
@@ -581,8 +589,11 @@ const MAX_POSITIONS_PER_POSITION_POLL: usize = 2000;
 
 pub struct RpcTelemetryFetcher {
     transport: Arc<dyn TonRpcTransport>,
-    pool_addresses: Mutex<[TonAddress; 3]>,
+    pool_addresses: Mutex<Vec<(u16, TonAddress)>>,
     registry_client: Option<ProtocolRegistryClient>,
+    /// Explicitly configured optional markets (3..=31) resolved from the
+    /// ProtocolRegistry in addition to canonical 0..=2 (M1).
+    optional_market_ids: BTreeSet<u16>,
     resolved_registry: Mutex<Option<RegistrySnapshot>>,
     min_gas_reserve_nano: u128,
     extra_gas_accounts: Vec<(String, TonAddress)>,
@@ -596,22 +607,65 @@ pub struct RpcTelemetryFetcher {
 }
 
 impl RpcTelemetryFetcher {
-    pub fn new(
+    pub fn new<I>(
         transport: Arc<dyn TonRpcTransport>,
-        pool_addresses: [TonAddress; 3],
+        pool_addresses: I,
+    ) -> CoreResult<Self>
+    where
+        I: IntoIterator<Item = TonAddress>,
+    {
+        let pairs: Vec<(u16, TonAddress)> = pool_addresses
+            .into_iter()
+            .enumerate()
+            .map(|(i, addr)| (i as u16, addr))
+            .collect();
+        Self::new_with_markets(transport, pairs)
+    }
+
+    /// Constructs a fetcher from explicit `(market_id, pool_address)` pairs
+    /// (markets 0..=31, gaps allowed).
+    pub fn new_with_markets(
+        transport: Arc<dyn TonRpcTransport>,
+        mut market_pools: Vec<(u16, TonAddress)>,
     ) -> CoreResult<Self> {
-        let subscriptions: Vec<PoolSubscription> = (0..3)
-            .map(|i| PoolSubscription {
-                market_id: i as u16,
-                pool_address: pool_addresses[i],
+        let mut seen = std::collections::BTreeSet::new();
+        for (market_id, _) in &market_pools {
+            if (*market_id as usize) >= MAX_MARKET_COUNT {
+                return Err(CoreError::Config(format!(
+                    "marketId {market_id} out of supported range 0..=31"
+                )));
+            }
+            if !seen.insert(*market_id) {
+                return Err(CoreError::Config(format!(
+                    "duplicate marketId {market_id} in static pool configuration"
+                )));
+            }
+        }
+        let optional_market_ids: BTreeSet<u16> = market_pools
+            .iter()
+            .filter_map(|(market_id, _)| {
+                if (3..MAX_MARKET_COUNT as u16).contains(market_id) {
+                    Some(*market_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        market_pools.sort_by_key(|(id, _)| *id);
+        let subscriptions: Vec<PoolSubscription> = market_pools
+            .iter()
+            .map(|(market_id, pool_address)| PoolSubscription {
+                market_id: *market_id,
+                pool_address: *pool_address,
             })
             .collect();
         let discovery =
             PositionDiscovery::new(transport.clone(), subscriptions, DiscoveryConfig::default())?;
         Ok(Self {
             transport,
-            pool_addresses: Mutex::new(pool_addresses),
+            pool_addresses: Mutex::new(market_pools),
             registry_client: None,
+            optional_market_ids,
             resolved_registry: Mutex::new(None),
             min_gas_reserve_nano: 0,
             extra_gas_accounts: Vec::new(),
@@ -624,7 +678,7 @@ impl RpcTelemetryFetcher {
     }
 
     /// Registry auto-discovery constructor: active/sunset pools for markets
-    /// `0, 1, 2` are resolved live from `ProtocolRegistry` on each fetch.
+    /// `0..=31` are resolved live from `ProtocolRegistry` on each fetch.
     pub fn new_with_registry(
         transport: Arc<dyn TonRpcTransport>,
         registry_address: TonAddress,
@@ -635,8 +689,9 @@ impl RpcTelemetryFetcher {
             PositionDiscovery::new(transport.clone(), Vec::new(), discovery_config.clone())?;
         Ok(Self {
             transport,
-            pool_addresses: Mutex::new([TonAddress::zero(); 3]),
+            pool_addresses: Mutex::new(Vec::new()),
             registry_client: Some(registry_client),
+            optional_market_ids: BTreeSet::new(),
             resolved_registry: Mutex::new(None),
             min_gas_reserve_nano: 0,
             extra_gas_accounts: Vec::new(),
@@ -648,6 +703,21 @@ impl RpcTelemetryFetcher {
         })
     }
 
+    /// Explicitly opts optional market ids (3..=31) into ProtocolRegistry
+    /// polling. Canonical markets 0..=2 are always polled; unlisted optional
+    /// markets are never queried, avoiding the 29x NotFound RPC storm (M1).
+    pub fn with_optional_markets<I>(mut self, market_ids: I) -> Self
+    where
+        I: IntoIterator<Item = u16>,
+    {
+        for market_id in market_ids {
+            if (3..MAX_MARKET_COUNT as u16).contains(&market_id) {
+                self.optional_market_ids.insert(market_id);
+            }
+        }
+        self
+    }
+
     pub fn with_protocol_registry(mut self, registry_address: TonAddress) -> CoreResult<Self> {
         self.registry_client =
             Some(ProtocolRegistryClient::new(self.transport.clone(), registry_address)?);
@@ -656,14 +726,15 @@ impl RpcTelemetryFetcher {
     }
 
     pub fn with_discovery_config(mut self, config: DiscoveryConfig) -> CoreResult<Self> {
-        let current = *self.pool_addresses.lock().unwrap();
+        let current = self.pool_addresses.lock().unwrap().clone();
         let subscriptions: Vec<PoolSubscription> = if self.registry_client.is_some() {
             Vec::new()
         } else {
-            (0..3)
-                .map(|i| PoolSubscription {
-                    market_id: i as u16,
-                    pool_address: current[i],
+            current
+                .iter()
+                .map(|(market_id, pool_address)| PoolSubscription {
+                    market_id: *market_id,
+                    pool_address: *pool_address,
                 })
                 .collect()
         };
@@ -745,21 +816,27 @@ impl RpcTelemetryFetcher {
     async fn resolve_pools(
         &self,
         refresh: bool,
-    ) -> CoreResult<([TonAddress; 3], Option<RegistrySnapshot>)> {
+    ) -> CoreResult<(Vec<(u16, TonAddress)>, Option<RegistrySnapshot>)> {
         if let Some(client) = &self.registry_client {
             let need = refresh || self.resolved_registry.lock().unwrap().is_none();
             if need {
-                let snapshot = client.resolve_markets(&[0, 1, 2]).await?;
-                let mut active = [TonAddress::zero(); 3];
-                let mut seen = [false; 3];
+                let snapshot = resolve_registry_markets_selected(
+                    client,
+                    self.optional_market_ids.iter().copied(),
+                    "aegis-indexer",
+                )
+                .await?;
+                let mut active: Vec<(u16, TonAddress)> = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
                 for m in &snapshot.markets {
-                    let idx = m.market_id as usize;
-                    if idx < 3 {
-                        active[idx] = m.active.pool_addr;
-                        seen[idx] = true;
+                    if (m.market_id as usize) < MAX_MARKET_COUNT
+                        && seen.insert(m.market_id)
+                    {
+                        active.push((m.market_id, m.active.pool_addr));
                     }
                 }
-                if !seen.iter().all(|v| *v) {
+                active.sort_by_key(|(id, _)| *id);
+                if !(0u16..3).all(|id| seen.contains(&id)) {
                     return Err(CoreError::Protocol(
                         "ProtocolRegistry did not resolve markets 0, 1 and 2".to_string(),
                     ));
@@ -768,10 +845,10 @@ impl RpcTelemetryFetcher {
                 *self.resolved_registry.lock().unwrap() = Some(snapshot);
             }
             let snapshot = self.resolved_registry.lock().unwrap().clone();
-            let active = *self.pool_addresses.lock().unwrap();
+            let active = self.pool_addresses.lock().unwrap().clone();
             Ok((active, snapshot))
         } else {
-            Ok((*self.pool_addresses.lock().unwrap(), None))
+            Ok((self.pool_addresses.lock().unwrap().clone(), None))
         }
     }
 
@@ -806,18 +883,40 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
             self.apply_registry_discovery_pools(snapshot).await?;
         }
         self.pool_cache.lock().unwrap().clear();
-        let mut clients = Vec::with_capacity(3);
-        for addr in active {
-            clients.push(AegisTonRpc::new(self.transport.clone(), addr, None, None)?);
+        let mut clients = Vec::with_capacity(active.len());
+        for (market_id, addr) in &active {
+            clients.push((
+                *market_id,
+                AegisTonRpc::new(self.transport.clone(), *addr, None, None)?,
+            ));
         }
-        let mut updates = Vec::with_capacity(3);
-        let mut gas: Vec<GasAlertSnapshot> = Vec::with_capacity(3 + self.extra_gas_accounts.len());
+        let mut updates = Vec::with_capacity(active.len());
+        let mut gas: Vec<GasAlertSnapshot> =
+            Vec::with_capacity(active.len() + self.extra_gas_accounts.len());
         let mut newest_epoch: Option<EpochTelemetry> = None;
-        for (idx, rpc) in clients.iter().enumerate() {
-            let pool = rpc.get_pool_state().await?;
-            let oracle = rpc.get_oracle_state().await?;
-            let escrow = rpc.get_escrow_counts().await?;
-            let cb = rpc.get_circuit_breaker_state().await?;
+        for (idx, (market_id, rpc)) in clients.iter().enumerate() {
+            let fetched = async {
+                let pool = rpc.get_pool_state().await?;
+                let oracle = rpc.get_oracle_state().await?;
+                let escrow = rpc.get_escrow_counts().await?;
+                let cb = rpc.get_circuit_breaker_state().await?;
+                let balance = rpc.get_address_balance().await?;
+                Ok::<_, CoreError>((pool, oracle, escrow, cb, balance))
+            }
+            .await;
+            let (pool, oracle, escrow, cb, balance) = match fetched {
+                Ok(v) => v,
+                Err(err) if *market_id >= 3 => {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "optional market {market_id} pool telemetry read failed: {err} — skipping optional market"
+                        ),
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let pool_snapshot = PoolStateSnapshot {
                 market_id: pool.market_id,
                 c_total: pool.c_total,
@@ -832,13 +931,13 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 paused: pool.paused,
             };
             self.store_cached_pool(
-                &active[idx].to_raw_string(),
+                &active[idx].1.to_raw_string(),
                 pool_snapshot,
                 oracle.clone(),
             );
-            if let Some(balance) = rpc.get_address_balance().await? {
+            if let Some(balance) = balance {
                 gas.push(GasAlertSnapshot {
-                    account: format!("pool-{idx}"),
+                    account: format!("pool-{market_id}"),
                     gas_reserve_nano: balance,
                     min_gas_reserve_nano: self.min_gas_reserve_nano,
                 });
@@ -855,7 +954,7 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 now_ts.saturating_sub(oracle.epoch_ts as u64)
             };
             updates.push((
-                idx as u16,
+                *market_id,
                 MarketPatch {
                     s_total: Some(pool.s_total.to_string()),
                     s_shares: Some(pool.s_shares.to_string()),
@@ -896,21 +995,47 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
         }
         // Optional getters polled after base getters so transports/mocks that
         // predate `getCapState` / `getSecurityGuards` fall back gracefully.
-        for (idx, rpc) in clients.iter().enumerate() {
+        for (market_id, rpc) in clients.iter() {
+            if !updates.iter().any(|(id, _)| id == market_id) {
+                continue;
+            }
             let cap = match rpc.get_cap_state().await {
                 Ok(c) => c,
                 // Malformed successful stack must never be silently masked
                 // as zero caps (SIM-L3); only missing getter/non-zero exit
                 // gracefully degrades inside get_cap_state.
-                Err(e) if e.to_string().contains("malformed stack") => return Err(e),
+                Err(e) if e.to_string().contains("malformed stack") => {
+                    if *market_id >= 3 {
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "optional market {market_id} cap state malformed: {e} — skipping optional getters"
+                            ),
+                        );
+                        continue;
+                    }
+                    return Err(e);
+                }
                 Err(_) => aegis_core::ton::stack::CapState::default(),
             };
             let guards = match rpc.get_security_guards_optional().await {
                 Ok(g) => g,
-                Err(e) if e.to_string().contains("malformed stack") => return Err(e),
+                Err(e) if e.to_string().contains("malformed stack") => {
+                    if *market_id >= 3 {
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "optional market {market_id} security guards malformed: {e} — skipping optional guards"
+                            ),
+                        );
+                        None
+                    } else {
+                        return Err(e);
+                    }
+                }
                 Err(_) => None,
             };
-            if let Some((_, patch)) = updates.iter_mut().find(|(id, _)| *id == idx as u16) {
+            if let Some((_, patch)) = updates.iter_mut().find(|(id, _)| id == market_id) {
                 patch.max_supply_cap = Some(cap.max_supply_cap.to_string());
                 patch.max_col_cap = Some(cap.max_col_cap.to_string());
                 patch.sunset_mode = Some(cap.sunset_mode);
@@ -971,25 +1096,38 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
         let mut out = Vec::new();
         for d in ordered {
             let market_id = d.market_id;
-            if market_id >= 3 {
+            if (market_id as usize) >= MAX_MARKET_COUNT {
                 continue;
             }
-            let Ok(market) = market_config(market_id) else {
+            let Some(market) = market_config_for_offchain(market_id) else {
+                aegis_core::daemon::log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "skipping risk scan for position in market {market_id}: no explicit risk/feed/decimals config (degraded fail-closed)"
+                    ),
+                );
                 continue;
             };
             let Ok(pos_addr) = TonAddress::parse_basechain(&d.position_address) else {
                 continue;
             };
+            let active_pool = active
+                .iter()
+                .find(|(id, _)| *id == market_id)
+                .map(|(_, addr)| *addr);
             // Resolve the originating pool (active V2 or sunset V1) per
             // position, never assuming the active pool for V1 sunset debt
             // (AUD2-M1).
             let expected_pool = if d.pool_address.trim().is_empty() {
-                active[market_id as usize]
+                let Some(addr) = active_pool else {
+                    continue;
+                };
+                addr
             } else {
                 let Ok(pool) = TonAddress::parse_basechain(&d.pool_address) else {
                     continue;
                 };
-                let active_match = pool == active[market_id as usize];
+                let active_match = active_pool == Some(pool);
                 let registry_match = registry_snapshot
                     .as_ref()
                     .map(|snap| {
@@ -1029,7 +1167,7 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                             .map(|s| s.pool_addr == expected_pool)
                             .unwrap_or(false)
                 }),
-                None => expected_pool != active[market_id as usize],
+                None => active_pool != Some(expected_pool),
             };
             let Ok(rpc) = AegisTonRpc::new(self.transport.clone(), expected_pool, None, None)
             else {
@@ -1373,7 +1511,7 @@ fn market_name_for(state: &IndexerState, market_id: u16) -> String {
         .iter()
         .find(|m| m.market_id == market_id)
         .map(|m| m.name.clone())
-        .or_else(|| market_config(market_id).ok().map(|m| m.name))
+        .or_else(|| market_config_for_offchain(market_id).map(|m| m.name))
         .unwrap_or_else(|| format!("Market {market_id}"))
 }
 
@@ -1855,6 +1993,7 @@ fn apply_jetton_metadata(state: &mut IndexerState, cfg: &JettonMetadataConfig) {
 fn build_oracle_proof_telemetry(
     path: &std::path::Path,
     fallback_epoch_id: &str,
+    market_ids: &[u16],
 ) -> CoreResult<(
     std::collections::BTreeMap<u16, OracleProofTelemetry>,
     std::collections::BTreeMap<u16, f64>,
@@ -1872,8 +2011,14 @@ fn build_oracle_proof_telemetry(
         .unwrap_or_else(|| fallback_epoch_id.to_string());
     let root_hex = bundle.root_hex();
     let mut out = std::collections::BTreeMap::new();
-    for market_id in 0u16..3 {
-        let Ok(market) = market_config(market_id) else {
+    for &market_id in market_ids {
+        let Some(market) = market_config_for_offchain(market_id) else {
+            aegis_core::daemon::log_warn(
+                "aegis-indexer",
+                &format!(
+                    "skipping dual oracle proof for market {market_id}: no explicit risk/feed config (degraded fail-closed)"
+                ),
+            );
             continue;
         };
         let (Some(col_feed), Some(loan_feed)) = (
@@ -1948,6 +2093,12 @@ impl IndexerDaemon {
                 }
             }
         };
+        if let Some(pools) = &config.pool_addresses {
+            let ids: Vec<u16> = pools.iter().map(|(id, _)| *id).collect();
+            if state.ensure_markets_for_ids(&ids) {
+                validate_indexer_state(&state)?;
+            }
+        }
         // Enforce the account cap on checkpoint load as well as during ticks.
         bound_accounts_map(&mut state, config.discovery_config.max_tracked_positions);
         apply_jetton_metadata(&mut state, &config.jetton_metadata);
@@ -2058,6 +2209,17 @@ impl IndexerDaemon {
                 let before_epoch_root_hex = state.epoch_root_hex.clone();
                 let mut registry_changed = false;
                 for (market_id, patch) in &batch.updates {
+                    if *market_id as usize >= MAX_MARKET_COUNT {
+                        aegis_core::daemon::log_warn(
+                            "aegis-indexer",
+                            &format!("ignoring telemetry for unsupported marketId {market_id}"),
+                        );
+                        continue;
+                    }
+                    if !state.markets.iter().any(|m| m.market_id == *market_id) {
+                        state.markets.push(create_empty_market_telemetry(*market_id));
+                        state.markets.sort_by_key(|m| m.market_id);
+                    }
                     if let Some(market) =
                         state.markets.iter_mut().find(|m| m.market_id == *market_id)
                     {
@@ -2080,6 +2242,13 @@ impl IndexerDaemon {
                         state.registry = Some(refreshed);
                     }
                     for rm in &snapshot.markets {
+                        if (rm.market_id as usize) >= MAX_MARKET_COUNT {
+                            continue;
+                        }
+                        if !state.markets.iter().any(|m| m.market_id == rm.market_id) {
+                            state.markets.push(create_empty_market_telemetry(rm.market_id));
+                            state.markets.sort_by_key(|m| m.market_id);
+                        }
                         if let Some(market) =
                             state.markets.iter_mut().find(|m| m.market_id == rm.market_id)
                         {
@@ -2190,8 +2359,15 @@ impl IndexerDaemon {
         }
         let mut feed_prices_usd: Option<std::collections::BTreeMap<u16, f64>> = None;
         if let Some(path) = &self.config.oracle_bundle_path {
-            let fallback_epoch = self.state.read().unwrap().epoch_id.clone();
-            let (proofs, prices) = build_oracle_proof_telemetry(path, &fallback_epoch)?;
+            let (fallback_epoch, market_ids) = {
+                let state = self.state.read().unwrap();
+                (
+                    state.epoch_id.clone(),
+                    state.markets.iter().map(|m| m.market_id).collect::<Vec<_>>(),
+                )
+            };
+            let (proofs, prices) =
+                build_oracle_proof_telemetry(path, &fallback_epoch, &market_ids)?;
             *self.oracle_proofs.write().unwrap() = proofs;
             feed_prices_usd = Some(prices);
         }
@@ -2326,8 +2502,10 @@ pub fn build_daemon_from_env(
             };
             let transport: Arc<dyn TonRpcTransport> =
                 Arc::new(ToncenterTransport::new(http, tc_cfg));
-            let mut fetcher = match config.pool_addresses {
-                Some(pools) => RpcTelemetryFetcher::new(transport.clone(), pools)?,
+            let mut fetcher = match &config.pool_addresses {
+                Some(pools) => {
+                    RpcTelemetryFetcher::new_with_markets(transport.clone(), pools.clone())?
+                }
                 None => RpcTelemetryFetcher::new_with_registry(
                     transport.clone(),
                     config.protocol_registry_address.ok_or_else(|| {
@@ -4134,6 +4312,88 @@ mod tests {
         }
     }
 
+    struct IndexerOptionalMarketErrorTransport {
+        inner: Arc<IndexerRegistryMock>,
+        fail_market: u16,
+        requested_markets: std::sync::Mutex<Vec<u16>>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for IndexerOptionalMarketErrorTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if *address == self.inner.registry && method == "getLatestMarketVersion" {
+                if let Some(StackValue::Int(i)) = stack.first() {
+                    if let Ok(mid) = i.to_u16() {
+                        self.requested_markets.lock().unwrap().push(mid);
+                        if mid == self.fail_market {
+                            return Err(CoreError::RpcTransport(format!(
+                                "optional market {mid} RPC error"
+                            )));
+                        }
+                    }
+                }
+            }
+            self.inner.run_get_method(address, method, stack).await
+        }
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            self.inner.send_boc(boc).await
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_optional_market_rpc_error_is_degraded_and_canonical_marks_succeed() {
+        let dir = tempdir().unwrap();
+        let mut cfg = base_config(dir.path());
+        let registry = TonAddress::new(0, [0x99; 32]);
+        cfg.protocol_registry_address = Some(registry);
+        cfg.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        let active = [
+            TonAddress::new(0, [0x11; 32]),
+            TonAddress::new(0, [0x21; 32]),
+            TonAddress::new(0, [0x31; 32]),
+        ];
+        let inner = Arc::new(IndexerRegistryMock {
+            registry,
+            active,
+            sunset: TonAddress::new(0, [0x12; 32]),
+        });
+        let transport = Arc::new(IndexerOptionalMarketErrorTransport {
+            inner,
+            fail_market: 3,
+            requested_markets: std::sync::Mutex::new(Vec::new()),
+        });
+        let now = 1_700_000_000u64;
+        let fetcher = RpcTelemetryFetcher::new_with_registry(
+            transport.clone(),
+            registry,
+            DiscoveryConfig::default(),
+        )
+        .unwrap()
+        .with_optional_markets([3u16])
+        .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let daemon = IndexerDaemon::new(cfg.clone(), Some(Arc::new(fetcher)), None).unwrap();
+        daemon.run_tick(now).await.unwrap();
+        let state = daemon.state_snapshot();
+        let reg = state.registry.as_ref().expect("registry telemetry");
+        assert_eq!(reg.markets.len(), 3);
+        assert_eq!(reg.markets[0].market_id, 0);
+        assert_eq!(reg.markets[1].market_id, 1);
+        assert_eq!(reg.markets[2].market_id, 2);
+        let requested = transport.requested_markets.lock().unwrap().clone();
+        assert!(requested.contains(&3), "optional market 3 must be probed");
+        assert!(requested.iter().all(|id| *id <= 3), "must not poll unconfigured 4..31: {requested:?}");
+        // Canonical markets 0..2 were still polled and updated even though
+        // optional market 3 returned an RPC error.
+        assert!(state.markets.iter().any(|m| m.market_id == 0));
+        assert!(state.markets.iter().any(|m| m.market_id == 1));
+        assert!(state.markets.iter().any(|m| m.market_id == 2));
+    }
+
     #[tokio::test]
     async fn registry_auto_discovery_enriches_api_registry_and_markets_with_guards() {
         let dir = tempdir().unwrap();
@@ -4856,6 +5116,137 @@ mod tests {
         assert_eq!(state.accounts[&owner].xmss_root_hex, "ef".repeat(32));
     }
 
+    #[tokio::test]
+    async fn config_and_fetcher_support_dynamic_market_three() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        for (i, byte) in [(0u16, "11"), (1, "22"), (2, "33"), (3, "44")] {
+            env.insert(
+                format!("POOL_ADDRESS_MARKET_{i}"),
+                format!("0:{}", byte.repeat(32)),
+            );
+        }
+        let cfg = load_indexer_config(&env).unwrap();
+        let pools = cfg.pool_addresses.as_ref().unwrap();
+        assert_eq!(pools.len(), 4);
+        assert!(pools
+            .iter()
+            .any(|(id, a)| *id == 3 && *a == TonAddress::new(0, [0x44; 32])));
+
+        // Optional extra market without 0..2 is rejected.
+        let mut partial = EnvMap::new();
+        partial.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        partial.insert(
+            "POOL_ADDRESS_MARKET_3".to_string(),
+            format!("0:{}", "44".repeat(32)),
+        );
+        assert!(load_indexer_config(&partial).is_err());
+
+        // Fetcher accepts market 3 and rejects out-of-range market 32.
+        struct Market3Transport;
+        #[async_trait]
+        impl TonRpcTransport for Market3Transport {
+            async fn run_get_method(
+                &self,
+                _address: &TonAddress,
+                method: &str,
+                _stack: Vec<aegis_core::ton::stack::StackValue>,
+            ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+                use aegis_core::ton::stack::StackValue;
+                let stack = match method {
+                    "getPoolState" => vec![
+                        StackValue::int(3),
+                        StackValue::bool(false),
+                        StackValue::bool(false),
+                        StackValue::int(1_000),
+                        StackValue::int(2_000),
+                        StackValue::int(500),
+                        StackValue::int(600),
+                        StackValue::int(10),
+                        StackValue::int(0),
+                        StackValue::int(100),
+                        StackValue::int(200),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ],
+                    "getOracleState" => vec![
+                        StackValue::int_u64(1042),
+                        StackValue::int(1_700_000_000),
+                        StackValue::int(7),
+                    ],
+                    "getEscrowCounts" => vec![
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(5),
+                    ],
+                    "getCircuitBreakerState" => vec![
+                        StackValue::int(1),
+                        StackValue::int(2),
+                        StackValue::int(3),
+                        StackValue::int(4),
+                        StackValue::int(3600),
+                        StackValue::int(5),
+                    ],
+                    _ => return Err(CoreError::Protocol(format!("unexpected {method}"))),
+                };
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: 0,
+                    stack,
+                    gas_used: None,
+                })
+            }
+            async fn send_boc(
+                &self,
+                _boc: &[u8],
+            ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+                Ok(aegis_core::ton::stack::SendBocResult {
+                    accepted: true,
+                    hash: None,
+                })
+            }
+            async fn get_address_balance(
+                &self,
+                _address: &TonAddress,
+            ) -> CoreResult<Option<u128>> {
+                Ok(Some(100_000_000))
+            }
+        }
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(Market3Transport);
+        let fetcher = RpcTelemetryFetcher::new_with_markets(
+            transport.clone(),
+            vec![
+                (0, TonAddress::new(0, [0x11; 32])),
+                (1, TonAddress::new(0, [0x22; 32])),
+                (2, TonAddress::new(0, [0x33; 32])),
+                (3, TonAddress::new(0, [0x44; 32])),
+            ],
+        )
+        .unwrap();
+        let batch = fetcher.fetch(1_700_000_010).await.unwrap();
+        assert_eq!(batch.updates.len(), 4);
+        let m3 = batch
+            .updates
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .expect("market 3 update");
+        assert_eq!(m3.1.s_total.as_deref(), Some("1000"));
+        assert_eq!(m3.1.quarantined_count, Some(0));
+        assert!(batch.gas.iter().any(|g| g.account == "pool-3"));
+        assert!(RpcTelemetryFetcher::new_with_markets(
+            transport,
+            vec![(32, TonAddress::zero())]
+        )
+        .is_err());
+    }
+
     #[test]
     fn pq_initialized_is_preserved_per_market_for_same_owner() {
         let mut state = create_empty_live_indexer_state(1_700_000_000);
@@ -4911,5 +5302,103 @@ mod tests {
             positions.iter().find(|p| p["marketId"] == 2).unwrap()["pqInitialized"],
             false
         );
+    }
+
+    #[tokio::test]
+    async fn m1_optional_market_pool_rpc_error_is_isolated_while_canonical_fails_closed() {
+        struct FailingPoolTransport {
+            fail_pool: TonAddress,
+        }
+        #[async_trait]
+        impl TonRpcTransport for FailingPoolTransport {
+            async fn run_get_method(
+                &self,
+                address: &TonAddress,
+                method: &str,
+                _stack: Vec<aegis_core::ton::stack::StackValue>,
+            ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+                use aegis_core::ton::stack::StackValue;
+                if *address == self.fail_pool && method == "getPoolState" {
+                    return Err(CoreError::RpcTransport("simulated pool timeout".to_string()));
+                }
+                let stack = match method {
+                    "getPoolState" => vec![
+                        StackValue::int(0),
+                        StackValue::bool(false),
+                        StackValue::bool(false),
+                        StackValue::int(1_000),
+                        StackValue::int(2_000),
+                        StackValue::int(500),
+                        StackValue::int(600),
+                        StackValue::int(10),
+                        StackValue::int(0),
+                        StackValue::int(100),
+                        StackValue::int(200),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ],
+                    "getOracleState" => vec![
+                        StackValue::int_u64(1042),
+                        StackValue::int(1_700_000_000),
+                        StackValue::int(7),
+                    ],
+                    "getEscrowCounts" => vec![
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                        StackValue::int(0),
+                    ],
+                    "getCircuitBreakerState" => vec![
+                        StackValue::int(1),
+                        StackValue::int(2),
+                        StackValue::int(3),
+                        StackValue::int(4),
+                        StackValue::int(3600),
+                        StackValue::int(5),
+                    ],
+                    _ => return Err(CoreError::Protocol(format!("unexpected {method}"))),
+                };
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: 0,
+                    stack,
+                    gas_used: None,
+                })
+            }
+            async fn send_boc(&self, _boc: &[u8]) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+                Ok(aegis_core::ton::stack::SendBocResult {
+                    accepted: true,
+                    hash: None,
+                })
+            }
+            async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
+                Ok(Some(100_000_000))
+            }
+        }
+        let p0 = TonAddress::new(0, [0x11; 32]);
+        let p1 = TonAddress::new(0, [0x22; 32]);
+        let p2 = TonAddress::new(0, [0x33; 32]);
+        let p3 = TonAddress::new(0, [0x44; 32]);
+
+        // Optional market 3 fails -> isolated, canonical [0,1,2] still succeed.
+        let fetcher_opt = RpcTelemetryFetcher::new_with_markets(
+            Arc::new(FailingPoolTransport { fail_pool: p3 }),
+            vec![(0, p0), (1, p1), (2, p2), (3, p3)],
+        )
+        .unwrap();
+        let batch = fetcher_opt.fetch(1_700_000_010).await.unwrap();
+        let mut ids: Vec<u16> = batch.updates.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0, 1, 2]);
+        assert!(!batch.gas.iter().any(|g| g.account == "pool-3"));
+
+        // Canonical market 1 fails -> propagates error (fail closed).
+        let fetcher_can = RpcTelemetryFetcher::new_with_markets(
+            Arc::new(FailingPoolTransport { fail_pool: p1 }),
+            vec![(0, p0), (1, p1), (2, p2)],
+        )
+        .unwrap();
+        let err = fetcher_can.fetch(1_700_000_010).await.unwrap_err();
+        assert!(err.to_string().contains("simulated pool timeout"), "{err}");
     }
 }
