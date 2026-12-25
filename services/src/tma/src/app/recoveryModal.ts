@@ -1,14 +1,12 @@
 /**
- * Proton Mail / 1Password-grade Key Recovery & Backup Modal.
+ * Tinta Quantum Key recovery & backup modal.
  *
- * Rendered as a centered full-screen overlay above the entire page (z-index 95).
- * Supports three modes:
- *   - mandatory-backup: un-ignorable gate shown on first key creation (no close
- *     button, backdrop click is swallowed, progress requires a saved copy +
- *     explicit confirmation).
- *   - backup: optional backup opened later from Settings (dismissible).
- *   - restore: restore from a `.json` recovery file, a `tinta-rk1:...` code or
- *     raw keystore JSON (dismissible).
+ * Rendered as a centered overlay above the app (z-index 200). Three modes:
+ *   - mandatory-backup: first-key backup gate (no close button, backdrop click
+ *     swallowed, progress requires a saved copy + explicit confirmation).
+ *   - backup: optional backup opened from Quantum Key (dismissible).
+ *   - restore: restore from a `.json` recovery file or a `tinta-rk1:...` code
+ *     (dismissible).
  *
  * CSP-safe by construction: every node is created through the pure helpers in
  * `./dom`, populated with `textContent` / explicit attributes only. There is
@@ -50,8 +48,6 @@ export interface RecoveryModalProps {
 /* ==========================================================================
    Pure recovery-code codec (Node + browser safe)
    ========================================================================== */
-
-const MASKED_RECOVERY_CODE = `${RECOVERY_CODE_PREFIX}••••••••••••`;
 
 interface BufferLike {
   readonly length: number;
@@ -197,8 +193,8 @@ export function decodeRecoveryCode(code: string): string | null {
 
 function buildRecoveryIconSvg(): SVGSVGElement {
   const svg = svgNode('svg', {
-    width: '22',
-    height: '22',
+    width: '20',
+    height: '20',
     viewBox: '0 0 24 24',
     fill: 'none',
     'aria-hidden': 'true',
@@ -227,11 +223,11 @@ function buildRecoveryIconSvg(): SVGSVGElement {
   return svg;
 }
 
-/* ==========================================================================
-   Backup panel (mandatory-backup + optional backup)
-   ========================================================================== */
-
 type Translate = (ru: string, en: string) => string;
+
+/* ==========================================================================
+   Backup view
+   ========================================================================== */
 
 function buildBackupPanel(
   props: RecoveryModalProps,
@@ -241,98 +237,51 @@ function buildBackupPanel(
   const panel = el('div', 'recovery-panel recovery-backup-panel');
   const savedFile = props.savedMethod === 'file';
   const savedCode = props.savedMethod === 'code';
+  const encodedCode =
+    typeof props.keystoreJson === 'string' && props.keystoreJson.length > 0
+      ? encodeRecoveryCode(props.keystoreJson)
+      : '';
 
-  // --- Method 1: encrypted recovery file ---
-  const fileCard = el('section', `recovery-method-card${savedFile ? ' saved' : ''}`);
-  fileCard.append(
-    el(
-      'div',
-      'recovery-method-tag',
-      tr('Способ 1 · Рекомендуется', 'Method 1 · Recommended')
-    ),
-    el(
-      'h3',
-      'recovery-method-title',
-      tr('Файл восстановления (.json)', 'Recovery file (.json)')
-    ),
-    el(
-      'p',
-      'recovery-method-desc',
-      tr(
-        'Зашифрованный AES-256-GCM файл. Сохраните на компьютер, флешку или в облачное хранилище.',
-        'Encrypted AES-256-GCM file. Keep it on your computer, a USB drive, or in cloud storage.'
-      )
-    )
-  );
+  // Side-by-side primary actions: download .json or copy the recovery code.
+  const actionsRow = el('div', 'recovery-actions-row');
   const downloadBtn = button(
-    savedFile
-      ? tr('Файл скачан ✓', 'File downloaded ✓')
-      : tr('Скачать tinta-recovery-key.json', 'Download tinta-recovery-key.json'),
+    tr('Скачать .json', 'Download .json'),
     `btn-glass recovery-method-btn${savedFile ? ' saved' : ''}`,
     'recoveryDownloadBtn'
   );
   downloadBtn.disabled = props.busy;
   downloadBtn.addEventListener('click', () => props.onDownloadFile());
-  fileCard.append(downloadBtn);
-  panel.append(fileCard);
-
-  // --- Method 2: copy-paste recovery code ---
-  const codeCard = el('section', `recovery-method-card${savedCode ? ' saved' : ''}`);
-  codeCard.append(
-    el(
-      'div',
-      'recovery-method-tag',
-      tr('Способ 2 · Менеджер паролей', 'Method 2 · Password manager')
-    ),
-    el('h3', 'recovery-method-title', tr('Код восстановления', 'Recovery code')),
-    el(
-      'p',
-      'recovery-method-desc',
-      tr(
-        'Скопируйте код в 1Password / Bitwarden / заметку с паролем или сохраните на бумаге.',
-        'Copy the code into 1Password / Bitwarden / a secure note, or write it down on paper.'
-      )
-    )
-  );
-
-  const encodedCode =
-    typeof props.keystoreJson === 'string' && props.keystoreJson.length > 0
-      ? encodeRecoveryCode(props.keystoreJson)
-      : '';
-  const revealed = props.codeRevealed && encodedCode.length > 0;
-  const codeBox = el('div', `recovery-code-box ${revealed ? 'revealed' : 'masked'}`);
-  const codeValue = el(
-    'code',
-    'recovery-code-value mono',
-    revealed ? encodedCode : MASKED_RECOVERY_CODE
-  );
-  const codeActions = el('div', 'recovery-code-actions');
-
-  const revealBtn = button(
-    props.codeRevealed ? tr('Скрыть', 'Hide') : tr('Показать', 'Show'),
-    'btn-glass sm recovery-code-toggle',
-    'recoveryRevealBtn'
-  );
-  revealBtn.disabled = props.busy;
-  revealBtn.setAttribute('aria-pressed', props.codeRevealed ? 'true' : 'false');
-  revealBtn.addEventListener('click', () => props.onToggleRevealCode());
 
   const copyBtn = button(
-    savedCode
-      ? tr('Код скопирован ✓', 'Code copied ✓')
-      : tr('Копировать код', 'Copy code'),
-    `btn-glass sm recovery-code-copy${savedCode ? ' saved' : ''}`,
+    tr('Копировать код', 'Copy code'),
+    `btn-glass recovery-method-btn${savedCode ? ' saved' : ''}`,
     'recoveryCopyBtn'
   );
   copyBtn.disabled = props.busy;
   copyBtn.addEventListener('click', () => props.onCopyCode());
+  actionsRow.append(downloadBtn, copyBtn);
+  panel.append(actionsRow);
 
-  codeActions.append(revealBtn, copyBtn);
-  codeBox.append(codeValue, codeActions);
-  codeCard.append(codeBox);
-  panel.append(codeCard);
+  // Subtle inline reveal toggle; the code box renders only while revealed.
+  const revealRow = el('div', 'recovery-reveal-row form-actions');
+  const revealBtn = button(
+    props.codeRevealed ? tr('Скрыть код', 'Hide code') : tr('Показать код', 'Show code'),
+    'text-toggle recovery-reveal-toggle',
+    'recoveryRevealBtn'
+  );
+  revealBtn.disabled = props.busy || encodedCode.length === 0;
+  revealBtn.setAttribute('aria-pressed', props.codeRevealed ? 'true' : 'false');
+  revealBtn.addEventListener('click', () => props.onToggleRevealCode());
+  revealRow.append(revealBtn);
+  panel.append(revealRow);
 
-  // --- Mandatory confirmation footer (backup gate only) ---
+  if (props.codeRevealed && encodedCode.length > 0) {
+    const codeBox = el('div', 'recovery-code-box revealed');
+    const codeValue = el('code', 'recovery-code-value mono', encodedCode);
+    codeBox.append(codeValue);
+    panel.append(codeBox);
+  }
+
   if (mandatory) {
     const footer = el('div', 'recovery-confirm-block');
     const confirmDisabled = props.busy || props.savedMethod === 'none';
@@ -350,31 +299,15 @@ function buildBackupPanel(
     const confirmLabel = el(
       'label',
       'recovery-confirm-label',
-      tr(
-        'Я сохранил файл или код восстановления в надёжном месте',
-        'I saved the recovery file or code in a safe place'
-      )
+      tr('Я сохранил копию', 'I saved a copy')
     );
     confirmLabel.htmlFor = 'recoveryConfirmCheck';
     confirmRow.append(checkbox, confirmLabel);
     footer.append(confirmRow);
 
-    if (props.savedMethod === 'none') {
-      footer.append(
-        el(
-          'p',
-          'recovery-confirm-hint hint',
-          tr(
-            'Сначала скачайте файл или скопируйте код выше',
-            'First download the file or copy the code above'
-          )
-        )
-      );
-    }
-
     const continueBtn = button(
       tr('Продолжить', 'Continue'),
-      'btn-ceramic tx-primary-cta recovery-continue-btn',
+      'btn-ceramic btn-block tx-primary-cta recovery-continue-btn',
       'recoveryContinueBtn'
     );
     continueBtn.disabled =
@@ -383,10 +316,9 @@ function buildBackupPanel(
     footer.append(continueBtn);
     panel.append(footer);
   } else {
-    // Optional backup opened later from Settings can be closed explicitly.
     const doneBtn = button(
       tr('Готово', 'Done'),
-      'btn-ceramic tx-primary-cta recovery-continue-btn',
+      'btn-ceramic btn-block tx-primary-cta recovery-continue-btn',
       'recoveryDoneBtn'
     );
     doneBtn.disabled = props.busy;
@@ -398,7 +330,7 @@ function buildBackupPanel(
 }
 
 /* ==========================================================================
-   Restore panel
+   Restore view
    ========================================================================== */
 
 function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElement {
@@ -443,45 +375,27 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
   });
 
   const pickBtn = button(
-    tr('Загрузить tinta-recovery-key.json', 'Upload tinta-recovery-key.json'),
+    tr('Загрузить .json', 'Upload .json'),
     'btn-glass recovery-file-btn',
     'recoveryRestoreFileBtn'
   );
   pickBtn.disabled = props.busy;
   pickBtn.addEventListener('click', () => fileInput.click());
 
-  const fieldLabel = el(
-    'label',
-    'recovery-field-label',
-    tr('Код восстановления или JSON', 'Recovery code or JSON')
-  );
-  fieldLabel.htmlFor = 'recoveryRestoreInput';
-
   const textarea = el('textarea', 'recovery-restore-textarea mono');
   textarea.id = 'recoveryRestoreInput';
-  textarea.rows = 4;
+  textarea.rows = 3;
   textarea.spellcheck = false;
   textarea.setAttribute('autocomplete', 'off');
   textarea.setAttribute('autocapitalize', 'off');
   textarea.setAttribute('autocorrect', 'off');
   textarea.setAttribute('aria-label', tr('Код восстановления или JSON', 'Recovery code or JSON'));
-  textarea.placeholder = tr(
-    'tinta-rk1:… или JSON резервной копии',
-    'tinta-rk1:… or recovery JSON'
-  );
+  textarea.placeholder = 'tinta-rk1:…';
   textarea.value = typeof props.restoreInput === 'string' ? props.restoreInput : '';
   textarea.disabled = props.busy;
   textarea.addEventListener('input', () => props.onRestoreInput(textarea.value));
 
-  panel.append(fileInput, pickBtn);
-  panel.append(
-    el(
-      'div',
-      'recovery-restore-or',
-      tr('или вставьте код вручную', 'or paste the code manually')
-    )
-  );
-  panel.append(fieldLabel, textarea);
+  panel.append(fileInput, pickBtn, textarea);
 
   if (props.restoreError) {
     const errorLine = el('p', 'recovery-error', props.restoreError);
@@ -492,7 +406,7 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
 
   const submitBtn = button(
     tr('Восстановить ключ', 'Restore key'),
-    'btn-ceramic tx-primary-cta recovery-submit-btn',
+    'btn-ceramic btn-block tx-primary-cta recovery-submit-btn',
     'recoverySubmitRestoreBtn'
   );
   submitBtn.disabled = props.busy;
@@ -518,7 +432,6 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
   card.setAttribute('aria-labelledby', 'recoveryModalTitle');
   if (props.busy) card.setAttribute('aria-busy', 'true');
 
-  // Header: icon + authoritative headline (+ close only when dismissible).
   const head = el('header', 'recovery-modal-head');
   const iconWrap = el('div', 'recovery-modal-icon');
   iconWrap.append(buildRecoveryIconSvg());
@@ -526,14 +439,14 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
     'h2',
     'recovery-modal-title',
     restore
-      ? tr('Восстановление ключа подписи', 'Restore signing key')
-      : tr('Сохраните резервную копию ключа', 'Save your key recovery kit')
+      ? tr('Восстановите ключ', 'Restore your key')
+      : tr('Сохраните ключ', 'Back up your key')
   );
   title.id = 'recoveryModalTitle';
   head.append(iconWrap, title);
 
   if (!mandatory) {
-    const closeBtn = button('✕', 'recovery-modal-close', 'recoveryCloseBtn');
+    const closeBtn = button('×', 'recovery-modal-close', 'recoveryCloseBtn');
     closeBtn.setAttribute('aria-label', tr('Закрыть', 'Close'));
     closeBtn.title = tr('Закрыть', 'Close');
     closeBtn.addEventListener('click', () => props.onCompleteOrClose());
@@ -541,40 +454,28 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
   }
   card.append(head);
 
-  const subtitle = el(
-    'p',
-    'recovery-modal-sub',
-    tr(
-      'Один постквантовый ключ (4 096 подписей) защищает ваши займы и выводы. Он хранится только в вашем браузере — Tinta не имеет к нему доступа и не сможет восстановить его за вас.',
-      'One post-quantum key (4,096 signatures) protects your borrows and withdrawals. It stays only in your browser — Tinta cannot access or recover it for you.'
+  card.append(
+    el(
+      'p',
+      'recovery-modal-sub',
+      restore
+        ? tr(
+            'Вставьте файл копии или код восстановления, чтобы вернуть ключ в этом браузере.',
+            'Paste a backup file or recovery code to restore your key in this browser.'
+          )
+        : tr(
+            'Зашифрован вашим паролем. Нужен для восстановления позиций на другом устройстве.',
+            'Encrypted with your password. Needed to recover your positions on another device.'
+          )
     )
   );
-  card.append(subtitle);
 
-  const rootHex = typeof props.rootHex === 'string' ? props.rootHex.trim() : '';
-  if (rootHex) {
-    const displayRoot = rootHex.startsWith('0x') ? rootHex : `0x${rootHex}`;
-    const fingerprint = el('div', 'recovery-fingerprint');
-    const fingerprintValue = el(
-      'code',
-      'recovery-fingerprint-value mono',
-      displayRoot
-    );
-    fingerprintValue.title = displayRoot;
-    fingerprint.append(
-      el('span', 'recovery-fingerprint-label', tr('Отпечаток ключа', 'Key fingerprint')),
-      fingerprintValue
-    );
-    card.append(fingerprint);
-  }
-
-  // Two-pill tab switcher on optional backup/restore entry points.
   if (!mandatory) {
     const tabs = el('div', 'seg-tabs recovery-modal-tabs');
     tabs.setAttribute('role', 'tablist');
 
     const backupTab = button(
-      tr('Резервная копия', 'Backup'),
+      tr('Копия', 'Back up'),
       `seg-tab${restore ? '' : ' active'}`,
       'recoveryTabBackup'
     );

@@ -290,6 +290,8 @@ import {
 } from '../src/tma/src/poolChart';
 import {
   activatePqKeyOnChain,
+  buildPosInitPrompt,
+  buildTerminalBuilderCard,
   createTradeActions,
   ensureLivePriceHistory,
   evaluatePosInitRequirement,
@@ -364,6 +366,7 @@ import {
   encodeRecoveryCode,
   RECOVERY_CODE_PREFIX,
 } from '../src/tma/src/app/recoveryModal';
+import { buildPqKeyModal } from '../src/tma/src/app/pqKeyModal';
 import {
   computeIrmRates,
   deriveRStarAprPct,
@@ -15041,10 +15044,52 @@ describe('Official TON Connect UI transaction confirmation modals', () => {
     };
 
     await expect(adapter.sendTransaction(tx)).resolves.toEqual({ boc: 'te6cc' });
-    expect(sendTransaction).toHaveBeenCalledWith(tx, {
-      modals: 'all',
-      notifications: 'all',
-    });
+    expect(sendTransaction).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        modals: 'all',
+        notifications: 'all',
+        signal: expect.any(AbortSignal),
+      })
+    );
+  });
+
+  it('cancelPendingTransaction aborts an in-flight sendTransaction and clears pendingTxAbort', async () => {
+    const tx = {
+      validUntil: Math.floor(Date.now() / 1000) + 300,
+      messages: [
+        {
+          address: DEFAULT_TEST_WALLET_ADDRESS,
+          amount: '100000000',
+          payload: 'te6cc',
+        },
+      ],
+    };
+    const sendTransaction = jest.fn(() => new Promise(() => undefined));
+    const closeModal = jest.fn();
+    const adapter = createWalletAdapter({ win: {} });
+    (adapter as unknown as Record<string, unknown>).tonConnectUi = {
+      connected: true,
+      account: { address: DEFAULT_TEST_WALLET_ADDRESS, chain: '-239' },
+      sendTransaction,
+      closeModal,
+    };
+
+    const pending = adapter.sendTransaction(tx);
+    await Promise.resolve();
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+    expect((adapter as unknown as Record<string, unknown>).pendingTxAbort).toBeTruthy();
+
+    const expectation = expect(pending).rejects.toThrow('Transaction request cancelled');
+    adapter.cancelPendingTransaction?.();
+    await expectation;
+
+    const sendOptions = (sendTransaction.mock.calls[0] as unknown[] | undefined)?.[1] as
+      | { signal?: AbortSignal }
+      | undefined;
+    expect(sendOptions?.signal?.aborted).toBe(true);
+    expect(closeModal).toHaveBeenCalledTimes(1);
+    expect((adapter as unknown as Record<string, unknown>).pendingTxAbort).toBeNull();
   });
 
   it('createTonConnectUi configures actionsConfiguration and wraps an existing sdk via connector', async () => {
@@ -15105,5 +15150,603 @@ describe('Official TON Connect UI transaction confirmation modals', () => {
       language: 'en',
       actionsConfiguration: { modals: 'all', notifications: 'all' },
     });
+  });
+});
+
+describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
+  class FakeTextNode {
+    constructor(readonly text: string) {}
+  }
+  class FakeElement {
+    id = '';
+    className = '';
+    textContent = '';
+    disabled = false;
+    type = '';
+    placeholder = '';
+    value = '';
+    checked = false;
+    title = '';
+    tabIndex = 0;
+    hidden = false;
+    htmlFor = '';
+    autocomplete = '';
+    inputMode = '';
+    spellcheck = true;
+    rows = 0;
+    accept = '';
+    files: unknown = null;
+    dataset: Record<string, string> = {};
+    children: Array<FakeElement | FakeTextNode | string> = [];
+    private attributes = new Map<string, string>();
+    private listeners = new Map<string, Array<(event: unknown) => void>>();
+    classList = {
+      add: (...classes: string[]): void => {
+        const current = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const cls of classes) current.add(cls);
+        this.className = [...current].join(' ');
+      },
+      remove: (...classes: string[]): void => {
+        const remove = new Set(classes);
+        this.className = this.className
+          .split(/\s+/)
+          .filter((cls) => cls && !remove.has(cls))
+          .join(' ');
+      },
+      toggle: (cls: string): void => {
+        if (this.classList.contains(cls)) this.classList.remove(cls);
+        else this.classList.add(cls);
+      },
+      contains: (cls: string): boolean => this.className.split(/\s+/).includes(cls),
+    };
+    constructor(readonly tagName: string) {}
+    get childElementCount(): number {
+      return this.children.filter((child) => child instanceof FakeElement).length;
+    }
+    append(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+      for (const node of nodes) {
+        if (node === null || node === undefined || node === false) continue;
+        this.children.push(node);
+      }
+    }
+    appendChild(node: FakeElement | FakeTextNode | string): unknown {
+      this.children.push(node);
+      return node;
+    }
+    replaceChildren(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null;
+    }
+    hasAttribute(name: string): boolean {
+      return this.attributes.has(name);
+    }
+    remove(): void {}
+    addEventListener(type: string, fn: (event: unknown) => void): void {
+      const current = this.listeners.get(type) ?? [];
+      current.push(fn);
+      this.listeners.set(type, current);
+    }
+    removeEventListener(type: string, fn: (event: unknown) => void): void {
+      const current = this.listeners.get(type) ?? [];
+      this.listeners.set(
+        type,
+        current.filter((item) => item !== fn)
+      );
+    }
+    click(): void {
+      if (this.disabled) return;
+      const event = {
+        type: 'click',
+        key: '',
+        target: this,
+        currentTarget: this,
+        preventDefault(): void {},
+        stopPropagation(): void {},
+      };
+      for (const fn of [...(this.listeners.get('click') ?? [])]) fn(event);
+    }
+    pressKey(key: string): void {
+      const event = {
+        type: 'keydown',
+        key,
+        target: this,
+        currentTarget: this,
+        preventDefault(): void {},
+        stopPropagation(): void {},
+      };
+      for (const fn of [...(this.listeners.get('keydown') ?? [])]) fn(event);
+    }
+  }
+
+  const withFakeDom = <T>(fn: () => T): T => {
+    const previousDocument = (globalThis as { document?: unknown }).document;
+    const body = new FakeElement('body');
+    (globalThis as { document?: unknown }).document = {
+      body,
+      createElement: (tag: string) => new FakeElement(tag),
+      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+      createTextNode: (text: string) => new FakeTextNode(text),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    try {
+      return fn();
+    } finally {
+      if (previousDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = previousDocument;
+      }
+    }
+  };
+
+  const walkFake = (node: unknown, out: unknown[] = []): unknown[] => {
+    out.push(node);
+    if (node instanceof FakeElement) {
+      for (const child of node.children) walkFake(child, out);
+    }
+    return out;
+  };
+  const collectText = (node: unknown): string => {
+    if (node instanceof FakeTextNode) return node.text;
+    if (typeof node === 'string') return node;
+    if (node instanceof FakeElement) {
+      let out = node.textContent ?? '';
+      for (const child of node.children) out += collectText(child);
+      return out;
+    }
+    return '';
+  };
+  const byId = (root: unknown, id: string): FakeElement | null => {
+    for (const node of walkFake(root)) {
+      if (node instanceof FakeElement && node.id === id) return node;
+    }
+    return null;
+  };
+  const byClass = (root: unknown, className: string): FakeElement[] =>
+    walkFake(root).filter(
+      (node): node is FakeElement =>
+        node instanceof FakeElement && node.className.split(/\s+/).includes(className)
+    );
+
+  const keystoreFixture = {
+    public: {
+      root_hex: 'ab'.repeat(32),
+      fingerprint_sha256: 'cd'.repeat(32),
+      height: 12,
+      leaf_count: 4096,
+      slot_capacity: 4096,
+      slots: [{ capacity: 4096, next_leaf: 12 }],
+    },
+  };
+
+  it('buildPqKeyModal renders setup, locked and active states cleanly with inline replace confirm', () => {
+    withFakeDom(() => {
+      const previousWindow = (globalThis as { window?: unknown }).window;
+      const confirmSpy = jest.fn(() => true);
+      (globalThis as { window?: unknown }).window = { confirm: confirmSpy };
+      try {
+        const base = {
+          lang: 'en' as const,
+          keystore: null,
+          unlockedKeystore: null,
+          hasStoredKeystore: false,
+          markets: [],
+          busy: false,
+          onClose: jest.fn(),
+          onCreate: jest.fn(),
+          onUnlock: jest.fn(),
+          onLock: jest.fn(),
+          onSaveBackup: jest.fn(),
+          onRestore: jest.fn(),
+          onReplace: jest.fn(),
+          onActivateMarket: jest.fn(),
+        };
+
+        // setup
+        const setup = buildPqKeyModal(base);
+        expect(setup.className).toContain('pq-modal-backdrop');
+        expect(collectText(setup)).toContain('Quantum Key');
+        expect(collectText(setup)).toContain('Create Quantum Key');
+        const setupInput = byId(setup, 'pqKeyCreatePassword')!;
+        expect(setupInput.type).toBe('password');
+        setupInput.value = 'password123';
+        byId(setup, 'pqKeyCreateBtn')!.click();
+        expect(base.onCreate).toHaveBeenCalledWith('password123');
+        byId(setup, 'pqKeyRestoreFromSetupBtn')!.click();
+        expect(base.onRestore).toHaveBeenCalledTimes(1);
+        expect(byId(setup, 'pqKeyUnlockPassword')).toBeNull();
+
+        // locked + inline replace confirm (never window.confirm)
+        const locked = buildPqKeyModal({
+          ...base,
+          keystore: keystoreFixture as any,
+          hasStoredKeystore: true,
+        });
+        expect(collectText(locked)).toContain('Locked');
+        const unlockInput = byId(locked, 'pqKeyUnlockPassword')!;
+        expect(unlockInput.type).toBe('password');
+        unlockInput.value = 'secret-pass';
+        byId(locked, 'pqKeyUnlockBtn')!.click();
+        expect(base.onUnlock).toHaveBeenCalledWith('secret-pass');
+        expect(byClass(locked, 'pq-confirm-bar')).toHaveLength(0);
+        byId(locked, 'pqKeyReplaceBtn')!.click();
+        expect(confirmSpy).not.toHaveBeenCalled();
+        const confirmBar = byClass(locked, 'pq-confirm-bar')[0];
+        expect(confirmBar).toBeTruthy();
+        expect(collectText(confirmBar)).toContain('Replace key?');
+        byId(locked, 'pqKeyReplaceConfirmBtn')!.click();
+        expect(base.onReplace).toHaveBeenCalledTimes(1);
+
+        // active + market activation rows
+        const active = buildPqKeyModal({
+          ...base,
+          keystore: keystoreFixture as any,
+          unlockedKeystore: keystoreFixture as any,
+          hasStoredKeystore: true,
+          markets: [
+            { marketId: 0, label: 'TON / USDT', activated: true },
+            { marketId: 1, label: 'wstTON / USDT', activated: false },
+          ],
+        });
+        expect(collectText(active)).toContain('Active');
+        const rows = byClass(active, 'pq-market-row');
+        expect(rows).toHaveLength(2);
+        expect(collectText(rows[0]!)).toContain('Activated');
+        expect(byClass(rows[0]!, 'pq-market-badge')).toHaveLength(1);
+        const activateBtn = byId(active, 'pqActivateMarketBtn-1')!;
+        expect(activateBtn.textContent).toBe('Activate');
+        activateBtn.click();
+        expect(base.onActivateMarket).toHaveBeenCalledWith(1);
+        expect(byId(active, 'pqKeyLockBtn')).toBeTruthy();
+        expect(byId(active, 'pqKeySaveBackupBtn')).toBeTruthy();
+
+        // busy activation shows Cancel and disables activation controls
+        const cancelSpy = jest.fn();
+        const busy = buildPqKeyModal({
+          ...base,
+          keystore: keystoreFixture as any,
+          unlockedKeystore: keystoreFixture as any,
+          hasStoredKeystore: true,
+          markets: [{ marketId: 1, label: 'wstTON / USDT', activated: false }],
+          busy: true,
+          busyLabel: 'Waiting for wallet approval…',
+          onCancelPendingTx: cancelSpy,
+        });
+        expect(collectText(busy)).toContain('Waiting for wallet approval…');
+        expect(byId(busy, 'pqActivateMarketBtn-1')!.disabled).toBe(true);
+        const cancelBtn = byId(busy, 'pqKeyCancelTxBtn')!;
+        expect(cancelBtn.textContent).toBe('Cancel');
+        cancelBtn.click();
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        if (previousWindow === undefined) {
+          delete (globalThis as { window?: unknown }).window;
+        } else {
+          (globalThis as { window?: unknown }).window = previousWindow;
+        }
+      }
+    });
+  });
+
+  it('tradeView buildPosInitPrompt uses clean consumer copy with no raw opcode jargon', () => {
+    const realOwnerRaw = `0:${'55'.repeat(32)}`;
+    const realPoolRaw = `0:${'61'.repeat(32)}`;
+    const realPosRaw = `0:${'63'.repeat(32)}`;
+    const market = DEMO_MARKETS[0]!;
+    const basePosition = {
+      marketId: 0,
+      marketName: 'TON / USDT',
+      colAmount: '1000000000',
+      supAmount: '0',
+      debtAmount: '0',
+      healthFactor: 2,
+      pendingWdCol: '0',
+      pendingWdSup: '0',
+      positionAddress: realPosRaw,
+      poolAddress: realPoolRaw,
+      isSunset: false,
+    };
+    const makeCtx = (opts: {
+      positions?: any[];
+      keystore?: any;
+      busy?: string | null;
+      onOpenSettings?: jest.Mock;
+      cancelPendingWalletTx?: jest.Mock;
+    } = {}) => {
+      const positions = opts.positions ?? [];
+      const state: any = {
+        mode: 'testnet',
+        action: 'borrow',
+        lang: 'en',
+        userPositionAddressInput: '',
+        walletMode: 'tonconnect',
+        busy: opts.busy ?? null,
+        signError: null,
+        buildError: null,
+        inlinePqPrompt: false,
+        unlockedKeystore: opts.keystore ?? null,
+        account: { address: realOwnerRaw, positions },
+        exitIsCol: true,
+        claimIsCol: true,
+        oneClickDepositCol: false,
+        openPanels: new Set<string>(),
+        terminalMoreOpen: false,
+        kytScreening: null,
+        livePrices: null,
+        walletBalances: null,
+        guardInput: '',
+        recipientInput: '',
+        poolAddressInput: '',
+        userJettonWalletAddressInput: '',
+        priceDropPct: 0,
+        wasmStatus: 'WASM ready (real aegis_pq_wasm.wasm)',
+        localTestApplied: false,
+        lastTxSent: false,
+        built: null,
+      };
+      const ctx: any = {
+        state,
+        t: (key: string) => key,
+        tr: (_ru: string, en: string) => en,
+        currentMarket: () => market,
+        currentMetrics: (m: any) => computeMarketMetrics(m),
+        sortedMarkets: () => [market],
+        resolveActivePositionRecord: (marketId: number) =>
+          positions.find((pos) => pos.marketId === marketId) ?? null,
+        resolveSelectedPoolAddress: () => realPoolRaw,
+        walletAddressRaw: () => realOwnerRaw,
+        walletMode: 'tonconnect',
+        walletSendTransaction: jest.fn().mockResolvedValue(undefined),
+        walletConnectedChain: () => '-3',
+        currentNetworkId: () => -3,
+        showToast: () => undefined,
+        rerender: () => undefined,
+        onOpenSettings: opts.onOpenSettings ?? jest.fn(),
+        cancelPendingWalletTx: opts.cancelPendingWalletTx,
+        nextOpId: () => 1n,
+        keystoreVault: null,
+        actionDisplayLabel: (action: string) => localizeActionLabel('en', action),
+        invalidateDraft: () => undefined,
+        presetAmountFor: () => '',
+        modalMaxAmount: () => '',
+        primaryActionLabel: () => 'Supply',
+        onPrimaryAction: () => undefined,
+        onTxHistoryLink: () => undefined,
+        onResetDraft: () => undefined,
+        onPanelToggle: () => undefined,
+        onMoreToggle: () => undefined,
+        onActionSelect: () => undefined,
+      };
+      return ctx as TradeViewContext;
+    };
+
+    withFakeDom(() => {
+      // Deposit-first gate: clean copy, no opcode/user-position jargon.
+      const depositCtx = makeCtx();
+      const depositPrompt = buildPosInitPrompt(depositCtx, market)!;
+      expect(depositPrompt).toBeTruthy();
+      const depositText = collectText(depositPrompt);
+      expect(depositText).toContain('Deposit required first');
+      expect(depositText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+
+      // Activation gate with keystore: consumer copy, activate/cancel states.
+      const position = { ...basePosition, pqInitialized: false };
+      const activateCtx = makeCtx({ positions: [position], keystore: keystoreFixture });
+      const activatePrompt = buildPosInitPrompt(activateCtx, market)!;
+      const activateText = collectText(activatePrompt);
+      expect(activateText).toContain('Activate Quantum Key');
+      expect(activateText).toContain('Activate in Wallet');
+      expect(activateText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+      expect(byId(activatePrompt, 'btn-pos-init-cancel')).toBeNull();
+
+      const cancelSpy = jest.fn();
+      const busyCtx = makeCtx({
+        positions: [position],
+        keystore: keystoreFixture,
+        busy: 'Activating Quantum Key…',
+        cancelPendingWalletTx: cancelSpy,
+      });
+      const busyPrompt = buildPosInitPrompt(busyCtx, market)!;
+      const busyText = collectText(busyPrompt);
+      expect(busyText).toContain('Confirm in wallet…');
+      expect(busyText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+      const activateBtn = byId(busyPrompt, 'btn-pos-init-activate')!;
+      expect(activateBtn.disabled).toBe(true);
+      const cancelBtn = byId(busyPrompt, 'btn-pos-init-cancel')!;
+      expect(cancelBtn).toBeTruthy();
+      cancelBtn.click();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+      // No keystore gate: opens Quantum Key setup.
+      const openSpy = jest.fn();
+      const noKeyCtx = makeCtx({ positions: [position], onOpenSettings: openSpy });
+      const noKeyPrompt = buildPosInitPrompt(noKeyCtx, market)!;
+      expect(collectText(noKeyPrompt)).toContain('Quantum Key required');
+      expect(collectText(noKeyPrompt)).toContain('Set up Quantum Key');
+      byId(noKeyPrompt, 'btn-pos-init-open-key')!.click();
+      expect(openSpy).toHaveBeenCalledWith('pq');
+    });
+  });
+
+  it('tradeView busy status renders once and hides + Advanced parameters when devMode is false', () => {
+    const market = DEMO_MARKETS[0]!;
+    const makeCtx = (opts: { devMode: boolean; busy?: string | null; cancel?: jest.Mock }) => {
+      const state: any = {
+        lang: 'en',
+        mode: 'demo',
+        action: 'supply',
+        amountInput: '',
+        exitIsCol: true,
+        claimIsCol: true,
+        oneClickDepositCol: false,
+        built: null,
+        buildError: null,
+        signError: null,
+        busy: opts.busy ?? null,
+        inlinePqPrompt: false,
+        unlockedKeystore: null,
+        openPanels: new Set<string>(),
+        terminalMoreOpen: false,
+        kytScreening: null,
+        livePrices: null,
+        walletBalances: null,
+        guardInput: '',
+        recipientInput: '',
+        poolAddressInput: '',
+        userPositionAddressInput: '',
+        userJettonWalletAddressInput: '',
+        priceDropPct: 0,
+        wasmStatus: 'WASM ready (real aegis_pq_wasm.wasm)',
+        localTestApplied: false,
+        lastTxSent: false,
+        account: null,
+      };
+      return {
+        state,
+        t: (key: string) => key,
+        tr: (_ru: string, en: string) => en,
+        currentMarket: () => market,
+        currentMetrics: (m: any) => computeMarketMetrics(m),
+        sortedMarkets: () => [market],
+        resolveActivePositionRecord: () => null,
+        resolveSelectedPoolAddress: () => null,
+        walletAddressRaw: () => null,
+        walletMode: null,
+        walletSendTransaction: null,
+        walletConnectedChain: () => null,
+        currentNetworkId: () => -239,
+        showToast: () => undefined,
+        rerender: () => undefined,
+        onOpenSettings: () => undefined,
+        cancelPendingWalletTx: opts.cancel,
+        devModeAvailable: () => opts.devMode,
+        nextOpId: () => 1n,
+        keystoreVault: null,
+        actionDisplayLabel: (action: string) => localizeActionLabel('en', action),
+        invalidateDraft: () => undefined,
+        presetAmountFor: () => '',
+        modalMaxAmount: () => '',
+        primaryActionLabel: () => 'Supply',
+        onPrimaryAction: () => undefined,
+        onTxHistoryLink: () => undefined,
+        onResetDraft: () => undefined,
+        onPanelToggle: () => undefined,
+        onMoreToggle: () => undefined,
+        onActionSelect: () => undefined,
+      } as unknown as TradeViewContext;
+    };
+
+    withFakeDom(() => {
+      const cancelSpy = jest.fn();
+      const busyLabel = 'Waiting for wallet approval…';
+      const prodCard = buildTerminalBuilderCard(
+        makeCtx({ devMode: false, busy: busyLabel, cancel: cancelSpy })
+      );
+      const busyMatches = walkFake(prodCard).filter(
+        (node): node is FakeElement =>
+          node instanceof FakeElement && collectText(node).includes(busyLabel)
+      );
+      const statusElements = byClass(prodCard, 'status-line').filter((node) =>
+        collectText(node).trim().length > 0
+      );
+      expect(statusElements).toHaveLength(1);
+      expect(collectText(statusElements[0])).toContain(busyLabel);
+      expect(busyMatches.length).toBeGreaterThan(0);
+      expect(byId(prodCard, 'orderStatusLine')).toBeTruthy();
+      expect(collectText(byId(prodCard, 'orderStatusLine'))).toContain(busyLabel);
+      expect(byId(prodCard, 'btn-order-cancel-wallet')).toBeTruthy();
+      byId(prodCard, 'btn-order-cancel-wallet')!.click();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(byClass(prodCard, 'toggle-advanced-panel')).toHaveLength(0);
+      expect(byId(prodCard, 'toggle-advanced-panel')).toBeNull();
+
+      const devCard = buildTerminalBuilderCard(makeCtx({ devMode: true }));
+      expect(byId(devCard, 'toggle-advanced-panel')).toBeTruthy();
+    });
+  });
+
+  it('appMain prod openSettings(pq) opens Quantum Key modal and does not mount settingsDrawer', () => {
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    const canStart = appMain.indexOf('function canUseDevMode');
+    const canEnd = appMain.indexOf('\nfunction tr', canStart);
+    const pqStart = appMain.indexOf('function openPqKeyModal');
+    const pqEnd = appMain.indexOf('\nfunction closePqKeyModal', pqStart);
+    const openStart = appMain.indexOf('function openSettings(tab?: SettingsTab)');
+    const openEnd = appMain.indexOf('\nfunction closeSettings', openStart);
+    expect(Math.min(canStart, pqStart, openStart)).toBeGreaterThan(-1);
+    expect(Math.min(canEnd, pqEnd, openEnd)).toBeGreaterThan(-1);
+    const snippet = [
+      appMain.slice(canStart, canEnd),
+      appMain.slice(pqStart, pqEnd),
+      appMain.slice(openStart, openEnd),
+    ]
+      .join('\n')
+      .replace(/import\.meta\.env\?\.DEV/g, 'undefined')
+      .replace('function canUseDevMode(): boolean', 'function canUseDevMode()')
+      .replace('function openPqKeyModal(): void', 'function openPqKeyModal()')
+      .replace('function openSettings(tab?: SettingsTab): void', 'function openSettings(tab)');
+
+    const state: Record<string, any> = {
+      settingsOpen: false,
+      settingsTab: 'oracle',
+      walletMenuOpen: true,
+      inlinePqPrompt: true,
+      pqModalOpen: false,
+      pqModalError: 'old error',
+      pqModalNotice: 'old notice',
+      hasStoredKeystore: false,
+    };
+    const render = jest.fn();
+    const sandbox = {
+      state,
+      render,
+      hasLiveStoredKeystore: () => false,
+      __VITE_ENABLE_DEV_MODE__: 'false',
+    };
+    const harness = vm.runInNewContext(
+      `(function () {
+        let pendingFocusId = null;
+        ${snippet}
+        return { canUseDevMode, openSettings, openPqKeyModal };
+      })()`,
+      sandbox
+    ) as {
+      canUseDevMode: () => boolean;
+      openSettings: (tab?: string) => void;
+      openPqKeyModal: () => void;
+    };
+
+    expect(harness.canUseDevMode()).toBe(false);
+    harness.openSettings('pq');
+    expect(state.pqModalOpen).toBe(true);
+    expect(state.pqModalError).toBeNull();
+    expect(state.pqModalNotice).toBeNull();
+    expect(state.settingsOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+
+    // The actual render() stays gated: prod never mounts #settingsDrawer,
+    // while an open Quantum Key modal mounts #pqKeyModalBackdrop.
+    const renderStart = appMain.indexOf('function render(): void');
+    const renderEnd = appMain.indexOf('\nfunction ', renderStart + 1);
+    expect(renderStart).toBeGreaterThan(-1);
+    const renderSrc = appMain.slice(renderStart, renderEnd);
+    expect(renderSrc).toContain(
+      'if (state.settingsOpen && canUseDevMode()) shell.append(buildSettingsDrawer());'
+    );
+    expect(renderSrc).not.toContain('if (state.settingsOpen) shell.append(buildSettingsDrawer());');
+    expect(renderSrc).toMatch(
+      /if \(state\.pqModalOpen\) \{[\s\S]*pqModal\.id = 'pqKeyModalBackdrop';[\s\S]*document\.body\.appendChild\(pqModal\);/
+    );
   });
 });

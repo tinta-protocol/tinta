@@ -24,7 +24,6 @@ import {
   isPlaceholderAddress,
   isShareAction,
   isTonConnectChainMismatch,
-  OP_POS_INIT,
   resolveMarketShareTotals,
   simulateHealthFactor,
   validateActionPreSign,
@@ -418,6 +417,20 @@ export function errorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
   if (typeof err === 'string' && err) return err;
   return fallback;
+}
+
+function isWalletAbortError(err: unknown): boolean {
+  const record = typeof err === 'object' && err !== null ? (err as { name?: unknown; message?: unknown }) : null;
+  if (record && record.name === 'AbortError') return true;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : record && typeof record.message === 'string'
+          ? record.message
+          : '';
+  return /abort|cancel|closed|reject|disconnect/i.test(message);
 }
 
 export function copyButton(
@@ -833,6 +846,7 @@ export interface TradeViewContext {
   walletMode: 'watch' | 'tonconnect' | null;
   walletSendTransaction: ((tx: TonConnectRequest) => Promise<{ boc?: string } | void>) | null;
   walletConnectedChain?(): string | null;
+  cancelPendingWalletTx?: () => void;
   isTestWallet(): boolean;
   isLocalLoopback(): boolean;
   isLocalTestMode(): boolean;
@@ -1929,8 +1943,8 @@ function posInitDepositFirstMessage(ctx: TradeViewContext): string {
 function posInitRequiredMessage(ctx: TradeViewContext, gate?: PosInitRequirement): string {
   if (gate?.needsDepositFirst) return posInitDepositFirstMessage(ctx);
   return ctx.tr(
-    'PQ-ключ ещё не активирован в сети для этого UserPosition (OP_POS_INIT). Активируйте его один раз перед подписью — лист WOTS+C не будет потрачен.',
-    'PQ key is not activated on-chain for this UserPosition yet (OP_POS_INIT). Activate it once before signing — no WOTS+C leaf will be spent.'
+    'Активируйте Quantum Key один раз перед подписанием на этом рынке.',
+    'Activate your Quantum Key once before signing on this market.'
   );
 }
 
@@ -4451,8 +4465,8 @@ export async function activatePqKeyOnChain(
   const sendFn = ctx.walletSendTransaction;
   if (ctx.walletMode !== 'tonconnect' || !sendFn) {
     ctx.state.signError = ctx.tr(
-      'Подключите кошелёк через TON Connect перед активацией PQ-ключа в сети.',
-      'Connect a wallet via TON Connect before activating the PQ key on-chain.'
+      'Подключите кошелёк, чтобы активировать Quantum Key на этом рынке.',
+      'Connect your wallet to activate your Quantum Key on this market.'
     );
     ctx.showToast(ctx.t('toast_error'));
     ctx.rerender();
@@ -4473,14 +4487,14 @@ export async function activatePqKeyOnChain(
     !addressesCanonicallyMatch(ctx.walletAddressRaw(), accountAddress)
   ) {
     ctx.state.signError = ctx.tr(
-      'Подключённый кошелёк не совпадает с владельцем проиндексированной позиции (account.address) — активация PQ-ключа остановлена.',
-      'Connected wallet does not match the indexed position owner (account.address) — PQ key activation blocked.'
+      'Подключённый кошелёк не совпадает с владельцем позиции — активация остановлена.',
+      'Connected wallet does not match the position owner — activation stopped.'
     );
     ctx.showToast(ctx.t('toast_error'));
     ctx.rerender();
     return;
   }
-  ctx.state.busy = ctx.tr('Активация PQ-ключа в сети…', 'Activating PQ key on-chain…');
+  ctx.state.busy = ctx.tr('Активация Quantum Key…', 'Activating Quantum Key…');
   ctx.state.buildError = null;
   ctx.state.signError = null;
   ctx.state.inlinePqPrompt = false;
@@ -4510,15 +4524,14 @@ export async function activatePqKeyOnChain(
       return;
     }
     await sendFn(request);
-    const opLabel = `0x${OP_POS_INIT.toString(16).padStart(8, '0')}`;
     ctx.state.walletNotice = ctx.tr(
-      `Активация PQ-ключа отправлена (OP_POS_INIT ${opLabel}, сеть ${networkId}). Дождитесь подтверждения и повторите действие.`,
-      `PQ key activation submitted (OP_POS_INIT ${opLabel}, network ${networkId}). Wait for confirmation, then retry the action.`
+      'Активация отправлена — подтвердите в кошельке и подождите немного',
+      'Activation sent — confirm in your wallet and wait a moment'
     );
     ctx.showToast(
       ctx.tr(
-        'Активация PQ-ключа отправлена — дождитесь подтверждения, затем повторите',
-        'PQ key activation submitted — wait for confirmation, then retry'
+        'Активация отправлена — подтвердите в кошельке и подождите немного',
+        'Activation sent — confirm in your wallet and wait a moment'
       )
     );
     if (typeof ctx.refreshWalletAfterSend === 'function') {
@@ -4530,11 +4543,17 @@ export async function activatePqKeyOnChain(
       // Account refresh after activation is best-effort.
     }
   } catch (err) {
-    ctx.state.signError = ctx.tr(
-      `Не удалось отправить активацию PQ-ключа: ${errorMessage(err, 'неизвестная ошибка')}`,
-      `PQ key activation failed: ${errorMessage(err, 'unknown error')}`
-    );
-    ctx.showToast(ctx.t('toast_error'));
+    if (isWalletAbortError(err)) {
+      ctx.state.signError = null;
+      ctx.state.walletNotice = ctx.tr('Активация отменена', 'Activation cancelled');
+      ctx.showToast(ctx.tr('Активация отменена', 'Activation cancelled'));
+    } else {
+      ctx.state.signError = ctx.tr(
+        `Не удалось отправить активацию: ${errorMessage(err, 'попробуйте ещё раз')}`,
+        `Activation could not be sent: ${errorMessage(err, 'please try again')}`
+      );
+      ctx.showToast(ctx.t('toast_error'));
+    }
   } finally {
     ctx.state.busy = null;
     ctx.rerender();
@@ -4549,70 +4568,84 @@ export function buildPosInitPrompt(
   if (!gate.required) return null;
   const panel = el('div', 'pos-init-prompt stack');
   panel.id = 'pos-init-prompt';
-  const head = el('div', 'row between');
+
   if (gate.needsDepositFirst) {
+    const head = el('div', 'pos-init-head');
     head.append(
-      el(
-        'span',
-        'micro-label',
-        ctx.tr('Контракт позиции ещё не развёрнут', 'Position contract not deployed')
-      ),
-      badge(ctx.tr('Сначала депозит', 'Deposit first'), 'warn')
+      el('div', 'pos-init-title', ctx.tr('Сначала депозит', 'Deposit required first')),
+      el('span', 'pill pos-init-pill', ctx.tr('Шаг 1', 'Step 1'))
     );
-    panel.append(head);
-    panel.append(el('div', 'hint', posInitDepositFirstMessage(ctx)));
     panel.append(
+      head,
       el(
-        'div',
-        'hint',
+        'p',
+        'hint pos-init-hint',
         ctx.tr(
-          'OP_POS_INIT не отправляется, пока на этом рынке нет развёрнутого UserPosition.',
-          'OP_POS_INIT is not sent until a deployed UserPosition exists on this market.'
+          'Внесите поставку или залог на этот рынок, чтобы включить займы и выводы с подписью Quantum Key.',
+          'Supply or add collateral on this market before enabling quantum-signed borrows or withdrawals.'
         )
       )
     );
     return panel;
   }
-  head.append(
-    el('span', 'micro-label', ctx.tr('Активация PQ-ключа в сети', 'On-chain PQ key activation')),
-    badge(ctx.tr('Один раз', '1-time'), 'warn')
-  );
-  panel.append(head);
-  panel.append(
-    el(
-      'div',
-      'hint',
-      ctx.tr(
-        'Для этого UserPosition ещё не зарегистрирован корень PQ-ключа. Подпись WOTS+C заблокирована до OP_POS_INIT — лист ключа не будет потрачен.',
-        'This UserPosition has no registered PQ key root yet. WOTS+C signing is blocked until OP_POS_INIT runs once — no key leaf will be wasted.'
-      )
-    )
-  );
-  const opLabel = `OP_POS_INIT 0x${OP_POS_INIT.toString(16).padStart(8, '0')}`;
-  const actions = el('div', 'form-actions');
+
+  const busy = ctx.state.busy !== null;
+  const actions = el('div', 'pos-init-actions');
   if (gate.keystore) {
+    const head = el('div', 'pos-init-head');
+    head.append(
+      el('div', 'pos-init-title', ctx.tr('Активировать Quantum Key', 'Activate Quantum Key')),
+      el('span', 'pill pos-init-pill', ctx.tr('Один раз', 'One-time'))
+    );
     panel.append(
+      head,
       el(
-        'div',
-        'micro-label pos-init-op',
-        `${opLabel} · root ${shortAddr(gate.keystore.public.root_hex, 6, 6)} · h=${gate.keystore.public.height}`
+        'p',
+        'hint pos-init-hint',
+        ctx.tr(
+          'Подтвердите один раз в кошельке, чтобы включить займы и выводы с подписью Quantum Key на этом рынке.',
+          'Confirm once in your wallet to enable quantum-signed borrows and withdrawals on this market.'
+        )
       )
     );
     const activateBtn = button(
-      ctx.tr('Активировать PQ-ключ в сети (один раз)', 'Activate PQ key on-chain (1-time)'),
-      'btn-ceramic sm',
+      busy
+        ? ctx.tr('Подтвердите в кошельке…', 'Confirm in wallet…')
+        : ctx.tr('Активировать в кошельке', 'Activate in Wallet'),
+      'btn-ceramic btn-block pos-init-action',
       'btn-pos-init-activate'
     );
-    activateBtn.disabled = ctx.state.busy !== null;
+    activateBtn.disabled = busy;
     activateBtn.addEventListener('click', () => {
       void activatePqKeyOnChain(ctx, market);
     });
     actions.append(activateBtn);
+    if (busy) {
+      const cancelBtn = button(
+        ctx.tr('Отмена', 'Cancel'),
+        'btn ghost sm pos-init-cancel',
+        'btn-pos-init-cancel'
+      );
+      cancelBtn.addEventListener('click', () => ctx.cancelPendingWalletTx?.());
+      actions.append(cancelBtn);
+    }
   } else {
-    panel.append(el('div', 'micro-label pos-init-op', opLabel));
+    const head = el('div', 'pos-init-head');
+    head.append(el('div', 'pos-init-title', ctx.tr('Нужен Quantum Key', 'Quantum Key required')));
+    panel.append(
+      head,
+      el(
+        'p',
+        'hint pos-init-hint',
+        ctx.tr(
+          'Создайте зашифрованный ключ в браузере для подписи займов и выводов.',
+          'Create an encrypted key in your browser to sign borrows and withdrawals.'
+        )
+      )
+    );
     const openBtn = button(
-      ctx.tr('Создать / разблокировать PQ-ключ →', 'Create / unlock PQ key →'),
-      'btn-ceramic sm',
+      ctx.tr('Настроить Quantum Key', 'Set up Quantum Key'),
+      'btn-ceramic btn-block pos-init-action',
       'btn-pos-init-open-key'
     );
     openBtn.addEventListener('click', () => ctx.onOpenSettings('pq'));
@@ -4950,7 +4983,6 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   const receipt = buildTxReceiptCard(ctx, market);
   if (receipt && !ctx.state.inlinePqPrompt) card.append(receipt);
 
-  if (ctx.state.busy) card.append(el('div', 'status-line', ctx.state.busy));
   if (ctx.state.buildError) card.append(statusLine(ctx.state.buildError, 'error'));
   if (ctx.state.signError) card.append(statusLine(ctx.state.signError, 'error'));
   if (ctx.state.inlinePqPrompt && !ctx.state.unlockedKeystore) {
@@ -4959,9 +4991,23 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   const posInitPrompt = buildPosInitPrompt(ctx, market);
   if (posInitPrompt) card.append(posInitPrompt);
 
-  const inlineStatus = el('div', `status-line order-inline-status${ctx.state.built ? ' ok' : ''}`);
+  const inlineStatus = el(
+    'div',
+    `status-line order-inline-status${ctx.state.built && !ctx.state.busy ? ' ok' : ''}`
+  );
   inlineStatus.id = 'orderStatusLine';
-  if (ctx.state.built) {
+  if (ctx.state.busy) {
+    inlineStatus.append(el('span', undefined, ctx.state.busy));
+    if (typeof ctx.cancelPendingWalletTx === 'function') {
+      const cancelBtn = button(
+        ctx.tr('Отмена', 'Cancel'),
+        'text-toggle order-inline-cancel',
+        'btn-order-cancel-wallet'
+      );
+      cancelBtn.addEventListener('click', () => ctx.cancelPendingWalletTx?.());
+      inlineStatus.append(document.createTextNode(' '), cancelBtn);
+    }
+  } else if (ctx.state.built) {
     const builtLabel = `${ctx.actionDisplayLabel(ctx.state.built.action)} · ${ctx.tr('Рынок', 'Market')} #${
       ctx.state.built.marketId
     } · ${
@@ -4977,8 +5023,6 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     const historyBtn = button(ctx.tr('История TX →', 'Tx history →'), 'text-toggle', 'btn-open-tx-history');
     historyBtn.addEventListener('click', () => ctx.onTxHistoryLink());
     inlineStatus.append(document.createTextNode(' '), historyBtn);
-  } else if (ctx.state.busy) {
-    inlineStatus.textContent = ctx.state.busy;
   } else if (ctx.state.buildError || ctx.state.signError) {
     inlineStatus.textContent = ctx.tr('Исправьте ошибку и повторите.', 'Fix the error and try again.');
   } else {
@@ -4997,16 +5041,18 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     btn.addEventListener('click', () => ctx.onPanelToggle(key));
     return btn;
   };
-  toggles.append(panelToggle('advanced', 'panel_advanced', 'toggle-advanced-panel'));
+  if (devMode) {
+    toggles.append(panelToggle('advanced', 'panel_advanced', 'toggle-advanced-panel'));
+  }
   if (ctx.state.built !== null) {
     const resetBtn = button(ctx.t('modal_reset'), 'btn ghost sm', 'btn-reset-draft');
     resetBtn.disabled = ctx.state.busy !== null;
     resetBtn.addEventListener('click', () => ctx.onResetDraft());
     toggles.append(resetBtn);
   }
-  card.append(toggles);
+  if (toggles.childElementCount > 0) card.append(toggles);
 
-  if (ctx.state.openPanels.has('advanced')) {
+  if (devMode && ctx.state.openPanels.has('advanced')) {
     const panel = el('div', 'trade-subpanel stack');
     const credRow = el(
       'div',

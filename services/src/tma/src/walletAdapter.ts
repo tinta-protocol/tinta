@@ -626,6 +626,7 @@ export interface WalletAdapter {
   onWalletChange(listener: (state: WalletState) => void): () => void;
   disconnect(): void;
   sendTransaction?(tx: TonConnectRequest): Promise<{ boc?: string } | void>;
+  cancelPendingTransaction?(): void;
   onChange(listener: () => void): () => void;
 }
 
@@ -666,6 +667,7 @@ export class AegisWalletAdapter implements WalletAdapter {
   private lastUiError: WalletAdapterError | null = null;
   private readonly walletListeners = new Set<(state: WalletState) => void>();
   private readonly pendingConnects = new Set<PendingAddressWaiter>();
+  private pendingTxAbort: AbortController | null = null;
 
   constructor(options: WalletAdapterOptions = {}) {
     this.manifestUrl = options.manifestUrl ?? './tonconnect-manifest.json';
@@ -834,6 +836,7 @@ export class AegisWalletAdapter implements WalletAdapter {
       this.tonConnectUi = null;
       throw this.wrapTonConnectError(err, 'Unable to subscribe to official TON Connect UI');
     }
+    this.tonConnectUiConnected = Boolean(ui.connected && ui.account);
     if (ui.connected && ui.account) {
       this.handleTonConnectUiStatusChange(ui.wallet as TonConnectUiConnectedWallet);
     }
@@ -1478,6 +1481,8 @@ export class AegisWalletAdapter implements WalletAdapter {
     const wasSdkConnected = this.sdkConnected || (sdk ? sdk.connected : false);
     const wasUiConnected = this.tonConnectUiConnected || (ui ? ui.connected : false);
 
+    this.pendingTxAbort?.abort();
+    this.pendingTxAbort = null;
     this.watchAddr = null;
     this.tonAddr = null;
     this.sdkConnected = false;
@@ -1508,59 +1513,155 @@ export class AegisWalletAdapter implements WalletAdapter {
     this.emit();
   }
 
-  async sendTransaction(tx: TonConnectRequest): Promise<{ boc?: string } | void> {
-    if (
-      !this.tonConnectUi &&
-      this.sdkConnected &&
-      this.sdk &&
-      this.tonAddr &&
-      typeof window !== 'undefined' &&
-      typeof document !== 'undefined'
-    ) {
+  /** Cancels an in-flight transaction request and dismisses its wallet prompt. */
+  cancelPendingTransaction(): void {
+    const controller = this.pendingTxAbort;
+    this.pendingTxAbort = null;
+    if (!controller) return;
+    try {
+      controller.abort();
+    } catch {
+      // Abort listeners must not prevent clearing pending UI state.
+    }
+    const ui = this.tonConnectUi;
+    if (ui) {
       try {
-        await this.ensureTonConnectUi(this.tonConnectUiLanguage);
+        if (typeof ui.closeModal === 'function') ui.closeModal();
       } catch {
-        // Fall back to headless SDK sending if the official UI cannot initialize.
+        // Ignore modal close failures while cancelling.
       }
     }
-    if (this.tonConnectUi?.connected) {
-      try {
-        const result = await this.tonConnectUi.sendTransaction(
-          tx as SendTransactionRequest,
-          TONCONNECT_ACTIONS_CONFIG
+  }
+
+  private awaitSendWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const cancelledError = (): WalletAdapterError =>
+        new WalletAdapterError('Transaction request cancelled', 'connect_failed');
+      const settleCancelled = (): void => {
+        // Keep a handler attached so a late wallet rejection stays handled.
+        promise.then(
+          () => undefined,
+          () => undefined
         );
-        if (isRecord(result) && typeof result.boc === 'string') {
-          return { boc: result.boc };
-        }
-        return undefined;
-      } catch (err) {
-        if (err instanceof WalletAdapterError) throw err;
-        throw this.wrapTonConnectError(err, 'TON Connect transaction failed');
+        reject(cancelledError());
+      };
+      if (signal.aborted) {
+        settleCancelled();
+        return;
       }
-    }
-    if (this.sdkConnected && this.sdk && this.tonAddr) {
-      try {
-        const result = await this.sdk.sendTransaction(tx as SendTransactionRequest);
-        if (isRecord(result) && typeof result.boc === 'string') {
-          return { boc: result.boc };
+      const onAbort = (): void => {
+        signal.removeEventListener('abort', onAbort);
+        settleCancelled();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) reject(cancelledError());
+          else reject(err);
         }
-        return undefined;
-      } catch (err) {
-        if (err instanceof WalletAdapterError) throw err;
-        throw this.wrapTonConnectError(err, 'TON Connect transaction failed');
-      }
-    }
-    if (!this.tonAddr || !this.provider || typeof this.provider.sendTransaction !== 'function') {
-      throw new WalletAdapterError(
-        'TON Connect wallet is not connected or cannot send transactions',
-        'not_connected'
       );
+    });
+  }
+
+  async sendTransaction(tx: TonConnectRequest): Promise<{ boc?: string } | void> {
+    const previousController = this.pendingTxAbort;
+    if (previousController) {
+      try {
+        previousController.abort();
+      } catch {
+        // Superseded request cancellation is best-effort.
+      }
     }
-    const result = await this.provider.sendTransaction(tx);
-    if (isRecord(result) && typeof result.boc === 'string') {
-      return { boc: result.boc };
+    const controller = new AbortController();
+    this.pendingTxAbort = controller;
+    const signal = controller.signal;
+    try {
+      if (
+        !this.tonConnectUi &&
+        this.sdkConnected &&
+        this.sdk &&
+        this.tonAddr &&
+        typeof window !== 'undefined' &&
+        typeof document !== 'undefined'
+      ) {
+        try {
+          await this.ensureTonConnectUi(this.tonConnectUiLanguage);
+        } catch {
+          // Fall back to headless SDK sending if the official UI cannot initialize.
+        }
+      }
+      if (signal.aborted) {
+        throw new WalletAdapterError('Transaction request cancelled', 'connect_failed');
+      }
+      if (this.tonConnectUi?.connected) {
+        try {
+          const uiOptions = {
+            ...TONCONNECT_ACTIONS_CONFIG,
+            signal,
+          } as unknown as ActionConfiguration;
+          const sendPromise = this.tonConnectUi.sendTransaction(
+            tx as SendTransactionRequest,
+            uiOptions
+          );
+          const result = await this.awaitSendWithAbort(sendPromise, signal);
+          if (isRecord(result) && typeof result.boc === 'string') {
+            return { boc: result.boc };
+          }
+          return undefined;
+        } catch (err) {
+          if (signal.aborted) {
+            throw new WalletAdapterError('Transaction request cancelled', 'connect_failed');
+          }
+          if (err instanceof WalletAdapterError) throw err;
+          throw this.wrapTonConnectError(err, 'TON Connect transaction failed');
+        }
+      }
+      if (this.sdkConnected && this.sdk && this.tonAddr) {
+        try {
+          const sendPromise = this.sdk.sendTransaction(tx as SendTransactionRequest, {
+            signal,
+          });
+          const result = await this.awaitSendWithAbort(sendPromise, signal);
+          if (isRecord(result) && typeof result.boc === 'string') {
+            return { boc: result.boc };
+          }
+          return undefined;
+        } catch (err) {
+          if (signal.aborted) {
+            throw new WalletAdapterError('Transaction request cancelled', 'connect_failed');
+          }
+          if (err instanceof WalletAdapterError) throw err;
+          throw this.wrapTonConnectError(err, 'TON Connect transaction failed');
+        }
+      }
+      if (!this.tonAddr || !this.provider || typeof this.provider.sendTransaction !== 'function') {
+        throw new WalletAdapterError(
+          'TON Connect wallet is not connected or cannot send transactions',
+          'not_connected'
+        );
+      }
+      try {
+        const sendPromise = Promise.resolve(this.provider.sendTransaction(tx));
+        const result = await this.awaitSendWithAbort(sendPromise, signal);
+        if (isRecord(result) && typeof result.boc === 'string') {
+          return { boc: result.boc };
+        }
+        return undefined;
+      } catch (err) {
+        if (signal.aborted) {
+          throw new WalletAdapterError('Transaction request cancelled', 'connect_failed');
+        }
+        if (err instanceof WalletAdapterError) throw err;
+        throw this.wrapTonConnectError(err, 'TON Connect transaction failed');
+      }
+    } finally {
+      if (this.pendingTxAbort === controller) this.pendingTxAbort = null;
     }
-    return undefined;
   }
 }
 

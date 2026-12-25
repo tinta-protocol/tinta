@@ -13,7 +13,7 @@ import {
   createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError,
   resolveDefaultNetworkMode, resolveMainnetApiBaseUrl, resolveTestnetApiBaseUrl,
   type HealthResponse, type IndexerClient, type MarketHistoryPoint, type MarketsResponse,
-  type ProtocolRegistryResponse, type UserAccountRecord,
+  type ProtocolRegistryResponse, type UserAccountRecord, type UserPositionRecord,
 } from './apiClient';
 import {
   clearLivePricesCache, fetchLivePairPriceHistory, fetchWalletTokenBalances, resolveWalletJettonMasters,
@@ -35,12 +35,14 @@ import {
   type MigrationDepositAsset, type MigrationExitAsset, type MigrationTxResult,
 } from './migrationPanel';
 import {
-  generateRandomOpId, resolveNetworkId, TX_ACTIONS, type TxAction, type BuiltTransaction,
+  generateRandomOpId, isPlaceholderAddress, resolveNetworkId, TX_ACTIONS, type TxAction,
+  type BuiltTransaction,
 } from './txBuilder';
 import {
   el, button,
 } from './app/dom';
-import { displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
+import { displayPairLabel, displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
+import { MIN_KEYSTORE_PASSWORD_LENGTH } from './passwordPolicy';
 import {
   localizeActionLabel, translate, type UiLang,
 } from './app/i18n';
@@ -57,6 +59,7 @@ import {
 import {
   buildRecoveryModal, decodeRecoveryCode, encodeRecoveryCode, type RecoveryModalMode,
 } from './app/recoveryModal';
+import { buildPqKeyModal, type PqKeyMarketActivation } from './app/pqKeyModal';
 import { buildRegistryExplorerLinksRow } from './app/registryNotice';
 import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
@@ -66,7 +69,7 @@ import {
   type SwapViewContext,
 } from './app/swapView';
 import {
-  badge, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
+  activatePqKeyOnChain, badge, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
   ensureLivePriceHistory, errorMessage, fetchOracleProofIfNeeded, formatUsd, getVisibleSecondaryActions,
   modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
   realPoolHistoryKey,
@@ -206,6 +209,7 @@ interface AppState {
   recoverySavedMethod: 'none' | 'file' | 'code'; recoveryConfirmed: boolean;
   recoveryCodeRevealed: boolean; recoveryRestoreInput: string;
   recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
+  pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
   accountNotice: string | null;
   migrationStep1Sent: boolean; migrationStep2Sent: boolean;
 }
@@ -486,6 +490,7 @@ const state: AppState = {
   recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
   recoveryRestoreError: null, recoveryKeystoreJson: null,
+  pqModalOpen: false, pqModalError: null, pqModalNotice: null,
   accountNotice: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
@@ -1025,6 +1030,287 @@ function buildRecoveryModalNode(): HTMLElement {
       render();
     },
     onCompleteOrClose: () => { closeRecoveryModal(); },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Quantum Key consumer modal (production surface; dev Settings stays gated)
+// ---------------------------------------------------------------------------
+
+function readStoredKeystoreSafe(): AegisPqKeystoreV1 | null {
+  if (state.unlockedKeystore) return state.unlockedKeystore;
+  if (!keystoreVault) return null;
+  try {
+    return keystoreVault.loadKeystore();
+  } catch {
+    return null;
+  }
+}
+
+function isAccountPqInitializedLocal(account: UserAccountRecord | null): boolean {
+  if (!account) return false;
+  const height = Number(account.xmssHeight ?? 0);
+  const rawRoot = typeof account.xmssRootHex === 'string' ? account.xmssRootHex.trim() : '';
+  const root = rawRoot.startsWith('0x') || rawRoot.startsWith('0X') ? rawRoot.slice(2) : rawRoot;
+  return Number.isFinite(height) && height > 0 && root.length > 0 && !/^0+$/.test(root);
+}
+
+function buildPqMarketActivations(): PqKeyMarketActivation[] {
+  if (state.mode === 'demo') return [];
+  if (!walletAdapter.address) return [];
+  const account = state.account;
+  if (!account) return [];
+  const allPositions = Array.isArray(account.positions) ? account.positions : [];
+  const deployedByMarket = new Map<number, UserPositionRecord>();
+  for (const pos of allPositions) {
+    if (!pos || !Number.isInteger(pos.marketId)) continue;
+    if (pos.isSunset === true) continue;
+    const addr = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
+    if (!addr || isPlaceholderAddress(addr)) continue;
+    if (!deployedByMarket.has(pos.marketId)) deployedByMarket.set(pos.marketId, pos);
+  }
+  if (deployedByMarket.size === 0) return [];
+
+  const accountInitialized = isAccountPqInitializedLocal(account);
+  const positionCount = allPositions.length;
+  const allMarkets = sortedMarkets();
+  const orderedIds = allMarkets
+    .map((market) => market.marketId)
+    .filter((marketId) => deployedByMarket.has(marketId));
+  for (const marketId of deployedByMarket.keys()) {
+    if (!orderedIds.includes(marketId)) orderedIds.push(marketId);
+  }
+
+  const items: PqKeyMarketActivation[] = [];
+  for (const marketId of orderedIds) {
+    const deployed = deployedByMarket.get(marketId);
+    if (!deployed) continue;
+    const resolved = resolveActivePositionRecord(marketId);
+    const resolvedDeployed =
+      resolved &&
+      resolved.marketId === marketId &&
+      resolved.isSunset !== true &&
+      typeof resolved.positionAddress === 'string' &&
+      !isPlaceholderAddress(resolved.positionAddress);
+    const chosen = resolvedDeployed && resolved ? resolved : deployed;
+    const market = allMarkets.find((candidate) => candidate.marketId === marketId);
+    const label = market
+      ? displayPairLabel(market.colSymbol, market.loanSymbol)
+      : chosen.marketName?.trim() || `Market ${marketId + 1}`;
+    const activated =
+      chosen.pqInitialized === true
+        ? true
+        : chosen.pqInitialized === false
+          ? false
+          : positionCount <= 1 && accountInitialized;
+    items.push({ marketId, label, activated });
+  }
+  return items;
+}
+
+function pqKeyStateKind(): 'setup' | 'locked' | 'active' {
+  if (state.unlockedKeystore) return 'active';
+  if (state.hasStoredKeystore || hasLiveStoredKeystore()) return 'locked';
+  return 'setup';
+}
+
+function openPqKeyModal(): void {
+  if (hasLiveStoredKeystore()) state.hasStoredKeystore = true;
+  state.pqModalOpen = true;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  state.walletMenuOpen = false;
+  state.inlinePqPrompt = false;
+  pendingFocusId = null;
+  render();
+}
+
+function closePqKeyModal(): void {
+  if (!state.pqModalOpen) return;
+  if (state.busy !== null) return;
+  state.pqModalOpen = false;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  pendingFocusId = 'navWalletCta';
+  render();
+}
+
+async function handlePqCreate(password: string): Promise<void> {
+  if (state.busy !== null) return;
+  const validationError =
+    password.length === 0
+      ? tr('Введите пароль.', 'Enter a password.')
+      : password.length < MIN_KEYSTORE_PASSWORD_LENGTH
+        ? tr(
+            `Пароль должен содержать минимум ${MIN_KEYSTORE_PASSWORD_LENGTH} символов.`,
+            `Use at least ${MIN_KEYSTORE_PASSWORD_LENGTH} characters.`
+          )
+        : null;
+  if (validationError) {
+    state.pqModalError = validationError;
+    state.pqModalNotice = null;
+    render();
+    return;
+  }
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  await actionCreateEncryptedKeystore(settingsCtx(), password);
+  if (!state.unlockedKeystore || !state.hasStoredKeystore) {
+    state.pqModalError = /storage|хранилищ/i.test(state.ksStatus)
+      ? tr(
+          'Локальное хранилище недоступно в этом браузере.',
+          'Local storage is unavailable in this browser.'
+        )
+      : tr('Не удалось создать ключ. Попробуйте ещё раз.', 'Could not create the key. Try again.');
+    state.pqModalNotice = null;
+    render();
+  }
+}
+
+async function handlePqUnlock(password: string): Promise<void> {
+  if (state.busy !== null) return;
+  if (!password) {
+    state.pqModalError = tr('Введите пароль.', 'Enter your password.');
+    state.pqModalNotice = null;
+    render();
+    return;
+  }
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  await actionUnlockKeystore(settingsCtx(), password);
+  if (!state.unlockedKeystore) {
+    state.pqModalError = tr('Неверный пароль. Попробуйте ещё раз.', 'Wrong password. Try again.');
+    state.pqModalNotice = null;
+    render();
+  }
+}
+
+function handlePqLock(): void {
+  if (state.busy !== null) return;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  actionLockKeystore(settingsCtx());
+}
+
+function handlePqSaveBackup(): void {
+  if (state.busy !== null) return;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  openRecoveryModal('backup');
+}
+
+function handlePqRestore(): void {
+  if (state.busy !== null) return;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  openRecoveryModal('restore');
+}
+
+function handlePqReplace(): void {
+  if (state.busy !== null) return;
+  try {
+    keystoreVault?.clear();
+  } catch {
+    state.pqModalError = tr('Не удалось удалить локальный ключ.', 'Could not remove the local key.');
+    state.pqModalNotice = null;
+    render();
+    return;
+  }
+  state.hasStoredKeystore = false;
+  state.unlockedKeystore = null;
+  state.unlockedPassphrase = '';
+  state.keystoreExportText = '';
+  state.recoveryKeystoreJson = null;
+  state.lastSign = null;
+  state.signError = null;
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  state.ksStatus =
+    'No encrypted Tinta PQ Keystore v1 loaded. Enter a password to create or import one.';
+  state.ksStatusKind = 'info';
+  keystoreRuntime.setLeafTrackerBroken(null);
+  render();
+}
+
+async function handlePqActivateMarket(marketId: number): Promise<void> {
+  if (state.busy !== null) return;
+  const market =
+    sortedMarkets().find((candidate) => candidate.marketId === marketId) ??
+    (currentMarket()?.marketId === marketId ? currentMarket() : null);
+  if (!market) {
+    state.pqModalError = tr('Рынок не найден.', 'Market not found.');
+    state.pqModalNotice = null;
+    render();
+    return;
+  }
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  state.signError = null;
+  state.walletNotice = null;
+  await activatePqKeyOnChain(tradeCtx(), market);
+  const notice = state.walletNotice ?? '';
+  if (state.signError) {
+    const cancelled = /cancel|отмен/i.test(state.signError);
+    state.pqModalError = cancelled
+      ? tr('Транзакция отменена.', 'Transaction request cancelled.')
+      : state.signError;
+    state.pqModalNotice = null;
+  } else if (/cancel|отмен/i.test(notice)) {
+    state.pqModalError = tr('Транзакция отменена.', 'Transaction request cancelled.');
+    state.pqModalNotice = null;
+  } else if (/activati|активац/i.test(notice)) {
+    state.pqModalError = null;
+    state.pqModalNotice = tr(
+      'Активация отправлена. Ключ отметится активным после подтверждения.',
+      'Activation submitted. It will show as Activated after confirmation.'
+    );
+  } else {
+    state.pqModalError = null;
+    state.pqModalNotice = null;
+  }
+  render();
+}
+
+function pqModalBusyLabel(busy: string | null): string | null {
+  if (!busy) return null;
+  if (/activati|активац/i.test(busy)) {
+    return tr('Ожидание подтверждения в кошельке…', 'Waiting for wallet approval…');
+  }
+  if (/unlock|разблок/i.test(busy)) return tr('Разблокировка…', 'Unlocking…');
+  if (/deriv|вывод|xmss/i.test(busy)) return tr('Создание ключа…', 'Creating your key…');
+  return tr('Подождите…', 'Working…');
+}
+
+function buildPqKeyModalNode(): HTMLElement {
+  const keystore = readStoredKeystoreSafe();
+  const busy = state.busy !== null;
+  const busyIsActivation = busy && /activati|активац/i.test(state.busy ?? '');
+  const status = state.pqModalNotice;
+  return buildPqKeyModal({
+    lang: 'en',
+    keystore,
+    unlockedKeystore: state.unlockedKeystore,
+    hasStoredKeystore: state.hasStoredKeystore || hasLiveStoredKeystore(),
+    markets: buildPqMarketActivations(),
+    busy,
+    busyLabel: pqModalBusyLabel(state.busy),
+    error: state.pqModalError,
+    status,
+    onClose: () => closePqKeyModal(),
+    onCreate: (password) => { void handlePqCreate(password); },
+    onUnlock: (password) => { void handlePqUnlock(password); },
+    onLock: () => handlePqLock(),
+    onSaveBackup: () => handlePqSaveBackup(),
+    onRestore: () => handlePqRestore(),
+    onReplace: () => handlePqReplace(),
+    onActivateMarket: (marketId) => { void handlePqActivateMarket(marketId); },
+    onCancelPendingTx: busyIsActivation
+      ? () => {
+          if (typeof walletAdapter.cancelPendingTransaction === 'function') {
+            walletAdapter.cancelPendingTransaction();
+          }
+        }
+      : undefined,
   });
 }
 
@@ -1745,13 +2031,23 @@ function buildWalletPopover(): HTMLElement {
   });
   pop.append(recoveryBtn);
 
-  // Always available once a wallet is connected (production included): lets
-  // users find/create/unlock/inspect their WOTS+C signing key from the popover.
-  const pqLink = button(
-    t('wallet_pq_settings_link'),
-    'text-toggle wallet-pq-link',
-    'wallet-pq-settings-link'
+  // Always available once a wallet is connected (production included): opens
+  // the consumer Quantum Key modal and shows its live state indicator.
+  const pqState = pqKeyStateKind();
+  const pqStateLabel =
+    pqState === 'active'
+      ? tr('Активен', 'Active')
+      : pqState === 'locked'
+        ? tr('Заблокирован', 'Locked')
+        : tr('Настроить', 'Set up');
+  const pqLink = button('', 'text-toggle wallet-pq-link', 'wallet-pq-settings-link');
+  pqLink.append(
+    el('span', 'wallet-pq-link-title', 'Quantum Key'),
+    el('span', 'wallet-pq-link-sep muted', ' · '),
+    el('span', `wallet-pq-link-state muted ${pqState}`, pqStateLabel)
   );
+  pqLink.title = `Quantum Key — ${pqStateLabel}`;
+  pqLink.setAttribute('aria-label', `Quantum Key — ${pqStateLabel}`);
   pqLink.addEventListener('click', () => {
     state.walletMenuOpen = false;
     openSettings('pq');
@@ -1882,9 +2178,15 @@ function buildNetworkMismatchBanner(): HTMLElement | null {
 
 function openSettings(tab?: SettingsTab): void {
   if (tab) state.settingsTab = tab;
-  state.settingsOpen = true;
   state.walletMenuOpen = false;
   state.inlinePqPrompt = false;
+  if (!canUseDevMode()) {
+    if (tab === undefined || tab === 'pq') {
+      openPqKeyModal();
+    }
+    return;
+  }
+  state.settingsOpen = true;
   pendingFocusId = 'settingsCloseBtn';
   render();
 }
@@ -1965,6 +2267,54 @@ function trapRecoveryFocus(event: KeyboardEvent): void {
   const card = getRecoveryModalCard();
   if (!card) return;
   const focusables = recoveryFocusables(card);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const outside = !(active instanceof Node) || !card.contains(active);
+  if (event.shiftKey) {
+    if (outside || active === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (outside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function getPqKeyModalCard(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('.pq-modal-card');
+}
+
+function pqKeyModalFocusables(card: HTMLElement): HTMLElement[] {
+  return Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (node) => node.tabIndex >= 0 && !node.hasAttribute('hidden')
+  );
+}
+
+function focusFirstPqKeyModalControl(): void {
+  const card = getPqKeyModalCard();
+  if (!card) return;
+  const first = pqKeyModalFocusables(card)[0] ?? card;
+  try {
+    first.focus({ preventScroll: true });
+  } catch {
+    try {
+      first.focus();
+    } catch {
+      // Focus can be unavailable in restricted frames.
+    }
+  }
+}
+
+function trapPqKeyModalFocus(event: KeyboardEvent): void {
+  const card = getPqKeyModalCard();
+  if (!card) return;
+  const focusables = pqKeyModalFocusables(card);
   if (focusables.length === 0) {
     event.preventDefault();
     return;
@@ -2518,6 +2868,7 @@ function tradeCtx(): TradeViewContext {
     openWalletModal,
     createEncryptedKeystore: (password) => actionCreateEncryptedKeystore(settingsCtx(), password),
     unlockKeystore: (password) => actionUnlockKeystore(settingsCtx(), password),
+    cancelPendingWalletTx: () => walletAdapter.cancelPendingTransaction(),
   };
   return cachedTradeCtx;
 }
@@ -2896,10 +3247,17 @@ function render(): void {
   }
   shell.append(main);
   shell.append(buildBottomBar());
-  if (state.settingsOpen) shell.append(buildSettingsDrawer());
+  if (state.settingsOpen && canUseDevMode()) shell.append(buildSettingsDrawer());
+  const stalePqModal = document.getElementById('pqKeyModalBackdrop');
+  if (stalePqModal) stalePqModal.remove();
   const staleRecoveryModal = document.getElementById('recoveryModalBackdrop');
   if (staleRecoveryModal) staleRecoveryModal.remove();
   root.replaceChildren(shell);
+  if (state.pqModalOpen) {
+    const pqModal = buildPqKeyModalNode();
+    pqModal.id = 'pqKeyModalBackdrop';
+    document.body.appendChild(pqModal);
+  }
   if (state.recoveryModalOpen) {
     const recoveryModal = buildRecoveryModalNode();
     recoveryModal.id = 'recoveryModalBackdrop';
@@ -2915,7 +3273,9 @@ function render(): void {
   pendingFocusId = null;
   let targetId: string | null = pending;
   if (!targetId && promptNowOpen && !inlinePromptWasOpen) targetId = 'inline-pq-password';
-  if (!targetId && state.settingsOpen && !focusSnapshot) targetId = 'settingsCloseBtn';
+  if (!targetId && state.settingsOpen && canUseDevMode() && !focusSnapshot) {
+    targetId = 'settingsCloseBtn';
+  }
   if (!targetId && activeId) targetId = activeId;
   if (targetId) {
     const restoreSelection = selectionSnapshot && selectionSnapshot.id === targetId ? selectionSnapshot : null;
@@ -2926,6 +3286,12 @@ function render(): void {
     const active = document.activeElement;
     if (!card || !(active instanceof Node) || !card.contains(active)) {
       focusFirstRecoveryControl();
+    }
+  } else if (state.pqModalOpen) {
+    const card = getPqKeyModalCard();
+    const active = document.activeElement;
+    if (!card || !(active instanceof Node) || !card.contains(active)) {
+      focusFirstPqKeyModalControl();
     }
   }
   inlinePromptWasOpen = promptNowOpen;
@@ -2947,6 +3313,21 @@ window.addEventListener('keydown', (event) => {
     }
     if (event.key === 'Tab') {
       trapRecoveryFocus(event);
+    }
+    return;
+  }
+  if (state.pqModalOpen) {
+    if (event.key === 'Escape') {
+      if (state.busy !== null) {
+        event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      closePqKeyModal();
+      return;
+    }
+    if (event.key === 'Tab') {
+      if (!event.defaultPrevented) trapPqKeyModalFocus(event);
     }
     return;
   }
