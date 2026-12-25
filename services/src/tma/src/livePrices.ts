@@ -17,6 +17,10 @@
  *     concurrent markets share identical provider fetches.
  *   - Market 2 (tsTON/TON) fetches both legs from DeFiLlama first and falls
  *     back to both legs from TonAPI; ratio legs never mix providers.
+ *   - Markets 0/1 (TON/USDT, tsTON/USDT) prefer DeFiLlama deterministically for
+ *     multi-day windows (7d/30d/90d/1y and aliases) when it covers the window,
+ *     so rate limits can never flip sparkline shape between providers; intraday
+ *     (and 24h) stays TonAPI-first with DeFiLlama fallback.
  *   - Pure data module (Node-safe, no DOM dependencies, no API keys).
  */
 
@@ -154,6 +158,21 @@ const TIMEFRAME_SPECS: Readonly<Record<PriceTimeframe, TimeframeSpec>> = {
   '90d': { durationSec: 90 * 86_400, llamaSpan: 90, llamaPeriod: '1d' },
   '1y': { durationSec: 365 * 86_400, llamaSpan: 73, llamaPeriod: '5d' },
 };
+
+// DeFiLlama covers these windows for both TON and tsTON (~98-99% span on
+// live probes: 56/60/90/73 points), so a deterministic DeFiLlama-first policy
+// removes TonAPI 429 provider flips. Short intraday windows stay TonAPI-first
+// because DeFiLlama tsTON is empty/sparse there, and 24h tsTON was observed as
+// sparse/variable (5-22 points, 65-92% span).
+const DEFILLAMA_FIRST_USD_TIMEFRAMES: ReadonlySet<PriceTimeframe> = new Set<PriceTimeframe>([
+  '7d',
+  '1w',
+  '30d',
+  '1M',
+  '90d',
+  '1y',
+]);
+const PREFERRED_CHART_MIN_COVERAGE_RATIO = 0.75;
 
 type ChartToken = 'TON' | 'tsTON';
 
@@ -1011,6 +1030,17 @@ function hasMinimumChartPoints(
   return chart !== null && chart.points.length >= minPoints;
 }
 
+function hasSufficientChartCoverage(
+  chart: TokenChartResult | null,
+  spec: TimeframeSpec
+): chart is TokenChartResult {
+  if (!chart || chart.points.length < 2) return false;
+  const first = chart.points[0].timestampSec;
+  const last = chart.points[chart.points.length - 1].timestampSec;
+  if (!Number.isFinite(first) || !Number.isFinite(last)) return false;
+  return last - first >= spec.durationSec * PREFERRED_CHART_MIN_COVERAGE_RATIO;
+}
+
 async function fetchTokenUsdChartForMarket(
   token: ChartToken,
   timeframe: PriceTimeframe,
@@ -1019,9 +1049,34 @@ async function fetchTokenUsdChartForMarket(
   endSec: number,
   options: TokenChartFetchOptions
 ): Promise<TokenChartResult | null> {
-  // Single-token USD charts (markets 0/1): TonAPI has the densest intraday
-  // coverage (DeFiLlama tsTON is empty for most short spans and sparse on
-  // 1m/1h), so TonAPI stays primary with one retry before DeFiLlama fallback.
+  // Multi-day windows (markets 0/1): DeFiLlama has stable full-window coverage
+  // for both TON and tsTON, so prefer it deterministically to avoid shape
+  // flips when TonAPI rate-limits. Fall back to TonAPI when coverage is short.
+  if (DEFILLAMA_FIRST_USD_TIMEFRAMES.has(timeframe)) {
+    const defiLlama = await fetchTokenChartWithRetry(
+      'defillama',
+      token,
+      timeframe,
+      spec,
+      startSec,
+      endSec,
+      options
+    );
+    if (hasSufficientChartCoverage(defiLlama, spec)) return defiLlama;
+    return fetchTokenChartWithRetry(
+      'tonapi',
+      token,
+      timeframe,
+      spec,
+      startSec,
+      endSec,
+      options
+    );
+  }
+
+  // Intraday / 24h single-token charts: TonAPI has the densest coverage
+  // (DeFiLlama tsTON is empty/sparse on short spans), so TonAPI stays primary
+  // with one retry before DeFiLlama fallback.
   const primary = await fetchTokenChartWithRetry(
     'tonapi',
     token,

@@ -62,6 +62,8 @@ import {
   ProtocolRegistryResponse,
   RegistryMarket,
   resolveDefaultApiBaseUrl,
+  resolveDefaultNetworkMode,
+  resolveMainnetApiBaseUrl,
   resolveTestnetApiBaseUrl,
   UserAccountRecord,
   UserPositionRecord,
@@ -515,7 +517,7 @@ function syncLeafTrackerFromKeystore(ks: AegisPqKeystoreV1): void {
 // Application state
 // ---------------------------------------------------------------------------
 
-type UiMode = 'demo' | 'local' | 'testnet' | 'custom';
+type UiMode = 'demo' | 'local' | 'mainnet' | 'testnet' | 'custom';
 type HealthState = 'loading' | 'ok' | 'degraded' | 'demo' | 'error';
 type StatusKind = 'info' | 'ok' | 'error';
 type UiLang = 'ru' | 'en';
@@ -726,10 +728,16 @@ const walletAdapter = createWalletAdapter({ manifestUrl: './tonconnect-manifest.
 // English-only UI: force the official TON Connect modal to English.
 walletAdapter.setTonConnectUiLanguage('en');
 
+const initialNetworkMode = resolveDefaultNetworkMode();
+const initialNetworkBaseUrl =
+  initialNetworkMode === 'testnet'
+    ? resolveTestnetApiBaseUrl()
+    : resolveMainnetApiBaseUrl();
+
 const state: AppState = {
-  mode: 'local',
+  mode: initialNetworkMode,
   customUrl: getConfiguredApiBaseUrl() || '',
-  client: createIndexerClient({ mode: 'live', baseUrl: resolveDefaultApiBaseUrl() }),
+  client: createIndexerClient({ mode: 'live', baseUrl: initialNetworkBaseUrl }),
   health: null,
   healthState: 'loading',
   healthError: null,
@@ -1460,6 +1468,16 @@ function selectMode(mode: UiMode): void {
         mode: 'live',
         baseUrl: resolveDefaultApiBaseUrl(),
       });
+      state.walletNotice = null;
+      void reloadData();
+    } catch (err) {
+      setClientFailure(err);
+    }
+    return;
+  }
+  if (mode === 'mainnet') {
+    try {
+      state.client = new AegisIndexerClient({ baseUrl: resolveMainnetApiBaseUrl() });
       state.walletNotice = null;
       void reloadData();
     } catch (err) {
@@ -4928,6 +4946,7 @@ function buildNavPopover(): HTMLElement {
     [
       { value: 'demo', label: ui('Демо', 'Demo') },
       { value: 'local', label: ui('Локальный API', 'Local API') },
+      { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
       { value: 'testnet', label: ui('Тестнет', 'Testnet') },
       { value: 'custom', label: ui('Свой URL', 'Custom URL') },
     ],
@@ -7856,6 +7875,7 @@ function buildNetworkKytCard(): HTMLElement {
     [
       { value: 'demo', label: ui('Демо', 'Demo') },
       { value: 'local', label: ui('Локальный API', 'Local API') },
+      { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
       { value: 'testnet', label: ui('Тестнет', 'Testnet') },
       { value: 'custom', label: ui('Свой URL', 'Custom URL') },
     ],

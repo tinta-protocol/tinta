@@ -580,11 +580,13 @@ export function drawMarketSparklines(ctx: MarketsViewContext): void {
   const canvases = document.querySelectorAll<HTMLCanvasElement>(
     'canvas.sparkline-canvas[data-spark-market]'
   );
+  const demoMode = ctx.state.mode === 'demo';
   canvases.forEach((canvas) => {
     const marketId = Number(canvas.dataset.sparkMarket);
     const market = ctx.sortedMarkets().find((m) => m.marketId === marketId);
     if (!market) return;
-    ctx.ensureSparklineHistory?.(market.marketId);
+    // Demo mode is synthetic: never fetch or render real network history.
+    if (!demoMode) ctx.ensureSparklineHistory?.(market.marketId);
     let context: CanvasRenderingContext2D | null = null;
     try {
       context = canvas.getContext('2d');
@@ -594,7 +596,9 @@ export function drawMarketSparklines(ctx: MarketsViewContext): void {
     if (!context) return;
     const width = canvas.width || 76;
     const height = canvas.height || 24;
-    const history = ctx.state.livePriceHistory[`${market.marketId}:7d`];
+    const history = demoMode
+      ? undefined
+      : ctx.state.livePriceHistory[`${market.marketId}:7d`];
     const values: number[] = [];
     if (history) {
       for (const point of history.points) {

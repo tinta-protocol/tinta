@@ -3128,6 +3128,33 @@ function populatePriceHistoryOverlay(
 ): void {
   overlay.replaceChildren();
   const active = ctx.state.chartMetric === 'price' && market !== null;
+  const activePoolHistory =
+    (ctx.state.chartMetric === 'tvl' || ctx.state.chartMetric === 'apy') &&
+    market !== null;
+  if (
+    activePoolHistory &&
+    ctx.state.mode !== 'demo' &&
+    !hasRealPoolHistory(ctx, market)
+  ) {
+    overlay.hidden = false;
+    overlay.classList.add('visible');
+    overlay.append(
+      el(
+        'div',
+        'chart-state-title',
+        ctx.tr('История TVL/APY недоступна', 'Pool history unavailable')
+      ),
+      el(
+        'div',
+        'chart-state-sub',
+        ctx.tr(
+          'Индексер не вернул историю рынка для этого таймфрейма',
+          'Indexer did not return market history for this timeframe'
+        )
+      )
+    );
+    return;
+  }
   const uiState = active ? priceHistoryUiState(ctx, market) : 'ready';
   if (!active || uiState === 'ready' || uiState === 'demo-model') {
     overlay.hidden = true;
@@ -4606,8 +4633,6 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
 
   const metricTabs = el('div', 'chart-metric-tabs');
   const demoMode = ctx.state.mode === 'demo';
-  const realPoolHistoryAvailable = hasRealPoolHistory(ctx, market);
-  const poolHistoryMetricsVisible = demoMode || realPoolHistoryAvailable;
   const metricDefs: Array<[TradeChartMode, string, string]> = [
     ['price', ctx.tr('Цена', 'Price'), 'chart-metric-price'],
     ['tvl', ctx.tr('Депозиты (TVL)', 'Deposits (TVL)'), 'chart-metric-tvl'],
@@ -4615,7 +4640,6 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
     ['irm', ctx.tr('Кривая ставок', 'Rate curve'), 'chart-metric-irm'],
   ];
   for (const [metricKey, label, id] of metricDefs) {
-    if (!poolHistoryMetricsVisible && (metricKey === 'tvl' || metricKey === 'apy')) continue;
     const active = ctx.state.chartMetric === metricKey;
     const btn = button(label, `chart-metric-tab${active ? ' active' : ''}`, id);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');

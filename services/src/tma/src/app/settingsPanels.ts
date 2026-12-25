@@ -13,6 +13,7 @@ import {
   IndexerApiError,
   getConfiguredApiBaseUrl,
   loadRegistryStatus,
+  resolveDefaultNetworkMode,
   resolveTestnetApiBaseUrl,
   DEMO_ADDRESS,
   type HealthResponse,
@@ -3289,7 +3290,13 @@ export function actionApplyCustomUrl(ctx: SettingsPanelsContext): void {
   state.lastTxSent = false;
   state.localTestApplied = false;
   if (!state.devModeUnlocked || !isDevModeAllowed(ctx)) return;
-  state.mode = 'mainnet';
+  // Keep the selected network/chain so a custom indexer URL never silently
+  // masquerades as Mainnet (-239); when leaving demo, use the default network
+  // resolution (safe Testnet fallback).
+  state.mode =
+    state.mode === 'mainnet' || state.mode === 'testnet'
+      ? state.mode
+      : resolveDefaultNetworkMode();
   state.livePrices = null;
   state.inlinePqPrompt = false;
   state.account = null;

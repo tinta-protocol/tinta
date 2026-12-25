@@ -1,7 +1,7 @@
 /**
  * STON.fi Swap view for the standalone Aegis Exchange App.
  *
- * Swiss two-column layout: real TonAPI pair price history on the left
+ * Swiss two-column layout: real pair price history (TonAPI / DeFiLlama) on the left
  * (`drawPoolChart`) and a sticky `.glass-card.order-ticket-card` on the right.
  * All DOM is built through the CSP-safe helpers in `./dom`: zero markup-string
  * sinks, zero inline styles, zero external CDNs. Quotes are debounced (300 ms) and
@@ -259,7 +259,7 @@ function errorMessage(err: unknown, fallback: string): string {
 }
 
 function sourceDisplay(source: string | undefined): string {
-  if (!source) return 'TonAPI';
+  if (!source) return 'TonAPI / DeFiLlama';
   return source
     .split('+')
     .map((part) => {
@@ -404,15 +404,15 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     if (!fresh || swapHistoryInFlight.has(key)) {
       setChartOverlay(
         ctx.tr('Загрузка истории…', 'Loading history…'),
-        ctx.tr('Реальные цены TonAPI', 'Real TonAPI prices'),
+        ctx.tr('Реальные цены · TonAPI / DeFiLlama', 'Real prices · TonAPI / DeFiLlama'),
         true
       );
     } else {
       setChartOverlay(
         ctx.tr('Нет истории цен', 'No price history'),
         ctx.tr(
-          'TonAPI не вернул точки для выбранной пары',
-          'TonAPI returned no points for this pair'
+          'Для выбранной пары нет точек истории',
+          'No price history points returned for this pair'
         ),
         true
       );
@@ -1055,7 +1055,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
     formatSwapPairRate(pair.id, liveRate)
   );
   rateEl.id = 'swapChartLiveRate';
-  const sourceTag = el('span', 'chart-source-tag', 'TonAPI');
+  const sourceTag = el('span', 'chart-source-tag', 'TonAPI / DeFiLlama');
   sourceTag.id = 'swapChartSource';
   readout.append(pairLabel, rateEl, sourceTag);
   card.append(readout);

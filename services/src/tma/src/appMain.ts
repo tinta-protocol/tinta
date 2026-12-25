@@ -689,35 +689,21 @@ function resetChartViewState(): void {
   state.chartOpenPopover = null;
 }
 
-function hasRealPoolHistoryForSelection(): boolean {
-  const points =
-    state.realPoolHistory[realPoolHistoryKey(state.selectedMarketId, state.chartTimeframe)] ??
-    state.realPoolHistory[String(state.selectedMarketId)];
-  return Array.isArray(points) && points.length >= 2;
-}
-
 function normalizeChartMetricForMode(): void {
-  if (
-    state.mode !== 'demo' &&
-    (state.chartMetric === 'tvl' || state.chartMetric === 'apy') &&
-    !hasRealPoolHistoryForSelection()
-  ) {
-    state.chartMetric = 'price';
-    state.tradeChartMode = 'price';
-    state.chartViewStart = null;
-    state.chartViewEnd = null;
-    state.chartOpenPopover = null;
+  // TVL/APY tabs stay selectable in live mode; their /history payload is
+  // fetched lazily only after the user actually chooses a pool-history metric.
+  // Never force the user back to price while that request is in flight.
+  if (state.mode === 'demo') return;
+  if (state.chartMetric === 'tvl' || state.chartMetric === 'apy') {
+    // Keep the selected metric; ensureRealPoolHistoryFor() handles the fetch
+    // (and apiClient caches unsupported 404/405/501 endpoints).
+    return;
   }
 }
 
 function setChartMode(mode: TradeChartMode): void {
-  const poolHistoryUnavailable =
-    state.mode !== 'demo' &&
-    (mode === 'tvl' || mode === 'apy') &&
-    !hasRealPoolHistoryForSelection();
-  const allowedMode: TradeChartMode = poolHistoryUnavailable ? 'price' : mode;
-  state.chartMetric = allowedMode;
-  state.tradeChartMode = allowedMode;
+  state.chartMetric = mode;
+  state.tradeChartMode = mode;
   resetChartViewState();
 }
 
@@ -1048,6 +1034,13 @@ function resetRealPoolHistoryCache(): void {
 
 function ensureRealPoolHistoryFor(market: { marketId: number }): void {
   if (state.mode === 'demo') return;
+  // TVL/APY pool history is optional on the indexer. Do not issue automatic
+  // /history probes on fresh price-chart loads (the indexer has no /history
+  // endpoint and each probe logs a 404); only fetch when a pool-history metric
+  // is actually active. apiClient.fetchMarketHistory keeps its own 404/405/501
+  // negative cache for indexers that expose the endpoint.
+  if (state.route !== 'trade') return;
+  if (state.chartMetric !== 'tvl' && state.chartMetric !== 'apy') return;
   const marketId = market.marketId;
   if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
   const timeframe = state.chartTimeframe;
@@ -2531,6 +2524,8 @@ const sparklineHistoryFetchedAt = new Map<number, number>();
 const SPARKLINE_HISTORY_TTL_MS = 60_000;
 
 function ensureMarketSparklineHistory(marketId: number, force = false): void {
+  // Demo mode is synthetic: never fetch or cache real network price history.
+  if (state.mode === 'demo') return;
   if (!Number.isInteger(marketId) || marketId < 0 || marketId > 2) return;
   const now = Date.now();
   const key = `${marketId}:7d`;
@@ -2544,8 +2539,10 @@ function ensureMarketSparklineHistory(marketId: number, force = false): void {
   if (!force && now - lastAttempt < 15_000) return;
   sparklineHistoryLastAttempt.set(marketId, now);
   sparklineHistoryInFlight.add(marketId);
+  const requestMode = state.mode;
   void fetchLivePairPriceHistory(marketId, '7d')
     .then((result) => {
+      if (state.mode === 'demo' || state.mode !== requestMode) return;
       if (!result || result.points.length === 0) return;
       state.livePriceHistory[key] = result;
       sparklineHistoryFetchedAt.set(marketId, Date.now());
