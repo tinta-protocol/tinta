@@ -1743,7 +1743,7 @@ mod tests {
     use super::*;
     use crate::state::{create_default_indexer_state, UserAccountRecord};
     use aegis_ohlcv::{pool_by_market_id, DecodedSwap, IngestOutcome, OhlcvAggregator};
-    use crate::ohlcv::{OhlcvRuntime, OhlcvRuntimeConfig};
+    use crate::ohlcv::{OhlcvRuntime, OhlcvRuntimeConfig, TONCENTER_BASE_URL};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
@@ -4126,6 +4126,8 @@ mod tests {
             api_key: None,
             min_spacing_ms: 0,
             seed_history: false,
+            toncenter_base_url: TONCENTER_BASE_URL.to_string(),
+            toncenter_api_key: None,
         }))
     }
 

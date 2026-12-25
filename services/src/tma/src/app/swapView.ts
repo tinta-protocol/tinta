@@ -32,8 +32,8 @@ import type {
 } from '../livePrices';
 import type { TonConnectRequest } from '../walletAdapter';
 import { sanitizeAmountInput } from '../sanitize';
-import { buildTokenIcon } from '../tokenIcons';
-import { el, button, buildArrowSvg, setChildren } from './dom';
+import { buildTokenIcon, buildTokenPairIcon } from '../tokenIcons';
+import { el, button, buildArrowSvg, buildChevronSvg, setChildren } from './dom';
 import { tonviewerAddressUrl } from './onchainHistory';
 import { friendlyWalletError } from './tradeView';
 import {
@@ -137,7 +137,7 @@ interface SwapPairMeta {
   id: SwapPairId;
   base: StonFiTokenId;
   quote: StonFiTokenId;
-  /** False when no direct STON.fi OHLCV pool exists (e.g. tsTON/STON cross). */
+  /** True when self-hosted OHLCV history (direct or cross-rate) is available. */
   chartSupported: boolean;
 }
 
@@ -151,7 +151,8 @@ const SWAP_PAIRS: readonly SwapPairMeta[] = [
   // STON/GRAM pool EQDtZHOtVWaf9UIU6rmjLPNLTGxNLNogvK5xUZlMRgZwQ4Gt.
   { id: 'STON/USDT', base: 'STON', quote: 'USDT', chartSupported: true },
   { id: 'STON/GRAM', base: 'STON', quote: 'GRAM', chartSupported: true },
-  { id: 'tsTON/STON', base: 'tsTON', quote: 'STON', chartSupported: false },
+  // Cross-rate pair derived from tsTON/GRAM ÷ STON/GRAM (fallback USDT legs).
+  { id: 'tsTON/STON', base: 'tsTON', quote: 'STON', chartSupported: true },
 ];
 
 const SWAP_CHART_TIMEFRAMES: ReadonlyArray<{
@@ -312,13 +313,14 @@ function errorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function sourceDisplay(source: string | undefined): string {
-  if (!source) return 'STON.fi · Live';
+function sourceDisplay(source: string | undefined, pairId?: SwapPairId): string {
+  const indexerLabel = pairId === 'tsTON/STON' ? 'STON.fi · Cross' : 'STON.fi · Live';
+  if (!source) return indexerLabel;
   return source
     .split('+')
     .map((part) => {
       const normalized = part.trim().toLowerCase();
-      if (normalized === 'indexer') return 'STON.fi · Live';
+      if (normalized === 'indexer') return indexerLabel;
       if (normalized === 'stonfi') return 'STON.fi';
       if (normalized === 'demo') return 'Demo model';
       return part.trim();
@@ -347,6 +349,15 @@ let swapHistoryRequestSeq = 0;
 const SWAP_POST_SEND_REFRESH_DELAYS_MS = [4000, 10000] as const;
 const swapPostSendTimers = new Set<ReturnType<typeof setTimeout>>();
 
+let swapPairDropdownCleanup: (() => void) | null = null;
+
+/** Removes any document listeners owned by the Swap pair dropdown. */
+export function cleanupSwapPairDropdown(): void {
+  const cleanup = swapPairDropdownCleanup;
+  swapPairDropdownCleanup = null;
+  if (cleanup) cleanup();
+}
+
 /** Cancels delayed post-send balance refreshes (called on disconnect / reset). */
 export function clearSwapPostSendTimers(): void {
   for (const timer of swapPostSendTimers) clearTimeout(timer);
@@ -365,6 +376,7 @@ function scheduleSwapPostSendRefresh(ctx: SwapViewContext): void {
 }
 
 export function resetSwapHistoryCache(): void {
+  cleanupSwapPairDropdown();
   swapHistoryGeneration += 1;
   swapHistoryCache.clear();
   swapHistoryInFlight.clear();
@@ -434,7 +446,7 @@ function updateSwapChartHeader(ctx: SwapViewContext, source?: string): void {
   const rateEl = document.getElementById('swapChartLiveRate');
   if (rateEl) rateEl.textContent = swapLiveRateText(ctx, pair);
   const sourceEl = document.getElementById('swapChartSource');
-  if (sourceEl && source !== undefined) sourceEl.textContent = sourceDisplay(source);
+  if (sourceEl && source !== undefined) sourceEl.textContent = sourceDisplay(source, pair.id);
 }
 
 function clearSwapCanvas(canvas: HTMLCanvasElement): void {
@@ -1467,6 +1479,120 @@ function openWalletModalFallback(ctx: SwapViewContext): void {
 // DOM builders
 // ---------------------------------------------------------------------------
 
+function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLElement {
+  // Re-renders rebuild the card: always release listeners owned by the prior
+  // dropdown instance before wiring a fresh one.
+  cleanupSwapPairDropdown();
+  const wrap = el('div', 'swap-pair-dropdown');
+  const trigger = button('', 'swap-pair-dropdown-btn', 'swapPairDropdownBtn');
+  trigger.setAttribute('aria-haspopup', 'listbox');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-controls', 'swapPairDropdownMenu');
+  trigger.setAttribute(
+    'aria-label',
+    ctx.tr('Выбор пары обмена', 'Select swap pair')
+  );
+  trigger.append(
+    buildTokenPairIcon(tokenIconSymbol(pair.base), tokenIconSymbol(pair.quote)),
+    el('span', 'swap-pair-dropdown-label', displayPairLabel(pair.base, pair.quote)),
+    buildChevronSvg('pair-dropdown-chevron')
+  );
+
+  const menu = el('div', 'chart-popover-menu swap-pair-menu');
+  menu.id = 'swapPairDropdownMenu';
+  menu.setAttribute('role', 'listbox');
+  menu.setAttribute('aria-label', ctx.tr('Пары обмена', 'Swap pairs'));
+  menu.hidden = true;
+
+  let isOpen = false;
+  let detachDocumentListeners: (() => void) | null = null;
+
+  const nodeWithin = (node: unknown, container: unknown): boolean => {
+    let current: unknown = node;
+    while (current && typeof current === 'object') {
+      if (current === container) return true;
+      current = (current as { parentNode?: unknown }).parentNode;
+    }
+    return false;
+  };
+
+  const onDocumentClick = (event: { target?: unknown }): void => {
+    if (!isOpen) return;
+    if (nodeWithin(event?.target, wrap)) return;
+    setOpen(false);
+  };
+  const onDocumentKeydown = (event: { key?: string; preventDefault?: () => void }): void => {
+    if (!isOpen) return;
+    if (event?.key !== 'Escape') return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    setOpen(false);
+    if (typeof trigger.focus === 'function') trigger.focus();
+  };
+
+  const detach = (): void => {
+    if (!detachDocumentListeners) return;
+    const remove = detachDocumentListeners;
+    detachDocumentListeners = null;
+    remove();
+  };
+
+  const attach = (): void => {
+    if (detachDocumentListeners || typeof document === 'undefined') return;
+    document.addEventListener('click', onDocumentClick);
+    document.addEventListener('keydown', onDocumentKeydown);
+    detachDocumentListeners = () => {
+      document.removeEventListener('click', onDocumentClick);
+      document.removeEventListener('keydown', onDocumentKeydown);
+    };
+  };
+
+  const setOpen = (open: boolean): void => {
+    isOpen = open;
+    menu.hidden = !open;
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) attach();
+    else detach();
+  };
+
+  const closeForDispose = (): void => {
+    detach();
+    isOpen = false;
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  };
+  swapPairDropdownCleanup = closeForDispose;
+
+  trigger.addEventListener('click', (event) => {
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    setOpen(!isOpen);
+  });
+
+  for (const option of SWAP_PAIRS) {
+    const active = option.id === pair.id;
+    const slug = option.id.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const item = button(
+      '',
+      `swap-pair-option${active ? ' active' : ''}`,
+      `swap-pair-${slug}`
+    );
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', active ? 'true' : 'false');
+    item.append(
+      buildTokenPairIcon(tokenIconSymbol(option.base), tokenIconSymbol(option.quote)),
+      el('span', 'swap-pair-option-label', displayPairLabel(option.base, option.quote))
+    );
+    item.addEventListener('click', (event) => {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      setOpen(false);
+      selectSwapPair(ctx, option);
+    });
+    menu.append(item);
+  }
+
+  wrap.append(trigger, menu);
+  return wrap;
+}
+
 function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
   const state = ctx.state;
   const pair = swapPairForTokens(state.offerToken, state.askToken);
@@ -1481,18 +1607,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
   );
 
   const tools = el('div', 'swap-chart-tools');
-  const pairPills = el('div', 'swap-pair-pills');
-  for (const option of SWAP_PAIRS) {
-    const active = option.id === pair.id;
-    const pill = button(
-      displayPairLabel(option.base, option.quote),
-      `swap-pair-pill${active ? ' active' : ''}`,
-      `swap-pair-${option.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
-    );
-    pill.setAttribute('aria-pressed', active ? 'true' : 'false');
-    pill.addEventListener('click', () => selectSwapPair(ctx, option));
-    pairPills.append(pill);
-  }
+  const pairDropdown = buildSwapPairDropdown(ctx, pair);
 
   const tfPills = el('div', 'chart-tf-pills swap-tf-pills');
   for (const tf of SWAP_CHART_TIMEFRAMES) {
@@ -1511,7 +1626,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
     });
     tfPills.append(pill);
   }
-  tools.append(pairPills, tfPills);
+  tools.append(pairDropdown, tfPills);
   head.append(titleWrap, tools);
   card.append(head);
 
@@ -1527,7 +1642,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
   const hoverReadout = el('span', 'swap-chart-hover-readout mono', '');
   hoverReadout.id = 'swapChartHoverReadout';
   hoverReadout.hidden = true;
-  const sourceTag = el('span', 'chart-source-tag', 'STON.fi · Live');
+  const sourceTag = el('span', 'chart-source-tag', sourceDisplay('indexer', pair.id));
   sourceTag.id = 'swapChartSource';
   readout.append(pairLabel, rateEl, hoverReadout, sourceTag);
   card.append(readout);

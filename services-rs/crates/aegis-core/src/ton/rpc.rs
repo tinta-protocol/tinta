@@ -6,7 +6,10 @@ use base64::Engine;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::address::TonAddress;
 use crate::alerts::truncate_chars;
@@ -968,6 +971,325 @@ impl TonRpcTransport for ToncenterTransport {
             }
             ToncenterApiVersion::V2 => self.get_transactions(address, limit, None, None).await,
         }
+    }
+}
+
+/// Base per-endpoint cooldown for [`FailoverTonRpcTransport`].
+const BASE_RPC_FAILOVER_COOLDOWN_SECS: u64 = 60;
+/// Maximum per-endpoint cooldown for [`FailoverTonRpcTransport`].
+const MAX_RPC_FAILOVER_COOLDOWN_SECS: u64 = 1800;
+
+#[derive(Clone, Copy)]
+struct RpcFailureClass {
+    retryable: bool,
+    daily_or_midnight: bool,
+}
+
+fn classify_rpc_failure(error: &CoreError) -> RpcFailureClass {
+    match error {
+        CoreError::Timeout(_) => RpcFailureClass {
+            retryable: true,
+            daily_or_midnight: false,
+        },
+        CoreError::RateLimited { .. } => {
+            let lower = error.to_string().to_ascii_lowercase();
+            RpcFailureClass {
+                retryable: true,
+                daily_or_midnight: lower.contains("daily") || lower.contains("midnight"),
+            }
+        }
+        CoreError::Http(message) => {
+            let lower = message.to_ascii_lowercase();
+            RpcFailureClass {
+                retryable: true,
+                daily_or_midnight: lower.contains("daily") || lower.contains("midnight"),
+            }
+        }
+        CoreError::RpcTransport(message) => {
+            let lower = message.to_ascii_lowercase();
+            if let Some(rest) = message.strip_prefix("HTTP status ") {
+                let code_text: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(code) = code_text.parse::<u16>() {
+                    if code == 429 {
+                        return RpcFailureClass {
+                            retryable: true,
+                            daily_or_midnight: lower.contains("daily")
+                                || lower.contains("midnight"),
+                        };
+                    }
+                    if (500..=599).contains(&code) {
+                        return RpcFailureClass {
+                            retryable: true,
+                            daily_or_midnight: false,
+                        };
+                    }
+                    return RpcFailureClass {
+                        retryable: false,
+                        daily_or_midnight: false,
+                    };
+                }
+            }
+            RpcFailureClass {
+                retryable: false,
+                daily_or_midnight: false,
+            }
+        }
+        _ => RpcFailureClass {
+            retryable: false,
+            daily_or_midnight: false,
+        },
+    }
+}
+
+#[derive(Default)]
+struct EndpointHealth {
+    cooldown_until: Option<Instant>,
+    strikes: u32,
+}
+
+struct FailoverEndpoint {
+    transport: ToncenterTransport,
+    health: Mutex<EndpointHealth>,
+}
+
+/// Multi-endpoint TON RPC transport with per-endpoint cooldown circuit
+/// breaking on `429`/`5xx`/timeout, failover to the next healthy endpoint,
+/// and one clean transient retry when only a single endpoint is configured.
+pub struct FailoverTonRpcTransport {
+    endpoints: Vec<FailoverEndpoint>,
+}
+
+impl FailoverTonRpcTransport {
+    /// Wraps a primary transport plus ordered fallback transports.
+    pub fn new(primary: ToncenterTransport, fallbacks: Vec<ToncenterTransport>) -> Self {
+        let mut transports = Vec::with_capacity(1 + fallbacks.len());
+        transports.push(primary);
+        transports.extend(fallbacks);
+        Self::from_transports_unchecked(transports)
+    }
+
+    /// Builds a failover transport from a non-empty ordered endpoint list.
+    pub fn from_transports(transports: Vec<ToncenterTransport>) -> CoreResult<Self> {
+        if transports.is_empty() {
+            return Err(CoreError::Config(
+                "FailoverTonRpcTransport requires at least one endpoint".to_string(),
+            ));
+        }
+        Ok(Self::from_transports_unchecked(transports))
+    }
+
+    fn from_transports_unchecked(transports: Vec<ToncenterTransport>) -> Self {
+        Self {
+            endpoints: transports
+                .into_iter()
+                .map(|transport| FailoverEndpoint {
+                    transport,
+                    health: Mutex::new(EndpointHealth::default()),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    fn endpoint_in_cooldown(&self, index: usize) -> bool {
+        let health = self.endpoints[index]
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        health
+            .cooldown_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn record_success(&self, index: usize) {
+        let mut health = self.endpoints[index]
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        health.strikes = 0;
+        health.cooldown_until = None;
+    }
+
+    fn record_failure(&self, index: usize, class: RpcFailureClass) {
+        let mut health = self.endpoints[index]
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        health.strikes = health.strikes.saturating_add(1);
+        let secs = if class.daily_or_midnight {
+            MAX_RPC_FAILOVER_COOLDOWN_SECS
+        } else {
+            let shift = health.strikes.saturating_sub(1).min(5);
+            BASE_RPC_FAILOVER_COOLDOWN_SECS
+                .saturating_mul(1u64 << shift)
+                .min(MAX_RPC_FAILOVER_COOLDOWN_SECS)
+        };
+        health.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn min_cooldown_remaining_secs(&self) -> Option<u64> {
+        let now = Instant::now();
+        self.endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                let health = endpoint
+                    .health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                health.cooldown_until
+            })
+            .filter(|until| *until > now)
+            .map(|until| until.duration_since(now).as_secs().max(1))
+            .min()
+    }
+
+    async fn execute<T, F>(&self, mut call: F) -> CoreResult<T>
+    where
+        T: Send,
+        F: for<'a> FnMut(
+            &'a ToncenterTransport,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<T>> + Send + 'a>>,
+    {
+        if self.endpoints.is_empty() {
+            return Err(CoreError::Config(
+                "FailoverTonRpcTransport requires at least one endpoint".to_string(),
+            ));
+        }
+        if self.endpoints.len() == 1 {
+            if self.endpoint_in_cooldown(0) {
+                return Err(CoreError::RateLimited {
+                    retry_after_sec: self.min_cooldown_remaining_secs().unwrap_or(1).max(1),
+                });
+            }
+            let transport = &self.endpoints[0].transport;
+            let mut result = call(transport).await;
+            if let Err(error) = &result {
+                if classify_rpc_failure(error).retryable {
+                    result = call(transport).await;
+                }
+            }
+            match &result {
+                Ok(_) => self.record_success(0),
+                Err(error) => {
+                    let class = classify_rpc_failure(error);
+                    if class.retryable {
+                        self.record_failure(0, class);
+                    }
+                }
+            }
+            return result;
+        }
+        let mut last_error: Option<CoreError> = None;
+        for index in 0..self.endpoints.len() {
+            if self.endpoint_in_cooldown(index) {
+                continue;
+            }
+            let transport = &self.endpoints[index].transport;
+            match call(transport).await {
+                Ok(value) => {
+                    self.record_success(index);
+                    return Ok(value);
+                }
+                Err(error) => {
+                    let class = classify_rpc_failure(&error);
+                    if class.retryable {
+                        self.record_failure(index, class);
+                        last_error = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            Err(error)
+        } else {
+            Err(CoreError::RateLimited {
+                retry_after_sec: self.min_cooldown_remaining_secs().unwrap_or(1).max(1),
+            })
+        }
+    }
+}
+
+#[async_trait]
+impl TonRpcTransport for FailoverTonRpcTransport {
+    async fn run_get_method(
+        &self,
+        address: &TonAddress,
+        method: &str,
+        stack: Vec<StackValue>,
+    ) -> CoreResult<GetMethodResult> {
+        let address = *address;
+        let method = method.to_string();
+        self.execute(|transport| {
+            let address = address;
+            let method = method.clone();
+            let stack = stack.clone();
+            Box::pin(async move {
+                transport
+                    .run_get_method(&address, &method, stack)
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+        let boc = boc.to_vec();
+        self.execute(|transport| {
+            let boc = boc.clone();
+            Box::pin(async move { transport.send_boc(&boc).await })
+        })
+        .await
+    }
+
+    async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
+        let address = *address;
+        self.execute(|transport| {
+            let address = address;
+            Box::pin(async move { transport.get_address_balance(&address).await })
+        })
+        .await
+    }
+
+    async fn get_transactions(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        after_lt: Option<u64>,
+        after_hash: Option<&str>,
+    ) -> CoreResult<Vec<TonTransaction>> {
+        let address = *address;
+        let after_hash = after_hash.map(str::to_string);
+        self.execute(|transport| {
+            let address = address;
+            let after_hash = after_hash.clone();
+            Box::pin(async move {
+                transport
+                    .get_transactions(&address, limit, after_lt, after_hash.as_deref())
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn get_latest_transactions(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+    ) -> CoreResult<Vec<TonTransaction>> {
+        let address = *address;
+        self.execute(|transport| {
+            let address = address;
+            Box::pin(async move { transport.get_latest_transactions(&address, limit).await })
+        })
+        .await
     }
 }
 
@@ -2236,4 +2558,157 @@ mod tests {
         assert_eq!(calls[4].1, "getSecurityGuards");
     }
 
+    struct FailoverHttp {
+        responses: Mutex<std::collections::VecDeque<CoreResult<HttpResponse>>>,
+        requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl FailoverHttp {
+        fn new(responses: Vec<CoreResult<HttpResponse>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for FailoverHttp {
+        async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+            self.requests.lock().unwrap().push(request);
+            let mut responses = self.responses.lock().unwrap();
+            responses
+                .pop_front()
+                .unwrap_or_else(|| Err(CoreError::Http("no failover mock response".to_string())))
+        }
+    }
+
+    fn ok_v3_get_method_response() -> CoreResult<HttpResponse> {
+        Ok(json_response(
+            200,
+            json!({"exit_code": 0, "stack": [["num", "0x2a"]]}),
+        ))
+    }
+
+    fn v3_error_response(status: u16) -> CoreResult<HttpResponse> {
+        Ok(HttpResponse {
+            status,
+            body: b"upstream unavailable".to_vec(),
+            headers: Vec::new(),
+        })
+    }
+
+    fn failing_over_transport(
+        primary: Arc<FailoverHttp>,
+        fallback: Arc<FailoverHttp>,
+    ) -> FailoverTonRpcTransport {
+        let primary = ToncenterTransport::new(
+            primary,
+            ToncenterConfig::v3("https://primary.example.com", None).unwrap(),
+        );
+        let fallback = ToncenterTransport::new(
+            fallback,
+            ToncenterConfig::v3("https://fallback.example.com", None).unwrap(),
+        );
+        FailoverTonRpcTransport::new(primary, vec![fallback])
+    }
+
+    fn single_endpoint_transport(http: Arc<FailoverHttp>) -> FailoverTonRpcTransport {
+        let transport = ToncenterTransport::new(
+            http,
+            ToncenterConfig::v3("https://single.example.com", None).unwrap(),
+        );
+        FailoverTonRpcTransport::new(transport, vec![])
+    }
+
+    #[tokio::test]
+    async fn failover_transport_switches_to_fallback_on_503() {
+        let primary = Arc::new(FailoverHttp::new(vec![v3_error_response(503)]));
+        let fallback = Arc::new(FailoverHttp::new(vec![ok_v3_get_method_response()]));
+        let transport = failing_over_transport(primary.clone(), fallback.clone());
+        let addr = base_addr();
+        let res = transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .unwrap();
+        assert_eq!(res.stack, vec![StackValue::int(42)]);
+        assert_eq!(primary.request_count(), 1);
+        assert_eq!(fallback.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failover_transport_skips_cooled_down_primary_on_next_call() {
+        let primary = Arc::new(FailoverHttp::new(vec![v3_error_response(429)]));
+        let fallback = Arc::new(FailoverHttp::new(vec![
+            ok_v3_get_method_response(),
+            ok_v3_get_method_response(),
+        ]));
+        let transport = failing_over_transport(primary.clone(), fallback.clone());
+        let addr = base_addr();
+        assert!(transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .is_ok());
+        assert_eq!(primary.request_count(), 1);
+        assert_eq!(fallback.request_count(), 1);
+        assert!(transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .is_ok());
+        assert_eq!(primary.request_count(), 1);
+        assert_eq!(fallback.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failover_transport_single_endpoint_retries_transient_failure_once() {
+        let http = Arc::new(FailoverHttp::new(vec![
+            v3_error_response(503),
+            ok_v3_get_method_response(),
+        ]));
+        let transport = single_endpoint_transport(http.clone());
+        let addr = base_addr();
+        let res = transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .unwrap();
+        assert_eq!(res.stack, vec![StackValue::int(42)]);
+        assert_eq!(http.request_count(), 2);
+
+        let timeout_http = Arc::new(FailoverHttp::new(vec![
+            Err(CoreError::Timeout("request timed out".to_string())),
+            ok_v3_get_method_response(),
+        ]));
+        let timeout_transport = single_endpoint_transport(timeout_http.clone());
+        assert!(timeout_transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .is_ok());
+        assert_eq!(timeout_http.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failover_transport_single_endpoint_cooldown_after_exhausted_retry() {
+        let http = Arc::new(FailoverHttp::new(vec![
+            v3_error_response(503),
+            v3_error_response(503),
+        ]));
+        let transport = single_endpoint_transport(http.clone());
+        let addr = base_addr();
+        let err = transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP status 503"), "{err}");
+        assert_eq!(http.request_count(), 2);
+        let cooled = transport
+            .run_get_method(&addr, "getEscrowCounts", vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(cooled, CoreError::RateLimited { .. }), "{cooled:?}");
+        assert_eq!(http.request_count(), 2);
+    }
 }

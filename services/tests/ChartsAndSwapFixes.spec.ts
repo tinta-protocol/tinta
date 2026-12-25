@@ -305,12 +305,15 @@ class FakeCanvas extends FakeNode {
 
 interface FakeDom {
   elements: Map<string, FakeNode>;
+  documentListeners: Map<string, Array<(event: any) => void>>;
   createElement(tag: string): FakeNode;
+  dispatchDocument(type: string, event: unknown): void;
   restore(): void;
 }
 
 function installFakeDom(ids: Record<string, FakeNode> = {}): FakeDom {
   const elements = new Map<string, FakeNode>(Object.entries(ids));
+  const documentListeners = new Map<string, Array<(event: any) => void>>();
   const previous = {
     document: (globalThis as any).document,
     window: (globalThis as any).window,
@@ -338,8 +341,16 @@ function installFakeDom(ids: Record<string, FakeNode> = {}): FakeDom {
     getElementById: (id: string) => elements.get(id) ?? null,
     querySelector: () => null,
     querySelectorAll: () => [],
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
+    addEventListener: (type: string, listener: (event: any) => void) => {
+      const list = documentListeners.get(type) ?? [];
+      list.push(listener);
+      documentListeners.set(type, list);
+    },
+    removeEventListener: (type: string, listener: (event: any) => void) => {
+      const list = documentListeners.get(type) ?? [];
+      const index = list.indexOf(listener);
+      if (index >= 0) list.splice(index, 1);
+    },
   };
   (globalThis as any).document = document;
   (globalThis as any).HTMLElement = FakeNode;
@@ -349,7 +360,11 @@ function installFakeDom(ids: Record<string, FakeNode> = {}): FakeDom {
   (globalThis as any).HTMLAnchorElement = FakeNode;
   return {
     elements,
+    documentListeners,
     createElement,
+    dispatchDocument(type: string, event: unknown) {
+      for (const listener of [...(documentListeners.get(type) ?? [])]) listener(event);
+    },
     restore() {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete (globalThis as any)[key];
@@ -694,7 +709,7 @@ describe('ChartsAndSwapFixes: livePrices', () => {
     expect(calls).toHaveLength(2);
   });
 
-  it('returns null without fetching for unsupported market ids (-1, 3, 4, 5, 99) and tsTON/STON', async () => {
+  it('returns null without fetching for unsupported market ids (-1, 3, 4, 5, 99)', async () => {
     const calls: string[] = [];
     const fetchImpl = (async (input: unknown) => {
       calls.push(String(input));
@@ -709,14 +724,260 @@ describe('ChartsAndSwapFixes: livePrices', () => {
         })
       ).resolves.toBeNull();
     }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('derives tsTON/STON OHLC cross-rate from pool 2 / pool 4 (exact bucket math, volume 0)', async () => {
+    const calls: string[] = [];
+    const pool2 = indexerBody([
+      { timestampSec: 1_766_260_000, open: 2.0, high: 2.5, low: 1.2, price: 2.1, volumeUsd: 100 },
+      { timestampSec: 1_766_263_600, open: 2.1, high: 2.3, low: 2.0, price: 2.2, volumeUsd: 120 },
+    ]);
+    const pool4 = indexerBody([
+      { timestampSec: 1_766_260_000, open: 0.4, high: 0.45, low: 0.38, price: 0.42, volumeUsd: 50 },
+      { timestampSec: 1_766_263_600, open: 0.42, high: 0.44, low: 0.4, price: 0.44, volumeUsd: 60 },
+    ]);
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('/ohlcv/2?')) return jsonResponse(pool2);
+      if (url.includes('/ohlcv/4?')) return jsonResponse(pool4);
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const result = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(calls.sort()).toEqual([
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/2?tf=1h&limit=168`,
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/4?tf=1h&limit=168`,
+    ]);
+    expect(result).not.toBeNull();
+    expect(result!.source).toBe('indexer');
+    expect(result!.timeframe).toBe('7d');
+    expect(result!.points).toHaveLength(2);
+    const [first, second] = result!.points;
+    expect(first.timestampSec).toBe(1_766_260_000);
+    expect(first.open).toBeCloseTo(2.0 / 0.4, 12);
+    expect(first.price).toBeCloseTo(2.1 / 0.42, 12);
+    expect(first.high).toBeCloseTo(Math.max(2.0 / 0.4, 2.1 / 0.42, 2.5 / 0.45), 12);
+    expect(first.low).toBeCloseTo(Math.min(2.0 / 0.4, 2.1 / 0.42, 1.2 / 0.38), 12);
+    expect(first.volumeUsd).toBe(0);
+    expect(second.timestampSec).toBe(1_766_263_600);
+    expect(second.open).toBeCloseTo(2.1 / 0.42, 12);
+    expect(second.price).toBeCloseTo(2.2 / 0.44, 12);
+    expect(second.high).toBeCloseTo(Math.max(2.1 / 0.42, 2.2 / 0.44, 2.3 / 0.44), 12);
+    expect(second.low).toBeCloseTo(Math.min(2.1 / 0.42, 2.2 / 0.44, 2.0 / 0.4), 12);
+    expect(second.volumeUsd).toBe(0);
+  });
+
+  it('falls back to tsTON/USDT / STON/USDT when primary tsTON/STON legs yield fewer than 2 points', async () => {
+    const calls: string[] = [];
+    const bodies: Record<number, unknown> = {
+      2: indexerBody([{ timestampSec: 100, open: 2, high: 2.2, low: 1.9, price: 2 }]),
+      4: indexerBody([{ timestampSec: 200, open: 0.4, high: 0.42, low: 0.39, price: 0.4 }]),
+      1: indexerBody([
+        { timestampSec: 100, open: 1.5, high: 1.6, low: 1.4, price: 1.55 },
+        { timestampSec: 200, open: 1.55, high: 1.62, low: 1.5, price: 1.6 },
+      ]),
+      3: indexerBody([
+        { timestampSec: 100, open: 0.5, high: 0.52, low: 0.48, price: 0.51 },
+        { timestampSec: 200, open: 0.51, high: 0.53, low: 0.49, price: 0.5 },
+      ]),
+    };
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      for (const poolId of [1, 2, 3, 4]) {
+        if (url.includes(`/api/v1/ohlcv/${poolId}?`)) return jsonResponse(bodies[poolId]);
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const result = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(calls).toHaveLength(4);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        `${INDEXER_ORIGIN}/api/v1/ohlcv/2?tf=1h&limit=168`,
+        `${INDEXER_ORIGIN}/api/v1/ohlcv/4?tf=1h&limit=168`,
+        `${INDEXER_ORIGIN}/api/v1/ohlcv/1?tf=1h&limit=168`,
+        `${INDEXER_ORIGIN}/api/v1/ohlcv/3?tf=1h&limit=168`,
+      ])
+    );
+    expect(result).not.toBeNull();
+    expect(result!.points).toHaveLength(2);
+    expect(result!.points[0].price).toBeCloseTo(1.55 / 0.51, 12);
+    expect(result!.points[1].price).toBeCloseTo(1.6 / 0.5, 12);
+    expect(result!.points.every((point) => point.volumeUsd === 0)).toBe(true);
+  });
+
+  it('carries forward last-known closes for sparse single-leg tsTON/STON buckets starting at the later leg start', async () => {
+    const pool2 = indexerBody([
+      { timestampSec: 100, open: 2.0, high: 2.2, low: 1.8, price: 2.0 },
+      { timestampSec: 300, open: 2.1, high: 2.3, low: 2.0, price: 2.2 },
+      { timestampSec: 400, open: 2.2, high: 2.4, low: 2.1, price: 2.3 },
+    ]);
+    const pool4 = indexerBody([
+      { timestampSec: 200, open: 0.4, high: 0.45, low: 0.35, price: 0.4 },
+      { timestampSec: 300, open: 0.4, high: 0.44, low: 0.38, price: 0.44 },
+    ]);
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/ohlcv/2?')) return jsonResponse(pool2);
+      if (url.includes('/ohlcv/4?')) return jsonResponse(pool4);
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+    const result = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(result).not.toBeNull();
+    expect(result!.points.map((p) => p.timestampSec)).toEqual([200, 300, 400]);
+    const carriedB = result!.points[0];
+    // Leg A carried forward its 2.0 close (flat candle) while leg B was exact at 200.
+    expect(carriedB.open).toBeCloseTo(2.0 / 0.4, 12);
+    expect(carriedB.price).toBeCloseTo(2.0 / 0.4, 12);
+    expect(carriedB.high).toBeCloseTo(5, 12);
+    expect(carriedB.low).toBeCloseTo(5, 12);
+    const bothExact = result!.points[1];
+    expect(bothExact.open).toBeCloseTo(2.1 / 0.4, 12);
+    expect(bothExact.price).toBeCloseTo(2.2 / 0.44, 12);
+    expect(bothExact.high).toBeCloseTo(Math.max(2.1 / 0.4, 2.2 / 0.44, 2.3 / 0.44), 12);
+    expect(bothExact.low).toBeCloseTo(Math.min(2.1 / 0.4, 2.2 / 0.44, 2.0 / 0.38), 12);
+    const carriedA = result!.points[2];
+    // Leg B carried forward its 0.44 close while leg A was exact at 400.
+    expect(carriedA.open).toBeCloseTo(2.2 / 0.44, 12);
+    expect(carriedA.price).toBeCloseTo(2.3 / 0.44, 12);
+    expect(carriedA.high).toBeCloseTo(Math.max(2.2 / 0.44, 2.3 / 0.44, 2.4 / 0.44), 12);
+    expect(carriedA.low).toBeCloseTo(Math.min(2.2 / 0.44, 2.3 / 0.44, 2.1 / 0.44), 12);
+    expect(result!.points.every((p) => p.volumeUsd === 0)).toBe(true);
+  });
+
+  it('returns null when tsTON/STON cross-rate points are fewer than 2 and caches/dedupes for 5 minutes', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('/ohlcv/2?') || url.includes('/ohlcv/1?')) {
+        return jsonResponse(
+          indexerBody([{ timestampSec: 100, open: 2, high: 2.2, low: 1.9, price: 2 }])
+        );
+      }
+      if (url.includes('/ohlcv/4?') || url.includes('/ohlcv/3?')) {
+        return jsonResponse(
+          indexerBody([{ timestampSec: 100, open: 0.4, high: 0.42, low: 0.39, price: 0.4 }])
+        );
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
     await expect(
       fetchSwapPairPriceHistory('tsTON/STON', '7d', {
         fetchImpl,
-        throwOnError: true,
         indexerBaseUrl: INDEXER_ORIGIN,
       })
     ).resolves.toBeNull();
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(4);
+
+    clearLivePricesCache();
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const cacheCalls: string[] = [];
+      const cacheFetch = (async (input: unknown) => {
+        const url = String(input);
+        cacheCalls.push(url);
+        if (url.includes('/ohlcv/2?')) {
+          return jsonResponse(
+            indexerBody([
+              { timestampSec: 100, open: 2, high: 2.2, low: 1.9, price: 2 },
+              { timestampSec: 200, open: 2, high: 2.1, low: 1.9, price: 2.05 },
+            ])
+          );
+        }
+        if (url.includes('/ohlcv/4?')) {
+          return jsonResponse(
+            indexerBody([
+              { timestampSec: 100, open: 0.4, high: 0.42, low: 0.39, price: 0.4 },
+              { timestampSec: 200, open: 0.4, high: 0.41, low: 0.39, price: 0.41 },
+            ])
+          );
+        }
+        throw new Error(`unexpected URL ${url}`);
+      }) as unknown as typeof fetch;
+      const first = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl: cacheFetch,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
+      const second = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl: cacheFetch,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
+      expect(first).not.toBeNull();
+      expect(second).toBe(first);
+      expect(cacheCalls).toHaveLength(2);
+      nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000 - 1);
+      expect(
+        await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+          fetchImpl: cacheFetch,
+          indexerBaseUrl: INDEXER_ORIGIN,
+        })
+      ).toBe(first);
+      expect(cacheCalls).toHaveLength(2);
+      nowSpy.mockReturnValue(1_700_000_000_000 + 5 * 60_000);
+      const refreshed = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl: cacheFetch,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      });
+      expect(refreshed).not.toBe(first);
+      expect(cacheCalls).toHaveLength(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    clearLivePricesCache();
+    const dedupeCalls: string[] = [];
+    let release!: (value: unknown) => void;
+    const gate = new Promise<unknown>((resolve) => {
+      release = resolve;
+    });
+    const slowFetch = (async (input: unknown) => {
+      dedupeCalls.push(String(input));
+      return gate;
+    }) as unknown as typeof fetch;
+    const left = fetchSwapPairPriceHistory('tsTON/STON', '30d', {
+      fetchImpl: slowFetch,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    const right = fetchSwapPairPriceHistory('tsTON/STON', '30d', {
+      fetchImpl: slowFetch,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(dedupeCalls).toHaveLength(2);
+    release(
+      jsonResponse(
+        indexerBody([
+          { timestampSec: 100, open: 2, high: 2.2, low: 1.9, price: 2 },
+          { timestampSec: 200, open: 2, high: 2.1, low: 1.9, price: 2.05 },
+        ])
+      )
+    );
+    const [a, b] = await Promise.all([left, right]);
+    expect(a).not.toBeNull();
+    expect(b).toBe(a);
+    expect(dedupeCalls).toHaveLength(2);
+
+    clearLivePricesCache();
+    const errorFetch = (async () => jsonResponse({}, { ok: false, status: 500 })) as unknown as typeof fetch;
+    await expect(
+      fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+        fetchImpl: errorFetch,
+        throwOnError: true,
+        indexerBaseUrl: INDEXER_ORIGIN,
+      })
+    ).rejects.toThrow(/HTTP 500/);
   });
 });
 
@@ -1062,26 +1323,23 @@ describe('ChartsAndSwapFixes: swapView', () => {
     }
   });
 
-  it('swapView: STON pairs request swap pair IDs with throwOnError, tsTON/STON shows direct unavailable, and source is STON.fi · Live', async () => {
+  it('swapView: STON pairs request swap pair IDs with throwOnError, tsTON/STON renders cross-rate chart with STON.fi · Cross source', async () => {
     const dom = installSwapChartDom();
     try {
-      const cases: Array<['STON' | 'tsTON', 'USDT' | 'GRAM' | 'STON', string]> = [
-        ['STON', 'USDT', 'STON/USDT'],
-        ['STON', 'GRAM', 'STON/GRAM'],
-        ['tsTON', 'STON', 'tsTON/STON'],
+      const cases: Array<['STON' | 'tsTON', 'USDT' | 'GRAM' | 'STON', string, string]> = [
+        ['STON', 'USDT', 'STON/USDT', 'STON.fi · Live'],
+        ['STON', 'GRAM', 'STON/GRAM', 'STON.fi · Live'],
+        ['tsTON', 'STON', 'tsTON/STON', 'STON.fi · Cross'],
       ];
-      for (const [offer, ask, expectedPairId] of cases) {
+      for (const [offer, ask, expectedPairId, expectedSource] of cases) {
         resetSwapHistoryCache();
         const state = createSwapViewState();
         state.offerToken = offer;
         state.askToken = ask;
-        const result =
-          expectedPairId === 'tsTON/STON'
-            ? null
-            : makeLiveHistory('7d', [
-                [1_800_000_000, 5],
-                [1_800_003_600, 5.1],
-              ]);
+        const result = makeLiveHistory('7d', [
+          [1_800_000_000, 5],
+          [1_800_003_600, 5.1],
+        ]);
         const fetchMock = jest.fn(async () => result);
         const ctx = makeSwapCtx(state, 'mainnet', fetchMock);
         redrawSwapChart(ctx);
@@ -1089,14 +1347,8 @@ describe('ChartsAndSwapFixes: swapView', () => {
         expect(fetchMock).toHaveBeenCalledWith(expectedPairId, '7d', {
           throwOnError: true,
         });
-        if (expectedPairId === 'tsTON/STON') {
-          expect(dom.elements.get('swapChartOverlayTitle')!.textContent).toBe(
-            'Direct pool chart unavailable'
-          );
-        } else {
-          expect(dom.elements.get('swapChartSource')!.textContent).toBe('STON.fi · Live');
-          expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
-        }
+        expect(dom.elements.get('swapChartSource')!.textContent).toBe(expectedSource);
+        expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
       }
     } finally {
       dom.restore();
@@ -1770,6 +2022,123 @@ describe('ChartsAndSwapFixes: Wave 8 regressions', () => {
       dom.restore();
     }
   });
+  it('swapView: pair dropdown lists 6 pairs, closes on selection/outside/Escape and cleans document listeners on re-render', async () => {
+    const dom = installFakeDom();
+    try {
+      resetSwapHistoryCache();
+      const state = createSwapViewState();
+      let rerenders = 0;
+      const fetchMock = jest.fn(async () =>
+        makeLiveHistory('7d', [
+          [1_800_000_000, 5],
+          [1_800_003_600, 5.1],
+        ])
+      );
+      const ctx = makeSwapCtx(state, 'mainnet', fetchMock);
+      (ctx as any).rerender = () => {
+        rerenders += 1;
+      };
+      const [page] = buildSwapPage(ctx);
+      const trigger = findById(page, 'swapPairDropdownBtn')!;
+      const menu = findById(page, 'swapPairDropdownMenu')!;
+      expect(trigger).not.toBeNull();
+      expect(menu).not.toBeNull();
+      expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(menu.getAttribute('role')).toBe('listbox');
+      expect(menu.hidden).toBe(true);
+      expect(collectText(trigger)).toContain('GRAM/USDT');
+      expect(trigger.children.some((child) => (child as FakeNode).tagName === 'SVG')).toBe(true);
+      expect(menu.children).toHaveLength(6);
+      for (const optionNode of menu.children) {
+        const option = optionNode as FakeNode;
+        expect(option.getAttribute('role')).toBe('option');
+        expect(option.id.startsWith('swap-pair-')).toBe(true);
+        expect(option.getAttribute('aria-selected')).toBe(
+          option.id === 'swap-pair-gram-usdt' ? 'true' : 'false'
+        );
+      }
+      const optionIds = (menu.children as FakeNode[]).map((child) => child.id);
+      expect(optionIds).toEqual([
+        'swap-pair-gram-usdt',
+        'swap-pair-tston-usdt',
+        'swap-pair-tston-gram',
+        'swap-pair-ston-usdt',
+        'swap-pair-ston-gram',
+        'swap-pair-tston-ston',
+      ]);
+      expect(collectText(menu)).toContain('tsTON/STON');
+
+      trigger.dispatch('click', { stopPropagation: jest.fn() });
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(menu.hidden).toBe(false);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(1);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(1);
+
+      // Outside click closes and removes both document listeners.
+      dom.dispatchDocument('click', { target: null });
+      expect(menu.hidden).toBe(true);
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Escape closes and removes both document listeners.
+      trigger.dispatch('click', { stopPropagation: jest.fn() });
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(1);
+      const preventDefault = jest.fn();
+      dom.dispatchDocument('keydown', { key: 'Escape', preventDefault });
+      expect(preventDefault).toHaveBeenCalled();
+      expect(menu.hidden).toBe(true);
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Re-render disposes listeners owned by the previous dropdown instance.
+      trigger.dispatch('click', { stopPropagation: jest.fn() });
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(1);
+      const [page2] = buildSwapPage(ctx);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Select tsTON/STON: closes menu, switches tokens, and renders the cross-rate chart.
+      const trigger2 = findById(page2, 'swapPairDropdownBtn')!;
+      const menu2 = findById(page2, 'swapPairDropdownMenu')!;
+      trigger2.dispatch('click', { stopPropagation: jest.fn() });
+      expect(menu2.hidden).toBe(false);
+      findById(menu2, 'swap-pair-tston-ston')!.dispatch('click', {
+        stopPropagation: jest.fn(),
+      });
+      expect(state.offerToken).toBe('tsTON');
+      expect(state.askToken).toBe('STON');
+      expect(rerenders).toBe(1);
+      expect(menu2.hidden).toBe(true);
+      expect(trigger2.getAttribute('aria-expanded')).toBe('false');
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+
+      const [page3] = buildSwapPage(ctx);
+      const trigger3 = findById(page3, 'swapPairDropdownBtn')!;
+      const menu3 = findById(page3, 'swapPairDropdownMenu')!;
+      expect(collectText(trigger3)).toContain('tsTON/STON');
+      expect(findById(menu3, 'swap-pair-tston-ston')!.getAttribute('aria-selected')).toBe('true');
+      expect(findById(page3, 'swapChartPairLabel')!.textContent).toBe('tsTON/STON');
+      expect(findById(page3, 'swapChartSource')!.textContent).toBe('STON.fi · Cross');
+
+      const registerIds = (node: unknown): void => {
+        if (!node || typeof node === 'string' || typeof node !== 'object') return;
+        const fake = node as FakeNode;
+        if (fake.id) dom.elements.set(fake.id, fake);
+        for (const child of fake.children ?? []) registerIds(child);
+      };
+      registerIds(page3);
+      redrawSwapChart(ctx);
+      await flushAsync();
+      expect(fetchMock).toHaveBeenLastCalledWith('tsTON/STON', '7d', { throwOnError: true });
+      expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
+      expect(dom.elements.get('swapChartSource')!.textContent).toBe('STON.fi · Cross');
+    } finally {
+      dom.restore();
+    }
+  });
 });
 
 describe('Wave 9 STON swap pairs', () => {
@@ -1792,7 +2161,7 @@ describe('Wave 9 STON swap pairs', () => {
       id: 'tsTON/STON',
       base: 'tsTON',
       quote: 'STON',
-      chartSupported: false,
+      chartSupported: true,
     });
     expect(swapPairForTokens('STON', 'tsTON').id).toBe('tsTON/STON');
 
@@ -2198,6 +2567,31 @@ describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
     );
     expect(css).toMatch(/\.swap-chart-hover-readout\s*\{[^}]*white-space:\s*nowrap;/s);
     expect(css).toMatch(/\.swap-chart-readout\s+\.chart-source-tag\s*\{[^}]*flex:\s*0 0 auto/s);
+  });
+
+  it('app.css: swap pair dropdown is stacked above chart/ticket, bounded, emerald-accented and mobile-safe', () => {
+    expect(css).toMatch(
+      /\.swap-chart-card\s*\{[^}]*position:\s*relative;\s*z-index:\s*20;/s
+    );
+    const menuBlock = braceBlock(css, '.swap-pair-menu');
+    expect(menuBlock).toMatch(/max-height:\s*260px;/s);
+    expect(menuBlock).toMatch(/overflow-y:\s*auto;/s);
+    expect(menuBlock).toMatch(/max-width:\s*min\(260px,\s*calc\(100vw - 32px\)\)/s);
+    expect(css).toMatch(
+      /\.swap-pair-option\.active::before,\s*\.swap-pair-option\[aria-selected="true"\]::before\s*\{[^}]*background:\s*#6ee7b7;/s
+    );
+    expect(css).toMatch(/\.swap-pair-dropdown\s*\{[^}]*position:\s*relative;/s);
+    const mobile = braceBlock(css, '@media (max-width: 720px)');
+    expect(mobile).toContain('.swap-pair-menu');
+    expect(mobile).toMatch(
+      /\.swap-pair-menu\s*\{[^}]*right:\s*0;\s*left:\s*auto;/s
+    );
+    expect(mobile).toMatch(
+      /\.swap-pair-menu\s*\{[^}]*max-width:\s*calc\(100vw - 24px\);/s
+    );
+    expect(mobile).toMatch(
+      /\.swap-pair-menu\s*\{[^}]*max-height:\s*260px;\s*overflow-y:\s*auto;/s
+    );
   });
 
   it('tradeView: readout updates hover time in place without replacing the readout node', () => {

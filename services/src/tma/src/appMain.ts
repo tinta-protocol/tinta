@@ -66,7 +66,7 @@ import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
 } from './app/marketsView';
 import {
-  buildSwapPage, clearSwapPostSendTimers, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart,
+  buildSwapPage, cleanupSwapPairDropdown, clearSwapPostSendTimers, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart,
   resetSwapHistoryCache, type SwapViewContext,
 } from './app/swapView';
 import {
@@ -3701,6 +3701,7 @@ function render(): void {
   }
   stopPoolChartPulse();
   stopOracleFeed();
+  cleanupSwapPairDropdown();
 
   const root = document.getElementById('app');
   if (!root) return;

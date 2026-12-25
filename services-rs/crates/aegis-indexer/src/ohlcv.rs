@@ -11,7 +11,7 @@
 //! `before_lt` historical backfill (at most
 //! [`MAX_BACKFILL_PAGES_PER_MINUTE`] pages per minute across all markets).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,7 @@ use aegis_ohlcv::{
     CANONICAL_MARKET_COUNT, DEFAULT_PAGE_LIMIT, DEFAULT_RETRY_ATTEMPTS,
     DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, TONAPI_BASE_URL,
 };
+pub use aegis_ohlcv::TONCENTER_BASE_URL;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -56,6 +57,15 @@ pub const SEED_SPARSE_DAILY_THRESHOLD: usize = 30;
 pub const BINANCE_KLINES_URL: &str = "https://api.binance.com/api/v3/klines";
 /// TonAPI public rate-chart endpoint used for tsTON/STON history (markets 1..4).
 pub const TONAPI_RATES_CHART_URL: &str = "https://tonapi.io/v2/rates/chart";
+/// OKX public candles endpoint used as fallback #1 for market 0 history.
+pub const OKX_CANDLES_URL: &str = "https://www.okx.com/api/v5/market/candles";
+/// DeFiLlama coins chart endpoint used as fallback #2 for market 0 and as
+/// fallback for markets 1..4.
+pub const DEFILLAMA_CHART_BASE_URL: &str = "https://coins.llama.fi/chart";
+/// Canonical GRAM master (TON zero-address jetton) for cross-rate fallback.
+pub const GRAM_MASTER: &str = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+/// Periodic non-blocking re-attempt interval for sparse historical seeding.
+pub const SEED_RETRY_INTERVAL_SEC: u64 = 1800;
 
 /// Runtime configuration for [`OhlcvRuntime`].
 #[derive(Clone)]
@@ -67,6 +77,10 @@ pub struct OhlcvRuntimeConfig {
     pub api_key: Option<String>,
     pub min_spacing_ms: u64,
     pub seed_history: bool,
+    /// Toncenter v3 base URL for live sync failover.
+    pub toncenter_base_url: String,
+    /// Optional Toncenter v3 mainnet API key (redacted in `Debug`).
+    pub toncenter_api_key: Option<String>,
 }
 
 impl OhlcvRuntimeConfig {
@@ -79,6 +93,8 @@ impl OhlcvRuntimeConfig {
             api_key: None,
             min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
             seed_history: true,
+            toncenter_base_url: TONCENTER_BASE_URL.to_string(),
+            toncenter_api_key: None,
         }
     }
 
@@ -91,6 +107,22 @@ impl OhlcvRuntimeConfig {
         if self.api_key.is_some() && self.min_spacing_ms == DEFAULT_ANONYMOUS_MIN_SPACING_MS {
             self.min_spacing_ms = DEFAULT_API_KEY_MIN_SPACING_MS;
         }
+        self
+    }
+
+    /// Configures Toncenter v3 failover for the live sync client.
+    pub fn with_toncenter_failover(
+        mut self,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let base = base_url.into().trim().to_string();
+        if !base.is_empty() {
+            self.toncenter_base_url = base;
+        }
+        self.toncenter_api_key = api_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
         self
     }
 }
@@ -108,6 +140,11 @@ impl fmt::Debug for OhlcvRuntimeConfig {
             )
             .field("min_spacing_ms", &self.min_spacing_ms)
             .field("seed_history", &self.seed_history)
+            .field("toncenter_base_url", &self.toncenter_base_url)
+            .field(
+                "toncenter_api_key",
+                &self.toncenter_api_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -330,6 +367,156 @@ pub fn parse_tonapi_rates_chart(
     Ok(out)
 }
 
+/// Parses an OKX `/api/v5/market/candles` response (`data` rows of
+/// `[ts_ms, o, h, l, c, vol, volCcy, volCcyQuote, confirm]`) into real OHLCV
+/// [`Candle`] values sorted ascending by open time, validating OHLC strictly.
+pub fn parse_okx_candles(body: impl AsRef<[u8]>) -> CoreResult<Vec<Candle>> {
+    let value: serde_json::Value = serde_json::from_slice(body.as_ref())
+        .map_err(|e| CoreError::Json(format!("failed to parse OKX candles: {e}")))?;
+    let obj = value.as_object().ok_or_else(|| {
+        CoreError::Json("OKX candles response must be a JSON object".to_string())
+    })?;
+    if let Some(code) = obj.get("code") {
+        let ok = match code {
+            serde_json::Value::String(text) => text.trim() == "0",
+            serde_json::Value::Number(number) => number.as_u64() == Some(0),
+            _ => false,
+        };
+        if !ok {
+            let msg = obj.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+            return Err(CoreError::Json(format!(
+                "OKX candles response error code {code}: {msg}"
+            )));
+        }
+    }
+    let rows = obj
+        .get("data")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| CoreError::Json("OKX candles response is missing data".to_string()))?;
+    let mut candles = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let arr = row.as_array().ok_or_else(|| {
+            CoreError::Json(format!("OKX candle row {idx} is not an array"))
+        })?;
+        if arr.len() < 9 {
+            return Err(CoreError::Json(format!(
+                "OKX candle row {idx} has fewer than 9 fields"
+            )));
+        }
+        let open_ms = json_u64(&arr[0])
+            .filter(|value| *value >= 1_000)
+            .ok_or_else(|| {
+                CoreError::Json(format!("OKX candle row {idx} has invalid open time"))
+            })?;
+        let open_time = open_ms / 1_000;
+        if open_time == 0 {
+            return Err(CoreError::Json(format!(
+                "OKX candle row {idx} open time is not in milliseconds"
+            )));
+        }
+        let parse_price = |field: usize, label: &str| -> CoreResult<f64> {
+            json_f64(&arr[field])
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    CoreError::Json(format!("OKX candle row {idx} has invalid {label}"))
+                })
+        };
+        let open = parse_price(1, "open")?;
+        let high = parse_price(2, "high")?;
+        let low = parse_price(3, "low")?;
+        let close = parse_price(4, "close")?;
+        if high < open
+            || high < close
+            || high < low
+            || low > open
+            || low > close
+            || low <= 0.0
+        {
+            return Err(CoreError::Json(format!(
+                "OKX candle row {idx} has inconsistent OHLC"
+            )));
+        }
+        let parse_volume = |field: usize, label: &str| -> CoreResult<f64> {
+            json_f64(&arr[field])
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or_else(|| {
+                    CoreError::Json(format!("OKX candle row {idx} has invalid {label}"))
+                })
+        };
+        let volume_base = parse_volume(5, "base volume")?;
+        let vol_ccy = parse_volume(6, "volCcy")?;
+        let vol_ccy_quote = parse_volume(7, "volCcyQuote")?;
+        // For spot markets OKX reports quote-currency volume in `volCcy`;
+        // `volCcyQuote` is populated for derivatives, so accept either.
+        let volume_quote = if vol_ccy > 0.0 { vol_ccy } else { vol_ccy_quote };
+        candles.push(Candle {
+            open_time,
+            open,
+            high,
+            low,
+            close,
+            volume_quote,
+            volume_base,
+            trade_count: 0,
+            buy_count: 0,
+            sell_count: 0,
+        });
+    }
+    candles.sort_by_key(|candle| candle.open_time);
+    Ok(candles)
+}
+
+/// Parses a DeFiLlama `/chart/{coin}` response
+/// (`{"coins":{"<coin>":{"prices":[{"timestamp":..,"price":..}]}}}`) into
+/// finite positive price observations sorted ascending by timestamp.
+pub fn parse_defillama_chart(
+    body: impl AsRef<[u8]>,
+) -> CoreResult<Vec<HistoricalPricePoint>> {
+    let value: serde_json::Value = serde_json::from_slice(body.as_ref())
+        .map_err(|e| CoreError::Json(format!("failed to parse DeFiLlama chart: {e}")))?;
+    let coins = value
+        .get("coins")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| {
+            CoreError::Json("DeFiLlama chart response is missing coins".to_string())
+        })?;
+    let coin = coins.values().next().ok_or_else(|| {
+        CoreError::Json("DeFiLlama chart response has no coin series".to_string())
+    })?;
+    let prices = coin
+        .get("prices")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| {
+            CoreError::Json("DeFiLlama chart coin is missing prices".to_string())
+        })?;
+    let mut out = Vec::with_capacity(prices.len());
+    for entry in prices {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(timestamp_sec) = obj
+            .get("timestamp")
+            .and_then(json_u64)
+            .filter(|timestamp| *timestamp > 0)
+        else {
+            continue;
+        };
+        let Some(price) = obj
+            .get("price")
+            .and_then(json_f64)
+            .filter(|price| price.is_finite() && *price > 0.0)
+        else {
+            continue;
+        };
+        out.push(HistoricalPricePoint {
+            timestamp_sec,
+            price,
+        });
+    }
+    out.sort_by_key(|point| point.timestamp_sec);
+    Ok(out)
+}
+
 /// Derives clean sparse `1h` or `1d` OHLC candles from timestamped price
 /// observations. Each bucket's open/close are the first/last observed prices
 /// and high/low are the observed extremes; no prices are interpolated or
@@ -393,6 +580,63 @@ pub fn derive_ohlcv_candles(points: &[HistoricalPricePoint], tf: Timeframe) -> V
         .collect()
 }
 
+/// Derives sparse OHLC candles for a cross-rate (e.g. `tsTON/GRAM`) from two
+/// USD price series. Both series are mapped to UTC buckets with their last
+/// observed price per bucket, then intersected strictly by exact bucket key;
+/// any bucket missing either leg is skipped (never divided against a
+/// misaligned timestamp). Each resulting ratio point is bucketed into a sparse
+/// [`Candle`].
+pub fn derive_cross_rate_candles(
+    base_usd_points: &[HistoricalPricePoint],
+    quote_usd_points: &[HistoricalPricePoint],
+    tf: Timeframe,
+) -> Vec<Candle> {
+    if tf != Timeframe::H1 && tf != Timeframe::D1 {
+        return Vec::new();
+    }
+    let base_buckets = last_price_per_bucket(base_usd_points, tf);
+    let quote_buckets = last_price_per_bucket(quote_usd_points, tf);
+    let mut ratios = Vec::new();
+    for (bucket, base_price) in &base_buckets {
+        let Some(quote_price) = quote_buckets.get(bucket) else {
+            continue;
+        };
+        if !base_price.is_finite()
+            || *base_price <= 0.0
+            || !quote_price.is_finite()
+            || *quote_price <= 0.0
+        {
+            continue;
+        }
+        let ratio = *base_price / *quote_price;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratios.push(HistoricalPricePoint {
+                timestamp_sec: *bucket,
+                price: ratio,
+            });
+        }
+    }
+    derive_ohlcv_candles(&ratios, tf)
+}
+
+fn last_price_per_bucket(points: &[HistoricalPricePoint], tf: Timeframe) -> BTreeMap<u64, f64> {
+    let mut ordered: Vec<&HistoricalPricePoint> = points
+        .iter()
+        .filter(|point| {
+            point.timestamp_sec > 0 && point.price.is_finite() && point.price > 0.0
+        })
+        .collect();
+    ordered.sort_by_key(|point| point.timestamp_sec);
+    let mut out = BTreeMap::new();
+    for point in ordered {
+        let bucket = tf.bucket_start(point.timestamp_sec);
+        if bucket > 0 {
+            out.insert(bucket, point.price);
+        }
+    }
+    out
+}
+
 /// Per-minute backfill page budget shared across all five markets.
 struct BackfillBudget {
     window_start: Instant,
@@ -439,6 +683,11 @@ async fn fetch_seed_json<T: HttpTransport + ?Sized>(
         request = request.header("authorization", format!("Bearer {key}"));
     }
     let response = transport.send(request).await?;
+    if response.status == 429 {
+        return Err(CoreError::RateLimited {
+            retry_after_sec: 1,
+        });
+    }
     if response.status != 200 {
         return Err(CoreError::Http(format!(
             "historical seed request returned HTTP {}",
@@ -446,6 +695,59 @@ async fn fetch_seed_json<T: HttpTransport + ?Sized>(
         )));
     }
     Ok(response.body)
+}
+
+fn defillama_chart_url(master: &str, tf: Timeframe, now_sec: u64) -> Option<String> {
+    let (period, span) = match tf {
+        Timeframe::D1 => ("1d", 365u64),
+        Timeframe::H1 => ("1h", 500u64),
+        _ => return None,
+    };
+    let start = now_sec.saturating_sub(span.saturating_mul(tf.seconds()));
+    Some(format!(
+        "{DEFILLAMA_CHART_BASE_URL}/ton:{master}?start={start}&span={span}&period={period}"
+    ))
+}
+
+async fn fetch_defillama_series<T: HttpTransport + ?Sized>(
+    transport: &T,
+    master: &str,
+    tf: Timeframe,
+    now_sec: u64,
+) -> CoreResult<Vec<HistoricalPricePoint>> {
+    let Some(url) = defillama_chart_url(master, tf, now_sec) else {
+        return Err(CoreError::invalid(format!(
+            "unsupported DeFiLlama timeframe {tf}"
+        )));
+    };
+    let body = fetch_seed_json(transport, url, None).await?;
+    parse_defillama_chart(&body)
+}
+
+async fn fetch_gram_series_cached<T: HttpTransport + ?Sized>(
+    transport: &T,
+    cache: &mut HashMap<Timeframe, Option<Vec<HistoricalPricePoint>>>,
+    tf: Timeframe,
+    now_sec: u64,
+) -> Option<Vec<HistoricalPricePoint>> {
+    if let Some(cached) = cache.get(&tf) {
+        return cached.clone();
+    }
+    let fetched = match fetch_defillama_series(transport, GRAM_MASTER, tf, now_sec).await {
+        Ok(points) => Some(points),
+        Err(err) => {
+            log_warn(
+                "aegis-indexer",
+                &format!(
+                    "ohlcv DeFiLlama GRAM/USD {} fallback fetch failed: {err}",
+                    tf.as_str()
+                ),
+            );
+            None
+        }
+    };
+    cache.insert(tf, fetched.clone());
+    fetched
 }
 
 /// Cloneable background-seeding target sharing the runtime's market storage
@@ -507,9 +809,200 @@ impl OhlcvSeedContext {
         inserted
     }
 
+    fn any_sparse(&self) -> bool {
+        let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
+        markets
+            .iter()
+            .any(|agg| agg.daily_horizon_count() < SEED_SPARSE_DAILY_THRESHOLD)
+    }
+
+    async fn seed_market_zero_timeframe<T: HttpTransport + ?Sized>(
+        &self,
+        transport: &T,
+        tf: Timeframe,
+        now_sec: u64,
+    ) -> usize {
+        let market_id = 0u16;
+        let (interval, limit) = match tf {
+            Timeframe::D1 => ("1d", "365"),
+            Timeframe::H1 => ("1h", "720"),
+            _ => return 0,
+        };
+        let binance_url = format!(
+            "{BINANCE_KLINES_URL}?symbol=GRAMUSDT&interval={interval}&limit={limit}"
+        );
+        match fetch_seed_json(transport, binance_url, None).await {
+            Ok(body) => match parse_binance_klines(&body) {
+                Ok(candles) if !candles.is_empty() => {
+                    return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                }
+                Ok(_) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv Binance kline seed returned no candles for market {market_id} {}; trying OKX fallback",
+                        tf.as_str()
+                    ),
+                ),
+                Err(err) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv Binance kline seed parse failed for market {market_id} {}: {err}; trying OKX fallback",
+                        tf.as_str()
+                    ),
+                ),
+            },
+            Err(err) => log_warn(
+                "aegis-indexer",
+                &format!(
+                    "ohlcv Binance kline seed fetch failed for market {market_id} {}: {err}; trying OKX fallback",
+                    tf.as_str()
+                ),
+            ),
+        }
+
+        let (bar, okx_limit) = match tf {
+            Timeframe::D1 => ("1D", "300"),
+            Timeframe::H1 => ("1H", "300"),
+            _ => return 0,
+        };
+        let okx_url =
+            format!("{OKX_CANDLES_URL}?instId=GRAM-USDT&bar={bar}&limit={okx_limit}");
+        match fetch_seed_json(transport, okx_url, None).await {
+            Ok(body) => match parse_okx_candles(&body) {
+                Ok(candles) if !candles.is_empty() => {
+                    return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                }
+                Ok(_) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv OKX candle seed returned no candles for market {market_id} {}; trying DeFiLlama fallback",
+                        tf.as_str()
+                    ),
+                ),
+                Err(err) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv OKX candle seed parse failed for market {market_id} {}: {err}; trying DeFiLlama fallback",
+                        tf.as_str()
+                    ),
+                ),
+            },
+            Err(err) => log_warn(
+                "aegis-indexer",
+                &format!(
+                    "ohlcv OKX candle seed fetch failed for market {market_id} {}: {err}; trying DeFiLlama fallback",
+                    tf.as_str()
+                ),
+            ),
+        }
+
+        match fetch_defillama_series(transport, GRAM_MASTER, tf, now_sec).await {
+            Ok(points) => {
+                let candles = derive_ohlcv_candles(&points, tf);
+                self.apply_seeded_candles(market_id, tf, candles, now_sec)
+            }
+            Err(err) => {
+                log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv DeFiLlama GRAM/USD seed fetch failed for market {market_id} {}: {err}",
+                        tf.as_str()
+                    ),
+                );
+                0
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_alt_market_timeframe<T: HttpTransport + ?Sized>(
+        &self,
+        transport: &T,
+        market_u8: u8,
+        token: &str,
+        tf: Timeframe,
+        now_sec: u64,
+        tonapi_rate_limited: &mut bool,
+        gram_cache: &mut HashMap<Timeframe, Option<Vec<HistoricalPricePoint>>>,
+    ) -> usize {
+        let market_id = u16::from(market_u8);
+        if !*tonapi_rate_limited {
+            let currency = if matches!(market_u8, 2 | 4) {
+                "ton"
+            } else {
+                "usd"
+            };
+            let window_sec = match tf {
+                Timeframe::D1 => 365u64 * 86_400,
+                Timeframe::H1 => 30u64 * 86_400,
+                _ => return 0,
+            };
+            let start_date = now_sec.saturating_sub(window_sec);
+            let url = format!(
+                "{TONAPI_RATES_CHART_URL}?token={token}&currency={currency}&start_date={start_date}&end_date={now_sec}"
+            );
+            match fetch_seed_json(transport, url, self.config.api_key.as_deref()).await {
+                Ok(body) => match parse_tonapi_rates_chart(&body) {
+                    Ok(points) => {
+                        let candles = derive_ohlcv_candles(&points, tf);
+                        return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                    }
+                    Err(err) => log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ohlcv TonAPI chart seed parse failed for market {market_id} {}: {err}; trying DeFiLlama fallback",
+                            tf.as_str()
+                        ),
+                    ),
+                },
+                Err(CoreError::RateLimited { .. }) => {
+                    *tonapi_rate_limited = true;
+                    log_warn(
+                        "aegis-indexer",
+                        "ohlcv TonAPI chart rate limited (HTTP 429); skipping TonAPI for remaining pools in this seeding pass",
+                    );
+                }
+                Err(err) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv TonAPI chart seed fetch failed for market {market_id} {}: {err}; trying DeFiLlama fallback",
+                        tf.as_str()
+                    ),
+                ),
+            }
+        }
+
+        let base_points = match fetch_defillama_series(transport, token, tf, now_sec).await {
+            Ok(points) => points,
+            Err(err) => {
+                log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv DeFiLlama base seed fetch failed for market {market_id} {}: {err}",
+                        tf.as_str()
+                    ),
+                );
+                return 0;
+            }
+        };
+        if matches!(market_u8, 1 | 3) {
+            let candles = derive_ohlcv_candles(&base_points, tf);
+            return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+        }
+        let Some(gram_points) = fetch_gram_series_cached(transport, gram_cache, tf, now_sec).await
+        else {
+            return 0;
+        };
+        let candles = derive_cross_rate_candles(&base_points, &gram_points, tf);
+        self.apply_seeded_candles(market_id, tf, candles, now_sec)
+    }
+
     /// Best-effort one-shot horizon seeder. Every pool is skipped unless its
     /// `daily_horizon_count()` is below [`SEED_SPARSE_DAILY_THRESHOLD`].
-    /// Network/parse failures are logged and never fail the indexer.
+    /// Cascades across Binance -> OKX -> DeFiLlama for GRAM/USDT and
+    /// TonAPI -> DeFiLlama (with cross-rate alignment for GRAM-quoted pools)
+    /// for tsTON/STON markets. Network/parse failures are logged and never
+    /// fail the indexer.
     async fn seed_long_horizon_if_sparse<T: HttpTransport + ?Sized>(
         &self,
         transport: &T,
@@ -519,100 +1012,54 @@ impl OhlcvSeedContext {
             return 0;
         }
         let mut seeded_total = 0usize;
+        let mut tonapi_rate_limited = false;
+        let mut gram_cache: HashMap<Timeframe, Option<Vec<HistoricalPricePoint>>> = HashMap::new();
         for pool in canonical_pools() {
             let market_id = u16::from(pool.market_id);
             if !self.is_sparse(market_id) {
                 continue;
             }
             if pool.market_id == 0 {
-                // GRAM/USDT: real Binance OHLCV klines for 1d (365) and 1h (720).
-                for (interval, limit, tf) in [
-                    ("1d", "365", Timeframe::D1),
-                    ("1h", "720", Timeframe::H1),
-                ] {
-                    let url = format!(
-                        "{BINANCE_KLINES_URL}?symbol=GRAMUSDT&interval={interval}&limit={limit}"
-                    );
-                    match fetch_seed_json(transport, url, None).await {
-                        Ok(body) => match parse_binance_klines(&body) {
-                            Ok(candles) => {
-                                seeded_total += self.apply_seeded_candles(
-                                    market_id,
-                                    tf,
-                                    candles,
-                                    now_sec,
-                                );
-                            }
-                            Err(err) => log_warn(
-                                "aegis-indexer",
-                                &format!(
-                                    "ohlcv Binance kline seed parse failed for market {market_id}: {err}"
-                                ),
-                            ),
-                        },
-                        Err(err) => log_warn(
-                            "aegis-indexer",
-                            &format!(
-                                "ohlcv Binance kline seed fetch failed for market {market_id}: {err}"
-                            ),
-                        ),
-                    }
+                for tf in [Timeframe::D1, Timeframe::H1] {
+                    seeded_total +=
+                        self.seed_market_zero_timeframe(transport, tf, now_sec).await;
                 }
             } else {
                 let Some(token) = base_token_master(pool.market_id) else {
                     continue;
                 };
-                let currency = if matches!(pool.market_id, 2 | 4) {
-                    "ton"
-                } else {
-                    "usd"
-                };
-                // TonAPI price chart for tsTON/USDT, tsTON/GRAM, STON/USDT and
-                // STON/GRAM (currency=ton for the GRAM-quoted pools 2 and 4).
-                for (window_sec, tf) in [
-                    (365u64 * 86_400, Timeframe::D1),
-                    (30u64 * 86_400, Timeframe::H1),
-                ] {
-                    let start_date = now_sec.saturating_sub(window_sec);
-                    let url = format!(
-                        "{TONAPI_RATES_CHART_URL}?token={token}&currency={currency}&start_date={start_date}&end_date={now_sec}"
-                    );
-                    match fetch_seed_json(
-                        transport,
-                        url,
-                        self.config.api_key.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(body) => match parse_tonapi_rates_chart(&body) {
-                            Ok(points) => {
-                                let candles = derive_ohlcv_candles(&points, tf);
-                                seeded_total += self.apply_seeded_candles(
-                                    market_id,
-                                    tf,
-                                    candles,
-                                    now_sec,
-                                );
-                            }
-                            Err(err) => log_warn(
-                                "aegis-indexer",
-                                &format!(
-                                    "ohlcv TonAPI chart seed parse failed for market {market_id}: {err}"
-                                ),
-                            ),
-                        },
-                        Err(err) => log_warn(
-                            "aegis-indexer",
-                            &format!(
-                                "ohlcv TonAPI chart seed fetch failed for market {market_id}: {err}"
-                            ),
-                        ),
-                    }
+                for tf in [Timeframe::D1, Timeframe::H1] {
+                    seeded_total += self
+                        .seed_alt_market_timeframe(
+                            transport,
+                            pool.market_id,
+                            token,
+                            tf,
+                            now_sec,
+                            &mut tonapi_rate_limited,
+                            &mut gram_cache,
+                        )
+                        .await;
                 }
             }
         }
         seeded_total
     }
+}
+
+fn spawn_horizon_seeder(seed_ctx: OhlcvSeedContext) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let transport = UreqHttpTransport;
+        let seeded = seed_ctx
+            .seed_long_horizon_if_sparse(&transport, system_now_sec())
+            .await;
+        if seeded > 0 {
+            log_info(
+                "aegis-indexer",
+                &format!("ohlcv seeded {seeded} historical horizon candles"),
+            );
+        }
+    })
 }
 
 /// Shared OHLCV runtime attached to the indexer daemon and HTTP server state.
@@ -809,18 +1256,25 @@ impl OhlcvRuntime {
     }
 
     fn build_client(&self) -> TonApiClient<UreqHttpTransport> {
-        TonApiClient::with_config(
-            UreqHttpTransport,
-            TonApiFetcherConfig {
-                base_url: TONAPI_BASE_URL.to_string(),
-                api_key: self.config.api_key.clone(),
-                timeout_ms: DEFAULT_TIMEOUT_MS,
-                page_limit: DEFAULT_PAGE_LIMIT,
-                min_request_spacing_ms: self.config.min_spacing_ms,
-                retry_attempts: DEFAULT_RETRY_ATTEMPTS,
-                retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
-            },
-        )
+        let mut config = TonApiFetcherConfig {
+            base_url: TONAPI_BASE_URL.to_string(),
+            api_key: self.config.api_key.clone(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            page_limit: DEFAULT_PAGE_LIMIT,
+            min_request_spacing_ms: self.config.min_spacing_ms,
+            retry_attempts: DEFAULT_RETRY_ATTEMPTS,
+            retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            toncenter_base_url: None,
+            toncenter_api_key: None,
+            prefer_toncenter_when_anonymous: true,
+        };
+        if !self.config.toncenter_base_url.trim().is_empty() {
+            config = config.with_toncenter_failover(
+                self.config.toncenter_base_url.clone(),
+                self.config.toncenter_api_key.clone(),
+            );
+        }
+        TonApiClient::with_config(UreqHttpTransport, config)
     }
 
     fn market_last_seen_lt(&self, market_id: u16) -> Option<u64> {
@@ -1039,22 +1493,11 @@ impl OhlcvRuntime {
         let mut client = self.build_client();
         let mut budget = BackfillBudget::new();
         // Best-effort background historical seeding: spawned so it never
-        // blocks `/health`, startup, or the incremental sync loop. Touched
-        // markets are marked dirty and persisted by periodic/shutdown flushes.
-        let seed_task = if self.config.seed_history {
-            let seed_ctx = self.seed_context();
-            let transport = UreqHttpTransport;
-            Some(tokio::spawn(async move {
-                let seeded = seed_ctx
-                    .seed_long_horizon_if_sparse(&transport, system_now_sec())
-                    .await;
-                if seeded > 0 {
-                    log_info(
-                        "aegis-indexer",
-                        &format!("ohlcv seeded {seeded} historical horizon candles"),
-                    );
-                }
-            }))
+        // blocks `/health`, startup, or the incremental sync loop. Periodically
+        // re-attempted every 30 min while any pool remains sparse (and skipped
+        // with zero HTTP requests once all five pools have >= 30 daily candles).
+        let mut seed_task = if self.config.seed_history && self.seed_context().any_sparse() {
+            Some(spawn_horizon_seeder(self.seed_context()))
         } else {
             None
         };
@@ -1064,10 +1507,21 @@ impl OhlcvRuntime {
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut checkpoint_interval = tokio::time::interval(checkpoint_period);
         checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate checkpoint tick; the first sync tick runs
-        // promptly so candles become available right after startup.
+        let mut seed_interval = tokio::time::interval(Duration::from_secs(SEED_RETRY_INTERVAL_SEC));
+        seed_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate checkpoint/seed ticks; the first sync tick
+        // runs promptly so candles become available right after startup.
         checkpoint_interval.tick().await;
+        seed_interval.tick().await;
         loop {
+            if seed_task
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+            {
+                if let Some(task) = seed_task.take() {
+                    let _ = task.await;
+                }
+            }
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -1092,6 +1546,14 @@ impl OhlcvRuntime {
                             "aegis-indexer",
                             &format!("ohlcv periodic checkpoint flush failed: {err}"),
                         );
+                    }
+                }
+                _ = seed_interval.tick() => {
+                    if self.config.seed_history
+                        && seed_task.is_none()
+                        && self.seed_context().any_sparse()
+                    {
+                        seed_task = Some(spawn_horizon_seeder(self.seed_context()));
                     }
                 }
             }
@@ -1130,6 +1592,8 @@ mod tests {
             api_key: None,
             min_spacing_ms: 0,
             seed_history: false,
+            toncenter_base_url: TONCENTER_BASE_URL.to_string(),
+            toncenter_api_key: None,
         }
     }
 
@@ -1427,6 +1891,9 @@ mod tests {
                 min_request_spacing_ms: 0,
                 retry_attempts: 1,
                 retry_base_delay_ms: 0,
+                toncenter_base_url: None,
+                toncenter_api_key: None,
+                prefer_toncenter_when_anonymous: true,
             },
         )
     }
@@ -1742,5 +2209,551 @@ mod tests {
         assert_eq!(reqs.len(), 8);
         assert!(reqs.iter().all(|r| !r.url.contains("binance.com")), "{reqs:?}");
         assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    fn llama_chart(points: &[(u64, f64)]) -> serde_json::Value {
+        let prices: Vec<serde_json::Value> = points
+            .iter()
+            .map(|(timestamp, price)| {
+                serde_json::json!({
+                    "timestamp": timestamp,
+                    "price": price,
+                    "symbol": "TON",
+                    "confidence": 0.99
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "coins": {
+                "ton:test": {
+                    "prices": prices
+                }
+            }
+        })
+    }
+
+    fn fill_daily_horizon(runtime: &OhlcvRuntime, market_index: usize, now: u64, count: usize) {
+        let start = Timeframe::D1.bucket_start(now) - (count as u64 + 5) * 86_400;
+        let mut markets = runtime.markets.write().unwrap();
+        for d in 0..count as u64 {
+            let ts = start + d * 86_400;
+            assert!(markets[market_index].seed_historical_candle(
+                Timeframe::D1,
+                Candle {
+                    open_time: ts,
+                    open: 1.0,
+                    high: 1.1,
+                    low: 0.9,
+                    close: 1.05,
+                    volume_quote: 0.0,
+                    volume_base: 0.0,
+                    trade_count: 0,
+                    buy_count: 0,
+                    sell_count: 0,
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn okx_and_defillama_parsers_validate_and_sort() {
+        let base = 1_700_006_400u64;
+        let row_new = serde_json::json!([
+            (base + 3_600) * 1_000,
+            "2.00",
+            "2.50",
+            "1.80",
+            "2.20",
+            "1000.0",
+            "2200.0",
+            "0",
+            "0"
+        ]);
+        let row_old = serde_json::json!([
+            base * 1_000,
+            "1.00",
+            "1.10",
+            "0.90",
+            "1.05",
+            "500.0",
+            "525.0",
+            "525.0",
+            "1"
+        ]);
+        let body = serde_json::json!({"code": "0", "msg": "", "data": [row_new, row_old]});
+        let candles = parse_okx_candles(body.to_string()).unwrap();
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[0].open_time, base);
+        assert_eq!(candles[0].open, 1.0);
+        assert_eq!(candles[0].high, 1.1);
+        assert_eq!(candles[0].low, 0.9);
+        assert_eq!(candles[0].close, 1.05);
+        assert_eq!(candles[0].volume_base, 500.0);
+        assert_eq!(candles[0].volume_quote, 525.0);
+        assert_eq!(candles[1].open_time, base + 3_600);
+        assert_eq!(candles[1].open, 2.0);
+        assert_eq!(candles[1].high, 2.5);
+        assert_eq!(candles[1].low, 1.8);
+        assert_eq!(candles[1].close, 2.2);
+        assert_eq!(candles[1].volume_quote, 2200.0);
+
+        let bad_ohlc = serde_json::json!({
+            "code": "0",
+            "data": [[base * 1_000, "2.00", "1.00", "1.80", "2.20", "1", "1", "0", "1"]]
+        });
+        assert!(parse_okx_candles(bad_ohlc.to_string()).is_err());
+        let bad_low = serde_json::json!({
+            "code": "0",
+            "data": [[base * 1_000, "2.00", "2.50", "2.10", "2.20", "1", "1", "0", "1"]]
+        });
+        assert!(parse_okx_candles(bad_low.to_string()).is_err());
+        let bad_code = serde_json::json!({"code": "51001", "msg": "bad instId", "data": []});
+        assert!(parse_okx_candles(bad_code.to_string()).is_err());
+        assert!(parse_okx_candles("{}").is_err());
+
+        let chart = serde_json::json!({
+            "coins": {
+                "ton:EQTEST": {
+                    "prices": [
+                        {"timestamp": base + 3_600, "price": 2.5},
+                        {"timestamp": base, "price": "1.25"},
+                        {"timestamp": base + 120, "price": 0.0},
+                        {"timestamp": base + 180, "price": -1.0},
+                        {"timestamp": "bad", "price": 3.0}
+                    ]
+                }
+            }
+        });
+        let points = parse_defillama_chart(chart.to_string()).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(
+            points[0],
+            HistoricalPricePoint {
+                timestamp_sec: base,
+                price: 1.25
+            }
+        );
+        assert_eq!(
+            points[1],
+            HistoricalPricePoint {
+                timestamp_sec: base + 3_600,
+                price: 2.5
+            }
+        );
+        assert!(parse_defillama_chart("{}").is_err());
+        assert!(parse_defillama_chart(b"not json").is_err());
+    }
+
+    #[test]
+    fn cross_rate_candles_align_strictly_by_bucket_and_skip_missing_legs() {
+        let tf = Timeframe::D1;
+        let b0 = tf.bucket_start(1_700_006_400);
+        let b1 = b0 + 86_400;
+        let b2 = b1 + 86_400;
+        let b3 = b2 + 86_400;
+        let base = vec![
+            HistoricalPricePoint {
+                timestamp_sec: b0 + 100,
+                price: 4.0,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b0 + 20_000,
+                price: 5.0,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b1 + 10,
+                price: 7.5,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b2 + 10,
+                price: 8.0,
+            },
+        ];
+        let gram = vec![
+            HistoricalPricePoint {
+                timestamp_sec: b0 + 50,
+                price: 2.0,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b0 + 50_000,
+                price: 2.5,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b1 + 500,
+                price: 3.0,
+            },
+            HistoricalPricePoint {
+                timestamp_sec: b3 + 10,
+                price: 1.0,
+            },
+        ];
+        let candles = derive_cross_rate_candles(&base, &gram, tf);
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[0].open_time, b0);
+        assert!((candles[0].open - 2.0).abs() < 1e-12);
+        assert!((candles[0].high - 2.0).abs() < 1e-12);
+        assert!((candles[0].low - 2.0).abs() < 1e-12);
+        assert!((candles[0].close - 2.0).abs() < 1e-12);
+        assert_eq!(candles[1].open_time, b1);
+        assert!((candles[1].close - 2.5).abs() < 1e-12);
+        assert!(candles.iter().all(|c| c.open_time != b2 && c.open_time != b3));
+        assert_eq!(candles[0].volume_quote, 0.0);
+        assert_eq!(candles[0].trade_count, 0);
+    }
+
+    #[tokio::test]
+    async fn defillama_cross_rate_seeding_skips_misaligned_buckets() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_000u64;
+        for idx in [0usize, 1, 3, 4] {
+            fill_daily_horizon(&runtime, idx, now, 30);
+        }
+        let b0 = Timeframe::D1.bucket_start(now - 4 * 86_400);
+        let b1 = b0 + 86_400;
+        let b2 = b1 + 86_400;
+        let b3 = b2 + 86_400;
+        let h0 = Timeframe::H1.bucket_start(now - 4 * 3_600);
+        let responses = vec![
+            // Market 2 D1: TonAPI 429 -> base & GRAM series only partially overlap.
+            Ok(HttpResponse {
+                status: 429,
+                body: b"rate limited".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(llama_chart(&[(b0, 4.0), (b1, 6.0), (b2, 8.0)])),
+            ok_json(llama_chart(&[(b0, 2.0), (b2, 4.0), (b3, 5.0)])),
+            // Market 2 H1: TonAPI skipped, aligned hourly bucket.
+            ok_json(llama_chart(&[(h0, 9.0)])),
+            ok_json(llama_chart(&[(h0, 3.0)])),
+        ];
+        let transport = MockTransport::new(responses);
+        let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 3);
+        let d1 = runtime.query_candles(2, Timeframe::D1, 10).unwrap();
+        assert_eq!(d1.points.len(), 2);
+        assert_eq!(d1.points[0].timestamp_sec, b0);
+        assert!((d1.points[0].price - 2.0).abs() < 1e-12);
+        assert_eq!(d1.points[1].timestamp_sec, b2);
+        assert!((d1.points[1].price - 2.0).abs() < 1e-12);
+        assert!(d1
+            .points
+            .iter()
+            .all(|point| point.timestamp_sec != b1 && point.timestamp_sec != b3));
+        let h1 = runtime.query_candles(2, Timeframe::H1, 10).unwrap();
+        assert_eq!(h1.points.len(), 1);
+        assert!((h1.points[0].price - 3.0).abs() < 1e-12);
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(
+            reqs.iter()
+                .filter(|req| req.url.starts_with("https://tonapi.io/"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tonapi_429_cascades_to_defillama_with_cached_gram_cross_rates() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_000u64;
+        fill_daily_horizon(&runtime, 0, now, 30);
+        let day_bucket = Timeframe::D1.bucket_start(now - 2 * 86_400);
+        let hour_bucket = Timeframe::H1.bucket_start(now - 2 * 3_600);
+
+        let responses = vec![
+            // Market 1 D1: TonAPI 429 -> DeFiLlama direct USD.
+            Ok(HttpResponse {
+                status: 429,
+                body: b"daily limit exceeded".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(llama_chart(&[(day_bucket, 3.0)])),
+            // Market 1 H1: TonAPI skipped, direct USD.
+            ok_json(llama_chart(&[(hour_bucket, 3.5)])),
+            // Market 2 D1: base tsTON/USD then cached GRAM/USD.
+            ok_json(llama_chart(&[(day_bucket, 5.0)])),
+            ok_json(llama_chart(&[(day_bucket, 2.0)])),
+            // Market 2 H1: base then GRAM.
+            ok_json(llama_chart(&[(hour_bucket, 6.0)])),
+            ok_json(llama_chart(&[(hour_bucket, 3.0)])),
+            // Market 3 D1/H1: direct USD.
+            ok_json(llama_chart(&[(day_bucket, 4.0)])),
+            ok_json(llama_chart(&[(hour_bucket, 4.5)])),
+            // Market 4 D1/H1: base then cached GRAM (no extra GRAM requests).
+            ok_json(llama_chart(&[(day_bucket, 8.0)])),
+            ok_json(llama_chart(&[(hour_bucket, 9.0)])),
+        ];
+        let transport = MockTransport::new(responses);
+        let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 8);
+
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 11);
+        assert_eq!(
+            reqs.iter().filter(|r| r.url.starts_with("https://tonapi.io/")).count(),
+            1
+        );
+        assert!(reqs[0].url.starts_with(
+            "https://tonapi.io/v2/rates/chart?token=EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav&currency=usd"
+        ));
+        let tston = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
+        let ston = "EQA2kCVNwVsil2EM2mB0SkXytxCqQjS4mttjDpnXmwG9T6bO";
+        let daily_start = now - 365 * 86_400;
+        let hourly_start = now - 500 * 3_600;
+        assert_eq!(
+            reqs[1].url,
+            format!(
+                "https://coins.llama.fi/chart/ton:{tston}?start={daily_start}&span=365&period=1d"
+            )
+        );
+        assert_eq!(
+            reqs[2].url,
+            format!(
+                "https://coins.llama.fi/chart/ton:{tston}?start={hourly_start}&span=500&period=1h"
+            )
+        );
+        let gram_prefix = format!(
+            "https://coins.llama.fi/chart/ton:{GRAM_MASTER}?start="
+        );
+        let gram_reqs: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.url.starts_with(&gram_prefix))
+            .collect();
+        assert_eq!(gram_reqs.len(), 2);
+        assert!(gram_reqs[0].url.contains("span=365&period=1d"));
+        assert!(gram_reqs[1].url.contains("span=500&period=1h"));
+        // Cached GRAM series: market 4 requests only its base STON series.
+        assert!(reqs[7].url.contains(&format!("/ton:{ston}?")));
+        assert!(reqs[9].url.contains(&format!("/ton:{ston}?")));
+
+        let d1 = |market_id| {
+            runtime
+                .query_candles(market_id, Timeframe::D1, 10)
+                .unwrap()
+                .points
+        };
+        let h1 = |market_id| {
+            runtime
+                .query_candles(market_id, Timeframe::H1, 10)
+                .unwrap()
+                .points
+        };
+        assert!((d1(1)[0].price - 3.0).abs() < 1e-12);
+        assert!((h1(1)[0].price - 3.5).abs() < 1e-12);
+        assert_eq!(d1(1)[0].timestamp_sec, day_bucket);
+        assert!((d1(2)[0].price - 2.5).abs() < 1e-12);
+        assert!((h1(2)[0].price - 2.0).abs() < 1e-12);
+        assert!((d1(3)[0].price - 4.0).abs() < 1e-12);
+        assert!((h1(3)[0].price - 4.5).abs() < 1e-12);
+        assert!((d1(4)[0].price - 4.0).abs() < 1e-12);
+        assert!((h1(4)[0].price - 3.0).abs() < 1e-12);
+        assert_eq!(runtime.dirty_mask() & 0b1_1110, 0b1_1110);
+    }
+
+    #[tokio::test]
+    async fn binance_failure_cascades_to_okx_then_defillama() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_000u64;
+        for idx in 1..5 {
+            fill_daily_horizon(&runtime, idx, now, 30);
+        }
+        let day_bucket = Timeframe::D1.bucket_start(now - 2 * 86_400);
+        let hour_bucket = Timeframe::H1.bucket_start(now - 2 * 3_600);
+        let okx_hour = serde_json::json!({
+            "code": "0",
+            "msg": "",
+            "data": [[
+                hour_bucket * 1_000,
+                "1.0",
+                "1.2",
+                "0.9",
+                "1.1",
+                "100.0",
+                "110.0",
+                "0",
+                "1"
+            ]]
+        });
+        let responses = vec![
+            Ok(HttpResponse {
+                status: 503,
+                body: b"binance unavailable".to_vec(),
+                headers: vec![],
+            }),
+            Ok(HttpResponse {
+                status: 500,
+                body: b"okx unavailable".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(llama_chart(&[(day_bucket, 2.0)])),
+            Ok(HttpResponse {
+                status: 503,
+                body: b"binance unavailable".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(okx_hour),
+        ];
+        let transport = MockTransport::new(responses);
+        let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 2);
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(
+            reqs[0].url,
+            "https://api.binance.com/api/v3/klines?symbol=GRAMUSDT&interval=1d&limit=365"
+        );
+        assert_eq!(
+            reqs[1].url,
+            "https://www.okx.com/api/v5/market/candles?instId=GRAM-USDT&bar=1D&limit=300"
+        );
+        assert_eq!(
+            reqs[2].url,
+            format!(
+                "https://coins.llama.fi/chart/ton:{GRAM_MASTER}?start={}&span=365&period=1d",
+                now - 365 * 86_400
+            )
+        );
+        assert_eq!(
+            reqs[3].url,
+            "https://api.binance.com/api/v3/klines?symbol=GRAMUSDT&interval=1h&limit=720"
+        );
+        assert_eq!(
+            reqs[4].url,
+            "https://www.okx.com/api/v5/market/candles?instId=GRAM-USDT&bar=1H&limit=300"
+        );
+        let d1 = runtime.query_candles(0, Timeframe::D1, 10).unwrap();
+        assert_eq!(d1.points.len(), 1);
+        assert_eq!(d1.points[0].timestamp_sec, day_bucket);
+        assert!((d1.points[0].price - 2.0).abs() < 1e-12);
+        let h1 = runtime.query_candles(0, Timeframe::H1, 10).unwrap();
+        assert_eq!(h1.points.len(), 1);
+        assert_eq!(h1.points[0].timestamp_sec, hour_bucket);
+        assert!((h1.points[0].open - 1.0).abs() < 1e-12);
+        assert!((h1.points[0].high - 1.2).abs() < 1e-12);
+        assert!((h1.points[0].low - 0.9).abs() < 1e-12);
+        assert!((h1.points[0].price - 1.1).abs() < 1e-12);
+        assert!((h1.points[0].volume_usd - 110.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn seeder_makes_zero_requests_when_all_pools_are_non_sparse() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_000u64;
+        for idx in 0..5 {
+            fill_daily_horizon(&runtime, idx, now, 30);
+        }
+        assert!(!runtime.seed_context().any_sparse());
+        let transport = MockTransport::new(vec![]);
+        assert_eq!(runtime.seed_long_horizon_if_sparse(&transport, now).await, 0);
+        assert!(transport.requests().is_empty());
+        assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[test]
+    fn runtime_config_env_parses_toncenter_failover_without_reusing_rpc_key() {
+        let defaults = crate::daemon::load_indexer_config(&EnvMap::new()).unwrap();
+        assert_eq!(defaults.ohlcv_toncenter_url, TONCENTER_BASE_URL);
+        assert!(defaults.ohlcv_toncenter_api_key.is_none());
+        assert!(defaults.rpc_fallback_endpoints.is_empty());
+
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_API_KEY".to_string(),
+            "testnet-rpc-key-must-not-be-reused".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert!(cfg.ohlcv_toncenter_api_key.is_none());
+
+        env.insert(
+            "INDEXER_OHLCV_TONCENTER_URL".to_string(),
+            "https://toncenter.example.com/".to_string(),
+        );
+        env.insert(
+            "TONCENTER_MAINNET_API_KEY".to_string(),
+            "super-secret-mainnet-key".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.ohlcv_toncenter_url, "https://toncenter.example.com");
+        assert_eq!(
+            cfg.ohlcv_toncenter_api_key.as_deref(),
+            Some("super-secret-mainnet-key")
+        );
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("super-secret-mainnet-key"), "{debug}");
+        assert!(!debug.contains("testnet-rpc-key-must-not-be-reused"), "{debug}");
+        assert!(debug.contains("ohlcv_toncenter_url"));
+        assert!(debug.contains("redacted"));
+
+        let ohlcv_debug = format!(
+            "{:?}",
+            OhlcvRuntimeConfig::new("/tmp/ohlcv").with_toncenter_failover(
+                "https://toncenter.example",
+                Some("super-secret-mainnet-key".to_string())
+            )
+        );
+        assert!(!ohlcv_debug.contains("super-secret-mainnet-key"));
+        assert!(ohlcv_debug.contains("redacted"));
+
+        // Primary env var takes precedence over alias.
+        env.insert(
+            "INDEXER_OHLCV_TONCENTER_API_KEY".to_string(),
+            "primary-toncenter-key".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.ohlcv_toncenter_api_key.as_deref(), Some("primary-toncenter-key"));
+
+        env.insert(
+            "RPC_FALLBACK_ENDPOINTS".to_string(),
+            "https://tc-fallback.example/api/v2/jsonRPC, https://tc-fallback2.example/"
+                .to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert_eq!(
+            cfg.rpc_fallback_endpoints,
+            vec![
+                "https://tc-fallback.example/api/v2/jsonRPC".to_string(),
+                "https://tc-fallback2.example".to_string()
+            ]
+        );
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("rpc_fallback_endpoints"));
+
+        let mut bad_env = EnvMap::new();
+        bad_env.insert(
+            "RPC_FALLBACK_ENDPOINTS".to_string(),
+            "http://insecure.example".to_string(),
+        );
+        assert!(crate::daemon::load_indexer_config(&bad_env).is_err());
+    }
+
+    #[test]
+    fn runtime_build_client_wires_toncenter_failover_config() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.toncenter_base_url = "https://toncenter.example".to_string();
+        cfg.toncenter_api_key = Some("tc-key-value".to_string());
+        let runtime = OhlcvRuntime::new(cfg);
+        let client = runtime.build_client();
+        let config = client.config();
+        assert_eq!(
+            config.toncenter_base_url.as_deref(),
+            Some("https://toncenter.example")
+        );
+        assert_eq!(config.toncenter_api_key.as_deref(), Some("tc-key-value"));
+        assert!(config.prefer_toncenter_when_anonymous);
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("tc-key-value"));
     }
 }

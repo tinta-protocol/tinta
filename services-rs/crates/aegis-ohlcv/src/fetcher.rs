@@ -7,14 +7,21 @@ use std::time::Duration;
 
 use aegis_core::http::{validate_https_url, HttpRequest, HttpTransport};
 use aegis_core::{CoreError, CoreResult};
+use base64::Engine;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::decoder::{decode_swap_transaction, DecodeError, DecodedSwap, RawTonTransaction};
+use crate::decoder::{
+    decode_swap_transaction, DecodeError, DecodedSwap, RawActionPhase, RawComputePhase,
+    RawTonMessage, RawTonTransaction,
+};
 use crate::pools::OhlcvPoolConfig;
 
 /// Default TonAPI base URL.
 pub const TONAPI_BASE_URL: &str = "https://tonapi.io";
+/// Default Toncenter v3 base URL used for failover.
+pub const TONCENTER_BASE_URL: &str = "https://toncenter.com";
 /// Default per-request timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 /// Default page size (TonAPI supports up to 1000; 100 keeps responses < 1 MiB).
@@ -29,6 +36,10 @@ pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 1_500;
 pub const DEFAULT_MIN_REQUEST_SPACING_MS: u64 = 500;
 /// Hard bound for max pages requested in one sync call.
 pub const MAX_SYNC_PAGES: usize = 1000;
+/// Base per-provider failover cooldown in seconds.
+const BASE_PROVIDER_COOLDOWN_SECS: u64 = 60;
+/// Maximum per-provider failover cooldown in seconds.
+const MAX_PROVIDER_COOLDOWN_SECS: u64 = 1800;
 
 /// Fetcher configuration.
 #[derive(Clone)]
@@ -40,6 +51,31 @@ pub struct TonApiFetcherConfig {
     pub min_request_spacing_ms: u64,
     pub retry_attempts: usize,
     pub retry_base_delay_ms: u64,
+    /// Optional Toncenter v3 base URL. When set, enables multi-provider
+    /// TonAPI/Toncenter v3 failover. Default `None` keeps single-provider
+    /// TonAPI behavior for backwards compatibility.
+    pub toncenter_base_url: Option<String>,
+    /// Optional Toncenter v3 `X-API-Key` (redacted in `Debug`).
+    pub toncenter_api_key: Option<String>,
+    /// Prefer Toncenter v3 over TonAPI when no TonAPI key is configured
+    /// (avoids TonAPI's strict anonymous daily cap).
+    pub prefer_toncenter_when_anonymous: bool,
+}
+
+impl TonApiFetcherConfig {
+    /// Enables Toncenter v3 failover with an optional API key.
+    pub fn with_toncenter_failover(
+        mut self,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let base = base_url.into().trim().trim_end_matches('/').to_string();
+        self.toncenter_base_url = if base.is_empty() { None } else { Some(base) };
+        self.toncenter_api_key = api_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        self
+    }
 }
 
 impl std::fmt::Debug for TonApiFetcherConfig {
@@ -52,6 +88,15 @@ impl std::fmt::Debug for TonApiFetcherConfig {
             .field("min_request_spacing_ms", &self.min_request_spacing_ms)
             .field("retry_attempts", &self.retry_attempts)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+            .field("toncenter_base_url", &self.toncenter_base_url)
+            .field(
+                "toncenter_api_key",
+                &self.toncenter_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "prefer_toncenter_when_anonymous",
+                &self.prefer_toncenter_when_anonymous,
+            )
             .finish()
     }
 }
@@ -66,6 +111,9 @@ impl Default for TonApiFetcherConfig {
             min_request_spacing_ms: DEFAULT_MIN_REQUEST_SPACING_MS,
             retry_attempts: DEFAULT_RETRY_ATTEMPTS,
             retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            toncenter_base_url: None,
+            toncenter_api_key: None,
+            prefer_toncenter_when_anonymous: true,
         }
     }
 }
@@ -140,11 +188,43 @@ struct TonApiTransactionsResponse {
     transactions: Vec<RawTonTransaction>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    TonApi,
+    ToncenterV3,
+}
+
+#[derive(Default)]
+struct ProviderHealth {
+    cooldown_until: Option<Instant>,
+    strikes: u32,
+}
+
+struct ProviderFailure {
+    error: CoreError,
+    retryable: bool,
+    daily_or_midnight: bool,
+    retry_after_sec: Option<u64>,
+}
+
+impl ProviderFailure {
+    fn non_retryable(error: CoreError) -> Self {
+        Self {
+            error,
+            retryable: false,
+            daily_or_midnight: false,
+            retry_after_sec: None,
+        }
+    }
+}
+
 /// Async TonAPI client generic over [`HttpTransport`].
 pub struct TonApiClient<T: HttpTransport> {
     transport: T,
     config: TonApiFetcherConfig,
     last_request_at: Option<Instant>,
+    tonapi_health: ProviderHealth,
+    toncenter_health: ProviderHealth,
 }
 
 impl<T: HttpTransport> TonApiClient<T> {
@@ -159,6 +239,8 @@ impl<T: HttpTransport> TonApiClient<T> {
             transport,
             config,
             last_request_at: None,
+            tonapi_health: ProviderHealth::default(),
+            toncenter_health: ProviderHealth::default(),
         }
     }
 
@@ -169,6 +251,76 @@ impl<T: HttpTransport> TonApiClient<T> {
     /// Borrow the underlying transport (useful for tests/inspection).
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    fn failover_enabled(&self) -> bool {
+        self.config
+            .toncenter_base_url
+            .as_deref()
+            .map(|url| !url.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    fn provider_order(&self) -> Vec<Provider> {
+        if !self.failover_enabled() {
+            return vec![Provider::TonApi];
+        }
+        let anonymous = self
+            .config
+            .api_key
+            .as_deref()
+            .map(|key| key.trim().is_empty())
+            .unwrap_or(true);
+        if anonymous && self.config.prefer_toncenter_when_anonymous {
+            vec![Provider::ToncenterV3, Provider::TonApi]
+        } else {
+            vec![Provider::TonApi, Provider::ToncenterV3]
+        }
+    }
+
+    fn health_mut(&mut self, provider: Provider) -> &mut ProviderHealth {
+        match provider {
+            Provider::TonApi => &mut self.tonapi_health,
+            Provider::ToncenterV3 => &mut self.toncenter_health,
+        }
+    }
+
+    fn in_cooldown(&self, provider: Provider) -> bool {
+        let health = match provider {
+            Provider::TonApi => &self.tonapi_health,
+            Provider::ToncenterV3 => &self.toncenter_health,
+        };
+        health
+            .cooldown_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn record_provider_success(&mut self, provider: Provider) {
+        let health = self.health_mut(provider);
+        health.strikes = 0;
+        health.cooldown_until = None;
+    }
+
+    fn record_provider_failure(
+        &mut self,
+        provider: Provider,
+        daily_or_midnight: bool,
+        retry_after_sec: Option<u64>,
+    ) {
+        let health = self.health_mut(provider);
+        health.strikes = health.strikes.saturating_add(1);
+        let secs = cooldown_duration_secs(health.strikes, daily_or_midnight, retry_after_sec);
+        health.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn min_cooldown_remaining_secs(&self) -> Option<u64> {
+        let now = Instant::now();
+        [&self.tonapi_health, &self.toncenter_health]
+            .iter()
+            .filter_map(|health| health.cooldown_until)
+            .filter(|until| *until > now)
+            .map(|until| until.duration_since(now).as_secs().max(1))
+            .min()
     }
 
     fn endpoint_url(
@@ -186,6 +338,35 @@ impl<T: HttpTransport> TonApiClient<T> {
             url.push_str(&format!("&before_lt={before}"));
         }
         validate_https_url(&url, "TonAPI request URL", true)?;
+        Ok(url)
+    }
+
+    fn toncenter_endpoint_url(
+        &self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> CoreResult<String> {
+        validate_pool_address(pool_address)?;
+        let base = self
+            .config
+            .toncenter_base_url
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/');
+        validate_https_url(base, "Toncenter base_url", true)?;
+        let mut url = if base.ends_with("/api/v3") {
+            format!("{base}/transactions?account={pool_address}&limit={limit}&sort=desc")
+        } else {
+            format!("{base}/api/v3/transactions?account={pool_address}&limit={limit}&sort=desc")
+        };
+        // Toncenter v3 `end_lt` is INCLUSIVE whereas TonAPI `before_lt` is
+        // EXCLUSIVE: convert `before_lt = b` to `end_lt = b - 1`.
+        if let Some(before) = before_lt.filter(|before| *before > 0) {
+            url.push_str(&format!("&end_lt={}", before - 1));
+        }
+        validate_https_url(&url, "Toncenter request URL", true)?;
         Ok(url)
     }
 
@@ -216,8 +397,134 @@ impl<T: HttpTransport> TonApiClient<T> {
         }
     }
 
+    async fn fetch_tonapi_once(
+        &mut self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> Result<TonApiPage, ProviderFailure> {
+        let url = self
+            .endpoint_url(pool_address, before_lt, limit)
+            .map_err(ProviderFailure::non_retryable)?;
+        let mut request =
+            HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
+        if let Some(key) = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        self.pace().await;
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(classify_transport_failure)?;
+        if response.status == 200 {
+            let parsed: TonApiTransactionsResponse = serde_json::from_slice(&response.body)
+                .map_err(|e| {
+                    ProviderFailure::non_retryable(CoreError::Json(format!(
+                        "failed to parse TonAPI transactions response: {e}"
+                    )))
+                })?;
+            Ok(TonApiPage {
+                transactions: parsed.transactions,
+                requested_before_lt: before_lt,
+                limit,
+            })
+        } else {
+            Err(classify_http_failure(
+                "TonAPI",
+                response.status,
+                &response.body,
+                &response.headers,
+            ))
+        }
+    }
+
+    async fn fetch_toncenter_once(
+        &mut self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> Result<TonApiPage, ProviderFailure> {
+        let url = self
+            .toncenter_endpoint_url(pool_address, before_lt, limit)
+            .map_err(ProviderFailure::non_retryable)?;
+        let mut request =
+            HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
+        if let Some(key) = self
+            .config
+            .toncenter_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            request = request.header("X-API-Key", key);
+        }
+        self.pace().await;
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(classify_transport_failure)?;
+        if response.status != 200 {
+            return Err(classify_http_failure(
+                "Toncenter",
+                response.status,
+                &response.body,
+                &response.headers,
+            ));
+        }
+        let mut transactions = parse_toncenter_v3_transactions(&response.body)
+            .map_err(ProviderFailure::non_retryable)?;
+        // Enforce strict `< before_lt` semantics matching TonAPI even though
+        // Toncenter's `end_lt` query parameter is inclusive.
+        if let Some(before) = before_lt.filter(|before| *before > 0) {
+            transactions.retain(|tx| tx.lt < before);
+        }
+        Ok(TonApiPage {
+            transactions,
+            requested_before_lt: before_lt,
+            limit,
+        })
+    }
+
+    async fn fetch_page_single_provider(
+        &mut self,
+        pool_address: &str,
+        before_lt: Option<u64>,
+        limit: usize,
+    ) -> CoreResult<TonApiPage> {
+        let attempts = self.config.retry_attempts.max(1);
+        let mut last_error: Option<CoreError> = None;
+        for attempt in 0..attempts {
+            match self.fetch_tonapi_once(pool_address, before_lt, limit).await {
+                Ok(page) => return Ok(page),
+                Err(failure) => {
+                    if !failure.retryable {
+                        return Err(failure.error);
+                    }
+                    last_error = Some(failure.error);
+                }
+            }
+            if attempt + 1 < attempts {
+                self.backoff(attempt).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CoreError::Http("TonAPI request failed".to_string())))
+    }
+
     /// Fetch one page of pool transactions (newest first) with retry/backoff
     /// on 429/5xx/timeouts/transport errors and polite request pacing.
+    ///
+    /// When Toncenter v3 failover is configured, provider failures record a
+    /// per-provider cooldown and immediately fail over to the healthy provider
+    /// within the same call. Toncenter's inclusive `end_lt` is converted to
+    /// strict `before_lt` semantics and `before_lt == Some(0)` returns empty.
     pub async fn fetch_page(
         &mut self,
         pool_address: &str,
@@ -234,64 +541,65 @@ impl<T: HttpTransport> TonApiClient<T> {
                 "TonAPI timeout_ms must be in (0, 120000]",
             ));
         }
-        let url = self.endpoint_url(pool_address, before_lt, limit)?;
-        let mut request =
-            HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
-        if let Some(key) = self.config.api_key.as_deref() {
-            let key = key.trim();
-            if !key.is_empty() {
-                request = request.header("authorization", format!("Bearer {key}"));
-            }
+        validate_pool_address(pool_address)?;
+        if before_lt == Some(0) {
+            return Ok(TonApiPage {
+                transactions: Vec::new(),
+                requested_before_lt: before_lt,
+                limit,
+            });
         }
-        let attempts = self.config.retry_attempts.max(1);
+        if !self.failover_enabled() {
+            return self
+                .fetch_page_single_provider(pool_address, before_lt, limit)
+                .await;
+        }
+        let order = self.provider_order();
         let mut last_error: Option<CoreError> = None;
-        for attempt in 0..attempts {
-            self.pace().await;
-            match self.transport.send(request.clone()).await {
-                Ok(response) => {
-                    if response.status == 200 {
-                        let parsed: TonApiTransactionsResponse =
-                            serde_json::from_slice(&response.body).map_err(|e| {
-                                CoreError::Json(format!(
-                                    "failed to parse TonAPI transactions response: {e}"
-                                ))
-                            })?;
-                        return Ok(TonApiPage {
-                            transactions: parsed.transactions,
-                            requested_before_lt: before_lt,
-                            limit,
-                        });
-                    }
-                    if response.status == 429 {
-                        last_error = Some(CoreError::RateLimited { retry_after_sec: 1 });
-                    } else if (500..=599).contains(&response.status) {
-                        last_error = Some(CoreError::Http(format!(
-                            "TonAPI HTTP {} (server error)",
-                            response.status
-                        )));
-                    } else {
-                        return Err(CoreError::Http(format!(
-                            "TonAPI HTTP {} for pool request",
-                            response.status
-                        )));
-                    }
-                }
-                Err(err) => {
-                    let retryable = matches!(
-                        err,
-                        CoreError::Timeout(_) | CoreError::Http(_) | CoreError::RateLimited { .. }
-                    );
-                    if !retryable {
-                        return Err(err);
-                    }
-                    last_error = Some(err);
-                }
+        let mut attempted = false;
+        for provider in order {
+            if self.in_cooldown(provider) {
+                continue;
             }
-            if attempt + 1 < attempts {
-                self.backoff(attempt).await;
+            attempted = true;
+            let result = match provider {
+                Provider::TonApi => {
+                    self.fetch_tonapi_once(pool_address, before_lt, limit).await
+                }
+                Provider::ToncenterV3 => {
+                    self.fetch_toncenter_once(pool_address, before_lt, limit)
+                        .await
+                }
+            };
+            match result {
+                Ok(page) => {
+                    self.record_provider_success(provider);
+                    return Ok(page);
+                }
+                Err(failure) => {
+                    if failure.retryable {
+                        self.record_provider_failure(
+                            provider,
+                            failure.daily_or_midnight,
+                            failure.retry_after_sec,
+                        );
+                        last_error = Some(failure.error);
+                        continue;
+                    }
+                    return Err(failure.error);
+                }
             }
         }
-        Err(last_error.unwrap_or_else(|| CoreError::Http("TonAPI request failed".to_string())))
+        if let Some(error) = last_error {
+            Err(error)
+        } else if attempted {
+            Err(CoreError::Http(
+                "all transaction providers failed".to_string(),
+            ))
+        } else {
+            let retry_after_sec = self.min_cooldown_remaining_secs().unwrap_or(1).max(1);
+            Err(CoreError::RateLimited { retry_after_sec })
+        }
     }
 
     /// Paginated `before_lt` backfill: starts at `before_lt` (or newest when
@@ -444,6 +752,285 @@ impl<T: HttpTransport> TonApiClient<T> {
     }
 }
 
+fn cooldown_duration_secs(
+    strikes: u32,
+    daily_or_midnight: bool,
+    retry_after_sec: Option<u64>,
+) -> u64 {
+    let base = if daily_or_midnight {
+        MAX_PROVIDER_COOLDOWN_SECS
+    } else {
+        let shift = strikes.saturating_sub(1).min(5);
+        BASE_PROVIDER_COOLDOWN_SECS
+            .saturating_mul(1u64 << shift)
+            .min(MAX_PROVIDER_COOLDOWN_SECS)
+    };
+    match retry_after_sec {
+        Some(secs) if secs > 0 => base.max(secs.min(MAX_PROVIDER_COOLDOWN_SECS)),
+        _ => base,
+    }
+}
+
+fn retry_after_from_headers(headers: &[(String, String)]) -> Option<u64> {
+    headers.iter().find_map(|(name, value)| {
+        if name.eq_ignore_ascii_case("retry-after") {
+            value.trim().parse::<u64>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn classify_transport_failure(error: CoreError) -> ProviderFailure {
+    let retry_after_sec = match &error {
+        CoreError::RateLimited { retry_after_sec } => Some(*retry_after_sec),
+        _ => None,
+    };
+    let retryable = matches!(
+        error,
+        CoreError::Timeout(_) | CoreError::Http(_) | CoreError::RateLimited { .. }
+    );
+    ProviderFailure {
+        error,
+        retryable,
+        daily_or_midnight: false,
+        retry_after_sec,
+    }
+}
+
+fn classify_http_failure(
+    provider: &str,
+    status: u16,
+    body: &[u8],
+    headers: &[(String, String)],
+) -> ProviderFailure {
+    if status == 429 {
+        let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+        let daily_or_midnight = lower.contains("daily") || lower.contains("midnight");
+        let retry_after_sec = retry_after_from_headers(headers);
+        ProviderFailure {
+            error: CoreError::RateLimited {
+                retry_after_sec: retry_after_sec.unwrap_or(1).max(1),
+            },
+            retryable: true,
+            daily_or_midnight,
+            retry_after_sec,
+        }
+    } else if (500..=599).contains(&status) {
+        ProviderFailure {
+            error: CoreError::Http(format!("{provider} HTTP {status} (server error)")),
+            retryable: true,
+            daily_or_midnight: false,
+            retry_after_sec: None,
+        }
+    } else {
+        ProviderFailure {
+            error: CoreError::Http(format!("{provider} HTTP {status} for pool request")),
+            retryable: false,
+            daily_or_midnight: false,
+            retry_after_sec: None,
+        }
+    }
+}
+
+fn decode_base64_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+fn json_u64_flexible(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_i64_flexible(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|v| i64::try_from(v).ok())),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn decode_toncenter_hash(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return trimmed.to_ascii_lowercase();
+    }
+    match decode_base64_bytes(trimmed) {
+        Some(bytes) if bytes.len() == 32 => hex::encode(bytes),
+        _ => String::new(),
+    }
+}
+
+fn extract_body_string(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text.as_str()),
+        Value::Object(map) => {
+            for key in ["body", "bytes", "data", "content"] {
+                if let Some(inner) = map.get(key) {
+                    if let Some(text) = extract_body_string(inner) {
+                        return Some(text);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn toncenter_message_body_hex(message: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["message_content", "msg_data", "body"] {
+        let Some(value) = message.get(key) else {
+            continue;
+        };
+        let Some(raw) = extract_body_string(value) else {
+            continue;
+        };
+        return decode_base64_bytes(raw).map(hex::encode);
+    }
+    None
+}
+
+fn parse_toncenter_v3_message(value: &Value) -> Option<RawTonMessage> {
+    let obj = value.as_object()?;
+    let bounced = obj.get("bounced").and_then(Value::as_bool);
+    let msg_type = obj
+        .get("msg_type")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let raw_body = toncenter_message_body_hex(obj);
+    Some(RawTonMessage {
+        msg_type,
+        bounced,
+        op_code: None,
+        raw_body,
+    })
+}
+
+fn parse_toncenter_v3_transaction(value: &Value) -> CoreResult<RawTonTransaction> {
+    let obj = value.as_object().ok_or_else(|| {
+        CoreError::Json("Toncenter v3 transaction entry is not an object".to_string())
+    })?;
+    let hash = obj
+        .get("hash")
+        .and_then(Value::as_str)
+        .map(decode_toncenter_hash)
+        .unwrap_or_default();
+    let lt = json_u64_flexible(obj.get("lt")).unwrap_or(0);
+    let utime = json_u64_flexible(obj.get("now")).unwrap_or(0);
+    let description = obj.get("description");
+    let aborted = description
+        .and_then(|desc| desc.get("aborted"))
+        .and_then(Value::as_bool);
+    let compute_phase = description
+        .and_then(|desc| desc.get("compute_ph"))
+        .filter(|value| value.is_object())
+        .map(|value| RawComputePhase {
+            skipped: value.get("skipped").and_then(Value::as_bool),
+            success: value.get("success").and_then(Value::as_bool),
+            exit_code: json_i64_flexible(value.get("exit_code")),
+        });
+    let action_phase = description
+        .and_then(|desc| desc.get("action").or_else(|| desc.get("action_ph")))
+        .filter(|value| value.is_object())
+        .map(|value| RawActionPhase {
+            success: value.get("success").and_then(Value::as_bool),
+            result_code: json_i64_flexible(value.get("result_code")),
+            skipped_actions: json_u64_flexible(value.get("skipped_actions")),
+            total_actions: json_u64_flexible(value.get("total_actions")),
+        });
+    let compute_ok = compute_phase
+        .as_ref()
+        .map(|phase| {
+            phase.skipped != Some(true)
+                && phase.success != Some(false)
+                && phase.exit_code == Some(0)
+        })
+        .unwrap_or(false);
+    let action_ok = action_phase
+        .as_ref()
+        .map(|phase| {
+            phase.success != Some(false)
+                && phase.result_code == Some(0)
+                && phase.skipped_actions.unwrap_or(0) == 0
+        })
+        .unwrap_or(false);
+    let success = Some(!aborted.unwrap_or(false) && compute_ok && action_ok);
+    let in_msg = obj
+        .get("in_msg")
+        .filter(|value| !value.is_null())
+        .and_then(parse_toncenter_v3_message);
+    let out_msgs = obj
+        .get("out_msgs")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(parse_toncenter_v3_message)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(RawTonTransaction {
+        hash,
+        lt,
+        utime,
+        success,
+        aborted,
+        orig_status: obj
+            .get("orig_status")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        end_status: obj
+            .get("end_status")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        compute_phase,
+        action_phase,
+        in_msg,
+        out_msgs,
+    })
+}
+
+/// Parses a Toncenter v3 `/api/v3/transactions` JSON response into clean-room
+/// [`RawTonTransaction`] values with TonAPI-compatible lowercase hex hashes
+/// and lowercase hex message bodies.
+pub fn parse_toncenter_v3_transactions(
+    body: impl AsRef<[u8]>,
+) -> CoreResult<Vec<RawTonTransaction>> {
+    let value: Value = serde_json::from_slice(body.as_ref()).map_err(|e| {
+        CoreError::Json(format!(
+            "failed to parse Toncenter v3 transactions response: {e}"
+        ))
+    })?;
+    let transactions = value
+        .get("transactions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Json(
+                "Toncenter v3 transactions response is missing transactions array".to_string(),
+            )
+        })?;
+    let mut out = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        out.push(parse_toncenter_v3_transaction(tx)?);
+    }
+    Ok(out)
+}
+
 fn validate_pool_address(pool_address: &str) -> CoreResult<()> {
     if pool_address.is_empty()
         || pool_address.len() > 128
@@ -538,6 +1125,9 @@ mod tests {
             min_request_spacing_ms: 0,
             retry_attempts: 3,
             retry_base_delay_ms: 0,
+            toncenter_base_url: None,
+            toncenter_api_key: None,
+            prefer_toncenter_when_anonymous: true,
         }
     }
 
@@ -773,5 +1363,381 @@ mod tests {
             .is_err());
         assert!(client.fetch_page("../evil", None, 10).await.is_err());
         assert!(client.transport().requests().is_empty());
+    }
+
+    use base64::Engine;
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn toncenter_fixture_tx(
+        hash_hex: &str,
+        lt: u64,
+        utime: u64,
+        in_raw: &str,
+        out_raws: &[&str],
+    ) -> serde_json::Value {
+        let hash_bytes = hex::decode(hash_hex).unwrap();
+        let in_bytes = hex::decode(in_raw).unwrap();
+        let out_msgs: Vec<serde_json::Value> = out_raws
+            .iter()
+            .map(|raw| {
+                let bytes = hex::decode(raw).unwrap();
+                json!({
+                    "@type": "ton.message",
+                    "bounced": false,
+                    "message_content": {
+                        "@type": "ton.msg.dataRaw",
+                        "body": b64(&bytes)
+                    }
+                })
+            })
+            .collect();
+        json!({
+            "@type": "ton.transaction",
+            "hash": b64(&hash_bytes),
+            "lt": lt.to_string(),
+            "now": utime,
+            "orig_status": "active",
+            "end_status": "active",
+            "description": {
+                "@type": "ton.txDescription",
+                "aborted": false,
+                "compute_ph": {
+                    "@type": "ton.txComputePhaseVm",
+                    "skipped": false,
+                    "success": true,
+                    "exit_code": 0
+                },
+                "action": {
+                    "@type": "ton.txAction",
+                    "success": true,
+                    "result_code": 0,
+                    "skipped_actions": 0,
+                    "total_actions": out_raws.len()
+                }
+            },
+            "in_msg": {
+                "@type": "ton.message",
+                "bounced": false,
+                "message_content": {
+                    "@type": "ton.msg.dataRaw",
+                    "body": b64(&in_bytes)
+                }
+            },
+            "out_msgs": out_msgs
+        })
+    }
+
+    #[test]
+    fn toncenter_v3_fixture_parses_to_exact_swap_decoder_parity() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx_json = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let parsed =
+            parse_toncenter_v3_transactions(json!({"transactions": [tx_json]}).to_string())
+                .unwrap();
+        assert_eq!(parsed.len(), 1);
+        let parsed_tx = &parsed[0];
+        assert_eq!(parsed_tx.hash, common::V2_BUY_GRAM_TX_HASH);
+        assert_eq!(parsed_tx.hash.len(), 64);
+        assert_eq!(parsed_tx.lt, common::V2_BUY_GRAM_LT);
+        assert_eq!(parsed_tx.utime, common::V2_BUY_GRAM_UTIME);
+        assert_eq!(parsed_tx.success, Some(true));
+        assert_eq!(parsed_tx.aborted, Some(false));
+        assert_eq!(
+            parsed_tx.compute_phase.as_ref().unwrap().exit_code,
+            Some(0)
+        );
+        assert_eq!(
+            parsed_tx.action_phase.as_ref().unwrap().result_code,
+            Some(0)
+        );
+        let in_msg = parsed_tx.in_msg.as_ref().unwrap();
+        assert_eq!(in_msg.bounced, Some(false));
+        assert_eq!(
+            in_msg.raw_body.as_deref(),
+            Some(common::V2_BUY_GRAM_IN_RAW)
+        );
+        assert_eq!(parsed_tx.out_msgs.len(), 1);
+        assert_eq!(
+            parsed_tx.out_msgs[0].raw_body.as_deref(),
+            Some(common::V2_BUY_GRAM_PAY_TO_RAW)
+        );
+
+        let decoded_parsed = decode_swap_transaction(&market, parsed_tx).unwrap();
+        let tonapi_tx = RawTonTransaction {
+            hash: common::V2_BUY_GRAM_TX_HASH.to_string(),
+            lt: common::V2_BUY_GRAM_LT,
+            utime: common::V2_BUY_GRAM_UTIME,
+            success: Some(true),
+            aborted: Some(false),
+            compute_phase: Some(RawComputePhase {
+                skipped: Some(false),
+                success: Some(true),
+                exit_code: Some(0),
+            }),
+            action_phase: Some(RawActionPhase {
+                success: Some(true),
+                result_code: Some(0),
+                skipped_actions: Some(0),
+                total_actions: Some(1),
+            }),
+            in_msg: Some(RawTonMessage {
+                msg_type: Some("int_msg".to_string()),
+                bounced: Some(false),
+                op_code: Some("0x6664de2a".to_string()),
+                raw_body: Some(common::V2_BUY_GRAM_IN_RAW.to_string()),
+            }),
+            out_msgs: vec![RawTonMessage {
+                msg_type: None,
+                bounced: Some(false),
+                op_code: Some("0x657b54f5".to_string()),
+                raw_body: Some(common::V2_BUY_GRAM_PAY_TO_RAW.to_string()),
+            }],
+            ..Default::default()
+        };
+        let decoded_tonapi = decode_swap_transaction(&market, &tonapi_tx).unwrap();
+        assert_eq!(decoded_parsed, decoded_tonapi);
+    }
+
+    #[tokio::test]
+    async fn toncenter_v3_inclusive_end_lt_is_converted_and_boundary_filtered() {
+        let market = pool_by_market_id(0).unwrap();
+        let boundary = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            500,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let older = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            499,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let transport =
+            MockTransport::new(vec![ok_json(json!({"transactions": [boundary, older]}))]);
+        let mut cfg = test_config();
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let zero = client
+            .fetch_page(&market.pool_address, Some(0), 100)
+            .await
+            .unwrap();
+        assert!(zero.is_empty());
+        assert_eq!(zero.requested_before_lt, Some(0));
+        assert!(client.transport().requests().is_empty());
+
+        let page = client
+            .fetch_page(&market.pool_address, Some(500), 100)
+            .await
+            .unwrap();
+        assert_eq!(page.transactions.len(), 1);
+        assert_eq!(page.transactions[0].lt, 499);
+        assert_eq!(page.oldest_lt(), Some(499));
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0]
+            .url
+            .starts_with("https://toncenter.example/api/v3/transactions?"));
+        assert!(reqs[0]
+            .url
+            .contains(&format!("account={}", market.pool_address)));
+        assert!(reqs[0].url.contains("limit=100"));
+        assert!(reqs[0].url.contains("sort=desc"));
+        assert!(reqs[0].url.contains("end_lt=499"), "{}", reqs[0].url);
+        assert!(!reqs[0].url.contains("end_lt=500"));
+        assert_eq!(
+            reqs[0]
+                .headers
+                .iter()
+                .find(|(k, _)| k == "accept")
+                .map(|(_, v)| v.as_str()),
+            Some("application/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_page_fails_over_from_tonapi_429_to_toncenter_immediately() {
+        let market = pool_by_market_id(0).unwrap();
+        let tc_tx = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 429,
+                body: b"rate limited".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(json!({"transactions": [tc_tx]})),
+        ]);
+        let mut cfg = test_config();
+        cfg.api_key = Some("tonapi-test-key".to_string());
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let page = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.transactions.len(), 1);
+        assert_eq!(page.transactions[0].hash, common::V2_BUY_GRAM_TX_HASH);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0]
+            .url
+            .starts_with("https://tonapi.example/v2/blockchain/accounts/"));
+        assert!(reqs[1]
+            .url
+            .starts_with("https://toncenter.example/api/v3/transactions?"));
+        assert!(!reqs[1].url.contains("end_lt="));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_fails_over_from_toncenter_429_to_tonapi_when_anonymous() {
+        let market = pool_by_market_id(0).unwrap();
+        let tonapi_tx = sample_tx_json(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            common::V2_BUY_GRAM_PAY_TO_RAW,
+        );
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 429,
+                body: b"too many requests".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(json!({"transactions": [tonapi_tx]})),
+        ]);
+        let mut cfg = test_config();
+        cfg.api_key = None;
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        cfg.toncenter_api_key = Some("tc-secret-key".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let page = client
+            .fetch_page(&market.pool_address, Some(1000), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.transactions.len(), 1);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0]
+            .url
+            .starts_with("https://toncenter.example/api/v3/transactions?"));
+        assert!(reqs[0].url.contains("end_lt=999"), "{}", reqs[0].url);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .iter()
+                .find(|(k, _)| k == "X-API-Key")
+                .map(|(_, v)| v.as_str()),
+            Some("tc-secret-key")
+        );
+        assert!(reqs[1]
+            .url
+            .starts_with("https://tonapi.example/v2/blockchain/accounts/"));
+        assert!(reqs[1].url.contains("before_lt=1000"));
+    }
+
+    #[tokio::test]
+    async fn cooled_down_provider_is_skipped_on_subsequent_fetch_page() {
+        let market = pool_by_market_id(0).unwrap();
+        let tc_tx = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 429,
+                body: b"daily limit reached; resets at midnight".to_vec(),
+                headers: vec![("retry-after".to_string(), "120".to_string())],
+            }),
+            ok_json(json!({"transactions": [tc_tx.clone()]})),
+            ok_json(json!({"transactions": [tc_tx]})),
+        ]);
+        let mut cfg = test_config();
+        cfg.api_key = Some("tonapi-key".to_string());
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let first = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(first.transactions.len(), 1);
+        let second = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(second.transactions.len(), 1);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].url.starts_with("https://tonapi.example/"));
+        assert!(reqs[1].url.starts_with("https://toncenter.example/"));
+        assert!(reqs[2].url.starts_with("https://toncenter.example/"));
+        assert!(client.tonapi_health.cooldown_until.is_some());
+        assert!(client.in_cooldown(Provider::TonApi));
+    }
+
+    #[test]
+    fn cooldown_escalates_and_respects_daily_and_retry_after() {
+        assert_eq!(cooldown_duration_secs(1, false, None), 60);
+        assert_eq!(cooldown_duration_secs(2, false, None), 120);
+        assert_eq!(cooldown_duration_secs(3, false, None), 240);
+        assert_eq!(cooldown_duration_secs(8, false, None), 1800);
+        assert_eq!(cooldown_duration_secs(1, true, None), 1800);
+        assert_eq!(cooldown_duration_secs(1, false, Some(300)), 300);
+        assert_eq!(cooldown_duration_secs(1, false, Some(5000)), 1800);
+    }
+
+    #[test]
+    fn fetcher_config_debug_redacts_both_api_keys_and_builder_enables_failover() {
+        let cfg = TonApiFetcherConfig::default().with_toncenter_failover(
+            "https://toncenter.example/",
+            Some("dummy-super-secret-toncenter-key".to_string()),
+        );
+        assert_eq!(
+            cfg.toncenter_base_url.as_deref(),
+            Some("https://toncenter.example")
+        );
+        assert_eq!(
+            cfg.toncenter_api_key.as_deref(),
+            Some("dummy-super-secret-toncenter-key")
+        );
+        let cfg = TonApiFetcherConfig {
+            api_key: Some("dummy-super-secret-tonapi-key".to_string()),
+            ..cfg
+        };
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.contains("dummy-super-secret-toncenter-key"),
+            "{debug}"
+        );
+        assert!(!debug.contains("dummy-super-secret-tonapi-key"), "{debug}");
+        assert!(
+            debug.contains("toncenter_api_key: Some(\"<redacted>\")"),
+            "{debug}"
+        );
+        assert!(debug.contains("api_key: Some(\"<redacted>\")"), "{debug}");
+        assert!(debug.contains("prefer_toncenter_when_anonymous: true"), "{debug}");
+        let default = TonApiFetcherConfig::default();
+        assert!(default.toncenter_base_url.is_none());
+        assert!(default.toncenter_api_key.is_none());
     }
 }

@@ -17,14 +17,15 @@ use aegis_core::env::{
     parse_port_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env, EnvMap,
 };
 use aegis_core::error::{CoreError, CoreResult};
-use aegis_core::http::{HttpTransport, UreqHttpTransport};
+use aegis_core::http::{validate_https_url, HttpTransport, UreqHttpTransport};
 use aegis_core::kyt::{KytConfig, KytGateway};
 use aegis_core::oracle::sources::system_now_sec;
 use aegis_core::ton::registry::{
     resolve_registry_markets_selected, ProtocolRegistryClient, RegistrySnapshot,
 };
 use aegis_core::ton::rpc::{
-    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+    AegisTonRpc, FailoverTonRpcTransport, TonRpcTransport, ToncenterApiVersion, ToncenterConfig,
+    ToncenterTransport,
 };
 use aegis_core::liquidation::{
     scan_position, FeedSnapshot, PoolStateSnapshot, PositionSnapshot,
@@ -45,7 +46,7 @@ use tokio::net::TcpListener;
 use crate::ohlcv::{
     OhlcvRuntime, OhlcvRuntimeConfig, DEFAULT_ANONYMOUS_MIN_SPACING_MS,
     DEFAULT_API_KEY_MIN_SPACING_MS, DEFAULT_BACKFILL_DAYS, DEFAULT_CHECKPOINT_INTERVAL_SEC,
-    DEFAULT_SYNC_INTERVAL_SEC, MAX_BACKFILL_DAYS, MIN_BACKFILL_DAYS,
+    DEFAULT_SYNC_INTERVAL_SEC, MAX_BACKFILL_DAYS, MIN_BACKFILL_DAYS, TONCENTER_BASE_URL,
 };
 use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
 use crate::state::{
@@ -74,6 +75,8 @@ pub struct IndexerConfig {
     pub min_gas_reserve_nano: u128,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
+    /// Optional ordered comma-separated fallback RPC endpoints (`RPC_FALLBACK_ENDPOINTS`).
+    pub rpc_fallback_endpoints: Vec<String>,
     /// Configured static `(market_id, pool_address)` pairs (markets 0..=31).
     pub pool_addresses: Option<Vec<(u16, TonAddress)>>,
     pub rate_limit_per_sec: f64,
@@ -99,6 +102,10 @@ pub struct IndexerConfig {
     pub ohlcv_backfill_days: u32,
     pub ohlcv_tonapi_api_key: Option<String>,
     pub ohlcv_tonapi_min_spacing_ms: u64,
+    /// Toncenter v3 base URL used by the OHLCV live sync failover client.
+    pub ohlcv_toncenter_url: String,
+    /// Optional Toncenter v3 mainnet API key (redacted in `Debug`).
+    pub ohlcv_toncenter_api_key: Option<String>,
     /// Best-effort history seeding for long-horizon `1h`/`1d` charts.
     pub ohlcv_seed_history: bool,
 }
@@ -129,6 +136,7 @@ impl std::fmt::Debug for IndexerConfig {
             .field("checkpoint_path", &self.checkpoint_path)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("rpc_fallback_endpoints", &self.rpc_fallback_endpoints)
             .field("pool_addresses", &self.pool_addresses)
             .field("protocol_registry_address", &self.protocol_registry_address)
             .field(
@@ -151,6 +159,11 @@ impl std::fmt::Debug for IndexerConfig {
             .field(
                 "ohlcv_tonapi_min_spacing_ms",
                 &self.ohlcv_tonapi_min_spacing_ms,
+            )
+            .field("ohlcv_toncenter_url", &self.ohlcv_toncenter_url)
+            .field(
+                "ohlcv_toncenter_api_key",
+                &self.ohlcv_toncenter_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("ohlcv_seed_history", &self.ohlcv_seed_history)
             .finish_non_exhaustive()
@@ -281,6 +294,24 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
             ));
         }
     }
+    let rpc_fallback_endpoints = {
+        let raw = env
+            .get("RPC_FALLBACK_ENDPOINTS")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let mut endpoints = Vec::new();
+        if !raw.is_empty() {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let url = validate_https_url(trimmed, "RPC_FALLBACK_ENDPOINTS", true)?;
+                endpoints.push(url.as_str().trim_end_matches('/').to_string());
+            }
+        }
+        endpoints
+    };
     let names: Vec<String> = (0..MAX_MARKET_COUNT)
         .map(|i| format!("POOL_ADDRESS_MARKET_{i}"))
         .collect();
@@ -446,6 +477,27 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         60_000,
     )?;
     let ohlcv_seed_history = parse_boolean_env(env, "INDEXER_OHLCV_SEED_HISTORY", true)?;
+    let ohlcv_toncenter_url = parse_url_env(
+        env,
+        "INDEXER_OHLCV_TONCENTER_URL",
+        Some(TONCENTER_BASE_URL),
+        true,
+    )?;
+    let ohlcv_toncenter_api_key =
+        ["INDEXER_OHLCV_TONCENTER_API_KEY", "TONCENTER_MAINNET_API_KEY"]
+            .iter()
+            .find_map(|name| {
+                env.get(*name)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
+    if let Some(key) = &ohlcv_toncenter_api_key {
+        if key.len() > 512 || key.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(CoreError::Config(
+                "Toncenter OHLCV API key is too long or invalid".to_string(),
+            ));
+        }
+    }
 
     Ok(IndexerConfig {
         host,
@@ -460,6 +512,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         min_gas_reserve_nano,
         rpc_endpoint,
         rpc_api_key,
+        rpc_fallback_endpoints,
         pool_addresses,
         rate_limit_per_sec,
         rate_limit_burst,
@@ -483,6 +536,8 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         ohlcv_backfill_days,
         ohlcv_tonapi_api_key,
         ohlcv_tonapi_min_spacing_ms,
+        ohlcv_toncenter_url,
+        ohlcv_toncenter_api_key,
         ohlcv_seed_history,
     })
 }
@@ -2254,6 +2309,8 @@ impl IndexerDaemon {
                 api_key: config.ohlcv_tonapi_api_key.clone(),
                 min_spacing_ms: config.ohlcv_tonapi_min_spacing_ms,
                 seed_history: config.ohlcv_seed_history,
+                toncenter_base_url: config.ohlcv_toncenter_url.clone(),
+                toncenter_api_key: config.ohlcv_toncenter_api_key.clone(),
             })))
         } else {
             None
@@ -2644,8 +2701,31 @@ pub fn build_daemon_from_env(
                     ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
                 }
             };
-            let transport: Arc<dyn TonRpcTransport> =
-                Arc::new(ToncenterTransport::new(http, tc_cfg));
+            let primary = ToncenterTransport::new(http.clone(), tc_cfg);
+            let transport: Arc<dyn TonRpcTransport> = if config.rpc_fallback_endpoints.is_empty() {
+                Arc::new(primary)
+            } else {
+                let mut fallbacks = Vec::with_capacity(config.rpc_fallback_endpoints.len());
+                for fallback_endpoint in &config.rpc_fallback_endpoints {
+                    let fallback_version = if fallback_endpoint.contains("/api/v3") {
+                        ToncenterApiVersion::V3
+                    } else {
+                        ToncenterApiVersion::V2
+                    };
+                    let fallback_cfg = match fallback_version {
+                        ToncenterApiVersion::V2 => ToncenterConfig::v2(
+                            fallback_endpoint.clone(),
+                            config.rpc_api_key.clone(),
+                        )?,
+                        ToncenterApiVersion::V3 => ToncenterConfig::v3(
+                            fallback_endpoint.clone(),
+                            config.rpc_api_key.clone(),
+                        )?,
+                    };
+                    fallbacks.push(ToncenterTransport::new(http.clone(), fallback_cfg));
+                }
+                Arc::new(FailoverTonRpcTransport::new(primary, fallbacks))
+            };
             let mut fetcher = match &config.pool_addresses {
                 Some(pools) => {
                     RpcTelemetryFetcher::new_with_markets(transport.clone(), pools.clone())?
@@ -2728,6 +2808,7 @@ mod tests {
             min_gas_reserve_nano: 500_000_000,
             rpc_endpoint: None,
             rpc_api_key: None,
+            rpc_fallback_endpoints: Vec::new(),
             pool_addresses: None,
             rate_limit_per_sec: 10.0,
             rate_limit_burst: 60.0,
@@ -2751,6 +2832,8 @@ mod tests {
             ohlcv_backfill_days: DEFAULT_BACKFILL_DAYS,
             ohlcv_tonapi_api_key: None,
             ohlcv_tonapi_min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
+            ohlcv_toncenter_url: TONCENTER_BASE_URL.to_string(),
+            ohlcv_toncenter_api_key: None,
             ohlcv_seed_history: true,
         }
     }

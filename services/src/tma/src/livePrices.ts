@@ -155,8 +155,8 @@ interface IndexerTimeframeSpec {
 const INDEXER_CANONICAL_MARKET_COUNT = 3;
 
 // Dedicated self-hosted indexer swap pool IDs, namespaced separately from
-// lending market IDs (`swap:${pairId}:${timeframe}`). `tsTON/STON` has no
-// direct pool and intentionally returns null.
+// lending market IDs (`swap:${pairId}:${timeframe}`). `tsTON/STON` is a
+// cross-rate pair derived from pool 2 / pool 4 with pool 1 / pool 3 fallback.
 const INDEXER_SWAP_POOL_IDS: Readonly<Record<string, number>> = {
   'GRAM/USDT': 0,
   'tsTON/USDT': 1,
@@ -164,6 +164,10 @@ const INDEXER_SWAP_POOL_IDS: Readonly<Record<string, number>> = {
   'STON/USDT': 3,
   'STON/GRAM': 4,
 };
+
+const CROSS_SWAP_PAIR_ID = 'tsTON/STON';
+const CROSS_PRIMARY_POOLS = { a: 2, b: 4 } as const;
+const CROSS_FALLBACK_POOLS = { a: 1, b: 3 } as const;
 
 const INDEXER_TIMEFRAME_SPECS: Readonly<Record<PriceTimeframe, IndexerTimeframeSpec>> = {
   '1m': { tf: '1m', limit: 60 },
@@ -1169,19 +1173,216 @@ export async function fetchLivePairPriceHistory(
   return fetchCachedPoolPriceHistory(`${marketId}:${timeframe}`, poolId, timeframe, spec, options);
 }
 
+function crossRatePoints(
+  legA: readonly HistoricalPricePoint[],
+  legB: readonly HistoricalPricePoint[]
+): HistoricalPricePoint[] {
+  if (legA.length === 0 || legB.length === 0) return [];
+  const sortedA = [...legA].sort((a, b) => a.timestampSec - b.timestampSec);
+  const sortedB = [...legB].sort((a, b) => a.timestampSec - b.timestampSec);
+  const firstA = sortedA[0];
+  const firstB = sortedB[0];
+  if (!firstA || !firstB) return [];
+  const startSec = Math.max(firstA.timestampSec, firstB.timestampSec);
+  const mapA = new Map<number, HistoricalPricePoint>();
+  const mapB = new Map<number, HistoricalPricePoint>();
+  const stamps = new Set<number>();
+  for (const point of sortedA) {
+    if (!point) continue;
+    mapA.set(point.timestampSec, point);
+    if (point.timestampSec >= startSec) stamps.add(point.timestampSec);
+  }
+  for (const point of sortedB) {
+    if (!point) continue;
+    mapB.set(point.timestampSec, point);
+    if (point.timestampSec >= startSec) stamps.add(point.timestampSec);
+  }
+  let lastA: HistoricalPricePoint | null = null;
+  let lastB: HistoricalPricePoint | null = null;
+  for (const point of sortedA) {
+    if (point.timestampSec <= startSec) lastA = point;
+    else break;
+  }
+  for (const point of sortedB) {
+    if (point.timestampSec <= startSec) lastB = point;
+    else break;
+  }
+  if (!lastA) lastA = firstA;
+  if (!lastB) lastB = firstB;
+  const orderedStamps = Array.from(stamps).sort((a, b) => a - b);
+  const result: HistoricalPricePoint[] = [];
+  for (const timestampSec of orderedStamps) {
+    const exactA = mapA.get(timestampSec);
+    const exactB = mapB.get(timestampSec);
+    if (exactA) lastA = exactA;
+    if (exactB) lastB = exactB;
+    if (!lastA || !lastB) continue;
+    const aClose = lastA.price;
+    const bClose = lastB.price;
+    const aOpen = exactA ? exactA.open ?? aClose : aClose;
+    const bOpen = exactB ? exactB.open ?? bClose : bClose;
+    const aHigh = exactA ? exactA.high ?? Math.max(aOpen, aClose) : aClose;
+    const bHigh = exactB ? exactB.high ?? Math.max(bOpen, bClose) : bClose;
+    const aLow = exactA ? exactA.low ?? Math.min(aOpen, aClose) : aClose;
+    const bLow = exactB ? exactB.low ?? Math.min(bOpen, bClose) : bClose;
+    const open = aOpen / bOpen;
+    const price = aClose / bClose;
+    const high = Math.max(open, price, aHigh / bHigh);
+    const low = Math.min(open, price, aLow / bLow);
+    if (
+      !Number.isFinite(open) ||
+      !Number.isFinite(price) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      open <= 0 ||
+      price <= 0 ||
+      high <= 0 ||
+      low <= 0
+    ) {
+      continue;
+    }
+    result.push({
+      timestampSec,
+      open,
+      high,
+      low,
+      price,
+      volumeUsd: 0,
+    });
+  }
+  return result;
+}
+
+async function performFetchCrossSwapPriceHistory(
+  timeframe: PriceTimeframe,
+  spec: IndexerTimeframeSpec,
+  generation: number,
+  options?: FetchPriceHistoryOptions
+): Promise<LivePriceHistoryResult | null> {
+  const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
+  const fetchLeg = async (
+    poolId: number
+  ): Promise<{ points: HistoricalPricePoint[]; error: unknown }> => {
+    try {
+      const json = await fetchIndexerHistoryJson(
+        buildIndexerOhlcvUrl(options?.indexerBaseUrl, poolId, spec),
+        timeoutMs,
+        generation,
+        options?.fetchImpl
+      );
+      return { points: parseIndexerOhlcv(json), error: null };
+    } catch (error) {
+      if (error instanceof CacheClearedError) throw error;
+      return { points: [], error };
+    }
+  };
+
+  let firstError: unknown = null;
+  const primary = await Promise.all([
+    fetchLeg(CROSS_PRIMARY_POOLS.a),
+    fetchLeg(CROSS_PRIMARY_POOLS.b),
+  ]);
+  for (const leg of primary) {
+    if (leg.error !== null && firstError === null) firstError = leg.error;
+  }
+  let points = crossRatePoints(primary[0].points, primary[1].points);
+  if (points.length < 2) {
+    const fallback = await Promise.all([
+      fetchLeg(CROSS_FALLBACK_POOLS.a),
+      fetchLeg(CROSS_FALLBACK_POOLS.b),
+    ]);
+    for (const leg of fallback) {
+      if (leg.error !== null && firstError === null) firstError = leg.error;
+    }
+    points = crossRatePoints(fallback[0].points, fallback[1].points);
+  }
+  if (points.length < 2) {
+    if (options?.throwOnError && firstError !== null) throw firstError;
+    return null;
+  }
+  return {
+    points,
+    source: SOURCE_INDEXER,
+    timeframe,
+  };
+}
+
+async function fetchCachedCrossSwapPriceHistory(
+  timeframe: PriceTimeframe,
+  spec: IndexerTimeframeSpec,
+  options?: FetchPriceHistoryOptions
+): Promise<LivePriceHistoryResult | null> {
+  const key = `swap:${CROSS_SWAP_PAIR_ID}:${timeframe}`;
+  const forceRefresh = options?.forceRefresh === true;
+  const throwOnError = options?.throwOnError === true;
+
+  if (!forceRefresh) {
+    const cached = historyCache.get(key);
+    if (cached) {
+      const ageMs = Date.now() - cached.cachedAtMs;
+      if (Number.isFinite(ageMs) && ageMs < INDEXER_HISTORY_TTL_MS) {
+        return cached.result;
+      }
+      historyCache.delete(key);
+    }
+  }
+
+  const useInFlightDedupe = !forceRefresh && !throwOnError;
+  if (useInFlightDedupe) {
+    const existing = historyInFlight.get(key);
+    if (existing) return existing;
+  }
+
+  const generation = cacheGeneration;
+  const requestSeq = (historyRequestSeq.get(key) ?? 0) + 1;
+  historyRequestSeq.set(key, requestSeq);
+  const task = (async (): Promise<LivePriceHistoryResult | null> => {
+    try {
+      const result = await performFetchCrossSwapPriceHistory(
+        timeframe,
+        spec,
+        generation,
+        options
+      );
+      if (
+        result &&
+        generation === cacheGeneration &&
+        historyRequestSeq.get(key) === requestSeq
+      ) {
+        historyCache.set(key, { result, cachedAtMs: Date.now() });
+      }
+      return result;
+    } catch (error) {
+      if (throwOnError && !(error instanceof CacheClearedError)) {
+        throw error;
+      }
+      return null;
+    }
+  })();
+
+  if (useInFlightDedupe) {
+    historyInFlight.set(key, task);
+    const clearInFlight = () => {
+      if (historyInFlight.get(key) === task) historyInFlight.delete(key);
+    };
+    task.then(clearInFlight, clearInFlight);
+  }
+
+  return task;
+}
+
 /**
  * Fetches self-hosted indexer OHLCV history for a Swap pair ID (namespaced under
  * `swap:${pairId}:${timeframe}` so it never collides with canonical lending
- * market IDs). Unsupported pairs such as `'tsTON/STON'` return `null` cleanly
- * even when `throwOnError: true`.
+ * market IDs). `tsTON/STON` is derived as a cross-rate from `tsTON/GRAM` and
+ * `STON/GRAM` (with `tsTON/USDT` / `STON/USDT` fallback when sparse) and cached
+ * under `swap:tsTON/STON:${timeframe}`.
  */
 export async function fetchSwapPairPriceHistory(
   pairId: string,
   timeframe: PriceTimeframe,
   options?: FetchPriceHistoryOptions
 ): Promise<LivePriceHistoryResult | null> {
-  const poolId = getIndexerSwapPoolId(pairId);
-  if (poolId === null) return null;
   if (
     typeof timeframe !== 'string' ||
     !Object.prototype.hasOwnProperty.call(INDEXER_TIMEFRAME_SPECS, timeframe)
@@ -1190,8 +1391,15 @@ export async function fetchSwapPairPriceHistory(
   }
   const spec = INDEXER_TIMEFRAME_SPECS[timeframe];
   if (!spec) return null;
+  if (typeof pairId !== 'string') return null;
+  const trimmedPairId = pairId.trim();
+  if (trimmedPairId === CROSS_SWAP_PAIR_ID) {
+    return fetchCachedCrossSwapPriceHistory(timeframe, spec, options);
+  }
+  const poolId = getIndexerSwapPoolId(trimmedPairId);
+  if (poolId === null) return null;
   return fetchCachedPoolPriceHistory(
-    `swap:${pairId.trim()}:${timeframe}`,
+    `swap:${trimmedPairId}:${timeframe}`,
     poolId,
     timeframe,
     spec,

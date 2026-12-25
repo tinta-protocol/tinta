@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="./docs/assets/badge-license.svg" alt="license: MIT" /></a>
   <a href="https://app-tinta.inf-dev.org/"><img src="./docs/assets/badge-status.svg" alt="status: public testnet · pre-audit" /></a>
   <a href="./formal/"><img src="./docs/assets/badge-proofs.svg" alt="Lean 4: 199 theorems · 0 sorry" /></a>
-  <a href="#quick-start--verification"><img src="./docs/assets/badge-tests.svg" alt="tests: 795 passing" /></a>
+  <a href="#quick-start--verification"><img src="./docs/assets/badge-tests.svg" alt="tests: 821 passing" /></a>
   <img src="./docs/assets/badge-audit.svg" alt="external audit: none completed" />
 </p>
 
@@ -42,6 +42,22 @@ Tinta Protocol is a lending protocol designed for TON's asynchronous execution m
 - **Off-chain stack** — 4 Pure Rust binaries (`aegis-indexer`, `aegis-oracle-relayer`, `aegis-liquidator`, `aegis-sentinel`), a fail-closed KYT screening gateway (`GET /api/v1/kyt/screen/:address`), WASM `WOTS+C-256` signing with cross-tab Web Lock commit-before-sign, and a V1→V2 migration assistant.
 - **Formal verification** — Pure Lean 4 proofs (no Mathlib): **199 theorem/lemma declarations** across rounding, async FSM, math bounds, WOTS-PQ, and upgrade safety; `AxiomAudit.lean` checks all 199 declarations use only standard axioms with no `sorry`/`admit`/`native_decide`/custom axioms.
 
+## Public Testnet Deployment
+
+Deployment `#78b` on TON Testnet (`networkId = -3`, released 2026-12-25). `OracleEpochVerifier` and Markets 0/1/2 are live at **Epoch 2** (`epochTs = 1798231094`, oracle root `21c89e63c37f8a9b257e160ad47f89723479c9456dc58b692faa474b6a85d9a4`).
+
+| Contract / Market | Friendly address | Raw address (`wc:hex`) |
+| :--- | :--- | :--- |
+| `ProtocolRegistry` | `EQA7CvRf8LRduJlEIiEPR_hqny6lH8IUHdOJn3rmL_Z8ON8_` | `0:3b0af45ff0b45db8994422210f47f86a9f2ea51fc2141dd3899f7ae62ff67c38` |
+| `GuardianTimelock` | `EQAu8xMWDnrtFlAan3A1ZYDg2tLa_6Lrskkd6etjbhmqMtRi` | `0:2ef313160e7aed16501a9f70356580e0dad2daffa2ebb2491de9eb636e19aa32` |
+| `OracleEpochVerifier` | `EQCxef1wkZXYu7w3KJb0sGX2OPx8QJW7gQXm2116KuCUOfYO` | `0:b179fd709195d8bbbc372896f4b065f638fc7c4095bb8105e6db5d7a2ae09439` |
+| `WtonMaster` | `EQAZuW4PUegiqLE9vClcTOnUe9U2HZt0lPftCxblFu1AQyE1` | `0:19b96e0f51e822a8b13dbc295c4ce9d47bd5361d9b7494f7ed0b16e516ed4043` |
+| Market 0 (`TON/USDT`, displayed as `GRAM/USDT`) | `EQDt6Qtg74FSxUQ2-ABx283UVpFy_GsSMVKVv4CGfGsEeD_Y` | `0:ede90b60ef8152c54436f80071dbcdd4569172fc6b12315295bf80867c6b0478` |
+| Market 1 (`tsTON/USDT`) | `EQBXrMK0sTy0fmJ5jPCALupd9X68k0MoK9dbuoBPwtYCH04A` | `0:57acc2b4b13cb47e62798cf0802eea5df57ebc9343282bd75bba804fc2d6021f` |
+| Market 2 (`tsTON/TON`, displayed as `tsTON/GRAM`) | `EQCoNWA4Vs8gusasX36_Q6i9Uz5eCnk-Yu3CGPsNs6UXs9w2` | `0:a835603856cf20bac6ac5f7ebf43a8bd533e5e0a793e62edc218fb0db3a517b3` |
+
+Live endpoints: Web App <https://app-tinta.inf-dev.org/>, Website <https://tinta.inf-dev.org/>, indexer API `https://app-tinta.inf-dev.org/api/v1/`.
+
 ## Repository Structure
 
 ```text
@@ -66,8 +82,8 @@ Tinta Protocol is a lending protocol designed for TON's asynchronous execution m
 - [`crypto-rs/`](./crypto-rs/) — High-speed Rust `WOTS+C-256-Fast` keygen/grinder/signer library (ARMv8.2 `FEAT_SHA512`/`FEAT_SHA256` + persistent 10-thread `GrindPool`): `SIGN_MEAN_MS = 0.4017 ms`, `VERIFY = 10.62 µs`, `KEYGEN_H12 = 111.97 ms`; 19 tests, bit-exact corpus fingerprint and full `H=12` root.
 - [`cli-rs/`](./cli-rs/) — Air-gapped Rust keystore, ceremony, and signer CLI (`aegis-cli`): WebCrypto-interoperable `aegis-pq-keystore` v1 (`PBKDF2-HMAC-SHA256 310k` + `AES-256-GCM`, `0600`, atomic write, advisory lock, commit-before-sign 4-slot anti-reuse), 3-of-5 ceremony manifests (weak 1-of-n quorums rejected), Oracle Merkle proof generation, and cosigning subcommands `sign-incident`, `combine-pause-sigs`, `sign-oracle-epoch`; 26 tests.
 - [`wasm-rs/`](./wasm-rs/) — Pure baseline `wasm32-unknown-unknown` module (`106,592 B`, SHA-256 `e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97`, no `simd128`/threads) + zero-dependency JS/TS loader: WASM signing mean `12.248 ms` (p50 `11.648` / p95 `21.968`), full `H=12` root `631.86 ms`; 9 ABI tests + locked `verify_wasm.mjs` golden-vector parity.
-- [`services-rs/`](./services-rs/) — **Pure Rust backend** (production default, 6 crates): `aegis-core` (shared RPC/cell/stack/registry/keystore/oracle/checkpoint/KYT gateway) + `aegis-indexer` (REST `/api/v1/*` + `/api/v1/kyt/screen/:address`, `/livez`, multi-version position records, refund telemetry, historical OHLCV seeding), `aegis-ohlcv` (clean-room STON.fi v1/v2 L1 OHLCV engine with carry-forward `prev_close`, 64 MiB atomic checkpoints, `1h`/`1d` horizon tiers, and historical seeding), `aegis-oracle-relayer` (multi-signer quorum aggregation + signed external-in BOC hook + preflight), `aegis-liquidator` (fresh on-chain re-scan + bounded signer hook + direct-seize forward), `aegis-sentinel` (read-only watchdog + atomic `0600` incident bundles); **322 tests** (`aegis-core` 134, `aegis-indexer` 75, `aegis-liquidator` 29, `aegis-ohlcv` 40, `aegis-oracle-relayer` 20, `aegis-sentinel` 24); strict CORS/rate limiting, canonical owner keys, TTL-bounded policy state, median+MAD Byzantine aggregator (`minSources = 3`, `<2` rejected), intent-before-broadcast checkpoints, expanded-BOC DAG bomb bounds, and secret-redacting HTTP/fetcher `Debug` impls.
-- [`services/`](./services/) — TypeScript reference stack + **Standalone Web App (`tma`)**: Byzantine-resilient `oracle-relayer`, dry-run policy `liquidator`, hardened `indexer` REST API; TMA with encrypted PQ keystore, WASM `WOTS+C-256` interop, cross-tab Web Locks-only fail-closed lock + vault CAS commit-before-sign reconciliation, V1→V2 migration assistant, fail-closed KYT gate before build/sign/send/migration, strict CSP/XSS hardening, Buffer Node-parity shim, and PQ-TLS 1.3 deployment configs; **321 tests** (4 Jest suites: `Services.spec.ts` 254, `ChartsAndSwapFixes.spec.ts` 35, `OnchainHistory.spec.ts` 19, `Wave9BackendHardening.spec.ts` 13).
+- [`services-rs/`](./services-rs/) — **Pure Rust backend** (production default, 6 crates): `aegis-core` (shared RPC/cell/stack/registry/keystore/oracle/checkpoint/KYT gateway) + `aegis-indexer` (REST `/api/v1/*` + `/api/v1/kyt/screen/:address`, `/livez`, multi-version position records, refund telemetry, historical OHLCV seeding), `aegis-ohlcv` (clean-room STON.fi v1/v2 L1 OHLCV engine with carry-forward `prev_close`, 64 MiB atomic checkpoints, `1h`/`1d` horizon tiers, and historical seeding), `aegis-oracle-relayer` (multi-signer quorum aggregation + signed external-in BOC hook + preflight), `aegis-liquidator` (fresh on-chain re-scan + bounded signer hook + direct-seize forward), `aegis-sentinel` (read-only watchdog + atomic `0600` incident bundles); **341 tests** (`aegis-core` 138, `aegis-indexer` 83, `aegis-ohlcv` 47, `aegis-liquidator` 29, `aegis-sentinel` 24, `aegis-oracle-relayer` 20); strict CORS/rate limiting, canonical owner keys, TTL-bounded policy state, median+MAD Byzantine aggregator (`minSources = 3`, `<2` rejected), intent-before-broadcast checkpoints, expanded-BOC DAG bomb bounds, and secret-redacting HTTP/fetcher `Debug` impls.
+- [`services/`](./services/) — TypeScript reference stack + **Standalone Web App (`tma`)**: Byzantine-resilient `oracle-relayer`, dry-run policy `liquidator`, hardened `indexer` REST API; TMA with encrypted PQ keystore, WASM `WOTS+C-256` interop, cross-tab Web Locks-only fail-closed lock + vault CAS commit-before-sign reconciliation, V1→V2 migration assistant, fail-closed KYT gate before build/sign/send/migration, strict CSP/XSS hardening, Buffer Node-parity shim, and PQ-TLS 1.3 deployment configs; **328 tests** (4 Jest suites: `Services.spec.ts` 255, `ChartsAndSwapFixes.spec.ts` 41, `OnchainHistory.spec.ts` 19, `Wave9BackendHardening.spec.ts` 13).
 - [`infra/`](./infra/) — Production `docker-compose.yml` (Pure Rust default + opt-in `ts-ref` profile), `Dockerfile.rust-services`, `Dockerfile.services`, `.env.example`, and `kyt-denylist.example.json`; read-only non-root containers, `cap_drop: ALL`, `no-new-privileges`, tmpfs, digest-pinned base images.
 - [`paper/`](./paper/) — 3-page PDF/X-4 whitepaper (`aegis-ton-pq-whitepaper-en.pdf`), build script, and rendered previews.
 - [`docs/`](./docs/README.md) — Operational runbooks: [`INCIDENT_RESPONSE_PLAYBOOK.md`](./docs/INCIDENT_RESPONSE_PLAYBOOK.md), [`UPGRADE_AND_MIGRATION_RUNBOOK.md`](./docs/UPGRADE_AND_MIGRATION_RUNBOOK.md), and [`AIR_GAPPED_KEY_CEREMONY_GUIDE.md`](./docs/AIR_GAPPED_KEY_CEREMONY_GUIDE.md).
@@ -100,7 +116,7 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env.example config 
 docker compose -f infra/docker-compose.yml --profile ts-ref --env-file infra/.env.example config --quiet
 ```
 
-> **Verified test inventory:** **199** Lean 4 theorem/lemma declarations (0 `sorry`), **14** contract suites / **98** tests, **19** crypto-rs, **26** cli-rs, **9** wasm-rs, **322** services-rs (6 crates), and **321** TypeScript services/TMA tests (4 Jest suites) — **795 executable tests** total.
+> **Verified test inventory:** **199** Lean 4 theorem/lemma declarations (0 `sorry`), **14** contract suites / **98** tests, **19** crypto-rs, **26** cli-rs, **9** wasm-rs, **341** services-rs (6 crates), and **328** TypeScript services/TMA tests (4 Jest suites) — **821 executable tests** total.
 
 > **Mainnet readiness note:** Independent external human security audit, air-gapped key ceremony, live mainnet USDT Jetton v2 derivation verification, KMS/HSM signer integration, bug bounty, guarded TVL caps, and legal/KYC/BaaS onboarding remain mandatory pre-mainnet gates.
 

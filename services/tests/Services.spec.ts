@@ -10552,14 +10552,59 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
         })
       ).resolves.toBeNull();
     }
-    await expect(
-      fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+    expect(calls).toHaveLength(0);
+  });
+
+  it('livePrices: tsTON/STON cross-rate fetches pools 2+4, falls back to 1+3, carries sparse closes and caches', async () => {
+    const requested: string[] = [];
+    const poolBodies: Record<number, unknown> = {
+      2: indexerOhlcvResponse([
+        { timestampSec: 1_766_260_000, open: 2, high: 2.4, low: 1.9, price: 2.2, volumeUsd: 50 },
+      ]),
+      4: indexerOhlcvResponse([
+        { timestampSec: 1_766_260_000, open: 0.4, high: 0.44, low: 0.38, price: 0.42, volumeUsd: 30 },
+      ]),
+      1: indexerOhlcvResponse([
+        { timestampSec: 1_766_260_000, open: 1.6, high: 1.7, low: 1.5, price: 1.65, volumeUsd: 10 },
+        { timestampSec: 1_766_263_600, open: 1.65, high: 1.75, low: 1.6, price: 1.7, volumeUsd: 11 },
+      ]),
+      3: indexerOhlcvResponse([
+        { timestampSec: 1_766_260_000, open: 0.5, high: 0.52, low: 0.48, price: 0.51, volumeUsd: 5 },
+        { timestampSec: 1_766_263_600, open: 0.51, high: 0.53, low: 0.49, price: 0.5, volumeUsd: 6 },
+      ]),
+    };
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      requested.push(url);
+      for (const poolId of [1, 2, 3, 4]) {
+        if (url.includes(`/api/v1/ohlcv/${poolId}?`)) return jsonResponse(poolBodies[poolId]);
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+    clearLivePricesCache();
+    const cross = await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
+      fetchImpl,
+      indexerBaseUrl: INDEXER_ORIGIN,
+    });
+    expect(requested).toEqual([
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/2?tf=1h&limit=168`,
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/4?tf=1h&limit=168`,
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/1?tf=1h&limit=168`,
+      `${INDEXER_ORIGIN}/api/v1/ohlcv/3?tf=1h&limit=168`,
+    ]);
+    expect(cross).not.toBeNull();
+    expect(cross!.source).toBe('indexer');
+    expect(cross!.points).toHaveLength(2);
+    expect(cross!.points[0].price).toBeCloseTo(1.65 / 0.51, 12);
+    expect(cross!.points[1].price).toBeCloseTo(1.7 / 0.5, 12);
+    expect(cross!.points.every((point) => point.volumeUsd === 0)).toBe(true);
+    expect(
+      await fetchSwapPairPriceHistory('tsTON/STON', '7d', {
         fetchImpl,
-        throwOnError: true,
         indexerBaseUrl: INDEXER_ORIGIN,
       })
-    ).resolves.toBeNull();
-    expect(calls).toHaveLength(0);
+    ).toBe(cross);
+    expect(requested).toHaveLength(4);
   });
 
   it('livePrices: swap and market cache keys stay decoupled even for shared pool ids', async () => {

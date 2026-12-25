@@ -112,6 +112,7 @@ impl HttpRequest {
     /// Opts this request into the dedicated bounded DeDust pool-catalog cap.
     /// Crate-private: only the validated DeDust adapter may opt in, and the
     /// cap is only honored for `GET https://api.dedust.io/v2/pools`.
+    #[allow(dead_code)]
     pub(crate) fn with_dedust_pools_catalog_cap(self, max_response_bytes: usize) -> Self {
         self.with_dedust_catalog_host_cap(max_response_bytes, None)
     }
@@ -256,7 +257,17 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     let response = match result {
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, resp)) => {
-            // Bound the error-body read too; refuse oversized error responses.
+            // Preserve response headers (e.g. Retry-After) on non-2xx
+            // responses while bounding the error-body read and refusing
+            // oversized error responses.
+            let headers: Vec<(String, String)> = resp
+                .headers_names()
+                .into_iter()
+                .filter_map(|name| {
+                    resp.header(&name)
+                        .map(|v| (name.to_ascii_lowercase(), v.to_string()))
+                })
+                .collect();
             let reader = resp.into_reader();
             let mut buf = Vec::new();
             let _ = reader
@@ -271,7 +282,7 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
             return Ok(HttpResponse {
                 status: code as u16,
                 body: buf,
-                headers: Vec::new(),
+                headers,
             });
         }
         Err(ureq::Error::Transport(t)) => {

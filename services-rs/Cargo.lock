@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "aegis-core",
  "async-trait",
+ "base64",
  "hex",
  "serde",
  "serde_json",
