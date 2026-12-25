@@ -3500,6 +3500,12 @@ export function poolChartPointsFromRealHistory(
 }
 
 const PRICE_HISTORY_LIVE_BRIDGE_WARN_SEC = 12 * 3_600;
+const PRICE_HISTORY_LIVE_BRIDGE_DAILY_WARN_SEC = 36 * 3_600;
+const DAILY_BUCKETED_CHART_TIMEFRAMES: ReadonlySet<string> = new Set([
+  '90d',
+  '3m',
+  '1y',
+]);
 const MONTH_LABELS_SHORT_EN = [
   'Jan',
   'Feb',
@@ -3542,7 +3548,11 @@ function priceHistoryLiveBridge(
   const lastProvider = providerPoints[providerPoints.length - 1];
   if (!lastProvider) return null;
   const gapSec = fetchedAtSec - lastProvider.timestampSec;
-  if (!(gapSec > PRICE_HISTORY_LIVE_BRIDGE_WARN_SEC)) return null;
+  const timeframe = history.timeframe || ctx.state.chartTimeframe;
+  const warnSec = DAILY_BUCKETED_CHART_TIMEFRAMES.has(timeframe)
+    ? PRICE_HISTORY_LIVE_BRIDGE_DAILY_WARN_SEC
+    : PRICE_HISTORY_LIVE_BRIDGE_WARN_SEC;
+  if (!(gapSec > warnSec)) return null;
   return {
     lastProviderTimestampSec: lastProvider.timestampSec,
     liveTimestampSec: fetchedAtSec,
@@ -3568,6 +3578,11 @@ function describePriceHistorySource(
   const base = parts.length > 0 ? parts.join(' · ') : 'STON.fi · Live';
   if (bridge) {
     const endLabel = formatShortMonthDayEn(bridge.lastProviderTimestampSec);
+    if (/\blive\b/i.test(base)) {
+      if (!endLabel) return base;
+      const prefix = base.replace(/\s*·\s*live\b/i, '').trim() || 'STON.fi';
+      return `${prefix} (to ${endLabel}) · Live`;
+    }
     return endLabel ? `${base} (ends ${endLabel}) + live` : `${base} + live`;
   }
   return base;

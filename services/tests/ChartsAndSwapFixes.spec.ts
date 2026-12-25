@@ -1524,7 +1524,7 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
       currentMetrics: (m: any) => computeMarketMetrics(m),
     } as unknown as TradeViewContext;
 
-    expect(poolChartSourceText(ctx, market)).toBe('STON.fi · Live (ends Dec 20) + live');
+    expect(poolChartSourceText(ctx, market)).toBe('STON.fi (to Dec 20) · Live');
     const series = priceSeriesForChart(ctx, market, history);
     expect(series).toHaveLength(2);
     expect(series[0]!.timestampSec).toBe(providerEnd);
@@ -1543,6 +1543,62 @@ describe('ChartsAndSwapFixes: oracle freshness and chart labels', () => {
       },
     } as unknown as TradeViewContext;
     expect(poolChartSourceText(closeCtx, market)).toBe('STON.fi · Live');
+  });
+
+  it('tradeView: keeps daily-bucketed charts clean when today\'s 1d candle is at 00:00 UTC', () => {
+    const market = { ...DEMO_MARKETS[0]! };
+    const fetchedAt = Math.floor(Date.UTC(2026, 11, 25, 12, 0, 0) / 1000);
+    const todayDayBucket = Math.floor(Date.UTC(2026, 11, 25, 0, 0, 0) / 1000);
+    const snapshot = makeLiveSnapshot(5.5, 6.0, 1, fetchedAt);
+    for (const tf of ['1y', '90d'] as const) {
+      const history: LivePriceHistoryResult = {
+        timeframe: tf,
+        source: 'indexer',
+        points: [
+          { timestampSec: todayDayBucket - 86_400, price: 5.1 },
+          { timestampSec: todayDayBucket, price: 5.2 },
+        ],
+      };
+      const ctx = {
+        state: {
+          mode: 'mainnet',
+          lang: 'en',
+          chartMetric: 'price',
+          chartTimeframe: tf,
+          livePrices: snapshot,
+          livePriceHistory: { [`0:${tf}`]: history },
+        },
+        tr: (_ru: string, en: string) => en,
+        currentMetrics: (m: any) => computeMarketMetrics(m),
+      } as unknown as TradeViewContext;
+      const label = poolChartSourceText(ctx, market);
+      expect(label).toBe('STON.fi · Live');
+      expect(label.toLowerCase()).not.toContain('+ live');
+      expect(label.match(/live/gi) ?? []).toHaveLength(1);
+    }
+
+    // Intraday timeframes keep the stricter 12h threshold.
+    const intradayOld = Math.floor(Date.UTC(2026, 11, 24, 12, 0, 0) / 1000);
+    const intradayHistory: LivePriceHistoryResult = {
+      timeframe: '24h',
+      source: 'indexer',
+      points: [{ timestampSec: intradayOld, price: 5.2 }],
+    };
+    const intradayCtx = {
+      state: {
+        mode: 'mainnet',
+        lang: 'en',
+        chartMetric: 'price',
+        chartTimeframe: '24h',
+        livePrices: snapshot,
+        livePriceHistory: { '0:24h': intradayHistory },
+      },
+      tr: (_ru: string, en: string) => en,
+      currentMetrics: (m: any) => computeMarketMetrics(m),
+    } as unknown as TradeViewContext;
+    // 24h tail lag is stale on intraday charts and must not duplicate "live".
+    const intradayLabel = poolChartSourceText(intradayCtx, market);
+    expect(intradayLabel).toBe('STON.fi (to Dec 24) · Live');
   });
 
   it('app.css: pool chart canvas opts into vertical page scrolling with touch-action: pan-y', () => {

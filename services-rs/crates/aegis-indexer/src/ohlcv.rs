@@ -53,6 +53,10 @@ pub const INCREMENTAL_SYNC_MAX_PAGES: usize = 5;
 /// Seed historical `1h`/`1d` horizons only when a pool has fewer than this many
 /// daily buckets (covers the 1M chart window; 3M/1Y are seeded at the same time).
 pub const SEED_SPARSE_DAILY_THRESHOLD: usize = 30;
+/// Minimum daily buckets desired for Market 0 (`GRAM/USDT`) full-year history.
+/// Binance currently lists fewer than 300 daily klines, so DeFiLlama is used to
+/// top up the missing older days without overwriting any Binance candle.
+pub const SEED_FULL_YEAR_DAILY_THRESHOLD: usize = 300;
 /// Binance public klines endpoint used for GRAM/USDT (market 0) history.
 pub const BINANCE_KLINES_URL: &str = "https://api.binance.com/api/v3/klines";
 /// TonAPI public rate-chart endpoint used for tsTON/STON history (markets 1..4).
@@ -775,6 +779,30 @@ impl OhlcvSeedContext {
             .unwrap_or(false)
     }
 
+    fn daily_horizon_count(&self, market_id: u16) -> usize {
+        let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
+        markets
+            .iter()
+            .find(|agg| u16::from(agg.market().market_id) == market_id)
+            .map(|agg| agg.daily_horizon_count())
+            .unwrap_or(0)
+    }
+
+    /// Market 0 (`GRAM/USDT`) needs a full-year DeFiLlama top-up when an
+    /// existing checkpoint has more than the sparse threshold but still fewer
+    /// than [`SEED_FULL_YEAR_DAILY_THRESHOLD`] daily buckets (e.g. Binance's
+    /// 177-day listing window). Once it reaches 300 days no HTTP is issued.
+    fn needs_market_zero_full_year_topup(&self) -> bool {
+        let count = self.daily_horizon_count(0u16);
+        count > SEED_SPARSE_DAILY_THRESHOLD && count < SEED_FULL_YEAR_DAILY_THRESHOLD
+    }
+
+    /// True while any pool is sparse or Market 0 still needs its full-year
+    /// daily history topped up.
+    fn needs_seed_pass(&self) -> bool {
+        self.any_sparse() || self.needs_market_zero_full_year_topup()
+    }
+
     fn apply_seeded_candles(
         &self,
         market_id: u16,
@@ -816,6 +844,34 @@ impl OhlcvSeedContext {
             .any(|agg| agg.daily_horizon_count() < SEED_SPARSE_DAILY_THRESHOLD)
     }
 
+    async fn top_up_market_zero_daily_from_defillama<T: HttpTransport + ?Sized>(
+        &self,
+        transport: &T,
+        now_sec: u64,
+    ) -> usize {
+        match fetch_defillama_series(transport, GRAM_MASTER, Timeframe::D1, now_sec).await {
+            Ok(points) => {
+                let candles = derive_ohlcv_candles(&points, Timeframe::D1);
+                self.apply_seeded_candles(0u16, Timeframe::D1, candles, now_sec)
+            }
+            Err(err) => {
+                log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv DeFiLlama GRAM/USD full-year top-up failed for market 0 {}: {err}",
+                        Timeframe::D1.as_str()
+                    ),
+                );
+                0
+            }
+        }
+    }
+
+    fn horizon_needs_full_year_topup(&self, market_id: u16) -> bool {
+        let count = self.daily_horizon_count(market_id);
+        count >= SEED_SPARSE_DAILY_THRESHOLD && count < SEED_FULL_YEAR_DAILY_THRESHOLD
+    }
+
     async fn seed_market_zero_timeframe<T: HttpTransport + ?Sized>(
         &self,
         transport: &T,
@@ -834,7 +890,12 @@ impl OhlcvSeedContext {
         match fetch_seed_json(transport, binance_url, None).await {
             Ok(body) => match parse_binance_klines(&body) {
                 Ok(candles) if !candles.is_empty() => {
-                    return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                    let mut inserted = self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                    if tf == Timeframe::D1 && self.horizon_needs_full_year_topup(market_id) {
+                        inserted +=
+                            self.top_up_market_zero_daily_from_defillama(transport, now_sec).await;
+                    }
+                    return inserted;
                 }
                 Ok(_) => log_warn(
                     "aegis-indexer",
@@ -870,7 +931,12 @@ impl OhlcvSeedContext {
         match fetch_seed_json(transport, okx_url, None).await {
             Ok(body) => match parse_okx_candles(&body) {
                 Ok(candles) if !candles.is_empty() => {
-                    return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                    let mut inserted = self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                    if tf == Timeframe::D1 && self.horizon_needs_full_year_topup(market_id) {
+                        inserted +=
+                            self.top_up_market_zero_daily_from_defillama(transport, now_sec).await;
+                    }
+                    return inserted;
                 }
                 Ok(_) => log_warn(
                     "aegis-indexer",
@@ -1016,15 +1082,24 @@ impl OhlcvSeedContext {
         let mut gram_cache: HashMap<Timeframe, Option<Vec<HistoricalPricePoint>>> = HashMap::new();
         for pool in canonical_pools() {
             let market_id = u16::from(pool.market_id);
-            if !self.is_sparse(market_id) {
-                continue;
-            }
             if pool.market_id == 0 {
+                if !self.is_sparse(market_id) {
+                    // Existing Market 0 checkpoints (e.g. Binance's 177-day
+                    // window) still need missing older days filled from DeFiLlama.
+                    if self.needs_market_zero_full_year_topup() {
+                        seeded_total +=
+                            self.top_up_market_zero_daily_from_defillama(transport, now_sec).await;
+                    }
+                    continue;
+                }
                 for tf in [Timeframe::D1, Timeframe::H1] {
                     seeded_total +=
                         self.seed_market_zero_timeframe(transport, tf, now_sec).await;
                 }
             } else {
+                if !self.is_sparse(market_id) {
+                    continue;
+                }
                 let Some(token) = base_token_master(pool.market_id) else {
                     continue;
                 };
@@ -1494,9 +1569,10 @@ impl OhlcvRuntime {
         let mut budget = BackfillBudget::new();
         // Best-effort background historical seeding: spawned so it never
         // blocks `/health`, startup, or the incremental sync loop. Periodically
-        // re-attempted every 30 min while any pool remains sparse (and skipped
-        // with zero HTTP requests once all five pools have >= 30 daily candles).
-        let mut seed_task = if self.config.seed_history && self.seed_context().any_sparse() {
+        // re-attempted every 30 min while any pool remains sparse or Market 0
+        // still has fewer than 300 daily candles (and skipped with zero HTTP
+        // requests once all five pools have >= 30 and Market 0 has >= 300).
+        let mut seed_task = if self.config.seed_history && self.seed_context().needs_seed_pass() {
             Some(spawn_horizon_seeder(self.seed_context()))
         } else {
             None
@@ -1551,7 +1627,7 @@ impl OhlcvRuntime {
                 _ = seed_interval.tick() => {
                     if self.config.seed_history
                         && seed_task.is_none()
-                        && self.seed_context().any_sparse()
+                        && self.seed_context().needs_seed_pass()
                     {
                         seed_task = Some(spawn_horizon_seeder(self.seed_context()));
                     }
@@ -2659,6 +2735,129 @@ mod tests {
         assert_eq!(runtime.seed_long_horizon_if_sparse(&transport, now).await, 0);
         assert!(transport.requests().is_empty());
         assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[tokio::test]
+    async fn seeder_tops_up_177_day_binance_checkpoint_without_overwriting_ohlcv() {
+        let dir = tempdir().unwrap();
+        let now = 1_800_000_000u64;
+        let today_bucket = Timeframe::D1.bucket_start(now);
+        let start_bucket = today_bucket - 177 * 86_400;
+        let binance_points: Vec<(u64, f64, f64, f64, f64, f64)> = (0..177u64)
+            .map(|d| {
+                let open = 2.0 + d as f64;
+                (
+                    start_bucket + d * 86_400,
+                    open,
+                    open + 0.5,
+                    open - 0.25,
+                    open + 0.25,
+                    1_000.0 + d as f64,
+                )
+            })
+            .collect();
+        {
+            let mut cfg = test_config(dir.path());
+            cfg.seed_history = true;
+            let runtime = OhlcvRuntime::new(cfg);
+            for idx in 1..5 {
+                fill_daily_horizon(&runtime, idx, now, 30);
+            }
+            {
+                let mut markets = runtime.markets.write().unwrap();
+                for (ts, open, high, low, close, volume_quote) in &binance_points {
+                    assert!(markets[0].seed_historical_candle(
+                        Timeframe::D1,
+                        Candle {
+                            open_time: *ts,
+                            open: *open,
+                            high: *high,
+                            low: *low,
+                            close: *close,
+                            volume_quote: *volume_quote,
+                            volume_base: *volume_quote / *close,
+                            trade_count: 12,
+                            buy_count: 7,
+                            sell_count: 5,
+                        }
+                    ));
+                }
+            }
+            assert_eq!(runtime.query_candles(0, Timeframe::D1, 500).unwrap().points.len(), 177);
+            for idx in 0..5u16 {
+                runtime.mark_dirty(idx);
+            }
+            runtime.save_dirty_checkpoints().unwrap();
+        }
+
+        // Reload from the 177-day checkpoint: Market 0 is no longer "sparse"
+        // (>= 30 days) but still needs its full-year daily top-up.
+        let mut reload_cfg = test_config(dir.path());
+        reload_cfg.seed_history = true;
+        let reloaded = OhlcvRuntime::new(reload_cfg);
+        assert!(!reloaded.seed_context().any_sparse());
+        assert!(reloaded.seed_context().needs_market_zero_full_year_topup());
+        assert!(reloaded.seed_context().needs_seed_pass());
+
+        // DeFiLlama provides a full year with deliberately different prices,
+        // including overlapping days that must NOT overwrite Binance candles.
+        let llama_points: Vec<(u64, f64)> = (0..=365u64)
+            .map(|d| (today_bucket - (365 - d) * 86_400, 9.0 + d as f64 * 0.001))
+            .collect();
+        let transport = MockTransport::new(vec![ok_json(llama_chart(&llama_points))]);
+        let seeded = reloaded.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 188);
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].url,
+            format!(
+                "https://coins.llama.fi/chart/ton:{GRAM_MASTER}?start={}&span=365&period=1d",
+                now - 365 * 86_400
+            )
+        );
+
+        let response = reloaded.query_candles(0, Timeframe::D1, 500).unwrap();
+        assert_eq!(response.points.len(), 365);
+        assert!(response.points.len() >= SEED_FULL_YEAR_DAILY_THRESHOLD);
+        assert_eq!(response.points[0].timestamp_sec, today_bucket - 365 * 86_400);
+        assert_eq!(
+            response.points.last().unwrap().timestamp_sec,
+            today_bucket - 86_400
+        );
+        let by_ts: HashMap<u64, _> = response
+            .points
+            .iter()
+            .map(|p| (p.timestamp_sec, p.clone()))
+            .collect();
+        // Raw stored OHLC lives in the checkpoint (query applies carry-forward
+        // to `open`/extremes), so inspect the persisted daily buckets directly.
+        reloaded.save_dirty_checkpoints().unwrap();
+        let checkpoint_path = reloaded.checkpoint_path(0);
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
+        let raw_daily = checkpoint["daily_buckets"].as_array().unwrap();
+        let raw_by_ts: HashMap<u64, &serde_json::Value> = raw_daily
+            .iter()
+            .map(|bucket| (bucket["open_time"].as_u64().unwrap(), bucket))
+            .collect();
+        for (ts, open, high, low, close, volume_quote) in &binance_points {
+            let point = by_ts.get(ts).expect("binance candle missing after top-up");
+            let raw = raw_by_ts.get(ts).expect("raw binance bucket missing after top-up");
+            assert_eq!(raw["open"].as_f64().unwrap(), *open, "open changed at {ts}");
+            assert_eq!(raw["high"].as_f64().unwrap(), *high, "high changed at {ts}");
+            assert_eq!(raw["low"].as_f64().unwrap(), *low, "low changed at {ts}");
+            assert_eq!(raw["close"].as_f64().unwrap(), *close, "close changed at {ts}");
+            assert_eq!(point.price, *close, "close changed at {ts}");
+            assert_eq!(point.volume_usd, *volume_quote, "volume changed at {ts}");
+        }
+
+        // Once >= 300 daily candles exist, no further HTTP requests are made.
+        assert!(!reloaded.seed_context().needs_market_zero_full_year_topup());
+        assert!(!reloaded.seed_context().needs_seed_pass());
+        let transport2 = MockTransport::new(vec![]);
+        assert_eq!(reloaded.seed_long_horizon_if_sparse(&transport2, now).await, 0);
+        assert!(transport2.requests().is_empty());
     }
 
     #[test]
