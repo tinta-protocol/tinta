@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { runTolkCompiler } from '@ton/tolk-js';
-import { Address, Cell, OpenedContract, beginCell, toNano } from '@ton/core';
+import { Address, Cell, Dictionary, OpenedContract, beginCell, toNano } from '@ton/core';
 import { NetworkProvider } from '@ton/blueprint';
 import {
   ALL_MARKETS,
@@ -405,6 +405,67 @@ export function parseBasechainAddressFromEnv(envName: string, env: NodeJS.Proces
   return addr;
 }
 
+export interface JettonContentMetadata {
+  format: 'onchain' | 'offchain' | 'unknown';
+  name: string | null;
+  symbol: string | null;
+  decimals: string | null;
+  uri: string | null;
+  error?: string;
+}
+
+const JETTON_METADATA_KEY_NAMES = new Map<
+  string,
+  'name' | 'symbol' | 'decimals' | 'uri'
+>(
+  (['name', 'symbol', 'decimals', 'uri'] as const).map((key) => [
+    createHash('sha256').update(key).digest('hex'),
+    key,
+  ])
+);
+
+function decodeJettonTextCell(cell: Cell): string {
+  const text = cell.beginParse().loadStringTail();
+  return text.startsWith('\x00') ? text.slice(1) : text;
+}
+
+export function parseJettonContentMetadata(content: Cell): JettonContentMetadata {
+  const metadata: JettonContentMetadata = {
+    format: 'unknown',
+    name: null,
+    symbol: null,
+    decimals: null,
+    uri: null,
+  };
+  try {
+    const slice = content.beginParse();
+    if (slice.remainingBits < 8) {
+      metadata.error = 'content has fewer than 8 bits';
+      return metadata;
+    }
+    const prefix = slice.loadUint(8);
+    if (prefix === 0) {
+      metadata.format = 'onchain';
+      const dict = slice.loadDict(Dictionary.Keys.Buffer(32), Dictionary.Values.Cell());
+      for (const [keyBuf, valueCell] of dict) {
+        const keyName = JETTON_METADATA_KEY_NAMES.get(Buffer.from(keyBuf).toString('hex'));
+        if (!keyName) continue;
+        const text = decodeJettonTextCell(valueCell);
+        metadata[keyName] = text;
+      }
+    } else if (prefix === 1) {
+      metadata.format = 'offchain';
+      const text = slice.loadStringTail();
+      metadata.uri = text.startsWith('\x00') ? text.slice(1) : text;
+    } else {
+      metadata.error = `unknown content prefix 0x${prefix.toString(16)}`;
+    }
+  } catch (e) {
+    metadata.error = (e as Error).message;
+  }
+  return metadata;
+}
+
 export async function verifyExternalJettonMasterPoolWiring(params: {
   provider: NetworkProvider;
   masterAddr: Address;
@@ -412,6 +473,8 @@ export async function verifyExternalJettonMasterPoolWiring(params: {
   poolAddr: Address;
   walletCode: Cell;
   derivedPoolWallet: Address;
+  expectedDecimals?: number;
+  expectedSymbol?: string;
 }): Promise<void> {
   const cp = params.provider.provider(params.masterAddr);
   const jd = await cp.get('get_jetton_data', []);
@@ -419,8 +482,34 @@ export async function verifyExternalJettonMasterPoolWiring(params: {
   stack.readBigNumber(); // totalSupply
   stack.readNumber(); // mintable
   stack.readAddressOpt(); // admin
-  stack.readCell(); // content
+  const content = stack.readCell();
   const onChainWalletCode = stack.readCell();
+  const metadata = parseJettonContentMetadata(content);
+  if (params.expectedDecimals !== undefined) {
+    const decimalsValid =
+      metadata.decimals !== null &&
+      /^\d+$/.test(metadata.decimals) &&
+      Number.isSafeInteger(Number(metadata.decimals));
+    if (!decimalsValid || Number(metadata.decimals) !== params.expectedDecimals) {
+      throw new Error(
+        `${params.masterLabel}: on-chain get_jetton_data() metadata decimals mismatch: ` +
+          `symbol=${JSON.stringify(metadata.symbol)} decimals=${JSON.stringify(metadata.decimals)} ` +
+          `format=${metadata.format} uri=${JSON.stringify(metadata.uri)}, expected decimals=${params.expectedDecimals} ` +
+          `symbol=${JSON.stringify(params.expectedSymbol)}`
+      );
+    }
+  }
+  if (
+    params.expectedSymbol !== undefined &&
+    metadata.symbol !== null &&
+    metadata.symbol !== params.expectedSymbol
+  ) {
+    throw new Error(
+      `${params.masterLabel}: on-chain get_jetton_data() metadata symbol mismatch: ` +
+        `symbol=${JSON.stringify(metadata.symbol)} decimals=${JSON.stringify(metadata.decimals)}, ` +
+        `expected symbol=${JSON.stringify(params.expectedSymbol)} decimals=${params.expectedDecimals}`
+    );
+  }
   if (!onChainWalletCode.equals(params.walletCode)) {
     throw new Error(
       `${params.masterLabel} on-chain get_jetton_data().walletCode does not match *_JETTON_WALLET_CODE_BOC`
@@ -794,18 +883,24 @@ export async function run(provider: NetworkProvider) {
       label: string;
       walletCode: Cell;
       derivedPoolWallet: Address;
+      expectedDecimals: number;
+      expectedSymbol: string;
     }> = [
       {
         master: dep.t.loanMaster,
         label: `market ${dep.market.marketId} loan`,
         walletCode: dep.t.loanCode,
         derivedPoolWallet: dep.loanJettonWallet,
+        expectedDecimals: dep.market.loanDecimals,
+        expectedSymbol: dep.market.loanSymbol,
       },
       {
         master: dep.t.colMaster,
         label: `market ${dep.market.marketId} col`,
         walletCode: dep.t.colCode,
         derivedPoolWallet: dep.colJettonWallet,
+        expectedDecimals: dep.market.colDecimals,
+        expectedSymbol: dep.market.colSymbol,
       },
     ];
     for (const chk of externalChecks) {
@@ -821,6 +916,8 @@ export async function run(provider: NetworkProvider) {
         poolAddr: dep.pool.address,
         walletCode: chk.walletCode,
         derivedPoolWallet: chk.derivedPoolWallet,
+        expectedDecimals: chk.expectedDecimals,
+        expectedSymbol: chk.expectedSymbol,
       });
       verifiedJettonDataKeys.add(cacheKey);
     }

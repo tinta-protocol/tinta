@@ -3,6 +3,7 @@ import { resolve } from 'path';
 import { Address, toNano } from '@ton/core';
 import { NetworkProvider } from '@ton/blueprint';
 import { IsolatedPool } from '../wrappers/IsolatedPool';
+import { ALL_MARKETS } from '../wrappers/MarketConfigs';
 import { WtonMaster } from '../wrappers/WtonMaster';
 import { GuardianTimelock } from '../wrappers/GuardianTimelock';
 import { OracleEpoch } from '../wrappers/OracleEpoch';
@@ -13,6 +14,7 @@ import {
   assertCrossRoleManifestsDisjoint,
   loadDeploymentManifest,
   manifestToContractSigners,
+  parseJettonContentMetadata,
   validateDeploymentManifest,
 } from './deployTestnet';
 
@@ -225,6 +227,7 @@ export async function run(provider: NetworkProvider) {
   }
 
   const checks: string[] = [];
+  const warnings: string[] = [];
   if (manifest.protocolRegistry !== manifest.contracts.protocolRegistry) {
     throw new Error('deployed-markets manifest top-level protocolRegistry != contracts.protocolRegistry');
   }
@@ -238,6 +241,82 @@ export async function run(provider: NetworkProvider) {
   const guardianAddr = Address.parse(manifest.contracts.guardianTimelock);
   const oracleAddr = Address.parse(manifest.contracts.oracleEpochVerifier);
   const wtonAddr = Address.parse(manifest.contracts.wtonMaster);
+
+  // Read-only external jetton metadata diagnostics (warn only; does not fail smoke).
+  // Compares on-chain get_jetton_data() symbol/decimals against MarketConfigs.
+  try {
+    const metadataCache = new Map<string, ReturnType<typeof parseJettonContentMetadata>>();
+    for (const cfg of ALL_MARKETS) {
+      const entry = manifest.markets.find((m) => m.marketId === cfg.marketId);
+      if (!entry) continue;
+      const expectations = [
+        {
+          label: `market ${entry.marketId} loan`,
+          masterStr: entry.loanJettonMaster,
+          symbol: cfg.loanSymbol,
+          decimals: cfg.loanDecimals,
+        },
+        {
+          label: `market ${entry.marketId} col`,
+          masterStr: entry.colJettonMaster,
+          symbol: cfg.colSymbol,
+          decimals: cfg.colDecimals,
+        },
+      ];
+      for (const exp of expectations) {
+        const masterAddr = Address.parse(exp.masterStr);
+        if (masterAddr.equals(wtonAddr)) continue;
+        const key = masterAddr.toString();
+        let meta = metadataCache.get(key);
+        if (!meta) {
+          try {
+            const cp = provider.provider(masterAddr);
+            const jd = await cp.get('get_jetton_data', []);
+            const stack = jd.stack;
+            stack.readBigNumber();
+            stack.readNumber();
+            stack.readAddressOpt();
+            const content = stack.readCell();
+            meta = parseJettonContentMetadata(content);
+          } catch (e) {
+            meta = {
+              format: 'unknown',
+              name: null,
+              symbol: null,
+              decimals: null,
+              uri: null,
+              error: (e as Error).message,
+            };
+          }
+          metadataCache.set(key, meta);
+        }
+        if (meta.error) {
+          const msg = `${exp.label} jetton ${key} metadata check skipped: ${meta.error}`;
+          console.warn(`[SMOKE TESTNET][WARN] ${msg}`);
+          warnings.push(msg);
+          continue;
+        }
+        const decimalsValid =
+          meta.decimals !== null &&
+          /^\d+$/.test(meta.decimals) &&
+          Number.isSafeInteger(Number(meta.decimals));
+        const decimalsMatches = decimalsValid && Number(meta.decimals) === exp.decimals;
+        const symbolMatches = meta.symbol === null ? null : meta.symbol === exp.symbol;
+        if (!decimalsMatches || symbolMatches === false) {
+          const msg =
+            `${exp.label} jetton ${key} metadata mismatch: ` +
+            `on-chain symbol=${JSON.stringify(meta.symbol)} decimals=${JSON.stringify(meta.decimals)} uri=${JSON.stringify(meta.uri)}, ` +
+            `expected symbol=${JSON.stringify(exp.symbol)} decimals=${exp.decimals} (MarketConfigs)`;
+          console.warn(`[SMOKE TESTNET][WARN] ${msg}`);
+          warnings.push(msg);
+        }
+      }
+    }
+  } catch (e) {
+    const msg = `external jetton metadata diagnostic failed: ${(e as Error).message}`;
+    console.warn(`[SMOKE TESTNET][WARN] ${msg}`);
+    warnings.push(msg);
+  }
 
   // Guardian getGovState (existing getter signature preserved)
   const guardian = provider.open(GuardianTimelock.createFromAddress(guardianAddr));
@@ -523,5 +602,6 @@ export async function run(provider: NetworkProvider) {
 
   console.log('[SMOKE TESTNET] All non-destructive checks passed:');
   for (const c of checks) console.log('  ✓ ' + c);
-  return { ok: true, checks };
+  for (const w of warnings) console.log('  WARNING: ' + w);
+  return { ok: true, checks, warnings };
 }

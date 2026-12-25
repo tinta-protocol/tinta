@@ -10,6 +10,8 @@
  * tested in Node.
  */
 
+import { canonicalizeTonAddress } from '../walletAdapter';
+
 export type OnchainNetwork = 'mainnet' | 'testnet';
 
 export interface OnchainHistoryEntry {
@@ -18,8 +20,15 @@ export interface OnchainHistoryEntry {
   actionLabel: string;
   amountText: string;
   success: boolean;
+  pending: boolean;
   txHash: string;
   explorerUrl: string;
+}
+
+export interface OnchainHistoryFetchResult {
+  entries: OnchainHistoryEntry[];
+  rawEventCount: number;
+  pagesFetched: number;
 }
 
 export interface OnchainMarketMeta {
@@ -69,13 +78,27 @@ export function tonviewerTxUrl(network: OnchainNetwork, hash: string): string {
   return `${host}/transaction/${encodeURIComponent(hash)}`;
 }
 
+function normalizeCursor(value: unknown): string {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? String(Math.trunc(value)) : '';
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return /^[0-9]+$/.test(trimmed) && !/^0+$/.test(trimmed) ? trimmed : '';
+  }
+  return '';
+}
+
 export function onchainMarketEventsUrl(
   network: OnchainNetwork,
   poolAddress: string,
-  limit = 12
+  limit = 12,
+  beforeLt?: string | number | null
 ): string {
   const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(50, limit) : 12;
-  return `${onchainApiBase(network)}/v2/accounts/${encodeURIComponent(poolAddress)}/events?limit=${safeLimit}`;
+  const base = `${onchainApiBase(network)}/v2/accounts/${encodeURIComponent(poolAddress)}/events?limit=${safeLimit}`;
+  const cursor = normalizeCursor(beforeLt);
+  return cursor ? `${base}&before_lt=${encodeURIComponent(cursor)}` : base;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -87,11 +110,13 @@ function asString(value: unknown): string {
 }
 
 function normalizeAddressKey(raw: unknown): string {
-  const s = asString(raw).toLowerCase();
+  const s = asString(raw);
   if (!s) return '';
-  // TonAPI returns raw `0:...` addresses; indexer telemetry uses raw too, but
-  // be tolerant of friendly forms by keeping only the comparison-safe suffix.
-  return s;
+  try {
+    return canonicalizeTonAddress(s).raw.toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
 }
 
 function normalizeOpcode(raw: unknown): string {
@@ -121,7 +146,8 @@ function formatRawTokenAmount(raw: unknown, decimalsRaw: unknown): string {
   const frac = amount % universe;
   let fracStr = frac.toString().padStart(decimals, '0').slice(0, 4).replace(/0+$/, '');
   const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return fracStr ? `${wholeStr}.${fracStr}` : wholeStr;
+  if (!fracStr) return whole === 0n ? '<0.0001' : wholeStr;
+  return `${wholeStr}.${fracStr}`;
 }
 
 function resolveJettonSymbol(
@@ -142,6 +168,8 @@ function resolveJettonSymbol(
 }
 
 function extractAmountText(actions: unknown[], market: OnchainMarketMeta): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
   for (const action of actions) {
     if (!isRecord(action)) continue;
     const kind = asString(action.type);
@@ -152,9 +180,12 @@ function extractAmountText(actions: unknown[], market: OnchainMarketMeta): strin
     const amount = formatRawTokenAmount(payload.amount, jetton.decimals);
     if (!amount) continue;
     const symbol = resolveJettonSymbol(jetton.address, jetton.symbol, market);
-    return symbol ? `${amount} ${symbol}` : amount;
+    const text = symbol ? `${amount} ${symbol}` : amount;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    parts.push(text);
   }
-  return '';
+  return parts.join(' + ');
 }
 
 function extractActionLabel(actions: unknown[]): string {
@@ -208,7 +239,13 @@ export function parseTonApiHistoryEvents(
     const eventId = asString(rawEvent.event_id);
     const txHash = extractTxHash(rawEvent, actions);
     if (!eventId || !txHash) continue;
-    const success = actions.every((a) => !isRecord(a) || asString(a.status) === 'ok');
+    const pending =
+      rawEvent.in_progress === true ||
+      timestampSec <= 0 ||
+      actions.some((a) => isRecord(a) && asString(a.status).toLowerCase() === 'pending');
+    const success =
+      !pending &&
+      actions.every((a) => !isRecord(a) || asString(a.status).toLowerCase() === 'ok');
     const amountText = extractAmountText(actions, market);
     out.push({
       eventId,
@@ -216,6 +253,7 @@ export function parseTonApiHistoryEvents(
       actionLabel,
       amountText,
       success,
+      pending,
       txHash,
       explorerUrl: tonviewerTxUrl(network, txHash),
     });
@@ -224,31 +262,81 @@ export function parseTonApiHistoryEvents(
   return out;
 }
 
-export async function fetchTonApiMarketHistory(
+const HISTORY_PAGE_SIZE = 50;
+const MAX_HISTORY_PAGES = 10;
+
+export async function fetchTonApiMarketHistoryResult(
   options: FetchOnchainHistoryOptions
-): Promise<OnchainHistoryEntry[] | null> {
+): Promise<OnchainHistoryFetchResult | null> {
   const pool = asString(options.poolAddress);
   if (!pool) return null;
-  const url = onchainMarketEventsUrl(options.network, pool, options.limit ?? 12);
+  const requested = options.limit;
+  const targetLimit =
+    typeof requested === 'number' && Number.isInteger(requested) && requested > 0
+      ? Math.min(50, requested)
+      : 12;
   const timeoutMs =
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(30_000, Math.max(100, options.timeoutMs))
       : 6_000;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const collected: OnchainHistoryEntry[] = [];
+  const seen = new Set<string>();
+  let rawEventCount = 0;
+  let pagesFetched = 0;
+  const snapshot = (): OnchainHistoryFetchResult => {
+    const sorted = collected.slice().sort((a, b) => b.timestampSec - a.timestampSec);
+    return { entries: sorted.slice(0, targetLimit), rawEventCount, pagesFetched };
+  };
+  const partialOrError = (): OnchainHistoryFetchResult | null =>
+    collected.length > 0 ? snapshot() : null;
   try {
     const fetchFn = options.fetchImpl ?? fetch;
-    const res = await fetchFn(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller ? controller.signal : undefined,
-    });
-    if (!res.ok) return null;
-    const json: unknown = await res.json();
-    return parseTonApiHistoryEvents(json, options.market, options.network);
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+      const url = onchainMarketEventsUrl(options.network, pool, HISTORY_PAGE_SIZE, cursor);
+      let res: Response;
+      try {
+        res = await fetchFn(url, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller ? controller.signal : undefined,
+        });
+      } catch {
+        return partialOrError();
+      }
+      if (!res.ok) return partialOrError();
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        return partialOrError();
+      }
+      if (!isRecord(json) || !Array.isArray(json.events)) return partialOrError();
+      pagesFetched += 1;
+      rawEventCount += json.events.length;
+      for (const entry of parseTonApiHistoryEvents(json, options.market, options.network)) {
+        if (seen.has(entry.eventId)) continue;
+        seen.add(entry.eventId);
+        collected.push(entry);
+      }
+      if (collected.length >= targetLimit) break;
+      const nextCursor = normalizeCursor(json.next_from);
+      if (!nextCursor || nextCursor === cursor || json.events.length === 0) break;
+      cursor = nextCursor;
+    }
+    return snapshot();
   } catch {
-    return null;
+    return partialOrError();
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
+}
+
+export async function fetchTonApiMarketHistory(
+  options: FetchOnchainHistoryOptions
+): Promise<OnchainHistoryEntry[] | null> {
+  const result = await fetchTonApiMarketHistoryResult(options);
+  return result ? result.entries : null;
 }

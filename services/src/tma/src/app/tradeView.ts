@@ -94,7 +94,7 @@ import {
   unitsToNumber,
 } from './format';
 import {
-  fetchTonApiMarketHistory,
+  fetchTonApiMarketHistoryResult,
   type OnchainHistoryEntry,
   type OnchainNetwork,
 } from './onchainHistory';
@@ -223,6 +223,69 @@ export function formatGuardAmount(raw: string): string {
   const trimmed = raw.replace(/^0+(?=\d)/, '');
   if (trimmed.length > 24) return `${trimmed.slice(0, 12)}… (${trimmed.length} digits)`;
   return trimmed.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+export interface PerTxCapDisplayOptions {
+  colDecimals: number;
+  loanDecimals: number;
+  colSymbol: string;
+  loanSymbol: string;
+}
+
+export function formatCapAmount(raw: string, decimals: number, symbol: string): string {
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) return formatGuardAmount(raw);
+  const units = parseIndexedUnits(trimmed, decimals);
+  const formatted = formatUnitsCompact(units, decimals);
+  const displaySymbol = displayTokenSymbol(symbol);
+  return displaySymbol ? `${formatted} ${displaySymbol}` : formatted;
+}
+
+/**
+ * Formats on-chain per-tx guards. `maxSingleBorrow` is denominated in loan base
+ * units; `maxSingleWithdraw` is compared against the withdrawn asset's base
+ * units (collateral for withdraw_col, loan/supply for withdraw_sup), so the
+ * withdraw guard is shown against both assets.
+ */
+export function formatPerTxCaps(
+  maxSingleBorrow: string | undefined,
+  maxSingleWithdraw: string | undefined,
+  opts: PerTxCapDisplayOptions,
+  tr: (ru: string, en: string) => string
+): string[] {
+  const capDisabled = (value: string | undefined): boolean =>
+    value === undefined || /^0+$/.test(value.trim());
+  if (maxSingleBorrow === undefined && maxSingleWithdraw === undefined) return [];
+  if (capDisabled(maxSingleBorrow) && capDisabled(maxSingleWithdraw)) {
+    return [tr('Без лимита на транзакцию', 'No per-tx cap')];
+  }
+  const parts: string[] = [];
+  if (maxSingleBorrow !== undefined) {
+    parts.push(
+      capDisabled(maxSingleBorrow)
+        ? `${tr('Займ', 'Borrow')}: ${tr('без лимита', 'no limit')}`
+        : `${tr('Займ', 'Borrow')}: ${tr('до', 'up to')} ${formatCapAmount(
+            maxSingleBorrow,
+            opts.loanDecimals,
+            opts.loanSymbol
+          )}`
+    );
+  }
+  if (maxSingleWithdraw !== undefined) {
+    if (capDisabled(maxSingleWithdraw)) {
+      parts.push(`${tr('Вывод', 'Withdraw')}: ${tr('без лимита', 'no limit')}`);
+    } else {
+      const colCap = formatCapAmount(maxSingleWithdraw, opts.colDecimals, opts.colSymbol);
+      const loanCap = formatCapAmount(maxSingleWithdraw, opts.loanDecimals, opts.loanSymbol);
+      parts.push(
+        `${tr('Вывод', 'Withdraw')}: ${tr('до', 'up to')} ${colCap} ${tr(
+          '(обеспечение)',
+          '(collateral)'
+        )} / ${loanCap} ${tr('(поставка)', '(supply)')}`
+      );
+    }
+  }
+  return parts;
 }
 
 export function formatUnitsCompact(units: bigint, decimals: number): string {
@@ -2294,6 +2357,7 @@ const priceHistoryLastAttempt = new Map<string, number>();
 
 interface CachedOnchainHistory {
   entries: OnchainHistoryEntry[];
+  rawEventCount: number;
   network: OnchainNetwork;
   fetchedAtMs: number;
 }
@@ -2309,12 +2373,17 @@ function onchainHistoryKey(ctx: TradeViewContext, market: MarketTelemetry, poolA
   return `${ctx.state.mode}:${market.marketId}:${poolAddress}`;
 }
 
-function onchainNetworkOrder(ctx: TradeViewContext): [OnchainNetwork, OnchainNetwork] {
-  return ctx.state.mode === 'testnet' ? ['testnet', 'mainnet'] : ['mainnet', 'testnet'];
+function onchainNetworkForMode(ctx: TradeViewContext): OnchainNetwork {
+  return ctx.state.mode === 'testnet' ? 'testnet' : 'mainnet';
 }
 
 export type OnchainHistoryUiState =
-  | { status: 'ready'; entries: OnchainHistoryEntry[]; network: OnchainNetwork }
+  | {
+      status: 'ready';
+      entries: OnchainHistoryEntry[];
+      network: OnchainNetwork;
+      rawEventCount: number;
+    }
   | { status: 'loading' | 'error' | 'unavailable'; entries: [] };
 
 export function getOnchainMarketHistoryState(
@@ -2327,7 +2396,12 @@ export function getOnchainMarketHistoryState(
   const key = onchainHistoryKey(ctx, market, poolAddress);
   const cached = onchainHistoryCache.get(key);
   if (cached) {
-    return { status: 'ready', entries: cached.entries, network: cached.network };
+    return {
+      status: 'ready',
+      entries: cached.entries,
+      network: cached.network,
+      rawEventCount: cached.rawEventCount,
+    };
   }
   const failedAt = onchainHistoryFailedAt.get(key);
   if (failedAt !== undefined && Date.now() - failedAt < 60_000) {
@@ -2360,34 +2434,22 @@ export function ensureOnchainMarketHistory(
     colJettonMaster: market.colJettonMaster,
     loanJettonMaster: market.loanJettonMaster,
   };
-  const [primary, secondary] = onchainNetworkOrder(ctx);
+  const network = onchainNetworkForMode(ctx);
   void (async () => {
-    let entries: OnchainHistoryEntry[] | null = null;
-    let network: OnchainNetwork = primary;
     try {
-      entries = await fetchTonApiMarketHistory({
-        network: primary,
+      const result = await fetchTonApiMarketHistoryResult({
+        network,
         poolAddress,
         market: meta,
         limit: 12,
       });
-      if (!entries || entries.length === 0) {
-        const other = await fetchTonApiMarketHistory({
-          network: secondary,
-          poolAddress,
-          market: meta,
-          limit: 12,
+      if (result !== null) {
+        onchainHistoryCache.set(key, {
+          entries: result.entries,
+          rawEventCount: result.rawEventCount,
+          network,
+          fetchedAtMs: Date.now(),
         });
-        if (other && other.length > 0) {
-          entries = other;
-          network = secondary;
-        } else if (entries === null && other !== null) {
-          entries = other;
-          network = secondary;
-        }
-      }
-      if (entries !== null) {
-        onchainHistoryCache.set(key, { entries, network, fetchedAtMs: Date.now() });
         onchainHistoryFailedAt.delete(key);
       } else {
         onchainHistoryFailedAt.set(key, Date.now());
@@ -4899,7 +4961,9 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   }
   const metrics = ctx.currentMetrics(market);
   const liveReady = ctx.state.livePrices !== null || ctx.state.mode === 'demo';
-  const loanDec = getTxMarketConfig(market.marketId).loanDecimals;
+  const txCfg = getTxMarketConfig(market.marketId);
+  const loanDec = txCfg.loanDecimals;
+  const colDec = txCfg.colDecimals;
   const guards = metrics.securityGuards;
   const availableUnits =
     metrics.tvlLoanUnits > metrics.borrowedLoanUnits
@@ -4938,33 +5002,19 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
       `${formatUsd(metrics.tvlUsd)} / ${formatUsd(metrics.guardedTvlCapUsd)} · ${metrics.guardedTvlCapProgressPct.toFixed(0)}%`
     );
   }
-  const borrowCap = guards?.maxSingleBorrow;
-  const withdrawCap = guards?.maxSingleWithdraw;
-  // On-chain a zero cap disables the per-tx guard (unlimited), so rendering
-  // "Borrow 0 · Withdraw 0" would be misleading.
-  const capDisabled = (value: string | undefined): boolean =>
-    value === undefined || /^0+$/.test(value.trim());
-  const capParts: string[] = [];
-  if (borrowCap !== undefined || withdrawCap !== undefined) {
-    if (capDisabled(borrowCap) && capDisabled(withdrawCap)) {
-      capParts.push(ctx.tr('Без лимита на транзакцию', 'No per-tx cap'));
-    } else {
-      if (borrowCap !== undefined) {
-        capParts.push(
-          `${ctx.tr('Займ', 'Borrow')} ${
-            capDisabled(borrowCap) ? ctx.tr('без лимита', 'no limit') : formatGuardAmount(borrowCap)
-          }`
-        );
-      }
-      if (withdrawCap !== undefined) {
-        capParts.push(
-          `${ctx.tr('Вывод', 'Withdraw')} ${
-            capDisabled(withdrawCap) ? ctx.tr('без лимита', 'no limit') : formatGuardAmount(withdrawCap)
-          }`
-        );
-      }
-    }
-  }
+  // On-chain a zero cap disables the per-tx guard (unlimited). Nonzero caps
+  // are raw base units of the asset checked by the pool contract.
+  const capParts = formatPerTxCaps(
+    guards?.maxSingleBorrow,
+    guards?.maxSingleWithdraw,
+    {
+      colDecimals: colDec,
+      loanDecimals: loanDec,
+      colSymbol: displayTokenSymbol(market.colSymbol),
+      loanSymbol: displayTokenSymbol(market.loanSymbol),
+    },
+    (ru, en) => ctx.tr(ru, en)
+  );
   if (capParts.length > 0) {
     addDepth(ctx.tr('Капы за 1 транзакцию', 'Per-tx caps'), capParts.join(' · '));
   }
@@ -4993,7 +5043,7 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   return wrap;
 }
 
-function formatOnchainEventTime(timestampSec: number): string {
+export function formatOnchainEventTime(timestampSec: number): string {
   if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
   const d = new Date(timestampSec * 1000);
   if (!Number.isFinite(d.getTime())) return '—';
@@ -5057,10 +5107,15 @@ function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry |
           el(
             'div',
             'hint',
-            ctx.tr(
-              'Пока нет on-chain активности по этому рынку.',
-              'No on-chain activity for this market yet.'
-            )
+            onchainState.rawEventCount > 0
+              ? ctx.tr(
+                  'В последних on-chain событиях нет пользовательских операций (только системные).',
+                  'No user transactions in recent on-chain events (system events only).'
+                )
+              : ctx.tr(
+                  'Пока нет on-chain активности по этому рынку.',
+                  'No on-chain activity for this market yet.'
+                )
           )
         );
       } else {
@@ -5074,7 +5129,8 @@ function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry |
             el('span', 'mono', formatOnchainEventTime(item.timestampSec)),
             el('span', undefined, summary)
           );
-          if (!item.success) row.append(badge(ctx.tr('ошибка', 'failed'), 'danger'));
+          if (item.pending) row.append(badge(ctx.tr('в ожидании', 'pending'), 'warn'));
+          else if (!item.success) row.append(badge(ctx.tr('ошибка', 'failed'), 'danger'));
           const link = el('a', 'tx-history-link', ctx.tr('Транзакция ↗', 'Tx ↗')) as HTMLAnchorElement;
           link.href = item.explorerUrl;
           link.target = '_blank';

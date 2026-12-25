@@ -13,6 +13,10 @@
  *   - USDT peg fallback (1.0) when no live USDT reading is available.
  *   - In-memory TTL cache (prices 25s, history 60s per market/timeframe) with
  *     in-flight deduplication for default fetch calls.
+ *   - Token-level chart cache/in-flight dedupe (provider+token+timeframe) so
+ *     concurrent markets share identical provider fetches.
+ *   - Market 2 (tsTON/TON) fetches both legs from DeFiLlama first and falls
+ *     back to both legs from TonAPI; ratio legs never mix providers.
  *   - Pure data module (Node-safe, no DOM dependencies, no API keys).
  */
 
@@ -82,6 +86,7 @@ const MAX_RESPONSE_TEXT_LENGTH = 8_000_000;
 
 const SNAPSHOT_TTL_MS = 25_000;
 const HISTORY_TTL_MS = 60_000;
+const TOKEN_CHART_TTL_MS = 60_000;
 const WALLET_BALANCES_TTL_MS = 20_000;
 const MAX_HISTORY_POINTS = 96;
 
@@ -171,10 +176,22 @@ interface CachedHistory {
   cachedAtMs: number;
 }
 
+interface TokenChartResult {
+  points: HistoricalPricePoint[];
+  source: string;
+}
+
+interface CachedTokenChart {
+  result: TokenChartResult;
+  cachedAtMs: number;
+}
+
 let snapshotCache: CachedSnapshot | null = null;
 let snapshotInFlight: Promise<LiveMarketPricesSnapshot | null> | null = null;
 const historyCache = new Map<string, CachedHistory>();
 const historyInFlight = new Map<string, Promise<LivePriceHistoryResult | null>>();
+const tokenChartCache = new Map<string, CachedTokenChart>();
+const tokenChartInFlight = new Map<string, Promise<TokenChartResult | null>>();
 interface CachedWalletBalances {
   balances: WalletTokenBalances;
   cachedAtMs: number;
@@ -782,12 +799,24 @@ function buildDefiLlamaChartUrl(
   );
 }
 
-interface TokenChartResult {
-  points: HistoricalPricePoint[];
-  source: string;
+type ChartProvider = 'tonapi' | 'defillama';
+
+interface TokenChartFetchOptions {
+  timeoutMs: number;
+  forceRefresh: boolean;
+  fetchImpl?: typeof fetch;
 }
 
-async function fetchTokenUsdChart(
+function tokenChartCacheKey(
+  provider: ChartProvider,
+  token: ChartToken,
+  timeframe: PriceTimeframe
+): string {
+  return `${provider}:${token}:${timeframe}`;
+}
+
+async function performTokenChartProviderFetch(
+  provider: ChartProvider,
   token: ChartToken,
   spec: TimeframeSpec,
   startSec: number,
@@ -796,8 +825,25 @@ async function fetchTokenUsdChart(
   fetchImpl?: typeof fetch
 ): Promise<TokenChartResult | null> {
   const chartSpec = CHART_TOKEN_SPECS[token];
-
   try {
+    if (provider === 'defillama') {
+      const json = await fetchJsonWithTimeout(
+        buildDefiLlamaChartUrl(
+          chartSpec.defiLlamaCoin,
+          startSec,
+          spec.llamaSpan,
+          spec.llamaPeriod
+        ),
+        timeoutMs,
+        fetchImpl
+      );
+      const points = parseDefiLlamaChart(json, chartSpec.defiLlamaCoin);
+      if (points.length > 0) {
+        return { points, source: SOURCE_DEFILLAMA };
+      }
+      return null;
+    }
+
     const json = await fetchJsonWithTimeout(
       buildTonApiChartUrl(chartSpec.tonApiToken, startSec, endSec),
       timeoutMs,
@@ -808,29 +854,167 @@ async function fetchTokenUsdChart(
       return { points, source: SOURCE_TONAPI };
     }
   } catch {
-    // Fall through to DeFiLlama.
+    // Provider failed; caller decides whether to retry or fall back.
+  }
+  return null;
+}
+
+async function fetchTokenChartForProvider(
+  provider: ChartProvider,
+  token: ChartToken,
+  timeframe: PriceTimeframe,
+  spec: TimeframeSpec,
+  startSec: number,
+  endSec: number,
+  options: TokenChartFetchOptions
+): Promise<TokenChartResult | null> {
+  const key = tokenChartCacheKey(provider, token, timeframe);
+  if (!options.forceRefresh) {
+    const cached = tokenChartCache.get(key);
+    if (cached) {
+      const ageMs = Date.now() - cached.cachedAtMs;
+      if (Number.isFinite(ageMs) && ageMs < TOKEN_CHART_TTL_MS) {
+        return cached.result;
+      }
+      tokenChartCache.delete(key);
+    }
+    const existing = tokenChartInFlight.get(key);
+    if (existing) return existing;
   }
 
-  try {
-    const json = await fetchJsonWithTimeout(
-      buildDefiLlamaChartUrl(
-        chartSpec.defiLlamaCoin,
+  const generation = cacheGeneration;
+  const task = (async (): Promise<TokenChartResult | null> => {
+    try {
+      const result = await performTokenChartProviderFetch(
+        provider,
+        token,
+        spec,
         startSec,
-        spec.llamaSpan,
-        spec.llamaPeriod
-      ),
-      timeoutMs,
-      fetchImpl
-    );
-    const points = parseDefiLlamaChart(json, chartSpec.defiLlamaCoin);
+        endSec,
+        options.timeoutMs,
+        options.fetchImpl
+      );
+      if (result && generation === cacheGeneration) {
+        tokenChartCache.set(key, { result, cachedAtMs: Date.now() });
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  })();
+
+  if (!options.forceRefresh) {
+    tokenChartInFlight.set(key, task);
+    const clearInFlight = () => {
+      if (tokenChartInFlight.get(key) === task) tokenChartInFlight.delete(key);
+    };
+    task.then(clearInFlight, clearInFlight);
+  }
+
+  return task;
+}
+
+async function fetchTokenChartWithRetry(
+  provider: ChartProvider,
+  token: ChartToken,
+  timeframe: PriceTimeframe,
+  spec: TimeframeSpec,
+  startSec: number,
+  endSec: number,
+  options: TokenChartFetchOptions
+): Promise<TokenChartResult | null> {
+  const first = await fetchTokenChartForProvider(
+    provider,
+    token,
+    timeframe,
+    spec,
+    startSec,
+    endSec,
+    options
+  );
+  if (first) return first;
+  // One retry keeps a transient 429/network blip from flipping the chart to
+  // the fallback provider on the next render/reload.
+  return fetchTokenChartForProvider(
+    provider,
+    token,
+    timeframe,
+    spec,
+    startSec,
+    endSec,
+    options
+  );
+}
+
+function hasMinimumChartPoints(
+  chart: TokenChartResult | null,
+  minPoints: number
+): chart is TokenChartResult {
+  return chart !== null && chart.points.length >= minPoints;
+}
+
+async function fetchTokenUsdChartForMarket(
+  token: ChartToken,
+  timeframe: PriceTimeframe,
+  spec: TimeframeSpec,
+  startSec: number,
+  endSec: number,
+  options: TokenChartFetchOptions
+): Promise<TokenChartResult | null> {
+  // Single-token USD charts (markets 0/1): TonAPI has the densest intraday
+  // coverage (DeFiLlama tsTON is empty for most short spans and sparse on
+  // 1m/1h), so TonAPI stays primary with one retry before DeFiLlama fallback.
+  const primary = await fetchTokenChartWithRetry(
+    'tonapi',
+    token,
+    timeframe,
+    spec,
+    startSec,
+    endSec,
+    options
+  );
+  if (primary) return primary;
+  return fetchTokenChartForProvider(
+    'defillama',
+    token,
+    timeframe,
+    spec,
+    startSec,
+    endSec,
+    options
+  );
+}
+
+async function fetchPairRatioChart(
+  timeframe: PriceTimeframe,
+  spec: TimeframeSpec,
+  startSec: number,
+  endSec: number,
+  options: TokenChartFetchOptions
+): Promise<TokenChartResult | null> {
+  // Market 2 (tsTON/TON): prefer DeFiLlama's real market ratio over TonAPI's
+  // staking-index staircase, always taking BOTH legs from the same provider.
+  const [defiTston, defiTon] = await Promise.all([
+    fetchTokenChartWithRetry('defillama', 'tsTON', timeframe, spec, startSec, endSec, options),
+    fetchTokenChartWithRetry('defillama', 'TON', timeframe, spec, startSec, endSec, options),
+  ]);
+  if (hasMinimumChartPoints(defiTston, 2) && hasMinimumChartPoints(defiTon, 2)) {
+    const points = buildRatioSeries(defiTston.points, defiTon.points);
     if (points.length > 0) {
       return { points, source: SOURCE_DEFILLAMA };
     }
-  } catch {
-    // Total failure for this leg.
   }
 
-  return null;
+  const [tonApiTston, tonApiTon] = await Promise.all([
+    fetchTokenChartForProvider('tonapi', 'tsTON', timeframe, spec, startSec, endSec, options),
+    fetchTokenChartForProvider('tonapi', 'TON', timeframe, spec, startSec, endSec, options),
+  ]);
+  if (!hasMinimumChartPoints(tonApiTston, 1) || !hasMinimumChartPoints(tonApiTon, 1)) {
+    return null;
+  }
+  const points = buildRatioSeries(tonApiTston.points, tonApiTon.points);
+  if (points.length === 0) return null;
+  return { points, source: SOURCE_TONAPI };
 }
 
 function findNearestPoint(
@@ -915,50 +1099,39 @@ async function performFetchLivePairPriceHistory(
 ): Promise<LivePriceHistoryResult | null> {
   const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
   const fetchImpl = options?.fetchImpl;
+  const forceRefresh = options?.forceRefresh === true;
   const nowSec = Math.floor(Date.now() / 1000);
   const endSec = nowSec;
   const startSec = nowSec - spec.durationSec;
+  const chartOptions: TokenChartFetchOptions = { timeoutMs, forceRefresh, fetchImpl };
 
   let points: HistoricalPricePoint[] = [];
   let source = '';
 
   if (marketId === 0 || marketId === 1) {
     const token: ChartToken = marketId === 0 ? 'TON' : 'tsTON';
-    const chart = await fetchTokenUsdChart(
+    const chart = await fetchTokenUsdChartForMarket(
       token,
+      timeframe,
       spec,
       startSec,
       endSec,
-      timeoutMs,
-      fetchImpl
+      chartOptions
     );
     if (!chart) return null;
     points = chart.points;
     source = chart.source;
   } else {
-    // tsTON/TON: fetch both USD legs in parallel, then align by nearest time.
-    const results = await Promise.allSettled([
-      fetchTokenUsdChart('tsTON', spec, startSec, endSec, timeoutMs, fetchImpl),
-      fetchTokenUsdChart('TON', spec, startSec, endSec, timeoutMs, fetchImpl),
-    ]);
-    const tstonRes = results[0];
-    const tonRes = results[1];
-    if (
-      tstonRes.status !== 'fulfilled' ||
-      tonRes.status !== 'fulfilled' ||
-      !tstonRes.value ||
-      !tonRes.value
-    ) {
-      return null;
-    }
-    const tstonChart = tstonRes.value;
-    const tonChart = tonRes.value;
-    points = buildRatioSeries(tstonChart.points, tonChart.points);
-    if (points.length === 0) return null;
-    source =
-      tstonChart.source === tonChart.source
-        ? tstonChart.source
-        : `${tstonChart.source}+${tonChart.source}`;
+    const ratioChart = await fetchPairRatioChart(
+      timeframe,
+      spec,
+      startSec,
+      endSec,
+      chartOptions
+    );
+    if (!ratioChart) return null;
+    points = ratioChart.points;
+    source = ratioChart.source;
   }
 
   const normalized = normalizePoints(points);
@@ -1192,6 +1365,8 @@ export function clearLivePricesCache(): void {
   snapshotInFlight = null;
   historyCache.clear();
   historyInFlight.clear();
+  tokenChartCache.clear();
+  tokenChartInFlight.clear();
   walletBalancesCache.clear();
   walletBalancesInFlight.clear();
 }
