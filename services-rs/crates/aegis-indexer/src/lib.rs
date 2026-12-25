@@ -15,7 +15,10 @@ pub use server::{
     CSP_HEADER, MAX_URL_LENGTH,
 };
 pub use state::{
-    create_default_indexer_state, derive_indexer_alerts, validate_indexer_state,
-    DeviceSlotTelemetry, IndexerState, MarketTelemetry, PositionTelemetry, RegistryMarketTelemetry,
-    RegistryTelemetry, UserAccountRecord, UserPositionRecord,
+    compute_market_irm_aprs, create_default_indexer_state, derive_indexer_alerts,
+    validate_indexer_state, DeviceSlotTelemetry, IndexerState, MarketHistoryPoint,
+    MarketTelemetry, PositionTelemetry, RegistryMarketTelemetry, RegistryTelemetry,
+    UserAccountRecord, UserPositionRecord, HISTORY_DEDUP_WINDOW_SEC,
+    HISTORY_HOUR_SEC, MAX_HISTORY_POINTS_PER_MARKET,
+    MAX_HOURLY_HISTORY_POINTS_PER_MARKET,
 };

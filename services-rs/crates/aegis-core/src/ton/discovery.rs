@@ -8,7 +8,7 @@
 //! Masterchain / malformed addresses are rejected (`T-08`), all collections
 //! are deduplicated and page sizes / tracked positions are hard-bounded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -229,12 +229,22 @@ impl PositionDiscovery {
         if pools != self.pools {
             self.pools = pools;
         }
-        let known: std::collections::BTreeSet<String> = self
+        let known: BTreeSet<String> = self
             .pools
             .iter()
             .map(|p| p.pool_address.to_raw_string())
             .collect();
-        self.state.cursors.retain(|k, _| known.contains(k));
+        // Only prune when the registry/subscription set is non-empty; an empty
+        // set must preserve checkpointed discovery state (backward compat).
+        if !known.is_empty() {
+            self.state.cursors.retain(|k, _| known.contains(k));
+            // Pool-redeploy hygiene: drop positions discovered on pools that
+            // are no longer active/sunset. Legacy/static records with an empty
+            // pool_address are preserved.
+            self.state.positions.retain(|p| {
+                p.pool_address.trim().is_empty() || known.contains(p.pool_address.as_str())
+            });
+        }
         Ok(())
     }
 
@@ -290,6 +300,16 @@ impl PositionDiscovery {
             }
         }
         let mut positions: Vec<DiscoveredPosition> = dedup.into_values().collect();
+        // Prune restored positions discovered on pools that are not part of the
+        // current active/sunset subscription set. Empty known_pools keeps the
+        // restored positions untouched; legacy records with empty pool_address
+        // are kept for backward compatibility.
+        if !known_pools.is_empty() {
+            positions.retain(|p| {
+                p.pool_address.trim().is_empty()
+                    || known_pools.contains(p.pool_address.as_str())
+            });
+        }
         positions.sort_by(|a, b| {
             b.last_seen_lt
                 .cmp(&a.last_seen_lt)
@@ -1167,5 +1187,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disc.pools().len(), 1);
+    }
+
+    fn rediscovered(
+        market_id: u16,
+        pool: TonAddress,
+        pos: TonAddress,
+        lt: u64,
+    ) -> DiscoveredPosition {
+        DiscoveredPosition {
+            market_id,
+            position_address: pos.to_raw_string(),
+            pool_address: pool.to_raw_string(),
+            owner: Some(owner_for_pos(1).to_raw_string()),
+            last_seen_lt: lt,
+            first_seen_ts: 0,
+            last_seen_ts: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_redeploy_prunes_old_positions_from_set_pools_and_restore_state() {
+        let old_pool = TonAddress::new(0, [0xa1u8; 32]);
+        let sunset_pool = TonAddress::new(0, [0xa2u8; 32]);
+        let active_pool = TonAddress::new(0, [0xa3u8; 32]);
+        let old_pos = user_pos(1);
+        let sunset_pos = user_pos(2);
+        let active_pos = user_pos(3);
+        let legacy_pos = user_pos(4);
+        let legacy_missing_pool: DiscoveredPosition = serde_json::from_value(serde_json::json!({
+            "market_id": 0,
+            "position_address": legacy_pos.to_raw_string(),
+            "owner": owner_for_pos(1).to_raw_string(),
+            "last_seen_lt": 5,
+            "first_seen_ts": 0,
+            "last_seen_ts": 0
+        }))
+        .unwrap();
+        assert!(legacy_missing_pool.pool_address.is_empty());
+
+        let persisted = DiscoveryState {
+            cursors: [
+                (old_pool.to_raw_string(), DiscoveryCursor { last_lt: 1, last_hash: "a".into() }),
+                (active_pool.to_raw_string(), DiscoveryCursor { last_lt: 2, last_hash: "b".into() }),
+            ]
+            .into_iter()
+            .collect(),
+            positions: vec![
+                rediscovered(0, old_pool, old_pos, 10),
+                rediscovered(0, sunset_pool, sunset_pos, 11),
+                rediscovered(0, active_pool, active_pos, 12),
+                legacy_missing_pool,
+            ],
+            updated_at: 100,
+        };
+
+        // Subscriptions currently include only the new active + sunset pools.
+        let current = vec![
+            PoolSubscription { market_id: 0, pool_address: active_pool },
+            PoolSubscription { market_id: 0, pool_address: sunset_pool },
+        ];
+        let transport = Arc::new(ScriptedTransport::new(vec![]));
+        let mut disc = PositionDiscovery::new(
+            transport.clone(),
+            current.clone(),
+            DiscoveryConfig::new(10, 10),
+        )
+        .unwrap();
+        disc.restore_state(persisted.clone()).unwrap();
+        let positions = disc.positions();
+        assert_eq!(positions.len(), 3);
+        assert!(positions.iter().all(|p| p.position_address != old_pos.to_raw_string()));
+        assert!(positions.iter().any(|p| p.position_address == active_pos.to_raw_string()));
+        assert!(positions.iter().any(|p| p.position_address == sunset_pos.to_raw_string()));
+        assert!(positions.iter().any(|p| p.position_address == legacy_pos.to_raw_string()));
+        assert!(disc.cursor_for_pool(&old_pool).is_none());
+        assert!(disc.cursor_for_pool(&active_pool).is_some());
+
+        // set_pools also prunes in-memory tracked positions/cursors on redeploy.
+        let mut disc2 = PositionDiscovery::new(
+            transport.clone(),
+            vec![
+                PoolSubscription { market_id: 0, pool_address: old_pool },
+                PoolSubscription { market_id: 0, pool_address: active_pool },
+                PoolSubscription { market_id: 0, pool_address: sunset_pool },
+            ],
+            DiscoveryConfig::new(10, 10),
+        )
+        .unwrap();
+        disc2.restore_state(persisted.clone()).unwrap();
+        assert_eq!(disc2.positions().len(), 4);
+        // Re-apply the current registry pool set: old-pool entry must vanish.
+        disc2.set_pools(current).unwrap();
+        assert_eq!(disc2.positions().len(), 3);
+        assert!(disc2.positions().iter().all(|p| p.position_address != old_pos.to_raw_string()));
+        assert!(disc2.cursor_for_pool(&old_pool).is_none());
+
+        // An empty pool set must never wipe persisted discovery state.
+        let mut disc3 = PositionDiscovery::new(
+            transport.clone(),
+            vec![PoolSubscription { market_id: 0, pool_address: active_pool }],
+            DiscoveryConfig::new(10, 10),
+        )
+        .unwrap();
+        disc3.restore_state(persisted).unwrap();
+        assert_eq!(disc3.positions().len(), 2); // active + legacy empty-pool record
+        disc3.set_pools(Vec::new()).unwrap();
+        assert_eq!(disc3.positions().len(), 2);
+        assert!(disc3.cursor_for_pool(&active_pool).is_some());
     }
 }

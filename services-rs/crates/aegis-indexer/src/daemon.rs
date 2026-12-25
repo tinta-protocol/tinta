@@ -1,6 +1,7 @@
 //! Indexer daemon configuration, RPC telemetry fetcher, atomic checkpointing,
 //! alert dispatch, axum server lifecycle and graceful SIGINT/SIGTERM shutdown.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1006,12 +1007,30 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 let subscription_match = subscribed
                     .iter()
                     .any(|(mid, addr)| *mid == market_id && addr == &pool_raw);
-                if !(active_match || registry_match || subscription_match) {
+                // With registry metadata available, only registry active/sunset
+                // pools are eligible; old redeployed-pool ghosts are skipped.
+                let allowed = if registry_snapshot.is_some() {
+                    registry_match
+                } else {
+                    active_match || subscription_match
+                };
+                if !allowed {
                     continue;
                 }
                 pool
             };
-            let is_sunset = expected_pool != active[market_id as usize];
+            // Compute isSunset from the registry's sunset pools (fallback to
+            // non-active pool comparison for static/legacy non-registry mode).
+            let is_sunset = match registry_snapshot.as_ref() {
+                Some(snap) => snap.markets.iter().any(|m| {
+                    m.market_id == market_id
+                        && m.sunset
+                            .as_ref()
+                            .map(|s| s.pool_addr == expected_pool)
+                            .unwrap_or(false)
+                }),
+                None => expected_pool != active[market_id as usize],
+            };
             let Ok(rpc) = AegisTonRpc::new(self.transport.clone(), expected_pool, None, None)
             else {
                 continue;
@@ -1390,6 +1409,151 @@ fn pq_state_to_metadata(pq: &aegis_core::ton::stack::PqState) -> Option<PqAccoun
     })
 }
 
+/// Returns active/sunset canonical pool raw addresses when a registry snapshot
+/// with at least one configured pool is present. `None` means registry
+/// metadata is unavailable/empty and positions must not be pruned.
+fn registry_pool_sets(state: &IndexerState) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let registry = state.registry.as_ref()?;
+    let mut active = BTreeSet::new();
+    let mut sunset = BTreeSet::new();
+    for m in &registry.markets {
+        let active_addr = m.active_pool_addr.trim();
+        if !active_addr.is_empty() {
+            active.insert(active_addr.to_string());
+        }
+        if let Some(sunset_addr) = m.sunset_pool_addr.as_deref().map(str::trim) {
+            if !sunset_addr.is_empty() {
+                sunset.insert(sunset_addr.to_string());
+            }
+        }
+    }
+    if active.is_empty() && sunset.is_empty() {
+        None
+    } else {
+        Some((active, sunset))
+    }
+}
+
+fn pool_allowed_by_registry(state: &IndexerState, pool_address: &str) -> Option<bool> {
+    let (active, sunset) = registry_pool_sets(state)?;
+    let pool = pool_address.trim();
+    if pool.is_empty() {
+        // Legacy/static records without pool attribution are kept.
+        return Some(true);
+    }
+    Some(active.contains(pool) || sunset.contains(pool))
+}
+
+fn registry_marks_sunset(state: &IndexerState, pool_address: &str) -> Option<bool> {
+    let (_, sunset) = registry_pool_sets(state)?;
+    let pool = pool_address.trim();
+    if pool.is_empty() {
+        return None;
+    }
+    Some(sunset.contains(pool))
+}
+
+/// Prunes account and discovery positions whose pool_address is not in the
+/// current active/sunset registry pool set. Only prunes when the registry has
+/// configured pools (empty registry leaves state untouched). Also refreshes
+/// account-level `is_sunset` flags from the registry sunset set. Returns
+/// `(changed, owners_with_pruned_positions)`.
+fn prune_stale_pool_positions(state: &mut IndexerState) -> (bool, BTreeSet<String>) {
+    let Some((active, sunset)) = registry_pool_sets(state) else {
+        return (false, BTreeSet::new());
+    };
+    let mut allowed = active;
+    allowed.extend(sunset.iter().cloned());
+    let mut changed = false;
+    let mut pruned_owners = BTreeSet::new();
+    for (owner, account) in state.accounts.iter_mut() {
+        let before = account.positions.len();
+        account.positions.retain(|p| {
+            let pool = p.pool_address.trim();
+            pool.is_empty() || allowed.contains(pool)
+        });
+        if account.positions.len() != before {
+            changed = true;
+            pruned_owners.insert(owner.clone());
+        }
+        for p in &mut account.positions {
+            let pool = p.pool_address.trim();
+            if !pool.is_empty() {
+                let is_sunset = sunset.contains(pool);
+                if p.is_sunset != is_sunset {
+                    p.is_sunset = is_sunset;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let before_discovery = state.discovery.positions.len();
+    state.discovery.positions.retain(|p| {
+        let pool = p.pool_address.trim();
+        pool.is_empty() || allowed.contains(pool)
+    });
+    if state.discovery.positions.len() != before_discovery {
+        changed = true;
+    }
+    (changed, pruned_owners)
+}
+
+fn account_has_initialized_pq(account: &UserAccountRecord) -> bool {
+    (2..=16).contains(&account.xmss_height) && !account.xmss_root_hex.trim().is_empty()
+}
+
+fn pq_metadata_initialized(pq: &PqAccountMetadata) -> bool {
+    (2..=16).contains(&pq.xmss_height) && !pq.xmss_root_hex.trim().is_empty()
+}
+
+/// Clears account-level PQ metadata fields when no remaining live position has
+/// initialized PQ metadata (prevents stale Testnet `networkId: -239`).
+fn clear_account_pq(account: &mut UserAccountRecord) -> bool {
+    let mut changed = false;
+    if account.network_id.is_some() {
+        account.network_id = None;
+        changed = true;
+    }
+    if account.xmss_height != 0 {
+        account.xmss_height = 0;
+        changed = true;
+    }
+    if !account.xmss_root_hex.is_empty() {
+        account.xmss_root_hex.clear();
+        changed = true;
+    }
+    if account.tep911_backup_hash.is_some() {
+        account.tep911_backup_hash = None;
+        changed = true;
+    }
+    if !account.slots.is_empty() {
+        account.slots.clear();
+        changed = true;
+    }
+    changed
+}
+
+fn reconcile_account_pq_metadata(
+    state: &mut IndexerState,
+    live_owners: &BTreeSet<String>,
+    live_pq_owners: &BTreeSet<String>,
+    pruned_owners: &BTreeSet<String>,
+) -> bool {
+    let mut changed = false;
+    for (owner, account) in state.accounts.iter_mut() {
+        let live_has_pq = live_pq_owners.contains(owner);
+        let touched = live_owners.contains(owner) || pruned_owners.contains(owner);
+        let no_positions = account.positions.is_empty();
+        if !live_has_pq
+            && (touched || no_positions || !account_has_initialized_pq(account))
+            && clear_account_pq(account)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Returns true only when the account map actually mutated (R-H4).
 fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) -> bool {
     let market_id = telemetry.market_id;
@@ -1397,10 +1561,32 @@ fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) 
         return false;
     };
     let canonical = owner_addr.to_raw_string();
+    let pool_address = telemetry.pool_address.trim().to_string();
+    // Prune/ignore ghost telemetry from pools no longer in the active/sunset
+    // registry set (pool redeploy hygiene).
+    if pool_allowed_by_registry(state, &pool_address) == Some(false) {
+        let mut changed = false;
+        if let Some(account) = state.accounts.get_mut(&canonical) {
+            let before = account.positions.len();
+            account.positions.retain(|p| {
+                !(p.market_id == market_id && p.pool_address.trim() == pool_address)
+            });
+            if account.positions.len() != before {
+                changed = true;
+                if account.positions.is_empty() && clear_account_pq(account) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+    let is_sunset = registry_marks_sunset(state, &pool_address).unwrap_or(telemetry.is_sunset);
     let market_name = market_name_for(state, market_id);
     let pq = telemetry.pq.clone();
-    let pool_address = telemetry.pool_address.clone();
-    let record = telemetry.into_user_position_record(&market_name);
+    let mut record = telemetry.into_user_position_record(&market_name);
+    record.pq_initialized = Some(pq.is_some());
+    record.pool_address = pool_address;
+    record.is_sunset = is_sunset;
     let account = state
         .accounts
         .entry(canonical)
@@ -1414,33 +1600,42 @@ fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) 
             positions: Vec::new(),
         });
     let mut changed = false;
-    if let Some(pq) = pq {
-        if account.xmss_height != pq.xmss_height {
-            account.xmss_height = pq.xmss_height;
-            changed = true;
+    match pq.as_ref() {
+        Some(pq) if pq_metadata_initialized(pq) => {
+            if account.xmss_height != pq.xmss_height {
+                account.xmss_height = pq.xmss_height;
+                changed = true;
+            }
+            if account.xmss_root_hex != pq.xmss_root_hex {
+                account.xmss_root_hex = pq.xmss_root_hex.clone();
+                changed = true;
+            }
+            if account.network_id != pq.network_id {
+                account.network_id = pq.network_id;
+                changed = true;
+            }
+            if account.tep911_backup_hash != pq.tep911_backup_hash {
+                account.tep911_backup_hash = pq.tep911_backup_hash.clone();
+                changed = true;
+            }
+            if account.slots != pq.slots {
+                account.slots = pq.slots.clone();
+                changed = true;
+            }
         }
-        if account.xmss_root_hex != pq.xmss_root_hex {
-            account.xmss_root_hex = pq.xmss_root_hex;
-            changed = true;
-        }
-        if account.network_id != pq.network_id {
-            account.network_id = pq.network_id;
-            changed = true;
-        }
-        if account.tep911_backup_hash != pq.tep911_backup_hash {
-            account.tep911_backup_hash = pq.tep911_backup_hash;
-            changed = true;
-        }
-        if account.slots != pq.slots {
-            account.slots = pq.slots;
-            changed = true;
+        _ => {
+            // Uninitialized/missing PQ metadata must never leave a stale
+            // networkId behind.
+            if !account_has_initialized_pq(account) && clear_account_pq(account) {
+                changed = true;
+            }
         }
     }
     // Key live positions by (marketId, poolAddress) so V1 SUNSET and V2 ACTIVE
     // UserPositions coexist (SIM-H2).
     if let Some(existing) = account.positions.iter_mut().find(|p| {
         p.market_id == market_id
-            && (p.pool_address == pool_address
+            && (p.pool_address == record.pool_address
                 || (p.pool_address.is_empty() && p.position_address == record.position_address))
     }) {
         if *existing != record {
@@ -1509,12 +1704,37 @@ fn merge_discovered_minimal_positions(
             continue;
         };
         let canonical = owner_addr.to_raw_string();
-        if let Some(account) = state.accounts.get(&canonical) {
-            if account.positions.iter().any(|p| {
+        // Skip (and prune) discoveries from pools outside the active/sunset
+        // registry set.
+        if pool_allowed_by_registry(state, &d.pool_address) == Some(false) {
+            if let Some(account) = state.accounts.get_mut(&canonical) {
+                let before = account.positions.len();
+                account.positions.retain(|p| {
+                    !(p.market_id == d.market_id
+                        && !d.pool_address.is_empty()
+                        && p.pool_address == d.pool_address)
+                });
+                if account.positions.len() != before {
+                    changed = true;
+                    if account.positions.is_empty() && clear_account_pq(account) {
+                        changed = true;
+                    }
+                }
+            }
+            continue;
+        }
+        // Compute is_sunset accurately from registry sunset pools.
+        let is_sunset = registry_marks_sunset(state, &d.pool_address).unwrap_or(false);
+        if let Some(account) = state.accounts.get_mut(&canonical) {
+            if let Some(existing) = account.positions.iter_mut().find(|p| {
                 p.market_id == d.market_id
                     && (p.position_address == d.position_address
                         || (!d.pool_address.is_empty() && p.pool_address == d.pool_address))
             }) {
+                if existing.is_sunset != is_sunset {
+                    existing.is_sunset = is_sunset;
+                    changed = true;
+                }
                 continue;
             }
         }
@@ -1536,9 +1756,10 @@ fn merge_discovered_minimal_positions(
             is_liquidatable: false,
             position_address: d.position_address.clone(),
             pool_address: d.pool_address.clone(),
-            is_sunset: false,
+            is_sunset,
             refund_l: "0".to_string(),
             refund_c: "0".to_string(),
+            pq_initialized: None,
         };
         let account = state
             .accounts
@@ -1552,13 +1773,6 @@ fn merge_discovered_minimal_positions(
                 slots: Vec::new(),
                 positions: Vec::new(),
             });
-        if account.positions.iter().any(|p| {
-            p.market_id == d.market_id
-                && (p.position_address == d.position_address
-                    || (!d.pool_address.is_empty() && p.pool_address == d.pool_address))
-        }) {
-            continue;
-        }
         account.positions.push(record);
         account.positions.sort_by(|a, b| {
             a.market_id
@@ -1641,9 +1855,16 @@ fn apply_jetton_metadata(state: &mut IndexerState, cfg: &JettonMetadataConfig) {
 fn build_oracle_proof_telemetry(
     path: &std::path::Path,
     fallback_epoch_id: &str,
-) -> CoreResult<std::collections::BTreeMap<u16, OracleProofTelemetry>> {
+) -> CoreResult<(
+    std::collections::BTreeMap<u16, OracleProofTelemetry>,
+    std::collections::BTreeMap<u16, f64>,
+)> {
     use base64::Engine;
     let (epoch_id, feeds) = load_feed_snapshots_with_epoch(path)?;
+    let feed_prices_usd: std::collections::BTreeMap<u16, f64> = feeds
+        .iter()
+        .map(|f| (f.feed_id, aegis_core::env::wad_to_f64(f.price_wad)))
+        .collect();
     let bundle = OracleBundle::from_feed_snapshots(&feeds)?;
     let epoch_id_str = epoch_id
         .map(|e| e.to_string())
@@ -1687,7 +1908,7 @@ fn build_oracle_proof_telemetry(
             },
         );
     }
-    Ok(out)
+    Ok((out, feed_prices_usd))
 }
 
 pub struct IndexerDaemon {
@@ -1730,6 +1951,15 @@ impl IndexerDaemon {
         // Enforce the account cap on checkpoint load as well as during ticks.
         bound_accounts_map(&mut state, config.discovery_config.max_tracked_positions);
         apply_jetton_metadata(&mut state, &config.jetton_metadata);
+        // Pool-redeploy hygiene on restored checkpoints: prune ghost positions
+        // from pools no longer in the active/sunset registry set and clear
+        // stale PQ account metadata when no initialized PQ evidence remains.
+        let (_, pruned_owners) = prune_stale_pool_positions(&mut state);
+        for (owner, account) in state.accounts.iter_mut() {
+            if !account_has_initialized_pq(account) || pruned_owners.contains(owner) {
+                let _ = clear_account_pq(account);
+            }
+        }
         let cors = Arc::new(CorsConfig::new(
             config.cors_origins.clone(),
             config.cors_allow_credentials,
@@ -1910,7 +2140,23 @@ impl IndexerDaemon {
         } else {
             Vec::new()
         };
-        if !live_positions.is_empty() || !discovered_positions.is_empty() {
+        let mut live_owners: BTreeSet<String> = BTreeSet::new();
+        let mut live_pq_owners: BTreeSet<String> = BTreeSet::new();
+        for telemetry in &live_positions {
+            if let Ok(owner_addr) = TonAddress::parse_basechain(&telemetry.owner) {
+                let key = owner_addr.to_raw_string();
+                live_owners.insert(key.clone());
+                if telemetry
+                    .pq
+                    .as_ref()
+                    .map(pq_metadata_initialized)
+                    .unwrap_or(false)
+                {
+                    live_pq_owners.insert(key);
+                }
+            }
+        }
+        {
             let mut state = self.state.write().unwrap();
             let mut accounts_changed = false;
             for telemetry in live_positions {
@@ -1919,6 +2165,18 @@ impl IndexerDaemon {
                 }
             }
             if merge_discovered_minimal_positions(&mut state, &discovered_positions) {
+                accounts_changed = true;
+            }
+            let (pruned, pruned_owners) = prune_stale_pool_positions(&mut state);
+            if pruned {
+                accounts_changed = true;
+            }
+            if reconcile_account_pq_metadata(
+                &mut state,
+                &live_owners,
+                &live_pq_owners,
+                &pruned_owners,
+            ) {
                 accounts_changed = true;
             }
             let before_bound_len = state.accounts.len();
@@ -1930,10 +2188,22 @@ impl IndexerDaemon {
                 dirty = true;
             }
         }
+        let mut feed_prices_usd: Option<std::collections::BTreeMap<u16, f64>> = None;
         if let Some(path) = &self.config.oracle_bundle_path {
             let fallback_epoch = self.state.read().unwrap().epoch_id.clone();
-            let proofs = build_oracle_proof_telemetry(path, &fallback_epoch)?;
+            let (proofs, prices) = build_oracle_proof_telemetry(path, &fallback_epoch)?;
             *self.oracle_proofs.write().unwrap() = proofs;
+            feed_prices_usd = Some(prices);
+        }
+        // Record genuine poll snapshots only on live fetcher ticks and only
+        // with real oracle feed prices loaded from the configured bundle.
+        if self.fetcher.is_some() {
+            if let Some(prices) = feed_prices_usd.as_ref() {
+                let mut state = self.state.write().unwrap();
+                if state.record_market_history_snapshot(now_ts, Some(prices)) {
+                    dirty = true;
+                }
+            }
         }
         // R-H1/R-H4: derive alerts and serialize checkpoints from a borrowed
         // read guard instead of cloning the full account map per tick.
@@ -4071,4 +4341,575 @@ mod tests {
         assert!(load_indexer_config(&mc).is_err());
     }
 
+    #[tokio::test]
+    async fn live_tick_records_real_market_history_and_persists_checkpoint() {
+        let dir = tempdir().unwrap();
+        let feeds_path = dir.path().join("oracle-bundle.json");
+        std::fs::write(
+            &feeds_path,
+            serde_json::json!({
+                "epochId": 3,
+                "leaves": [
+                    {"feed_id": 0, "price_wad": "751669265523169800", "sigma_wad": "5000000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 1, "price_wad": "999560193514853500", "sigma_wad": "500000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 2, "price_wad": "897572534024988500", "sigma_wad": "8000000000000000", "sample_ts": 1_700_000_000u64}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = base_config(dir.path());
+        config.oracle_bundle_path = Some(feeds_path);
+        let fetcher = Arc::new(MockFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let daemon = IndexerDaemon::new(config.clone(), Some(fetcher), None).unwrap();
+        let now = 1_700_000_000u64;
+        daemon.run_tick(now).await.unwrap();
+        let state = daemon.state_snapshot();
+        let p0 = &state.market_history[&0][0];
+        assert_eq!(p0.timestamp_sec, now);
+        // 1000 units (6 decimals = 0.001 USDT) * real feed1 USD price.
+        assert!(
+            (p0.tvl_usd - 0.0009995601935148535).abs() < 1e-12,
+            "{}",
+            p0.tvl_usd
+        );
+        assert_eq!(p0.utilization_pct, 90.0);
+        assert_eq!(state.market_history[&1][0].tvl_usd, 0.0);
+        assert!(state.market_history.contains_key(&2));
+        // Persisted checkpoint includes history and restart preserves it.
+        let saved = CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.market_history.len(), state.market_history.len());
+        for market_id in 0u16..3 {
+            let persisted = &saved.market_history[&market_id];
+            let live = &state.market_history[&market_id];
+            assert_eq!(persisted.len(), live.len());
+            assert_eq!(persisted[0].timestamp_sec, live[0].timestamp_sec);
+            assert_eq!(persisted[0].utilization_pct, live[0].utilization_pct);
+            assert!((persisted[0].tvl_usd - live[0].tvl_usd).abs() < 1e-12);
+        }
+        let restarted = IndexerDaemon::new(config, None, None).unwrap();
+        let restarted_state = restarted.state_snapshot();
+        assert_eq!(restarted_state.market_history.len(), 3);
+        assert_eq!(restarted_state.market_history[&0][0].timestamp_sec, now);
+        assert!(
+            (restarted_state.market_history[&0][0].tvl_usd
+                - state.market_history[&0][0].tvl_usd)
+                .abs()
+                < 1e-12
+        );
+
+        // No oracle feed prices => skip cleanly (zero fabricated snapshots).
+        let dir2 = tempdir().unwrap();
+        let cfg2 = base_config(dir2.path());
+        let d2 = IndexerDaemon::new(
+            cfg2,
+            Some(Arc::new(MockFetcher {
+                calls: AtomicUsize::new(0),
+            })),
+            None,
+        )
+        .unwrap();
+        d2.run_tick(now).await.unwrap();
+        assert!(d2.state_snapshot().market_history.is_empty());
+    }
+
+    fn registry_with_sunset(
+        active: [TonAddress; 3],
+        sunset_market0: Option<TonAddress>,
+    ) -> RegistryTelemetry {
+        use crate::state::RegistryMarketTelemetry;
+        let mk = |market_id: u16, active_addr: TonAddress, sunset_addr: Option<TonAddress>| {
+            RegistryMarketTelemetry {
+                market_id,
+                status: "ACTIVE".to_string(),
+                active_version: 2,
+                active_pool_addr: active_addr.to_raw_string(),
+                active_status: "ACTIVE".to_string(),
+                active_successor_addr: None,
+                active_code_hash: "aa".repeat(32),
+                active_deployed_at: 100,
+                sunset_version: if sunset_addr.is_some() { 1 } else { 0 },
+                sunset_pool_addr: sunset_addr.map(|a| a.to_raw_string()),
+                sunset_status: sunset_addr.map(|_| "SUNSET".to_string()),
+                sunset_successor_addr: None,
+                sunset_code_hash: sunset_addr.map(|_| "bb".repeat(32)),
+                sunset_deployed_at: sunset_addr.map(|_| 50),
+                successor_addr: None,
+                code_hash: "aa".repeat(32),
+                deployed_at: 100,
+                migration_deadline: 0,
+            }
+        };
+        RegistryTelemetry {
+            protocol_version: 2,
+            min_client_version: 1,
+            guardian_addr: TonAddress::zero().to_raw_string(),
+            oracle_addr: TonAddress::zero().to_raw_string(),
+            wton_master_addr: TonAddress::zero().to_raw_string(),
+            entry_count: 3,
+            updated_at: 100,
+            markets: vec![
+                mk(0, active[0], sunset_market0),
+                mk(1, active[1], None),
+                mk(2, active[2], None),
+            ],
+        }
+    }
+
+    fn position_telemetry_for_test(
+        owner: &str,
+        market_id: u16,
+        pos: TonAddress,
+        pool: TonAddress,
+        is_sunset: bool,
+        pq: Option<PqAccountMetadata>,
+    ) -> PositionTelemetry {
+        PositionTelemetry {
+            market_id,
+            owner: owner.to_string(),
+            position_address: pos.to_raw_string(),
+            pool_address: pool.to_raw_string(),
+            is_sunset,
+            col_amount: "100".to_string(),
+            sup_amount: "0".to_string(),
+            debt_amount: "0".to_string(),
+            health_factor: 1.0,
+            health_factor_wad: "1000000000000000000".to_string(),
+            effective_col_shares: "100".to_string(),
+            pending_wd_col: "0".to_string(),
+            pending_wd_sup: "0".to_string(),
+            col_shares: "100".to_string(),
+            supply_shares: "0".to_string(),
+            debt_shares: "0".to_string(),
+            is_liquidatable: false,
+            refund_l: "0".to_string(),
+            refund_c: "0".to_string(),
+            pq,
+        }
+    }
+
+    #[test]
+    fn pool_redeploy_prunes_old_positions_and_computes_registry_sunset_flag() {
+        let active = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let sunset_pool = TonAddress::new(0, [0x14u8; 32]);
+        let ghost_pool = TonAddress::new(0, [0x15u8; 32]);
+        let owner_addr = TonAddress::new(0, [0x31u8; 32]);
+        let owner = owner_addr.to_raw_string();
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.registry = Some(registry_with_sunset(active, Some(sunset_pool)));
+        let pos_active = TonAddress::new(0, [0x21u8; 32]);
+        let pos_sunset = TonAddress::new(0, [0x22u8; 32]);
+        let pos_ghost = TonAddress::new(0, [0x23u8; 32]);
+        let pos_disc_sunset = TonAddress::new(0, [0x24u8; 32]);
+        let pos_disc_ghost = TonAddress::new(0, [0x25u8; 32]);
+
+        // Registry classification overrides the telemetry is_sunset bit.
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, pos_active, active[0], true, None)
+        ));
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, pos_sunset, sunset_pool, false, None)
+        ));
+        {
+            let account = state.accounts.get(&owner).unwrap();
+            assert_eq!(account.positions.len(), 2);
+            let active_rec = account
+                .positions
+                .iter()
+                .find(|p| p.pool_address == active[0].to_raw_string())
+                .unwrap();
+            let sunset_rec = account
+                .positions
+                .iter()
+                .find(|p| p.pool_address == sunset_pool.to_raw_string())
+                .unwrap();
+            assert!(!active_rec.is_sunset);
+            assert!(sunset_rec.is_sunset);
+        }
+
+        // Simulate persisted ghost account position + stale discovery entries.
+        {
+            let account = state.accounts.get_mut(&owner).unwrap();
+            let mut ghost = account.positions[0].clone();
+            ghost.market_id = 0;
+            ghost.position_address = pos_ghost.to_raw_string();
+            ghost.pool_address = ghost_pool.to_raw_string();
+            ghost.is_sunset = false;
+            account.positions.push(ghost);
+        }
+        state.discovery.positions = vec![
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: pos_disc_ghost.to_raw_string(),
+                pool_address: ghost_pool.to_raw_string(),
+                owner: Some(owner.clone()),
+                last_seen_lt: 1,
+                first_seen_ts: 1,
+                last_seen_ts: 1,
+            },
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: pos_disc_sunset.to_raw_string(),
+                pool_address: sunset_pool.to_raw_string(),
+                owner: Some(owner.clone()),
+                last_seen_lt: 2,
+                first_seen_ts: 2,
+                last_seen_ts: 2,
+            },
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: TonAddress::new(0, [0x26u8; 32]).to_raw_string(),
+                pool_address: String::new(),
+                owner: None,
+                last_seen_lt: 3,
+                first_seen_ts: 3,
+                last_seen_ts: 3,
+            },
+        ];
+        let (pruned, pruned_owners) = prune_stale_pool_positions(&mut state);
+        assert!(pruned);
+        assert!(pruned_owners.contains(&owner));
+        {
+            let account = state.accounts.get(&owner).unwrap();
+            assert_eq!(account.positions.len(), 2);
+            assert!(account
+                .positions
+                .iter()
+                .all(|p| p.position_address != pos_ghost.to_raw_string()));
+            assert!(account
+                .positions
+                .iter()
+                .any(|p| p.pool_address == sunset_pool.to_raw_string() && p.is_sunset));
+            assert!(account
+                .positions
+                .iter()
+                .any(|p| p.pool_address == active[0].to_raw_string() && !p.is_sunset));
+        }
+        assert_eq!(state.discovery.positions.len(), 2);
+        assert!(state
+            .discovery
+            .positions
+            .iter()
+            .all(|p| p.position_address != pos_disc_ghost.to_raw_string()));
+        assert!(state
+            .discovery
+            .positions
+            .iter()
+            .any(|p| p.position_address == pos_disc_sunset.to_raw_string()));
+
+        // merge_discovered_minimal_positions skips ghost pools and marks sunset.
+        let owner2 = TonAddress::new(0, [0x32u8; 32]).to_raw_string();
+        assert!(merge_discovered_minimal_positions(
+            &mut state,
+            &[
+                DiscoveredPosition {
+                    market_id: 0,
+                    position_address: pos_disc_sunset.to_raw_string(),
+                    pool_address: sunset_pool.to_raw_string(),
+                    owner: Some(owner2.clone()),
+                    last_seen_lt: 4,
+                    first_seen_ts: 4,
+                    last_seen_ts: 4,
+                },
+                DiscoveredPosition {
+                    market_id: 0,
+                    position_address: pos_disc_ghost.to_raw_string(),
+                    pool_address: ghost_pool.to_raw_string(),
+                    owner: Some(owner2.clone()),
+                    last_seen_lt: 5,
+                    first_seen_ts: 5,
+                    last_seen_ts: 5,
+                },
+            ]
+        ));
+        {
+            let account = state.accounts.get(&owner2).unwrap();
+            assert_eq!(account.positions.len(), 1);
+            assert_eq!(
+                account.positions[0].position_address,
+                pos_disc_sunset.to_raw_string()
+            );
+            assert!(account.positions[0].is_sunset);
+            assert!(account
+                .positions
+                .iter()
+                .all(|p| p.pool_address != ghost_pool.to_raw_string()));
+        }
+
+        // upsert_live_position on a stale pool removes any persisted ghost and
+        // never re-inserts ghost telemetry.
+        {
+            let account = state.accounts.get_mut(&owner).unwrap();
+            let mut ghost = account.positions[0].clone();
+            ghost.position_address = pos_ghost.to_raw_string();
+            ghost.pool_address = ghost_pool.to_raw_string();
+            account.positions.push(ghost);
+        }
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, pos_ghost, ghost_pool, false, None)
+        ));
+        assert!(state
+            .accounts
+            .get(&owner)
+            .unwrap()
+            .positions
+            .iter()
+            .all(|p| p.position_address != pos_ghost.to_raw_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_network_id_cleared_when_no_live_position_has_initialized_pq() {
+        let active = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let sunset_pool = TonAddress::new(0, [0x14u8; 32]);
+        let ghost_pool = TonAddress::new(0, [0x15u8; 32]);
+        let owner_addr = TonAddress::new(0, [0x31u8; 32]);
+        let owner = owner_addr.to_raw_string();
+        let active_pos = TonAddress::new(0, [0x21u8; 32]);
+        let ghost_pos = TonAddress::new(0, [0x23u8; 32]);
+
+        // (a) Checkpoint migration: ghost pruned and stale networkId -239 cleared.
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.registry = Some(registry_with_sunset(active, Some(sunset_pool)));
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, active_pos, active[0], false, None)
+        ));
+        {
+            let account = state.accounts.get_mut(&owner).unwrap();
+            account.network_id = Some(-239);
+            account.xmss_height = 0;
+            account.xmss_root_hex.clear();
+            account.tep911_backup_hash = Some("aa".repeat(32));
+            account.slots = vec![DeviceSlotTelemetry {
+                slot: 0,
+                next_leaf: 0,
+                capacity: 1024,
+                remaining: 1024,
+            }];
+            let mut ghost = account.positions[0].clone();
+            ghost.position_address = ghost_pos.to_raw_string();
+            ghost.pool_address = ghost_pool.to_raw_string();
+            account.positions.push(ghost);
+        }
+        state.discovery.positions = vec![DiscoveredPosition {
+            market_id: 0,
+            position_address: ghost_pos.to_raw_string(),
+            pool_address: ghost_pool.to_raw_string(),
+            owner: Some(owner.clone()),
+            last_seen_lt: 1,
+            first_seen_ts: 1,
+            last_seen_ts: 1,
+        }];
+        let dir = tempdir().unwrap();
+        let cfg = base_config(dir.path());
+        CheckpointStore::<IndexerState>::new(&cfg.checkpoint_path)
+            .save(&state)
+            .unwrap();
+        let daemon =
+            IndexerDaemon::new(cfg.clone(), Some(Arc::new(StaticFetcher)), None).unwrap();
+        daemon.run_tick(1_700_000_010).await.unwrap();
+        let after = daemon.state_snapshot();
+        let account = after.accounts.get(&owner).unwrap();
+        assert_eq!(account.network_id, None);
+        assert_eq!(account.xmss_height, 0);
+        assert!(account.xmss_root_hex.is_empty());
+        assert_eq!(account.tep911_backup_hash, None);
+        assert!(account.slots.is_empty());
+        assert_eq!(account.positions.len(), 1);
+        assert_eq!(
+            account.positions[0].position_address,
+            active_pos.to_raw_string()
+        );
+        assert!(after.discovery.positions.is_empty());
+        let value = serde_json::to_value(account).unwrap();
+        assert!(value.get("networkId").is_none());
+        validate_indexer_state(&after).unwrap();
+
+        // (b) Initialized account PQ cleared when live telemetry has pq=None.
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.registry = Some(registry_with_sunset(active, Some(sunset_pool)));
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, active_pos, active[0], false, None)
+        ));
+        let set_initialized = |state: &mut IndexerState| {
+            let account = state.accounts.get_mut(&owner).unwrap();
+            account.xmss_height = 12;
+            account.xmss_root_hex = "ab".repeat(32);
+            account.network_id = Some(-239);
+            account.tep911_backup_hash = Some("cd".repeat(32));
+            account.slots = vec![DeviceSlotTelemetry {
+                slot: 0,
+                next_leaf: 3,
+                capacity: 1024,
+                remaining: 1021,
+            }];
+        };
+        set_initialized(&mut state);
+        let mut live_owners = BTreeSet::new();
+        live_owners.insert(owner.clone());
+        let live_pq_owners = BTreeSet::new();
+        let pruned_owners = BTreeSet::new();
+        assert!(reconcile_account_pq_metadata(
+            &mut state,
+            &live_owners,
+            &live_pq_owners,
+            &pruned_owners
+        ));
+        let account = state.accounts.get(&owner).unwrap();
+        assert_eq!(account.network_id, None);
+        assert_eq!(account.xmss_height, 0);
+        assert!(account.xmss_root_hex.is_empty());
+        assert_eq!(account.tep911_backup_hash, None);
+        assert!(account.slots.is_empty());
+
+        // Untouched initialized account keeps persisted PQ metadata.
+        set_initialized(&mut state);
+        assert!(!reconcile_account_pq_metadata(
+            &mut state,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        ));
+        assert_eq!(state.accounts[&owner].network_id, Some(-239));
+        assert_eq!(state.accounts[&owner].xmss_height, 12);
+
+        // Live initialized PQ evidence keeps account metadata.
+        let mut live_pq = BTreeSet::new();
+        live_pq.insert(owner.clone());
+        assert!(!reconcile_account_pq_metadata(
+            &mut state,
+            &live_owners,
+            &live_pq,
+            &pruned_owners
+        ));
+        assert_eq!(state.accounts[&owner].xmss_height, 12);
+        assert_eq!(state.accounts[&owner].network_id, Some(-239));
+
+        // (c) upsert with pq=None clears stale networkId on uninitialized account.
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, active_pos, active[0], false, None)
+        ));
+        {
+            let account = state.accounts.get_mut(&owner).unwrap();
+            account.network_id = Some(-239);
+            account.xmss_height = 0;
+            account.xmss_root_hex.clear();
+        }
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(
+                &owner,
+                0,
+                TonAddress::new(0, [0x27u8; 32]),
+                active[0],
+                false,
+                None
+            )
+        ));
+        assert_eq!(state.accounts[&owner].network_id, None);
+
+        // (d) Initialized PQ telemetry populates account fields incl. network_id.
+        let pq = PqAccountMetadata {
+            xmss_height: 12,
+            xmss_root_hex: "ef".repeat(32),
+            network_id: Some(-239),
+            tep911_backup_hash: Some("12".repeat(32)),
+            slots: vec![DeviceSlotTelemetry {
+                slot: 0,
+                next_leaf: 2,
+                capacity: 1024,
+                remaining: 1022,
+            }],
+        };
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(
+                &owner,
+                0,
+                TonAddress::new(0, [0x28u8; 32]),
+                active[0],
+                false,
+                Some(pq)
+            )
+        ));
+        assert_eq!(state.accounts[&owner].network_id, Some(-239));
+        assert_eq!(state.accounts[&owner].xmss_height, 12);
+        assert_eq!(state.accounts[&owner].xmss_root_hex, "ef".repeat(32));
+    }
+
+    #[test]
+    fn pq_initialized_is_preserved_per_market_for_same_owner() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        let owner = TonAddress::new(0, [0x31u8; 32]).to_raw_string();
+        let pool0 = TonAddress::new(0, [0x11u8; 32]);
+        let pool2 = TonAddress::new(0, [0x13u8; 32]);
+        let pos0 = TonAddress::new(0, [0x21u8; 32]);
+        let pos2 = TonAddress::new(0, [0x23u8; 32]);
+        let pq = PqAccountMetadata {
+            xmss_height: 12,
+            xmss_root_hex: "ab".repeat(32),
+            network_id: Some(-239),
+            tep911_backup_hash: None,
+            slots: Vec::new(),
+        };
+        // Market 0: resolved getPqState metadata -> pqInitialized = true.
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 0, pos0, pool0, false, Some(pq.clone()))
+        ));
+        // Market 2 for the same owner has no PQ metadata -> false, while
+        // Market 0 must remain true independently.
+        assert!(upsert_live_position(
+            &mut state,
+            position_telemetry_for_test(&owner, 2, pos2, pool2, false, None)
+        ));
+        {
+            let account = state.accounts.get(&owner).unwrap();
+            assert_eq!(account.positions.len(), 2);
+            let m0 = account.positions.iter().find(|p| p.market_id == 0).unwrap();
+            let m2 = account.positions.iter().find(|p| p.market_id == 2).unwrap();
+            assert_eq!(m0.pq_initialized, Some(true));
+            assert_eq!(m2.pq_initialized, Some(false));
+        }
+        // Re-polling Market 0 updates only that market's record and never
+        // overwrites Market 2's independent pqInitialized flag.
+        let mut repoll = position_telemetry_for_test(&owner, 0, pos0, pool0, false, Some(pq));
+        repoll.col_amount = "101".to_string();
+        assert!(upsert_live_position(&mut state, repoll));
+        let account = state.accounts.get(&owner).unwrap();
+        let m0 = account.positions.iter().find(|p| p.market_id == 0).unwrap();
+        let m2 = account.positions.iter().find(|p| p.market_id == 2).unwrap();
+        assert_eq!(m0.pq_initialized, Some(true));
+        assert_eq!(m2.pq_initialized, Some(false));
+        let json = serde_json::to_value(account).unwrap();
+        let positions = json["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(
+            positions.iter().find(|p| p["marketId"] == 0).unwrap()["pqInitialized"],
+            true
+        );
+        assert_eq!(
+            positions.iter().find(|p| p["marketId"] == 2).unwrap()["pqInitialized"],
+            false
+        );
+    }
 }

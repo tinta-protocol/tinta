@@ -3,8 +3,8 @@
 //! - per-IP bounded token-bucket rate limiter (429 + Retry-After)
 //! - strict security headers on every response
 //! - `/health`, `/livez`, `/metrics`, `/api/v1/markets`, `/api/v1/markets/:id`,
-//!   `/api/v1/markets/:id/positions`, `/api/v1/positions/:owner`,
-//!   `/api/v1/kyt/screen/:address`
+//!   `/api/v1/markets/:id/positions`, `/api/v1/markets/:id/history`,
+//!   `/api/v1/positions/:owner`, `/api/v1/kyt/screen/:address`
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -27,7 +27,9 @@ use aegis_core::address::canonicalize_basechain;
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::kyt::KytGateway;
 
-use crate::state::{IndexerState, OracleProofTelemetry, UserPositionRecord};
+use crate::state::{
+    IndexerState, MarketHistoryPoint, OracleProofTelemetry, UserPositionRecord,
+};
 
 pub const CSP_HEADER: &str =
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -482,10 +484,32 @@ fn parse_forwarded_for(value: &str, trusted_proxy_hops: usize) -> Option<IpAddr>
     parsed.get(index).copied()
 }
 
+/// Parses a single strict `CF-Connecting-IP` value. Multiple headers or any
+/// malformed/non-IP value are rejected so callers fall through to the standard
+/// forwarded chain / connection peer.
+fn parse_cf_connecting_ip(req: &Request) -> Option<IpAddr> {
+    let mut values = req.headers().get_all("cf-connecting-ip").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<IpAddr>().ok()
+}
+
 fn client_ip(req: &Request, trust_proxy: bool, trusted_proxy_hops: usize) -> IpAddr {
-    // NEVER trust X-Forwarded-For / X-Real-IP unless the operator explicitly
-    // enabled TRUST_PROXY (the proxy must overwrite/strip client headers).
+    // NEVER trust CF-Connecting-IP / X-Forwarded-For / X-Real-IP unless the
+    // operator explicitly enabled TRUST_PROXY (the proxy must overwrite/strip
+    // client headers).
     if trust_proxy {
+        // Cloudflare -> Caddy/Nginx deployments: prefer a valid single
+        // CF-Connecting-IP (set by Cloudflare, overwritten at the edge).
+        if let Some(ip) = parse_cf_connecting_ip(req) {
+            return ip;
+        }
         let mut xff_values = req.headers().get_all("x-forwarded-for").iter();
         let first_value = xff_values.next();
         let multiple = xff_values.next().is_some();
@@ -658,7 +682,7 @@ async fn hardening_middleware(
         insert_allow_header(&mut resp);
         resp.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, OPTIONS"),
+            HeaderValue::from_static(ALLOW_METHODS_HEADER),
         );
         resp.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -691,7 +715,7 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
     // R-H1: borrow only the scalar health fields under the read guard; never
     // clone the entire IndexerState (up to 100k accounts) per probe.
     let (markets_count, epoch_id, epoch_ts, epoch_root_hex) = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         (
             state.markets.len(),
             state.epoch_id.clone(),
@@ -735,7 +759,7 @@ async fn livez_handler() -> Response {
 async fn metrics_handler(State(app): State<Arc<IndexerServerState>>) -> Response {
     // R-H1: O(1) scrape reads only scalar counters/epoch under the read guard.
     let (markets_count, epoch_id) = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         (state.markets.len(), state.epoch_id.parse::<u64>().unwrap_or(0))
     };
     let body = format!(
@@ -775,7 +799,7 @@ async fn metrics_handler(State(app): State<Arc<IndexerServerState>>) -> Response
 async fn markets_handler(State(app): State<Arc<IndexerServerState>>) -> Response {
     // R-H1: clone only the small markets DTO + epoch metadata under the guard.
     let (epoch_id, epoch_ts, epoch_root_hex, markets) = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         (
             state.epoch_id.clone(),
             state.epoch_ts,
@@ -911,7 +935,7 @@ async fn market_handler(
     };
     // R-H1: clone only the single requested MarketTelemetry under the guard.
     let market = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         state
             .markets
             .iter()
@@ -951,7 +975,45 @@ fn minimal_position_record(
         is_sunset,
         refund_l: "0".to_string(),
         refund_c: "0".to_string(),
+        pq_initialized: None,
     }
+}
+
+/// Classifies `pool_address` against the registry's active/sunset pools for
+/// `market_id`: `Some(true)` for a sunset pool, `Some(false)` for the active
+/// pool, or `None` when the registry/market does not recognize the pool.
+fn registry_pool_sunset_flag(
+    registry: Option<&crate::state::RegistryTelemetry>,
+    market_id: u16,
+    pool_address: &str,
+) -> Option<bool> {
+    let reg = registry?;
+    let pool = pool_address.trim();
+    if pool.is_empty() {
+        return None;
+    }
+    let market = reg.markets.iter().find(|m| m.market_id == market_id)?;
+    if market.active_pool_addr.trim() == pool {
+        return Some(false);
+    }
+    if market.sunset_pool_addr.as_deref().map(str::trim) == Some(pool) {
+        return Some(true);
+    }
+    None
+}
+
+fn registry_has_configured_pools(registry: Option<&crate::state::RegistryTelemetry>) -> bool {
+    registry
+        .map(|reg| {
+            reg.markets.iter().any(|m| {
+                !m.active_pool_addr.trim().is_empty()
+                    || m.sunset_pool_addr
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
 struct DiscoveredPositionView {
@@ -981,13 +1043,26 @@ async fn position_handler(
     // R-H1: clone only the requested account + matching discovery entries
     // under the read guard; never clone the whole IndexerState.
     let (account, discovered) = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         let lowered = trimmed.to_ascii_lowercase();
         let account = state
             .accounts
             .get(&canonical)
             .or_else(|| state.accounts.get(&lowered))
-            .cloned();
+            .cloned()
+            .map(|mut account| {
+                // Refresh isSunset accurately from registry sunset pools.
+                for pos in &mut account.positions {
+                    if let Some(is_sunset) = registry_pool_sunset_flag(
+                        state.registry.as_ref(),
+                        pos.market_id,
+                        &pos.pool_address,
+                    ) {
+                        pos.is_sunset = is_sunset;
+                    }
+                }
+                account
+            });
         let discovered: Vec<DiscoveredPositionView> = state
             .discovery
             .positions
@@ -1000,19 +1075,30 @@ async fn position_handler(
                     .find(|m| m.market_id == p.market_id)
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| format!("Market {}", p.market_id));
-                let active_pool = state
-                    .registry
-                    .as_ref()
-                    .and_then(|r| {
-                        r.markets
-                            .iter()
-                            .find(|m| m.market_id == p.market_id)
-                            .map(|m| m.active_pool_addr.clone())
-                    })
-                    .unwrap_or_default();
-                let is_sunset = !p.pool_address.is_empty()
-                    && !active_pool.is_empty()
-                    && p.pool_address != active_pool;
+                let is_sunset = registry_pool_sunset_flag(
+                    state.registry.as_ref(),
+                    p.market_id,
+                    &p.pool_address,
+                )
+                .unwrap_or_else(|| {
+                    if registry_has_configured_pools(state.registry.as_ref()) {
+                        false
+                    } else {
+                        let active_pool = state
+                            .registry
+                            .as_ref()
+                            .and_then(|r| {
+                                r.markets
+                                    .iter()
+                                    .find(|m| m.market_id == p.market_id)
+                                    .map(|m| m.active_pool_addr.clone())
+                            })
+                            .unwrap_or_default();
+                        !p.pool_address.is_empty()
+                            && !active_pool.is_empty()
+                            && p.pool_address != active_pool
+                    }
+                });
                 DiscoveredPositionView {
                     market_id: p.market_id,
                     position_address: p.position_address.clone(),
@@ -1094,7 +1180,7 @@ async fn market_positions_handler(
     // R-H1: build only matching market position DTOs under the read guard,
     // then drop the lock before sorting/paginating/serializing.
     let mut items: Vec<serde_json::Value> = {
-        let state = app.state.read().unwrap();
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.markets.iter().any(|m| m.market_id == market_id) {
             return error_json(StatusCode::NOT_FOUND, "market_not_found");
         }
@@ -1116,6 +1202,13 @@ async fn market_positions_handler(
                 let mut value = serde_json::to_value(p).unwrap_or(json!({}));
                 if let serde_json::Value::Object(obj) = &mut value {
                     obj.insert("owner".to_string(), json!(owner_key));
+                    if let Some(is_sunset) = registry_pool_sunset_flag(
+                        state.registry.as_ref(),
+                        p.market_id,
+                        &p.pool_address,
+                    ) {
+                        obj.insert("isSunset".to_string(), json!(is_sunset));
+                    }
                 }
                 items.push(value);
             }
@@ -1143,12 +1236,18 @@ async fn market_positions_handler(
                 {
                     continue;
                 }
+                let is_sunset = registry_pool_sunset_flag(
+                    state.registry.as_ref(),
+                    market_id,
+                    &d.pool_address,
+                )
+                .unwrap_or(false);
                 let record = minimal_position_record(
                     market_id,
                     &market_name,
                     &d.position_address,
                     &d.pool_address,
-                    false,
+                    is_sunset,
                 );
                 let mut value = serde_json::to_value(&record).unwrap_or(json!({}));
                 if let serde_json::Value::Object(obj) = &mut value {
@@ -1195,9 +1294,176 @@ async fn market_positions_handler(
     )
 }
 
+const MARKET_HISTORY_MAX_RESPONSE_POINTS: usize = 256;
+
+fn parse_market_history_timeframe(raw: &str) -> Option<&'static str> {
+    match raw {
+        "1m" => Some("1m"),
+        "5m" => Some("5m"),
+        "15m" => Some("15m"),
+        "30m" => Some("30m"),
+        "1h" => Some("1h"),
+        "4h" => Some("4h"),
+        "24h" => Some("24h"),
+        "1d" => Some("1d"),
+        "7d" => Some("7d"),
+        "1w" => Some("1w"),
+        "30d" => Some("30d"),
+        "1M" => Some("1M"),
+        "90d" => Some("90d"),
+        "1y" => Some("1y"),
+        _ => None,
+    }
+}
+
+fn timeframe_duration_sec(timeframe: &str) -> u64 {
+    // Exact parity with TMA `tradeView.ts::CHART_HISTORY_WINDOW_SEC`.
+    match timeframe {
+        "1m" => 3_600,
+        "5m" => 18_000,
+        "15m" => 57_600,
+        "30m" => 86_400,
+        "1h" => 86_400,
+        "4h" => 604_800,
+        "24h" | "1d" => 86_400,
+        "7d" | "1w" => 604_800,
+        "30d" | "1M" => 2_592_000,
+        "90d" => 7_776_000,
+        "1y" => 31_536_000,
+        _ => 604_800,
+    }
+}
+
+/// Strict query parser for `/api/v1/markets/:id/history`: `timeframe` is
+/// optional (default `7d`); unknown/duplicate keys, malformed UTF-8 and
+/// unsupported timeframes are rejected with 400.
+fn parse_market_history_query(raw_query: &str) -> Result<&'static str, &'static str> {
+    let mut timeframe: &'static str = "7d";
+    if raw_query.is_empty() {
+        return Ok(timeframe);
+    }
+    let mut seen_timeframe = false;
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key).ok_or("invalid_query")?;
+        if key != "timeframe" {
+            return Err("invalid_query");
+        }
+        if seen_timeframe {
+            return Err("invalid_query");
+        }
+        let value = decode_query_component(raw_value).ok_or("invalid_timeframe")?;
+        timeframe = parse_market_history_timeframe(&value).ok_or("invalid_timeframe")?;
+        seen_timeframe = true;
+    }
+    Ok(timeframe)
+}
+
+fn downsample_history_points(
+    points: &[MarketHistoryPoint],
+    max_points: usize,
+) -> Vec<MarketHistoryPoint> {
+    if points.len() <= max_points || max_points < 2 {
+        return points.to_vec();
+    }
+    let last_index = points.len() - 1;
+    let mut out = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let idx = i * last_index / (max_points - 1);
+        out.push(points[idx].clone());
+    }
+    out
+}
+
+/// High-resolution ring serves windows <= 24h. Longer lookbacks merge the
+/// yearly hourly tier with the recent high-res ring, deduped and monotonic by
+/// timestampSec, then evenly downsample to <= 256 points.
+fn query_market_history_points(
+    high_res: &[MarketHistoryPoint],
+    hourly: &[MarketHistoryPoint],
+    timeframe: &str,
+    now_sec: u64,
+) -> Vec<MarketHistoryPoint> {
+    let window_sec = timeframe_duration_sec(timeframe);
+    let window_start = now_sec.saturating_sub(window_sec);
+    let in_window = |p: &&MarketHistoryPoint| {
+        p.timestamp_sec >= window_start && p.timestamp_sec <= now_sec
+    };
+    let mut points: Vec<MarketHistoryPoint> = if window_sec > 86_400 {
+        let mut merged: std::collections::BTreeMap<u64, MarketHistoryPoint> =
+            std::collections::BTreeMap::new();
+        for p in hourly.iter().filter(in_window) {
+            merged.insert(p.timestamp_sec, p.clone());
+        }
+        // High-res recent points override an hourly point with the same ts.
+        for p in high_res.iter().filter(in_window) {
+            merged.insert(p.timestamp_sec, p.clone());
+        }
+        merged.into_values().collect()
+    } else {
+        high_res.iter().filter(in_window).cloned().collect()
+    };
+    if points.len() > MARKET_HISTORY_MAX_RESPONSE_POINTS {
+        points = downsample_history_points(&points, MARKET_HISTORY_MAX_RESPONSE_POINTS);
+    }
+    points
+}
+
+async fn market_history_handler(
+    State(app): State<Arc<IndexerServerState>>,
+    req: Request,
+) -> Response {
+    let raw_id = match decode_path_param(req.uri(), "/api/v1/markets/", "/history") {
+        Some(id) => id,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let market_id = match parse_market_id(&raw_id) {
+        Some(v) => v,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let timeframe = match parse_market_history_query(req.uri().query().unwrap_or("")) {
+        Ok(tf) => tf,
+        Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
+    };
+    let (history, hourly) = {
+        let state = app.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.markets.iter().any(|m| m.market_id == market_id) {
+            return error_json(StatusCode::NOT_FOUND, "market_not_found");
+        }
+        (
+            state
+                .market_history
+                .get(&market_id)
+                .cloned()
+                .unwrap_or_default(),
+            state
+                .market_history_hourly
+                .get(&market_id)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
+    let now_sec = aegis_core::oracle::sources::system_now_sec();
+    // Strict in-window filtering: no out-of-window latest-point fallback;
+    // genuinely empty windows return `points: []`.
+    let points = query_market_history_points(&history, &hourly, timeframe, now_sec);
+    let points_value = serde_json::to_value(&points).unwrap_or_else(|_| json!([]));
+    json_response(
+        StatusCode::OK,
+        json!({
+            "marketId": market_id,
+            "timeframe": timeframe,
+            "points": points_value
+        }),
+    )
+}
+
 async fn registry_handler(State(app): State<Arc<IndexerServerState>>) -> Response {
     // R-H1: clone only the optional registry snapshot under the read guard.
-    let registry = { app.state.read().unwrap().registry.clone() };
+    let registry = { app.state.read().unwrap_or_else(|e| e.into_inner()).registry.clone() };
     match registry {
         Some(registry) => {
             json_response(StatusCode::OK, serde_json::to_value(&registry).unwrap_or_else(|_| json!({})))
@@ -1236,7 +1502,7 @@ async fn oracle_proof_handler(
     let known_market = app
         .state
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .markets
         .iter()
         .any(|m| m.market_id == market_id);
@@ -1244,7 +1510,7 @@ async fn oracle_proof_handler(
         return error_json(StatusCode::NOT_FOUND, "market_not_found");
     }
     let proof = {
-        let proofs = app.oracle_proofs.read().unwrap();
+        let proofs = app.oracle_proofs.read().unwrap_or_else(|e| e.into_inner());
         proofs.get(&market_id).cloned()
     };
     match proof {
@@ -1292,6 +1558,7 @@ pub fn build_router(state: Arc<IndexerServerState>) -> Router {
         .route("/api/v1/markets", get(markets_handler))
         .route("/api/v1/markets/:id", get(market_handler))
         .route("/api/v1/markets/:id/positions", get(market_positions_handler))
+        .route("/api/v1/markets/:id/history", get(market_history_handler))
         .route("/api/v1/positions/:owner", get(position_handler))
         .route("/api/v1/oracle/proof/:marketId", get(oracle_proof_handler))
         .route("/api/v1/kyt/screen/:address", get(kyt_screen_handler))
@@ -1576,7 +1843,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             resp.headers().get("access-control-allow-methods").unwrap(),
-            "GET, OPTIONS"
+            "GET, HEAD, OPTIONS"
         );
         // Preflight without origin rejected.
         let resp = app
@@ -1957,6 +2224,7 @@ mod tests {
             is_sunset: false,
             refund_l: "0".to_string(),
             refund_c: "0".to_string(),
+            pq_initialized: None,
         }
     }
 
@@ -3024,6 +3292,619 @@ mod tests {
                 "https://app.example.com",
                 "origin {raw_origin}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn market_history_endpoint_serves_real_points_and_strict_validation() {
+        let (app, state) = test_app(vec!["https://app.example.com"], 1_000.0, 100);
+        // Empty real history returns 200 with [].
+        let (status, body) = get_json(&app, "/api/v1/markets/0/history").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["marketId"], 0);
+        assert_eq!(body["timeframe"], "7d");
+        assert_eq!(body["points"].as_array().unwrap().len(), 0);
+
+        let now = aegis_core::oracle::sources::system_now_sec();
+        let make_point = |ts: u64, tvl: f64| MarketHistoryPoint {
+            timestamp_sec: ts,
+            tvl_usd: tvl,
+            supply_apr_pct: 3.5,
+            borrow_apr_pct: 5.25,
+            utilization_pct: 70.0,
+        };
+        {
+            let mut s = state.state.write().unwrap();
+            // Two recent in-window points for every supported timeframe.
+            s.market_history.insert(
+                0,
+                vec![
+                    make_point(now.saturating_sub(100), 1_000.0),
+                    make_point(now.saturating_sub(40), 1_100.0),
+                ],
+            );
+        }
+        // All supported timeframes accepted and return only in-window points.
+        for tf in [
+            "1m", "5m", "15m", "30m", "1h", "4h", "24h", "1d", "7d", "1w", "30d", "1M",
+            "90d", "1y",
+        ] {
+            let (status, body) = get_json(
+                &app,
+                &format!("/api/v1/markets/0/history?timeframe={tf}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "timeframe {tf}");
+            assert_eq!(body["timeframe"], tf);
+            let pts = body["points"].as_array().unwrap();
+            assert_eq!(pts.len(), 2, "timeframe {tf}");
+            for key in [
+                "timestampSec",
+                "tvlUsd",
+                "supplyAprPct",
+                "borrowAprPct",
+                "utilizationPct",
+            ] {
+                assert!(pts[0].get(key).is_some(), "{tf} missing {key}");
+            }
+        }
+        let (status, body) = get_json(&app, "/api/v1/markets/0/history").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["timeframe"], "7d");
+        assert_eq!(body["points"].as_array().unwrap().len(), 2);
+
+        // Out-of-window points are excluded with NO latest-point fallback:
+        // a point >24h old yields `points: []` for 1m..1h windows.
+        {
+            let mut s = state.state.write().unwrap();
+            s.market_history.insert(
+                0,
+                vec![make_point(now.saturating_sub(200_000), 1_000.0)],
+            );
+        }
+        for tf in ["1m", "5m", "15m", "30m", "1h"] {
+            let (status, body) = get_json(
+                &app,
+                &format!("/api/v1/markets/0/history?timeframe={tf}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["points"], json!([]), "timeframe {tf}");
+        }
+
+        // Downsampling: 300 points within 7d => 256 preserving first and last.
+        {
+            let mut s = state.state.write().unwrap();
+            let base = now.saturating_sub(300_000);
+            let pts: Vec<MarketHistoryPoint> = (0..300)
+                .map(|i| make_point(base + (i as u64) * 1_000, 1_000.0 + i as f64))
+                .collect();
+            s.market_history.insert(0, pts);
+        }
+        let (status, body) = get_json(&app, "/api/v1/markets/0/history?timeframe=7d").await;
+        assert_eq!(status, StatusCode::OK);
+        let pts = body["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 256);
+        assert_eq!(pts[0]["tvlUsd"], 1_000.0);
+        assert_eq!(pts[255]["tvlUsd"], 1_299.0);
+        assert!(pts.windows(2).all(|w| {
+            w[0]["timestampSec"].as_u64().unwrap() < w[1]["timestampSec"].as_u64().unwrap()
+        }));
+
+        for (uri, expected_status, expected_error) in [
+            (
+                "/api/v1/markets/abc/history",
+                StatusCode::BAD_REQUEST,
+                "invalid_market_id",
+            ),
+            (
+                "/api/v1/markets/%FF/history",
+                StatusCode::BAD_REQUEST,
+                "invalid_market_id",
+            ),
+            (
+                "/api/v1/markets/00/history",
+                StatusCode::BAD_REQUEST,
+                "invalid_market_id",
+            ),
+            (
+                "/api/v1/markets/3/history",
+                StatusCode::NOT_FOUND,
+                "market_not_found",
+            ),
+            (
+                "/api/v1/markets/99/history?timeframe=7d",
+                StatusCode::NOT_FOUND,
+                "market_not_found",
+            ),
+            (
+                "/api/v1/markets/0/history?foo=1",
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+            ),
+            (
+                "/api/v1/markets/0/history?timeframe=2h",
+                StatusCode::BAD_REQUEST,
+                "invalid_timeframe",
+            ),
+            (
+                "/api/v1/markets/0/history?timeframe=",
+                StatusCode::BAD_REQUEST,
+                "invalid_timeframe",
+            ),
+            (
+                "/api/v1/markets/0/history?timeframe=7d&timeframe=24h",
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+            ),
+            (
+                "/api/v1/markets/0/history?timeframe=7D",
+                StatusCode::BAD_REQUEST,
+                "invalid_timeframe",
+            ),
+            (
+                "/api/v1/markets/0/history?timeframe=%FF",
+                StatusCode::BAD_REQUEST,
+                "invalid_timeframe",
+            ),
+        ] {
+            let (status, body) = get_json(&app, uri).await;
+            assert_eq!(status, expected_status, "uri {uri}");
+            assert_eq!(body["error"], expected_error, "uri {uri}");
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/markets/0/history")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(resp.headers().contains_key("content-security-policy"));
+    }
+
+    #[test]
+    fn timeframe_windows_match_tradeview_chart_history_windows() {
+        for (tf, expected) in [
+            ("1m", 3_600u64),
+            ("5m", 18_000),
+            ("15m", 57_600),
+            ("30m", 86_400),
+            ("1h", 86_400),
+            ("4h", 604_800),
+            ("24h", 86_400),
+            ("1d", 86_400),
+            ("7d", 604_800),
+            ("1w", 604_800),
+            ("30d", 2_592_000),
+            ("1M", 2_592_000),
+            ("90d", 7_776_000),
+            ("1y", 31_536_000),
+        ] {
+            assert_eq!(timeframe_duration_sec(tf), expected, "timeframe {tf}");
+        }
+    }
+
+    #[test]
+    fn history_query_strict_windows_merge_hourly_and_downsamples() {
+        use super::*;
+        let now = 1_800_000_000u64;
+        let pt = |ts: u64, tvl: f64| MarketHistoryPoint {
+            timestamp_sec: ts,
+            tvl_usd: tvl,
+            supply_apr_pct: 1.0,
+            borrow_apr_pct: 2.0,
+            utilization_pct: 50.0,
+        };
+        let high = vec![
+            pt(now - 80_000, 1.0),
+            pt(now - 20_000, 2.0),
+            pt(now - 4_000, 3.0),
+            pt(now - 3_500, 4.0),
+            pt(now - 1_800, 5.0),
+            pt(now - 100, 6.0),
+            pt(now + 60, 7.0), // future tick excluded
+        ];
+        let timestamps = |pts: Vec<MarketHistoryPoint>| -> Vec<u64> {
+            pts.into_iter().map(|p| p.timestamp_sec).collect()
+        };
+        // <=24h windows use high-res only and strictly filter [now-window, now].
+        assert_eq!(
+            timestamps(query_market_history_points(&high, &[], "1m", now)),
+            vec![now - 3_500, now - 1_800, now - 100]
+        );
+        assert_eq!(
+            timestamps(query_market_history_points(&high, &[], "5m", now)),
+            vec![now - 4_000, now - 3_500, now - 1_800, now - 100]
+        );
+        assert_eq!(
+            query_market_history_points(&high, &[], "15m", now).len(),
+            5
+        );
+        assert_eq!(
+            query_market_history_points(&high, &[], "30m", now).len(),
+            6
+        );
+        assert_eq!(query_market_history_points(&high, &[], "1h", now).len(), 6);
+        assert_eq!(
+            query_market_history_points(&high, &[], "24h", now).len(),
+            6
+        );
+        // Out-of-window point yields [] (no latest-point fallback).
+        assert!(query_market_history_points(&[pt(now - 4_000, 1.0)], &[], "1m", now).is_empty());
+        assert!(query_market_history_points(&[], &[], "1m", now).is_empty());
+
+        // >24h windows merge hourly + recent high-res, deduped by timestampSec.
+        let hourly = vec![
+            pt(now - 360 * 86_400, 10.0),
+            pt(now - 200 * 86_400, 11.0),
+            pt(now - 60 * 86_400, 12.0),
+            pt(now - 20 * 86_400, 13.0),
+            pt(now - 6 * 86_400, 14.0),
+            pt(now - 2 * 86_400, 15.0),
+            pt(now - 100, 99.0), // duplicate ts; high-res value must win
+        ];
+        let high_long = vec![pt(now - 100, 6.0), pt(now - 30, 20.0), pt(now - 10, 21.0)];
+        let merged7 = query_market_history_points(&high_long, &hourly, "7d", now);
+        assert_eq!(
+            timestamps(merged7.clone()),
+            vec![
+                now - 6 * 86_400,
+                now - 2 * 86_400,
+                now - 100,
+                now - 30,
+                now - 10
+            ]
+        );
+        let duplicate = merged7
+            .iter()
+            .find(|p| p.timestamp_sec == now - 100)
+            .unwrap();
+        assert_eq!(duplicate.tvl_usd, 6.0);
+        assert_eq!(
+            query_market_history_points(&high_long, &hourly, "30d", now).len(),
+            6
+        );
+        assert_eq!(
+            query_market_history_points(&high_long, &hourly, "90d", now).len(),
+            7
+        );
+        let year = query_market_history_points(&high_long, &hourly, "1y", now);
+        assert_eq!(year.len(), 9);
+        assert!(year
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+        assert!(year
+            .iter()
+            .all(|p| p.timestamp_sec >= now - 31_536_000 && p.timestamp_sec <= now));
+
+        // One year of hourly buckets downsampled evenly to <=256 preserving ends.
+        let many_hourly: Vec<MarketHistoryPoint> = (0..8_760u64)
+            .map(|i| pt(now - (8_759 - i) * 3_600, 1_000.0 + i as f64))
+            .collect();
+        let sampled = query_market_history_points(&[], &many_hourly, "1y", now);
+        assert_eq!(sampled.len(), 256);
+        assert_eq!(
+            sampled[0].timestamp_sec,
+            many_hourly.first().unwrap().timestamp_sec
+        );
+        assert_eq!(
+            sampled[255].timestamp_sec,
+            many_hourly.last().unwrap().timestamp_sec
+        );
+        assert!(sampled
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+    }
+
+    fn app_with_proxy_trust(trust_proxy: bool) -> (Router, Arc<IndexerServerState>) {
+        let state = create_default_indexer_state(1_700_000_000);
+        let shared = Arc::new(RwLock::new(state));
+        let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+        // Extreme low refill rate makes bucket reuse deterministic in tests.
+        let limiter = Arc::new(RateLimiter::new(0.001, 1.0, 32).unwrap());
+        let app_state = Arc::new(IndexerServerState::new(
+            shared,
+            cors,
+            limiter,
+            trust_proxy,
+            1,
+            MAX_URL_LENGTH,
+        ));
+        (build_router(app_state.clone()), app_state)
+    }
+
+    async fn markets_request_with_headers(
+        app: &Router,
+        headers: &[(&str, &str)],
+        peer: Option<SocketAddr>,
+    ) -> StatusCode {
+        use axum::extract::ConnectInfo;
+        let mut builder = HttpRequest::builder()
+            .uri("/api/v1/markets")
+            .header("Origin", "https://app.example.com");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        if let Some(addr) = peer {
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn cloudflare_connecting_ip_rate_limit_chain_with_trust_proxy_toggle() {
+        let (app, state) = app_with_proxy_trust(true);
+        let cf = "CF-Connecting-IP";
+        // Valid CF-Connecting-IP wins over XFF and identifies the bucket.
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.50"),
+                    ("X-Forwarded-For", "198.51.100.1, 10.0.0.1"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.50"),
+                    ("X-Forwarded-For", "198.51.100.99, 10.0.0.9"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(state.rate_limiter.bucket_count(), 1);
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "203.0.113.51")], None).await,
+            StatusCode::OK
+        );
+        assert_eq!(state.rate_limiter.bucket_count(), 2);
+
+        // Malformed CF-Connecting-IP falls through to the rightmost XFF hop.
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "not-an-ip"),
+                    ("X-Forwarded-For", "203.0.113.52"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "1.2.3.4, 5.6.7.8"),
+                    ("X-Forwarded-For", "203.0.113.52"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Multiple CF-Connecting-IP headers are rejected, falling back to XFF.
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.60"),
+                    (cf, "203.0.113.61"),
+                    ("X-Forwarded-For", "203.0.113.53"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.60"),
+                    (cf, "203.0.113.61"),
+                    ("X-Forwarded-For", "203.0.113.53"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Malformed CF with no XFF falls through to X-Real-IP.
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[(cf, "bad-cf"), ("X-Real-IP", "203.0.113.54")],
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[(cf, "bad-cf-2"), ("X-Real-IP", "203.0.113.54")],
+                None
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Malformed CF with no forwarded headers falls through to ConnectInfo.
+        let peer = SocketAddr::from(([198, 51, 100, 70], 40000));
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "bad-cf")], Some(peer)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "bad-cf-2")], Some(peer)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // TRUST_PROXY=false ignores CF-Connecting-IP completely: rotating it
+        // cannot create new buckets (all requests share ConnectInfo peer).
+        let (untrusted, untrusted_state) = app_with_proxy_trust(false);
+        assert_eq!(
+            markets_request_with_headers(&untrusted, &[(cf, "203.0.113.1")], None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(&untrusted, &[(cf, "203.0.113.2")], None).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(untrusted_state.rate_limiter.bucket_count(), 1);
+    }
+
+    fn server_registry_with_sunset(
+        active: [aegis_core::TonAddress; 3],
+        sunset_market0: Option<aegis_core::TonAddress>,
+    ) -> crate::state::RegistryTelemetry {
+        use crate::state::{RegistryMarketTelemetry, RegistryTelemetry};
+        let mk = |market_id: u16, active_addr: aegis_core::TonAddress, sunset_addr: Option<aegis_core::TonAddress>| {
+            RegistryMarketTelemetry {
+                market_id,
+                status: "ACTIVE".to_string(),
+                active_version: 2,
+                active_pool_addr: active_addr.to_raw_string(),
+                active_status: "ACTIVE".to_string(),
+                active_successor_addr: None,
+                active_code_hash: "aa".repeat(32),
+                active_deployed_at: 100,
+                sunset_version: if sunset_addr.is_some() { 1 } else { 0 },
+                sunset_pool_addr: sunset_addr.map(|a| a.to_raw_string()),
+                sunset_status: sunset_addr.map(|_| "SUNSET".to_string()),
+                sunset_successor_addr: None,
+                sunset_code_hash: sunset_addr.map(|_| "bb".repeat(32)),
+                sunset_deployed_at: sunset_addr.map(|_| 50),
+                successor_addr: None,
+                code_hash: "aa".repeat(32),
+                deployed_at: 100,
+                migration_deadline: 0,
+            }
+        };
+        RegistryTelemetry {
+            protocol_version: 2,
+            min_client_version: 1,
+            guardian_addr: aegis_core::TonAddress::zero().to_raw_string(),
+            oracle_addr: aegis_core::TonAddress::zero().to_raw_string(),
+            wton_master_addr: aegis_core::TonAddress::zero().to_raw_string(),
+            entry_count: 3,
+            updated_at: 100,
+            markets: vec![
+                mk(0, active[0], sunset_market0),
+                mk(1, active[1], None),
+                mk(2, active[2], None),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn positions_api_computes_is_sunset_from_registry_sunset_pools() {
+        use aegis_core::ton::discovery::DiscoveredPosition;
+        use aegis_core::TonAddress;
+        let (app, state) = test_app(vec!["https://app.example.com"], 1_000.0, 100);
+        let active_pool = TonAddress::new(0, [0x71u8; 32]);
+        let sunset_pool = TonAddress::new(0, [0x72u8; 32]);
+        let owner_addr = TonAddress::new(0, [0x31u8; 32]);
+        let owner = owner_addr.to_raw_string();
+        let discovered_owner_addr = TonAddress::new(0, [0x32u8; 32]);
+        let discovered_owner = discovered_owner_addr.to_raw_string();
+        let active_pos = TonAddress::new(0, [0x81u8; 32]).to_raw_string();
+        let sunset_pos = TonAddress::new(0, [0x82u8; 32]).to_raw_string();
+        let discovered_pos = TonAddress::new(0, [0x83u8; 32]).to_raw_string();
+        {
+            let mut s = state.state.write().unwrap();
+            s.accounts.clear();
+            s.registry = Some(server_registry_with_sunset(
+                [
+                    active_pool,
+                    TonAddress::new(0, [0x73u8; 32]),
+                    TonAddress::new(0, [0x74u8; 32]),
+                ],
+                Some(sunset_pool),
+            ));
+            let mut active_rec = market_position_record(0, false, &active_pos);
+            active_rec.pool_address = active_pool.to_raw_string();
+            active_rec.is_sunset = false;
+            let mut sunset_rec = market_position_record(0, false, &sunset_pos);
+            sunset_rec.pool_address = sunset_pool.to_raw_string();
+            // Simulate a stale persisted false; API must recompute from registry.
+            sunset_rec.is_sunset = false;
+            s.accounts.insert(
+                owner.clone(),
+                UserAccountRecord {
+                    address: owner_addr.to_friendly(false, false),
+                    xmss_height: 0,
+                    xmss_root_hex: String::new(),
+                    network_id: None,
+                    tep911_backup_hash: None,
+                    slots: Vec::new(),
+                    positions: vec![active_rec, sunset_rec],
+                },
+            );
+            s.discovery.positions.push(DiscoveredPosition {
+                market_id: 0,
+                position_address: discovered_pos.clone(),
+                pool_address: sunset_pool.to_raw_string(),
+                owner: Some(discovered_owner.clone()),
+                last_seen_lt: 1,
+                first_seen_ts: 1,
+                last_seen_ts: 1,
+            });
+        }
+        let (status, body) = get_json(&app, &format!("/api/v1/positions/{owner}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let positions = body["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 2);
+        let find = |positions: &[serde_json::Value], pool: &str, pos: &str| {
+            positions
+                .iter()
+                .find(|p| p["poolAddress"] == pool && p["positionAddress"] == pos)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            find(positions, &active_pool.to_raw_string(), &active_pos)["isSunset"],
+            false
+        );
+        assert_eq!(
+            find(positions, &sunset_pool.to_raw_string(), &sunset_pos)["isSunset"],
+            true
+        );
+
+        // Discovered-only account also reports isSunset from registry sunset pools.
+        let (status, body) = get_json(&app, &format!("/api/v1/positions/{discovered_owner}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let positions = body["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0]["positionAddress"], discovered_pos);
+        assert_eq!(positions[0]["poolAddress"], sunset_pool.to_raw_string());
+        assert_eq!(positions[0]["isSunset"], true);
+
+        let (status, body) = get_json(&app, "/api/v1/markets/0/positions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 3);
+        let positions = body["positions"].as_array().unwrap();
+        for pos in positions {
+            let expected = pos["poolAddress"] == sunset_pool.to_raw_string();
+            assert_eq!(pos["isSunset"], expected, "{pos}");
         }
     }
 }

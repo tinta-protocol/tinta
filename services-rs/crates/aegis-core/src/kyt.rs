@@ -55,6 +55,10 @@ pub const KYT_PROVIDER_UNAVAILABLE_CLOSED_REASON: &str =
     "KYT provider unavailable (fail-closed)";
 pub const KYT_PROVIDER_UNAVAILABLE_OPEN_REASON: &str =
     "KYT provider unavailable (fail-open)";
+/// Stable client-facing reason when `local_denylist` is enabled with 0 loaded
+/// entries: screening is unavailable and must fail closed, never allow.
+pub const KYT_EMPTY_DENYLIST_CLOSED_REASON: &str =
+    "KYT local denylist is empty (fail-closed)";
 
 const CHAINALYSIS_DEFAULT_BASE_URL: &str = "https://api.chainalysis.com";
 const TRM_DEFAULT_BASE_URL: &str = "https://api.trmlabs.com";
@@ -1542,6 +1546,24 @@ impl KytGateway {
         }
         let provider_kind = self.provider.kind();
         let provider_name = provider_kind.as_str().to_string();
+        // P1-5: an enabled local_denylist with 0 entries has no screening data.
+        // Fail closed (unavailable) instead of reporting every address as clear.
+        if provider_kind == KytProviderKind::LocalDenylist
+            && self.provider.denylist_entry_count().unwrap_or(0) == 0
+        {
+            let result = KytScreenResult {
+                address: canonical.clone(),
+                allowed: false,
+                risk_level: KytRiskLevel::Unavailable,
+                categories: vec!["provider_unavailable".to_string()],
+                provider: provider_name,
+                screened_at: now_sec,
+                cached: false,
+                reason: KYT_EMPTY_DENYLIST_CLOSED_REASON.to_string(),
+            };
+            self.cache_insert(canonical, result.clone(), now_sec);
+            return Ok(result);
+        }
         let result = match self.provider.lookup(&canonical).await {
             Ok(verdict) => {
                 let allowed = self.verdict_allowed(&verdict);
@@ -1851,14 +1873,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_denylist_blank_path_is_empty_and_safe() {
+    async fn local_denylist_blank_path_fails_closed_unavailable() {
         let config = KytConfig::default();
         let gateway = KytGateway::new(config, Arc::new(MockHttp::new(vec![]))).unwrap();
+        assert!(!gateway.is_ready());
+        assert_eq!(gateway.denylist_entry_count(), 0);
         let result = gateway.screen(CLEAN_ADDR).await.unwrap();
-        assert!(result.allowed);
-        assert_eq!(result.risk_level, KytRiskLevel::Low);
+        assert!(!result.allowed);
+        assert_eq!(result.risk_level, KytRiskLevel::Unavailable);
+        assert_eq!(result.categories, vec!["provider_unavailable"]);
         assert_eq!(result.provider, "local_denylist");
+        assert_eq!(result.reason, KYT_EMPTY_DENYLIST_CLOSED_REASON);
         assert_eq!(gateway.cache_len(), 1);
+
+        // Offline default gateway (empty local denylist) is also fail-closed.
+        let offline = KytGateway::offline_empty();
+        assert!(!offline.is_ready());
+        let offline_result = offline.screen(CLEAN_ADDR).await.unwrap();
+        assert!(!offline_result.allowed);
+        assert_eq!(offline_result.risk_level, KytRiskLevel::Unavailable);
+        assert_eq!(offline_result.provider, "local_denylist");
+        assert_eq!(offline_result.reason, KYT_EMPTY_DENYLIST_CLOSED_REASON);
+
+        // A populated local denylist still clears non-listed addresses.
+        let dir = tempdir().unwrap();
+        let populated = local_gateway(dir.path());
+        assert!(populated.is_ready());
+        let clear = populated.screen(CLEAN_ADDR).await.unwrap();
+        assert!(clear.allowed);
+        assert_eq!(clear.risk_level, KytRiskLevel::Low);
     }
 
     #[tokio::test]

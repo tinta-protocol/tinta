@@ -13,6 +13,7 @@
 import { canonicalizeTonAddress } from '../walletAdapter';
 
 export type OnchainNetwork = 'mainnet' | 'testnet';
+export type OnchainActionDirection = 'inflow' | 'outflow' | 'liquidation' | 'neutral';
 
 export interface OnchainHistoryEntry {
   eventId: string;
@@ -23,6 +24,11 @@ export interface OnchainHistoryEntry {
   pending: boolean;
   txHash: string;
   explorerUrl: string;
+  direction: OnchainActionDirection;
+  amountNum: number | null;
+  tokenSymbol: string;
+  actorAddress: string;
+  actorExplorerUrl: string;
 }
 
 export interface OnchainHistoryFetchResult {
@@ -78,6 +84,30 @@ export function tonviewerTxUrl(network: OnchainNetwork, hash: string): string {
   return `${host}/transaction/${encodeURIComponent(hash)}`;
 }
 
+export function tonviewerAddressUrl(network: OnchainNetwork, address: string): string {
+  const trimmed = asString(address);
+  if (!trimmed) return '';
+  const host = network === 'testnet' ? 'https://testnet.tonviewer.com' : 'https://tonviewer.com';
+  return `${host}/address/${encodeURIComponent(trimmed)}`;
+}
+
+const ACTION_DIRECTION_BY_LABEL: Readonly<Record<string, OnchainActionDirection>> = {
+  supply: 'inflow',
+  'deposit collateral': 'inflow',
+  repay: 'inflow',
+  'withdraw supply': 'outflow',
+  'withdraw collateral': 'outflow',
+  borrow: 'outflow',
+  'borrow request': 'outflow',
+  'emergency exit': 'outflow',
+  liquidation: 'liquidation',
+};
+
+export function classifyOnchainActionDirection(actionLabel: string): OnchainActionDirection {
+  const key = asString(actionLabel).toLowerCase().replace(/\s+/g, ' ');
+  return ACTION_DIRECTION_BY_LABEL[key] ?? 'neutral';
+}
+
 function normalizeCursor(value: unknown): string {
   if (typeof value === 'number') {
     return Number.isFinite(value) && value > 0 ? String(Math.trunc(value)) : '';
@@ -129,8 +159,24 @@ function normalizeOpcode(raw: unknown): string {
   }
 }
 
+function normalizeTokenDecimals(decimalsRaw: unknown): number {
+  const decimalsNum =
+    typeof decimalsRaw === 'number'
+      ? decimalsRaw
+      : typeof decimalsRaw === 'string'
+        ? Number(decimalsRaw)
+        : 9;
+  return Number.isInteger(decimalsNum) && decimalsNum >= 0 && decimalsNum <= 18 ? decimalsNum : 9;
+}
+
+function normalizeRawTokenAmountString(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  return '';
+}
+
 function formatRawTokenAmount(raw: unknown, decimalsRaw: unknown): string {
-  const rawStr = typeof raw === 'string' ? raw.trim() : typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : '';
+  const rawStr = normalizeRawTokenAmountString(raw);
   if (!/^[0-9]+$/.test(rawStr)) return '';
   let amount: bigint;
   try {
@@ -139,8 +185,7 @@ function formatRawTokenAmount(raw: unknown, decimalsRaw: unknown): string {
     return '';
   }
   if (amount === 0n) return '';
-  const decimalsNum = typeof decimalsRaw === 'number' ? decimalsRaw : typeof decimalsRaw === 'string' ? Number(decimalsRaw) : 9;
-  const decimals = Number.isInteger(decimalsNum) && decimalsNum >= 0 && decimalsNum <= 18 ? decimalsNum : 9;
+  const decimals = normalizeTokenDecimals(decimalsRaw);
   const universe = 10n ** BigInt(decimals);
   const whole = amount / universe;
   const frac = amount % universe;
@@ -148,6 +193,38 @@ function formatRawTokenAmount(raw: unknown, decimalsRaw: unknown): string {
   const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   if (!fracStr) return whole === 0n ? '<0.0001' : wholeStr;
   return `${wholeStr}.${fracStr}`;
+}
+
+/**
+ * Parse a raw integer base-unit token amount into a finite positive JS number.
+ * Returns null for zero, malformed, unknown-decimal or non-finite values.
+ */
+export function parseRawTokenNumber(raw: unknown, decimalsRaw: unknown): number | null {
+  const rawStr = normalizeRawTokenAmountString(raw);
+  if (!/^[0-9]+$/.test(rawStr)) return null;
+  let amount: bigint;
+  try {
+    amount = BigInt(rawStr);
+  } catch {
+    return null;
+  }
+  if (amount <= 0n) return null;
+  const decimals = normalizeTokenDecimals(decimalsRaw);
+  const universe = 10n ** BigInt(decimals);
+  const whole = amount / universe;
+  const frac = amount % universe;
+  const fracStr = decimals > 0 ? frac.toString().padStart(decimals, '0') : '';
+  const decimalText = fracStr ? `${whole.toString()}.${fracStr}` : whole.toString();
+  const value = Number(decimalText);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function normalizeDisplayTokenSymbol(symbol: unknown): string {
+  const trimmed = asString(symbol);
+  if (!trimmed) return '';
+  const upper = trimmed.toUpperCase();
+  if (upper === 'TON' || upper === 'WTON') return 'GRAM';
+  return trimmed;
 }
 
 function resolveJettonSymbol(
@@ -159,11 +236,11 @@ function resolveJettonSymbol(
   if (address) {
     const colMaster = normalizeAddressKey(market.colJettonMaster);
     const loanMaster = normalizeAddressKey(market.loanJettonMaster);
-    if (colMaster && address === colMaster) return market.colSymbol;
-    if (loanMaster && address === loanMaster) return market.loanSymbol;
+    if (colMaster && address === colMaster) return normalizeDisplayTokenSymbol(market.colSymbol);
+    if (loanMaster && address === loanMaster) return normalizeDisplayTokenSymbol(market.loanSymbol);
   }
   const sym = asString(jettonSymbol);
-  if (sym && !/^unknown token/i.test(sym)) return sym.toUpperCase() === 'TON' ? 'GRAM' : sym;
+  if (sym && !/^unknown token/i.test(sym)) return normalizeDisplayTokenSymbol(sym);
   return '';
 }
 
@@ -204,6 +281,103 @@ function extractActionLabel(actions: unknown[]): string {
   return '';
 }
 
+function extractPrimaryAmount(
+  actions: unknown[],
+  market: OnchainMarketMeta
+): { amountNum: number | null; tokenSymbol: string } {
+  let fallbackSymbol = '';
+  for (const action of actions) {
+    if (!isRecord(action)) continue;
+    const kind = asString(action.type);
+    if (kind !== 'JettonMint' && kind !== 'JettonTransfer') continue;
+    const payload = action[kind];
+    if (!isRecord(payload)) continue;
+    const jetton = isRecord(payload.jetton) ? payload.jetton : {};
+    const symbol = normalizeDisplayTokenSymbol(
+      resolveJettonSymbol(jetton.address, jetton.symbol, market)
+    );
+    if (!fallbackSymbol && symbol) fallbackSymbol = symbol;
+    const amountText = formatRawTokenAmount(payload.amount, jetton.decimals);
+    if (!amountText) continue;
+    return {
+      amountNum: parseRawTokenNumber(payload.amount, jetton.decimals),
+      tokenSymbol: symbol,
+    };
+  }
+  return { amountNum: null, tokenSymbol: fallbackSymbol };
+}
+
+function readPartyAddress(party: unknown): string {
+  if (typeof party === 'string') return party.trim();
+  if (!isRecord(party)) return '';
+  return asString(party.address);
+}
+
+function extractActorAddress(actions: unknown[], poolAddress?: string): string {
+  const poolKey = normalizeAddressKey(poolAddress);
+  const contractKeys = new Set<string>();
+  const jettonWalletKeys = new Set<string>();
+  const executorCandidates: string[] = [];
+  const humanCandidates: string[] = [];
+  const pushHuman = (address: string): void => {
+    if (address) humanCandidates.push(address);
+  };
+
+  for (const action of actions) {
+    if (!isRecord(action)) continue;
+    const execPayload = isRecord(action.SmartContractExec) ? action.SmartContractExec : null;
+    if (execPayload) {
+      const contract = readPartyAddress(execPayload.contract);
+      if (contract) contractKeys.add(normalizeAddressKey(contract));
+      const executor = readPartyAddress(execPayload.executor);
+      if (executor) executorCandidates.push(executor);
+      pushHuman(readPartyAddress(execPayload.initiator));
+    }
+    const transferPayload = isRecord(action.JettonTransfer) ? action.JettonTransfer : null;
+    if (transferPayload) {
+      pushHuman(readPartyAddress(transferPayload.sender));
+      pushHuman(readPartyAddress(transferPayload.initiator));
+      const senderWallet = readPartyAddress(transferPayload.sender_jetton_wallet);
+      if (senderWallet) jettonWalletKeys.add(normalizeAddressKey(senderWallet));
+      const recipientWallet = readPartyAddress(transferPayload.recipient_jetton_wallet);
+      if (recipientWallet) jettonWalletKeys.add(normalizeAddressKey(recipientWallet));
+    }
+    const mintPayload = isRecord(action.JettonMint) ? action.JettonMint : null;
+    if (mintPayload) {
+      pushHuman(readPartyAddress(mintPayload.recipient));
+      pushHuman(readPartyAddress(mintPayload.initiator));
+    }
+    const tonPayload = isRecord(action.TonTransfer) ? action.TonTransfer : null;
+    if (tonPayload) {
+      pushHuman(readPartyAddress(tonPayload.sender));
+      pushHuman(readPartyAddress(tonPayload.initiator));
+    }
+    pushHuman(readPartyAddress(action.initiator));
+  }
+
+  const isSkipped = (key: string): boolean => {
+    if (!key) return true;
+    if (poolKey && key === poolKey) return true;
+    if (contractKeys.has(key)) return true;
+    if (jettonWalletKeys.has(key)) return true;
+    return false;
+  };
+
+  // Prefer a human-looking executor (existing behavior), but skip pool-owned
+  // contracts / executor self-calls so a human sender/initiator can win.
+  for (const candidate of executorCandidates) {
+    const key = normalizeAddressKey(candidate);
+    if (isSkipped(key)) continue;
+    return candidate;
+  }
+  for (const candidate of humanCandidates) {
+    const key = normalizeAddressKey(candidate);
+    if (isSkipped(key)) continue;
+    return candidate;
+  }
+  return '';
+}
+
 function extractTxHash(event: Record<string, unknown>, actions: unknown[]): string {
   for (const action of actions) {
     if (!isRecord(action)) continue;
@@ -220,7 +394,8 @@ function extractTxHash(event: Record<string, unknown>, actions: unknown[]): stri
 export function parseTonApiHistoryEvents(
   raw: unknown,
   market: OnchainMarketMeta,
-  network: OnchainNetwork
+  network: OnchainNetwork,
+  poolAddress?: string
 ): OnchainHistoryEntry[] {
   if (!isRecord(raw)) return [];
   const eventsRaw = raw.events;
@@ -247,6 +422,8 @@ export function parseTonApiHistoryEvents(
       !pending &&
       actions.every((a) => !isRecord(a) || asString(a.status).toLowerCase() === 'ok');
     const amountText = extractAmountText(actions, market);
+    const primaryAmount = extractPrimaryAmount(actions, market);
+    const actorAddress = extractActorAddress(actions, poolAddress);
     out.push({
       eventId,
       timestampSec,
@@ -256,6 +433,11 @@ export function parseTonApiHistoryEvents(
       pending,
       txHash,
       explorerUrl: tonviewerTxUrl(network, txHash),
+      direction: classifyOnchainActionDirection(actionLabel),
+      amountNum: primaryAmount.amountNum,
+      tokenSymbol: primaryAmount.tokenSymbol,
+      actorAddress,
+      actorExplorerUrl: actorAddress ? tonviewerAddressUrl(network, actorAddress) : '',
     });
   }
   out.sort((a, b) => b.timestampSec - a.timestampSec);
@@ -316,7 +498,7 @@ export async function fetchTonApiMarketHistoryResult(
       if (!isRecord(json) || !Array.isArray(json.events)) return partialOrError();
       pagesFetched += 1;
       rawEventCount += json.events.length;
-      for (const entry of parseTonApiHistoryEvents(json, options.market, options.network)) {
+      for (const entry of parseTonApiHistoryEvents(json, options.market, options.network, pool)) {
         if (seen.has(entry.eventId)) continue;
         seen.add(entry.eventId);
         collected.push(entry);

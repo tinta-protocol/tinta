@@ -28,7 +28,11 @@ import {
   type UserPositionRecord,
 } from '../apiClient';
 import { newKeystorePasswordError } from '../passwordPolicy';
-import { fetchLiveMarketPrices, type LiveMarketPricesSnapshot } from '../livePrices';
+import {
+  fetchLiveMarketPrices,
+  type LiveMarketPricesSnapshot,
+  type WalletTokenBalances,
+} from '../livePrices';
 import {
   getKytDisclaimer,
   getKytDisplayStatus,
@@ -76,7 +80,8 @@ import {
   TX_ACTION_LABELS,
   convertAssetsToShares,
   getTxMarketConfig,
-  isDeterministicUserPositionPlaceholder,
+  isPlaceholderAddress,
+  isTonConnectChainMismatch,
   validateActionPreSign,
   type BuiltTransaction,
   type TxAction,
@@ -103,6 +108,7 @@ import {
   parseIndexedUnits,
   shortAddr,
 } from './format';
+import type { SwapViewState } from './swapView';
 import type { UiLang } from './i18n';
 import {
   badge,
@@ -159,6 +165,23 @@ function tonConnectChainMismatchMessage(ctx: SettingsPanelsContext): string | nu
   return null;
 }
 
+function migrationBuildChainMismatchMessage(ctx: SettingsPanelsContext): string | null {
+  if (ctx.state.mode === 'demo') return null;
+  const connectedChain = ctx.walletConnectedChain ? ctx.walletConnectedChain() : null;
+  if (
+    isTonConnectChainMismatch({
+      connectedChain,
+      expectedNetworkId: ctx.currentNetworkId(),
+    })
+  ) {
+    return ctx.tr(
+      'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+      'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+    );
+  }
+  return null;
+}
+
 export type SettingsTab = 'network' | 'pq' | 'oracle' | 'migration';
 export type VaultLeftTab = 'key' | 'backup';
 export type VaultRightTab = 'devices' | 'signature' | 'dev';
@@ -196,6 +219,8 @@ export interface SettingsPanelState {
   loading: boolean;
   livePrices: LiveMarketPricesSnapshot | null;
   accountError: string | null;
+  accountNotice?: string | null;
+  walletBalances?: WalletTokenBalances | null;
   customUrl: string;
   client: IndexerClient;
   registry: ProtocolRegistryResponse | null;
@@ -204,6 +229,8 @@ export interface SettingsPanelState {
   health: HealthResponse | null;
   unlockedKeystore: AegisPqKeystoreV1 | null;
   hasStoredKeystore: boolean;
+  confirmOverwriteKeystore?: boolean;
+  confirmOverwriteImport?: boolean;
   ksStatus: string;
   ksStatusKind: 'info' | 'ok' | 'error';
   busy: string | null;
@@ -232,6 +259,8 @@ export interface SettingsPanelState {
   migrationStep2Amount: string;
   migrationStep1: MigrationTxResult | null;
   migrationStep2: MigrationTxResult | null;
+  migrationStep1Sent?: boolean;
+  migrationStep2Sent?: boolean;
   migrationError: string | null;
   recipientInput: string;
   userPositionAddressInput: string;
@@ -242,6 +271,7 @@ export interface SettingsPanelState {
   inlinePqPrompt: boolean;
   account: UserAccountRecord | null;
   selectedMarketId: number;
+  swap?: SwapViewState;
   localLedger?: LocalTestLedgerState;
   lastTxSent?: boolean;
   localTestApplied?: boolean;
@@ -314,6 +344,7 @@ export interface SettingsPanelsContext {
   setDevModeUnlocked?(unlocked: boolean): void;
   devModeAvailable?(): boolean;
   connectDemoWallet?(): void;
+  disconnectDemoWallet?(): void;
   resetTestBalances?(): void;
   refreshNetworkData?(): void;
 }
@@ -614,13 +645,54 @@ function buildKeyTabContent(ctx: SettingsPanelsContext): HTMLElement[] {
       'click',
       readPasswordAndRun(passwordInput, (pw) => ctx.unlockKeystore(pw))
     );
-    const btnCreate = button(t('fig02_create_again'), 'text-toggle', 'btn-keystore-create');
-    btnCreate.disabled = state.busy !== null;
-    btnCreate.addEventListener(
-      'click',
-      readPasswordAndRun(passwordInput, (pw) => ctx.createEncryptedKeystore(pw))
-    );
-    vaultActions.append(btnUnlock, btnCreate);
+    vaultActions.append(btnUnlock);
+    if (state.confirmOverwriteKeystore === true) {
+      const warning = el(
+        'div',
+        'status-line error keystore-overwrite-warning',
+        ctx.tr(
+          'В локальном хранилище уже есть PQ-keystore. Создание нового перезапишет его и сбросит выделение WOTS-листьев — сначала убедитесь, что резервная копия сохранена.',
+          'A stored PQ keystore already exists. Creating a new one overwrites it and resets WOTS leaf allocation — make sure you have a backup first.'
+        )
+      );
+      warning.id = 'keystore-overwrite-warning';
+      const confirmBtn = button(
+        ctx.tr('Подтвердить перезапись', 'Confirm overwrite'),
+        'btn-glass sm danger',
+        'btn-keystore-create-confirm'
+      );
+      confirmBtn.disabled = state.busy !== null;
+      confirmBtn.addEventListener(
+        'click',
+        readPasswordAndRun(passwordInput, (pw) => {
+          void ctx.createEncryptedKeystore(pw);
+        })
+      );
+      const cancelBtn = button(
+        ctx.tr('Отмена', 'Cancel'),
+        'btn ghost sm',
+        'btn-keystore-create-cancel'
+      );
+      cancelBtn.disabled = state.busy !== null;
+      cancelBtn.addEventListener('click', () => {
+        state.confirmOverwriteKeystore = false;
+        ctx.rerender();
+      });
+      vaultActions.append(warning, confirmBtn, cancelBtn);
+    } else {
+      const btnCreate = button(t('fig02_create_again'), 'text-toggle', 'btn-keystore-create');
+      btnCreate.disabled = state.busy !== null;
+      btnCreate.addEventListener('click', () => {
+        state.confirmOverwriteKeystore = true;
+        state.ksStatus = ctx.tr(
+          'Подтвердите перезапись существующего PQ-keystore.',
+          'Confirm overwriting the existing PQ keystore.'
+        );
+        state.ksStatusKind = 'info';
+        ctx.rerender();
+      });
+      vaultActions.append(btnCreate);
+    }
   } else {
     const btnCreate = button(t('fig02_create'), 'btn-ceramic', 'btn-keystore-create');
     btnCreate.disabled = state.busy !== null;
@@ -681,13 +753,57 @@ function buildBackupTabContent(ctx: SettingsPanelsContext): HTMLElement[] {
   parts.push(importArea);
 
   const importRow = el('div', 'row wrap');
-  const btnImport = button(t('fig02_backup_import'), 'btn-glass sm', 'btn-keystore-import');
-  btnImport.disabled = state.busy !== null;
-  btnImport.addEventListener(
-    'click',
-    readPasswordAndRun(passwordInput, (pw) => ctx.importKeystore(pw))
-  );
-  importRow.append(btnImport);
+  if (state.hasStoredKeystore && state.confirmOverwriteImport === true) {
+    const warning = el(
+      'div',
+      'status-line error keystore-overwrite-warning',
+      ctx.tr(
+        'В локальном хранилище уже есть PQ-keystore. Импорт перезапишет его и сбросит выделение WOTS-листьев.',
+        'A stored PQ keystore already exists. Importing will overwrite it and reset WOTS leaf allocation.'
+      )
+    );
+    warning.id = 'keystore-overwrite-import-warning';
+    const confirmBtn = button(
+      ctx.tr('Подтвердить перезапись', 'Confirm overwrite'),
+      'btn-glass sm danger',
+      'btn-keystore-import-confirm'
+    );
+    confirmBtn.disabled = state.busy !== null;
+    confirmBtn.addEventListener(
+      'click',
+      readPasswordAndRun(passwordInput, (pw) => {
+        void ctx.importKeystore(pw);
+      })
+    );
+    const cancelBtn = button(
+      ctx.tr('Отмена', 'Cancel'),
+      'btn ghost sm',
+      'btn-keystore-import-cancel'
+    );
+    cancelBtn.disabled = state.busy !== null;
+    cancelBtn.addEventListener('click', () => {
+      state.confirmOverwriteImport = false;
+      ctx.rerender();
+    });
+    importRow.append(warning, confirmBtn, cancelBtn);
+  } else {
+    const btnImport = button(t('fig02_backup_import'), 'btn-glass sm', 'btn-keystore-import');
+    btnImport.disabled = state.busy !== null;
+    btnImport.addEventListener('click', () => {
+      if (state.hasStoredKeystore) {
+        state.confirmOverwriteImport = true;
+        state.ksStatus = ctx.tr(
+          'Подтвердите перезапись существующего PQ-keystore импортом.',
+          'Confirm overwriting the existing PQ keystore with the imported backup.'
+        );
+        state.ksStatusKind = 'info';
+        ctx.rerender();
+        return;
+      }
+      readPasswordAndRun(passwordInput, (pw) => ctx.importKeystore(pw))();
+    });
+    importRow.append(btnImport);
+  }
   parts.push(importRow);
   return parts;
 }
@@ -1360,16 +1476,23 @@ function buildMigrationSectionElement(ctx: SettingsPanelsContext): HTMLElement {
     step2Amount: state.migrationStep2Amount,
     step1Result: state.migrationStep1,
     step2Result: state.migrationStep2,
+    step1Sent: state.migrationStep1Sent === true,
+    step2Sent: state.migrationStep2Sent === true,
     tonConnectReady: ctx.tonConnectReady,
     error: state.migrationError,
     kytScreening: state.kytScreening,
     lang: state.lang,
     nowMs: Date.now(),
     callbacks: {
-      onSelectMarket: (marketId) => ctx.handleSelectMigrationMarket(marketId),
+      onSelectMarket: (marketId) => {
+        state.migrationStep1Sent = false;
+        state.migrationStep2Sent = false;
+        ctx.handleSelectMigrationMarket(marketId);
+      },
       onStep1AssetChange: (asset) => {
         state.migrationStep1Asset = asset;
         state.migrationStep1 = null;
+        state.migrationStep1Sent = false;
         state.migrationError = null;
         ctx.rerender();
       },
@@ -1382,6 +1505,7 @@ function buildMigrationSectionElement(ctx: SettingsPanelsContext): HTMLElement {
       onStep2AssetChange: (asset) => {
         state.migrationStep2Asset = asset;
         state.migrationStep2 = null;
+        state.migrationStep2Sent = false;
         state.migrationError = null;
         ctx.rerender();
       },
@@ -1490,6 +1614,24 @@ export async function actionCreateEncryptedKeystore(
     ctx.rerender();
     return;
   }
+  let storedExists = state.hasStoredKeystore;
+  try {
+    if (ctx.keystoreVault.loadKeystore() !== null) storedExists = true;
+  } catch {
+    storedExists = true;
+  }
+  if (storedExists && state.confirmOverwriteKeystore !== true) {
+    state.hasStoredKeystore = true;
+    state.confirmOverwriteKeystore = true;
+    state.ksStatus = ctx.tr(
+      'В локальном хранилище уже есть PQ-keystore. Подтвердите перезапись или отмените.',
+      'A stored PQ keystore already exists. Confirm overwrite or cancel.'
+    );
+    state.ksStatusKind = 'info';
+    ctx.rerender();
+    return;
+  }
+  state.confirmOverwriteKeystore = false;
   state.busy = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatus = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatusKind = 'info';
@@ -1623,6 +1765,24 @@ export async function actionImportKeystore(
     ctx.rerender();
     return;
   }
+  let storedExists = state.hasStoredKeystore;
+  try {
+    if (ctx.keystoreVault.loadKeystore() !== null) storedExists = true;
+  } catch {
+    storedExists = true;
+  }
+  if (storedExists && state.confirmOverwriteImport !== true) {
+    state.hasStoredKeystore = true;
+    state.confirmOverwriteImport = true;
+    state.ksStatus = ctx.tr(
+      'В локальном хранилище уже есть PQ-keystore. Подтвердите перезапись импортом или отмените.',
+      'A stored PQ keystore already exists. Confirm overwrite on import or cancel.'
+    );
+    state.ksStatusKind = 'info';
+    ctx.rerender();
+    return;
+  }
+  state.confirmOverwriteImport = false;
   state.busy = 'Importing and re-encrypting keystore…';
   ctx.rerender();
   try {
@@ -1843,6 +2003,14 @@ function migrationJettonMetadataFor(
 export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Promise<void> {
   const { state } = ctx;
   if (state.busy) return;
+  state.migrationStep1Sent = false;
+  const chainMismatch = migrationBuildChainMismatchMessage(ctx);
+  if (chainMismatch) {
+    state.migrationStep1 = null;
+    state.migrationError = chainMismatch;
+    ctx.rerender();
+    return;
+  }
   state.migrationError = null;
   state.migrationStep1 = null;
   const market = currentUpgradeMarketRawFor(ctx);
@@ -1854,9 +2022,10 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
     ctx.rerender();
     return;
   }
+  const liveMode = state.mode !== 'demo';
   let verified;
   try {
-    verified = verifyRegistryMarket(market);
+    verified = verifyRegistryMarket(market, { liveMode });
   } catch (err) {
     state.migrationError = errorMessage(
       err,
@@ -1889,7 +2058,6 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
   }
   const recipientRaw = state.recipientInput.trim() || owner;
   const actors = [owner, recipientRaw];
-  const liveMode = state.mode !== 'demo';
   state.busy = ctx.tr('Проверка KYT…', 'KYT screening…');
   ctx.rerender();
   try {
@@ -1912,9 +2080,9 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               'No indexed V1 UserPosition found for the verified V1 sunset pool — refresh positions or connect the V1 owner wallet; never targeting the V2 UserPosition.';
             return;
           }
-          if (isDeterministicUserPositionPlaceholder(v1UserPos, market.marketId)) {
+          if (isPlaceholderAddress(v1UserPos)) {
             state.migrationError =
-              'Deterministic UserPosition placeholder 0xb0… is forbidden in Live Mode migration exits.';
+              'Placeholder/demo V1 UserPosition address is forbidden in Live Mode migration exits.';
             return;
           }
         }
@@ -1978,6 +2146,9 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               demoMode: !liveMode,
               liveMode,
               kytAllowed: true,
+              ...(state.unlockedKeystore
+                ? { signatureHeight: state.unlockedKeystore.public.height }
+                : {}),
               ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
               ...jettonMeta,
             });
@@ -2054,6 +2225,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             validUntil,
             oracleDualProof: proofCell ?? null,
             networkId,
+            signatureHeight: keystore.public.height,
             ...(v1UserPos ? { v1UserPositionAddress: v1UserPos } : {}),
             preview: true,
           };
@@ -2145,6 +2317,14 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
 export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Promise<void> {
   const { state } = ctx;
   if (state.busy) return;
+  state.migrationStep2Sent = false;
+  const chainMismatch = migrationBuildChainMismatchMessage(ctx);
+  if (chainMismatch) {
+    state.migrationStep2 = null;
+    state.migrationError = chainMismatch;
+    ctx.rerender();
+    return;
+  }
   state.migrationError = null;
   state.migrationStep2 = null;
   const market = currentUpgradeMarketRawFor(ctx);
@@ -2152,6 +2332,17 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
     state.migrationError = ctx.tr(
       'В ProtocolRegistry нет доступного рынка V1 Sunset → V2 Active.',
       'No V1 Sunset → V2 Active market available in ProtocolRegistry.'
+    );
+    ctx.rerender();
+    return;
+  }
+  const liveMode = state.mode !== 'demo';
+  try {
+    verifyRegistryMarket(market, { liveMode });
+  } catch (err) {
+    state.migrationError = errorMessage(
+      err,
+      ctx.tr('Некорректный рынок миграции', 'Invalid migration market')
     );
     ctx.rerender();
     return;
@@ -2197,6 +2388,8 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
             amount: parsed,
             owner,
             recipient: recipientRaw,
+            demoMode: !liveMode,
+            liveMode,
             kytAllowed: true,
             ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
             ...jettonMeta,
@@ -2268,6 +2461,24 @@ export async function actionMigrationTonConnectSend(
     ctx.rerender();
     return;
   }
+  const liveMode = state.mode !== 'demo';
+  if (liveMode) {
+    const builtDestRaw = result.tx.destinationAddress?.toRawString() ?? '';
+    if (
+      isPlaceholderAddress(result.targetPoolAddr) ||
+      isPlaceholderAddress(result.destinationAddr) ||
+      isPlaceholderAddress(result.verified.v1PoolAddr) ||
+      isPlaceholderAddress(result.verified.v2PoolAddr) ||
+      (builtDestRaw.length > 0 && isPlaceholderAddress(builtDestRaw))
+    ) {
+      state.migrationError = ctx.tr(
+        'Адрес миграции не настроен в реестре (placeholder) — сборка, подпись и отправка в Live Mode остановлены.',
+        'Migration address is a placeholder/not configured — build, sign and send are blocked in Live Mode.'
+      );
+      ctx.rerender();
+      return;
+    }
+  }
   const recipient = state.recipientInput.trim() || owner;
   state.busy = ctx.tr(
     'Отправка миграции через TON Connect…',
@@ -2302,6 +2513,13 @@ export async function actionMigrationTonConnectSend(
           state.migrationError = chainMismatchNow;
           return;
         }
+        if (liveMode && isPlaceholderAddress(dest.address.toRawString())) {
+          state.migrationError = ctx.tr(
+            'Адрес миграции не настроен в реестре (placeholder) — отправка в Live Mode остановлена.',
+            'Migration destination is a placeholder/not configured — send is blocked in Live Mode.'
+          );
+          return;
+        }
         const networkId = built.pqMessage?.networkId ?? ctx.currentNetworkId();
         try {
           await sendFn(
@@ -2312,6 +2530,8 @@ export async function actionMigrationTonConnectSend(
               network: String(networkId),
             })
           );
+          if (step === 'step1') state.migrationStep1Sent = true;
+          else state.migrationStep2Sent = true;
           state.walletNotice = ctx.tr(
             `Миграция (${step === 'step1' ? 'шаг 1: выход' : 'шаг 2: депозит'}) отправлена через TON Connect (сеть ${networkId}).`,
             `Migration ${step === 'step1' ? 'Step 1 exit' : 'Step 2 deposit'} submitted via TON Connect (network ${networkId}).`
@@ -2706,7 +2926,7 @@ export const APP_UI_TEXT: Record<UiLang, Record<string, string>> = {
     "modal_hint_wrap": "Нативная сумма GRAM для обёртки 1:1 в wTON.",
     "modal_amount_disabled_ph": "Не требуется для claim_refund", "modal_exit_asset": "Актив Emergency Exit",
     "modal_claim_asset": "Актив claim_refund",
-    "modal_oneclick": "1-click: обернуть wTON и внести в Market 0 как обеспечение", "modal_kyt": "Проверка адреса",
+    "modal_oneclick": "1-click: Auto-wrap GRAM → wTON и внести в Market 0 как обеспечение", "modal_kyt": "Проверка адреса",
     "modal_reset": "Сбросить черновик", "panel_advanced": "Расширенные параметры",
     "modal_recipient": "Получатель / адрес onBehalf (опционально)", "modal_pool": "Адрес IsolatedPool",
     "modal_userpos": "Адрес UserPosition", "modal_userjetton": "Адрес jetton-кошелька пользователя",
@@ -2794,7 +3014,7 @@ export const APP_UI_TEXT: Record<UiLang, Record<string, string>> = {
     "modal_hint_wrap": "Native GRAM amount to wrap 1:1 into wTON.",
     "modal_amount_disabled_ph": "Not required for claim_refund", "modal_exit_asset": "Emergency Exit asset",
     "modal_claim_asset": "claim_refund asset",
-    "modal_oneclick": "1-click: wrap wTON and deposit into Market 0 as collateral", "modal_kyt": "Address check",
+    "modal_oneclick": "1-click: Auto-wrap GRAM → wTON and deposit into Market 0 as collateral", "modal_kyt": "Address check",
     "modal_reset": "Reset draft", "panel_advanced": "Advanced parameters",
     "modal_recipient": "Recipient / onBehalf address (optional)", "modal_pool": "IsolatedPool address",
     "modal_userpos": "UserPosition address", "modal_userjetton": "User jetton wallet address",
@@ -2868,6 +3088,7 @@ function setClientFailureFor(ctx: SettingsPanelsContext, err: unknown): void {
   state.registryError = null;
   state.account = null;
   state.accountError = null;
+  state.accountNotice = null;
   state.kytScreening = null;
   state.kytWidgetResult = null;
   state.kytError = null;
@@ -2969,6 +3190,7 @@ export async function actionFetchAccount(ctx: SettingsPanelsContext): Promise<vo
     if (state.client !== client) return;
     state.account = null;
     state.accountError = null;
+    state.accountNotice = null;
     return;
   }
   const localAccount =
@@ -2978,6 +3200,7 @@ export async function actionFetchAccount(ctx: SettingsPanelsContext): Promise<vo
     if (isStale()) return;
     state.account = localAccount;
     state.accountError = null;
+    state.accountNotice = null;
     return;
   }
   try {
@@ -2985,9 +3208,18 @@ export async function actionFetchAccount(ctx: SettingsPanelsContext): Promise<vo
     if (isStale()) return;
     state.account = account;
     state.accountError = null;
+    state.accountNotice = null;
   } catch (err) {
     if (isStale()) return;
-    if (err instanceof IndexerApiError && (err.status === 404 || err.code === 'not_found')) {
+    const apiCode = err instanceof IndexerApiError ? String(err.code ?? '') : '';
+    const noPositionError =
+      err instanceof IndexerApiError &&
+      (err.status === 404 ||
+        err.code === 'not_found' ||
+        apiCode === 'position_not_found' ||
+        /position_not_found/i.test(err.apiError ?? '') ||
+        /position_not_found/i.test(err.message ?? ''));
+    if (noPositionError) {
       const fallbackAccount =
         buildLocalTestAccountFallback(ctx, watched, client) ??
         (ctx.localTestAccountFor ? ctx.localTestAccountFor(watched) : null);
@@ -2995,17 +3227,22 @@ export async function actionFetchAccount(ctx: SettingsPanelsContext): Promise<vo
         if (isStale()) return;
         state.account = fallbackAccount;
         state.accountError = null;
+        state.accountNotice = null;
         return;
       }
     }
     if (isStale()) return;
     state.account = null;
-    if (err instanceof IndexerApiError && err.status === 404) {
-      state.accountError = ctx.tr(
-        'Индексированная позиция для этого адреса не найдена.',
-        'No indexed position found for this address.'
+    if (noPositionError) {
+      const notice = ctx.tr(
+        'Пока нет on-chain позиции — внесите обеспечение или займ, чтобы инициализировать.',
+        'No on-chain position yet — supply or deposit collateral to initialize.'
       );
+      state.accountError = null;
+      state.accountNotice = notice;
+      state.walletNotice = notice;
     } else {
+      state.accountNotice = null;
       state.accountError = errorMessage(
         err,
         ctx.tr('Не удалось загрузить позиции', 'Failed to load positions')
@@ -3268,10 +3505,15 @@ export async function actionRefreshLivePrices(ctx: SettingsPanelsContext): Promi
   if (livePricesFetchInFlight) return;
   if (ctx.state.mode === 'demo') return;
   if (shouldSkipLivePollFor(ctx)) return;
+  const startMode = ctx.state.mode;
+  const startClient = ctx.state.client;
   livePricesFetchInFlight = true;
   try {
     const snapshot = await fetchLiveMarketPrices();
     if (!snapshot) return;
+    const modeNow = String(ctx.state.mode);
+    if (modeNow === 'demo' || modeNow !== String(startMode)) return;
+    if (ctx.state.client !== startClient) return;
     if (ctx.state.livePrices?.fetchedAtSec === snapshot.fetchedAtSec) return;
     ctx.state.livePrices = snapshot;
     ctx.rerender();
@@ -3290,6 +3532,18 @@ export function actionApplyCustomUrl(ctx: SettingsPanelsContext): void {
   state.lastTxSent = false;
   state.localTestApplied = false;
   if (!state.devModeUnlocked || !isDevModeAllowed(ctx)) return;
+  const swap = state.swap;
+  if (swap) {
+    swap.quoteGeneration += 1;
+    swap.simulation = null;
+    swap.simulationError = null;
+    swap.simulationLoading = false;
+    swap.receipt = null;
+    swap.busy = false;
+    swap.quoteStatusNotice = null;
+    swap.quoteRefreshPending = false;
+  }
+  const wasDemo = state.mode === 'demo';
   // Keep the selected network/chain so a custom indexer URL never silently
   // masquerades as Mainnet (-239); when leaving demo, use the default network
   // resolution (safe Testnet fallback).
@@ -3297,10 +3551,15 @@ export function actionApplyCustomUrl(ctx: SettingsPanelsContext): void {
     state.mode === 'mainnet' || state.mode === 'testnet'
       ? state.mode
       : resolveDefaultNetworkMode();
+  if (wasDemo) {
+    ctx.disconnectDemoWallet?.();
+    state.walletBalances = null;
+  }
   state.livePrices = null;
   state.inlinePqPrompt = false;
   state.account = null;
   state.accountError = null;
+  state.accountNotice = null;
   state.kytScreening = null;
   state.kytWidgetResult = null;
   state.kytError = null;

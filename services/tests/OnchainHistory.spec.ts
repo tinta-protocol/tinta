@@ -1,9 +1,12 @@
 import { Address } from '@ton/core';
 import {
+  classifyOnchainActionDirection,
   fetchTonApiMarketHistory,
   fetchTonApiMarketHistoryResult,
   onchainMarketEventsUrl,
+  parseRawTokenNumber,
   parseTonApiHistoryEvents,
+  tonviewerAddressUrl,
 } from '../src/tma/src/app/onchainHistory';
 import {
   ensureOnchainMarketHistory,
@@ -478,5 +481,405 @@ describe('Onchain history mode and UI state', () => {
     const oldSec = Math.floor(new Date(2025, 0, 15, 9, 5, 0).getTime() / 1000);
     expect(formatOnchainEventTime(oldSec)).toBe('Jan 15 09:05');
     expect(formatOnchainEventTime(0)).toBe('—');
+  });
+
+  it('caps on-chain tape history to the latest 30 events', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: string[] = [];
+    const manyEvents = {
+      events: Array.from({ length: 40 }, (_, i) => supplyEvent(i + 1, 2000 - i)),
+      next_from: 0,
+    };
+    (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (input: unknown) => {
+      calls.push(String(input));
+      return jsonResponse(manyEvents);
+    }) as unknown as typeof fetch;
+    const pool = `0:${'7'.repeat(64)}`;
+    const ctx = {
+      state: {
+        mode: 'mainnet',
+        route: 'trade',
+        tradeBottomTab: 'history',
+        selectedMarketId: 0,
+      },
+      resolveSelectedPoolAddress: () => pool,
+      rerender: () => {},
+      tr: (_ru: string, en: string) => en,
+    } as unknown as TradeViewContext;
+    const market = {
+      marketId: 0,
+      colSymbol: 'GRAM',
+      loanSymbol: 'USDT',
+      colJettonMaster: MARKET.colJettonMaster,
+      loanJettonMaster: MARKET.loanJettonMaster,
+    } as never;
+    try {
+      ensureOnchainMarketHistory(ctx, market, true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(calls).toHaveLength(1);
+      const state = getOnchainMarketHistoryState(ctx, market);
+      expect(state.status).toBe('ready');
+      if (state.status === 'ready') {
+        expect(state.entries).toHaveLength(30);
+        expect(state.rawEventCount).toBe(40);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('Onchain lending tape enrichment', () => {
+  const pool = `0:${'7'.repeat(64)}`;
+  const user = `0:${'4'.repeat(64)}`;
+  const other = `0:${'5'.repeat(64)}`;
+
+  function tapeEvent(
+    id: string,
+    timestamp: number,
+    opcode: string,
+    options: { executor?: string; actions?: unknown[] } = {}
+  ): Record<string, unknown> {
+    const exec: Record<string, unknown> = { operation: opcode };
+    if (options.executor) exec.executor = { address: options.executor };
+    return {
+      event_id: id.repeat(64),
+      timestamp,
+      actions: [
+        {
+          type: 'SmartContractExec',
+          status: 'ok',
+          SmartContractExec: exec,
+          base_transactions: [id.repeat(64)],
+        },
+        ...(options.actions ?? []),
+      ],
+    };
+  }
+
+  it('classifies every lending action direction', () => {
+    for (const label of ['Supply', 'Deposit collateral', 'Repay']) {
+      expect(classifyOnchainActionDirection(label)).toBe('inflow');
+    }
+    for (const label of [
+      'Withdraw supply',
+      'Withdraw collateral',
+      'Borrow',
+      'Borrow request',
+      'Emergency exit',
+    ]) {
+      expect(classifyOnchainActionDirection(label)).toBe('outflow');
+    }
+    expect(classifyOnchainActionDirection('Liquidation')).toBe('liquidation');
+    for (const label of [
+      'Position init',
+      'Retry release',
+      'Recover lock',
+      'Claim refund',
+      '',
+      'Something else',
+    ]) {
+      expect(classifyOnchainActionDirection(label)).toBe('neutral');
+    }
+  });
+
+  it('builds tonviewer address URLs per network', () => {
+    const addr = `0:${'ab'.repeat(32)}`;
+    expect(tonviewerAddressUrl('mainnet', addr)).toBe(
+      `https://tonviewer.com/address/${encodeURIComponent(addr)}`
+    );
+    expect(tonviewerAddressUrl('testnet', addr)).toBe(
+      `https://testnet.tonviewer.com/address/${encodeURIComponent(addr)}`
+    );
+    expect(tonviewerAddressUrl('mainnet', '')).toBe('');
+    expect(tonviewerAddressUrl('testnet', '   ')).toBe('');
+  });
+
+  it('populates direction on parsed entries', () => {
+    const raw = {
+      events: [
+        tapeEvent('1', 300, '0xae200001', { executor: user }),
+        tapeEvent('2', 200, '0xae200040', { executor: user }),
+        tapeEvent('3', 100, '0xae200002', { executor: user }),
+      ],
+    };
+    const entries = parseTonApiHistoryEvents(raw, MARKET, 'mainnet', pool);
+    expect(entries.map((entry) => entry.actionLabel)).toEqual([
+      'Supply',
+      'Liquidation',
+      'Deposit collateral',
+    ]);
+    expect(entries.map((entry) => entry.direction)).toEqual(['inflow', 'liquidation', 'inflow']);
+  });
+
+  it('extracts actorAddress and actorExplorerUrl from actions while ignoring the pool address', () => {
+    const raw = {
+      events: [
+        // SmartContractExec.executor.address wins over other action parties.
+        tapeEvent('1', 600, '0xae200001', {
+          executor: user,
+          actions: [
+            {
+              type: 'JettonTransfer',
+              status: 'ok',
+              JettonTransfer: {
+                amount: '100000000',
+                sender: { address: other },
+                jetton: { address: MARKET.loanJettonMaster, decimals: 9, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+        // Pool executor is ignored; fall back to JettonTransfer.sender.address.
+        tapeEvent('2', 500, '0xae200001', {
+          executor: pool,
+          actions: [
+            {
+              type: 'JettonTransfer',
+              status: 'ok',
+              JettonTransfer: {
+                amount: '100000000',
+                sender: { address: user },
+                jetton: { address: MARKET.loanJettonMaster, decimals: 9, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+        // JettonMint.recipient.address when no executor or sender exists.
+        tapeEvent('3', 400, '0xae200002', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '200000000',
+                recipient: { address: other },
+                jetton: { address: MARKET.colJettonMaster, decimals: 9, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+        // Pool sender is skipped, then JettonMint.recipient.address is used.
+        tapeEvent('4', 300, '0xae200002', {
+          actions: [
+            {
+              type: 'JettonTransfer',
+              status: 'ok',
+              JettonTransfer: { amount: '1', sender: { address: pool }, jetton: { decimals: 9 } },
+            },
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: { amount: '2', recipient: { address: user }, jetton: { decimals: 9 } },
+            },
+          ],
+        }),
+        // TonTransfer.sender.address fallback.
+        tapeEvent('5', 200, '0xae200060', {
+          actions: [
+            {
+              type: 'TonTransfer',
+              status: 'ok',
+              TonTransfer: { amount: '100000000', sender: { address: other } },
+            },
+          ],
+        }),
+        // Only the pool itself appears: no actor chip.
+        tapeEvent('6', 100, '0xae200001', { executor: pool }),
+      ],
+    };
+    const entries = parseTonApiHistoryEvents(raw, MARKET, 'testnet', pool);
+    const byId = new Map(entries.map((entry) => [entry.eventId[0], entry]));
+    expect(byId.get('1')).toMatchObject({
+      actorAddress: user,
+      actorExplorerUrl: `https://testnet.tonviewer.com/address/${encodeURIComponent(user)}`,
+    });
+    expect(byId.get('2')).toMatchObject({
+      actorAddress: user,
+      actorExplorerUrl: `https://testnet.tonviewer.com/address/${encodeURIComponent(user)}`,
+    });
+    expect(byId.get('3')).toMatchObject({
+      actorAddress: other,
+      actorExplorerUrl: `https://testnet.tonviewer.com/address/${encodeURIComponent(other)}`,
+    });
+    expect(byId.get('4')!.actorAddress).toBe(user);
+    expect(byId.get('5')).toMatchObject({
+      actorAddress: other,
+      actorExplorerUrl: `https://testnet.tonviewer.com/address/${encodeURIComponent(other)}`,
+    });
+    expect(byId.get('6')).toMatchObject({ actorAddress: '', actorExplorerUrl: '' });
+
+    const mainnetEntries = parseTonApiHistoryEvents(raw, MARKET, 'mainnet', pool);
+    expect(mainnetEntries.find((entry) => entry.eventId[0] === '1')!.actorExplorerUrl).toBe(
+      `https://tonviewer.com/address/${encodeURIComponent(user)}`
+    );
+  });
+
+  it('excludes a friendly-form pool address and forwards poolAddress during fetch', async () => {
+    const friendlyPool = Address.parse(pool).toString({
+      bounceable: false,
+      urlSafe: true,
+      testOnly: false,
+    });
+    const raw = {
+      events: [
+        tapeEvent('9', 900, '0xae200001', {
+          executor: pool,
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '100000000',
+                recipient: { address: user },
+                jetton: { address: MARKET.loanJettonMaster, decimals: 9, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+      ],
+    };
+    const parsedDirect = parseTonApiHistoryEvents(raw, MARKET, 'mainnet', friendlyPool);
+    expect(parsedDirect[0]!.actorAddress).toBe(user);
+
+    const fetchImpl = (async () => jsonResponse(raw)) as unknown as typeof fetch;
+    const result = await fetchTonApiMarketHistoryResult({
+      network: 'testnet',
+      poolAddress: pool,
+      market: MARKET,
+      fetchImpl,
+    });
+    expect(result).not.toBeNull();
+    expect(result!.entries[0]!.actorAddress).toBe(user);
+    expect(result!.entries[0]!.actorExplorerUrl).toBe(
+      `https://testnet.tonviewer.com/address/${encodeURIComponent(user)}`
+    );
+  });
+
+  it('parses amountNum and normalized tokenSymbol for GRAM, USDT, tsTON and malformed values', () => {
+    const unknownMaster = `0:${'9'.repeat(64)}`;
+    const raw = {
+      events: [
+        // GRAM resolved via col master (unknown on-chain symbol).
+        tapeEvent('a', 700, '0xae200002', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '100000000',
+                jetton: { address: MARKET.colJettonMaster, decimals: 9, symbol: 'Unknown token' },
+              },
+            },
+          ],
+        }),
+        // USDT resolved via loan master with 6 decimals.
+        tapeEvent('b', 600, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonTransfer',
+              status: 'ok',
+              JettonTransfer: {
+                amount: '12400000',
+                jetton: { address: MARKET.loanJettonMaster, decimals: 6, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+        // tsTON symbol preserved (mixed case).
+        tapeEvent('c', 500, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '2500000000',
+                jetton: { address: unknownMaster, decimals: 9, symbol: 'tsTON' },
+              },
+            },
+          ],
+        }),
+        tapeEvent('d', 400, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '1500000000',
+                jetton: { address: unknownMaster, decimals: 9, symbol: 'TON' },
+              },
+            },
+          ],
+        }),
+        // Zero amount: amountNum null, amountText empty.
+        tapeEvent('e', 300, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '0',
+                jetton: { address: MARKET.loanJettonMaster, decimals: 6, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+        // Unknown token symbol: symbol stays empty while amount parses.
+        tapeEvent('f', 200, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: '2000000000',
+                jetton: { address: unknownMaster, decimals: 9, symbol: 'Unknown token' },
+              },
+            },
+          ],
+        }),
+        // Malformed amount: amountNum null, amountText empty.
+        tapeEvent('1', 100, '0xae200001', {
+          actions: [
+            {
+              type: 'JettonMint',
+              status: 'ok',
+              JettonMint: {
+                amount: 'not-a-number',
+                jetton: { address: MARKET.loanJettonMaster, decimals: 6, symbol: 'UKN' },
+              },
+            },
+          ],
+        }),
+      ],
+    };
+    const entries = parseTonApiHistoryEvents(raw, MARKET, 'mainnet', pool);
+    const byId = new Map(entries.map((entry) => [entry.eventId[0], entry]));
+    expect(byId.get('a')).toMatchObject({
+      amountText: '0.1 GRAM',
+      amountNum: 0.1,
+      tokenSymbol: 'GRAM',
+    });
+    expect(byId.get('b')).toMatchObject({
+      amountText: '12.4 USDT',
+      amountNum: 12.4,
+      tokenSymbol: 'USDT',
+    });
+    expect(byId.get('c')).toMatchObject({
+      amountText: '2.5 tsTON',
+      amountNum: 2.5,
+      tokenSymbol: 'tsTON',
+    });
+    expect(byId.get('d')).toMatchObject({ amountNum: 1.5, tokenSymbol: 'GRAM' });
+    expect(byId.get('e')).toMatchObject({ amountText: '', amountNum: null });
+    expect(byId.get('f')).toMatchObject({ amountNum: 2, tokenSymbol: '' });
+    expect(byId.get('1')).toMatchObject({ amountText: '', amountNum: null });
+
+    expect(parseRawTokenNumber('12400000', 6)).toBe(12.4);
+    expect(parseRawTokenNumber('1000000000000000000', 18)).toBe(1);
+    expect(parseRawTokenNumber('500000000', '9')).toBe(0.5);
+    expect(parseRawTokenNumber('0', 9)).toBeNull();
+    expect(parseRawTokenNumber('-5', 9)).toBeNull();
+    expect(parseRawTokenNumber('abc', 9)).toBeNull();
+    expect(parseRawTokenNumber(null, 9)).toBeNull();
   });
 });

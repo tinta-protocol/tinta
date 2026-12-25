@@ -31,8 +31,9 @@ export const DEFAULT_LOCAL_API_BASE_URL = 'http://127.0.0.1:8080';
 export const DEFAULT_API_TIMEOUT_MS = 8_000;
 export const MAX_RESPONSE_TEXT_LENGTH = 2_000_000;
 
-// D2: remember indexer base URLs whose /history endpoint is missing
-// (HTTP 404/405/501) so the 12s polling loop never repeats the 404 request.
+// D2: remember indexer base URLs whose /history endpoint is explicitly
+// unsupported (HTTP 405/501) so the 12s polling loop never repeats the request.
+// Transient HTTP 404 is NOT cached so it can recover after a backend upgrade.
 const unsupportedHistoryBaseUrls = new Set<string>();
 
 /** Clears the per-base-URL negative history cache (useful for tests/reconnects). */
@@ -373,6 +374,8 @@ export interface UserPositionRecord {
   positionAddress?: string;
   poolAddress?: string;
   isSunset?: boolean;
+  /** Per-market on-chain getPqState initialized flag for this UserPosition. */
+  pqInitialized?: boolean;
   refundL?: string;
   refundC?: string;
 }
@@ -1466,6 +1469,8 @@ export function parseUserPositionRecord(raw: unknown, context = 'position'): Use
   }
   const isSunset = optionalBooleanField(raw, 'isSunset', context);
   if (isSunset !== undefined) parsed.isSunset = isSunset;
+  const pqInitialized = optionalBooleanField(raw, 'pqInitialized', context);
+  if (pqInitialized !== undefined) parsed.pqInitialized = pqInitialized;
   const refundL = optionalUintStringField(raw, 'refundL', context, 80);
   if (refundL !== undefined) parsed.refundL = refundL;
   const refundC = optionalUintStringField(raw, 'refundC', context, 80);
@@ -2157,7 +2162,7 @@ export class AegisIndexerClient implements IndexerClient {
     } catch (err) {
       if (
         err instanceof IndexerApiError &&
-        (err.status === 404 || err.status === 405 || err.status === 501)
+        (err.status === 405 || err.status === 501)
       ) {
         unsupportedHistoryBaseUrls.add(this.baseUrl);
       }

@@ -34,6 +34,7 @@ import {
   buildWithdrawColTx,
   buildWithdrawSupTx,
   BuiltTransaction,
+  isPlaceholderAddress,
   toSharesFloor,
   WotsSignatureInput,
 } from './txBuilder';
@@ -117,8 +118,16 @@ export function assertBasechainPoolAddress(address: string, field: string): stri
   }
 }
 
+export interface VerifyRegistryMarketOptions {
+  liveMode?: boolean;
+  demoMode?: boolean;
+}
+
 /** Verifies a registry market row is safe for V1 -> V2 migration. */
-export function verifyRegistryMarket(market: RegistryMarket): VerifiedMigrationMarket {
+export function verifyRegistryMarket(
+  market: RegistryMarket,
+  mode?: VerifyRegistryMarketOptions | boolean
+): VerifiedMigrationMarket {
   if (!market || typeof market !== 'object') {
     throw new MigrationPanelError('Registry market entry is missing', 'invalid_market');
   }
@@ -139,6 +148,24 @@ export function verifyRegistryMarket(market: RegistryMarket): VerifiedMigrationM
   }
   const v1PoolAddr = assertBasechainPoolAddress(market.sunsetPoolAddr, 'V1 sunsetPoolAddr');
   const v2PoolAddr = assertBasechainPoolAddress(market.activePoolAddr, 'V2 activePoolAddr');
+  const liveMode =
+    typeof mode === 'boolean'
+      ? mode
+      : mode !== undefined && (mode.liveMode === true || mode.demoMode === false);
+  if (liveMode) {
+    if (isPlaceholderAddress(v1PoolAddr)) {
+      throw new MigrationPanelError(
+        'V1 sunsetPoolAddr is a placeholder/demo address and is forbidden in Live Mode migration',
+        'invalid_address'
+      );
+    }
+    if (isPlaceholderAddress(v2PoolAddr)) {
+      throw new MigrationPanelError(
+        'V2 activePoolAddr is a placeholder/demo address and is forbidden in Live Mode migration',
+        'invalid_address'
+      );
+    }
+  }
   if (v1PoolAddr === v2PoolAddr) {
     throw new MigrationPanelError(
       'V1 sunset pool and V2 active pool must be distinct addresses',
@@ -178,11 +205,12 @@ export function selectUpgradeRegistryMarkets(
 }
 
 export function collectUpgradeMarkets(
-  registry: ProtocolRegistryResponse | null
+  registry: ProtocolRegistryResponse | null,
+  mode?: VerifyRegistryMarketOptions | boolean
 ): UpgradeMarketView[] {
   return selectUpgradeRegistryMarkets(registry).map((market) => {
     try {
-      return { market, verified: verifyRegistryMarket(market), error: null };
+      return { market, verified: verifyRegistryMarket(market, mode), error: null };
     } catch (err) {
       return {
         market,
@@ -322,9 +350,20 @@ export interface BuildMigrationExitTxParams {
   networkId?: number;
   /** Explicit unsigned preview (no signature/leafIdx/validUntil required). */
   preview?: boolean;
+  /** WOTS+C tree height from the unlocked keystore (overrides default 12). */
+  signatureHeight?: number;
   /** Defense-in-depth KYT gate (false refuses migration before any BOC). */
   kytAllowed?: boolean;
   kytReason?: string;
+  /** Optional jetton routing metadata forwarded to repay (TEP-74) exits. */
+  userJettonWalletAddress?: AddressInput;
+  jettonMasterAddress?: AddressInput;
+  jettonMaster?: AddressInput;
+  jettonMasterAddr?: AddressInput;
+  jettonWalletCode?: Cell | Uint8Array | string;
+  jettonWalletCodeBase64?: string;
+  jettonLayout?: number;
+  jettonHasSilentBounceFlag?: boolean;
 }
 
 export interface BuildMigrationDepositTxParams {
@@ -335,6 +374,9 @@ export interface BuildMigrationDepositTxParams {
   amount: bigint;
   owner: AddressInput;
   recipient?: AddressInput;
+  /** Explicit Demo Mode allows placeholder registry fixtures; live mode rejects them. */
+  demoMode?: boolean;
+  liveMode?: boolean;
   userJettonWalletAddress?: AddressInput;
   jettonMasterAddress?: AddressInput;
   jettonWalletCode?: Cell | Uint8Array | string;
@@ -373,16 +415,21 @@ export function buildMigrationStep1ExitTx(
       'kyt_blocked'
     );
   }
-  const verified = verifyRegistryMarket(params.registryMarket);
-  if (typeof params.amount !== 'bigint' || params.amount <= 0n) {
-    throw new MigrationPanelError('Exit amount must be a positive bigint', 'invalid_amount');
-  }
   const asset = params.asset;
   if (asset !== 'col' && asset !== 'sup' && asset !== 'repay') {
     throw new MigrationPanelError(
       `Unsupported migration exit asset: ${String(asset)}`,
       'invalid_market'
     );
+  }
+  const liveMode = !(params.demoMode === true && params.liveMode !== true);
+  const poolLiveMode =
+    params.liveMode === true ||
+    params.demoMode === false ||
+    (asset !== 'repay' && liveMode);
+  const verified = verifyRegistryMarket(params.registryMarket, { liveMode: poolLiveMode });
+  if (typeof params.amount !== 'bigint' || params.amount <= 0n) {
+    throw new MigrationPanelError('Exit amount must be a positive bigint', 'invalid_amount');
   }
   let tx: BuiltTransaction;
   let destinationAddr: string;
@@ -394,6 +441,26 @@ export function buildMigrationStep1ExitTx(
       owner: params.owner,
       recipient: params.recipient ?? params.owner,
       poolAddress: verified.v1PoolAddr,
+      ...(params.userJettonWalletAddress !== undefined
+        ? { userJettonWalletAddress: params.userJettonWalletAddress }
+        : {}),
+      ...(params.jettonMasterAddress !== undefined
+        ? { jettonMasterAddress: params.jettonMasterAddress }
+        : {}),
+      ...(params.jettonMaster !== undefined ? { jettonMaster: params.jettonMaster } : {}),
+      ...(params.jettonMasterAddr !== undefined
+        ? { jettonMasterAddr: params.jettonMasterAddr }
+        : {}),
+      ...(params.jettonWalletCode !== undefined
+        ? { jettonWalletCode: params.jettonWalletCode }
+        : {}),
+      ...(params.jettonWalletCodeBase64 !== undefined
+        ? { jettonWalletCodeBase64: params.jettonWalletCodeBase64 }
+        : {}),
+      ...(params.jettonLayout !== undefined ? { jettonLayout: params.jettonLayout } : {}),
+      ...(params.jettonHasSilentBounceFlag !== undefined
+        ? { jettonHasSilentBounceFlag: params.jettonHasSilentBounceFlag }
+        : {}),
     });
     destinationAddr = verified.v1PoolAddr;
   } else {
@@ -401,9 +468,7 @@ export function buildMigrationStep1ExitTx(
     // explicit Demo Mode. Live/non-demo mode MUST supply the real V1
     // UserPosition address (from indexer position telemetry or explicit input).
     const placeholderAllowed =
-      params.demoMode === true &&
-      params.liveMode !== true &&
-      params.allowPlaceholderUserPosition !== false;
+      !liveMode && params.allowPlaceholderUserPosition !== false;
     const supplied = params.v1UserPositionAddress;
     let rawUserPosition: string;
     if (supplied === undefined || String(supplied).trim().length === 0) {
@@ -419,6 +484,12 @@ export function buildMigrationStep1ExitTx(
         String(supplied),
         'v1UserPositionAddress'
       );
+      if (liveMode && isPlaceholderAddress(rawUserPosition)) {
+        throw new MigrationPanelError(
+          'V1 UserPosition address (v1UserPositionAddress) is a placeholder/demo address and is forbidden in Live Mode migration exits',
+          'invalid_address'
+        );
+      }
     }
     destinationAddr = rawUserPosition;
     const withdrawParams = {
@@ -435,6 +506,7 @@ export function buildMigrationStep1ExitTx(
       signature: params.signature ?? null,
       oracleDualProof: params.oracleDualProof ?? null,
       networkId: params.networkId,
+      signatureHeight: params.signatureHeight,
       preview:
         params.preview ??
         (params.signature == null &&
@@ -473,7 +545,8 @@ export function buildMigrationStep2DepositTx(
       'kyt_blocked'
     );
   }
-  const verified = verifyRegistryMarket(params.registryMarket);
+  const liveMode = params.liveMode === true || params.demoMode === false;
+  const verified = verifyRegistryMarket(params.registryMarket, { liveMode });
   const asset = params.asset;
   if (asset !== 'col' && asset !== 'sup') {
     throw new MigrationPanelError(
@@ -684,6 +757,10 @@ export interface MigrationPanelInput {
   step2Amount: string;
   step1Result: MigrationTxResult | null;
   step2Result: MigrationTxResult | null;
+  /** True after Step 1 send was submitted and awaits on-chain confirmation. */
+  step1Sent?: boolean;
+  /** True after Step 2 send was submitted and awaits on-chain confirmation. */
+  step2Sent?: boolean;
   tonConnectReady?: boolean;
   error: string | null;
   /** Optional KYT screening summary rendered as status badge + disclaimer. */
@@ -733,7 +810,7 @@ export function renderMigrationSection(input: MigrationPanelInput): HTMLElement 
     );
   }
 
-  const views = collectUpgradeMarkets(registry);
+  const views = collectUpgradeMarkets(registry, { liveMode: !input.demoMode });
   const marketLookup = new Map(input.markets.map((market) => [market.marketId, market]));
 
   const head = createEl('div', 'section-head');
@@ -1039,13 +1116,22 @@ export function renderMigrationSection(input: MigrationPanelInput): HTMLElement 
       );
       sendStep1.type = 'button';
       sendStep1.id = 'btn-migration-step1-send';
+      if (input.step1Sent) sendStep1.disabled = true;
       sendStep1.addEventListener('click', () => input.callbacks.onTonConnectSendStep1?.());
       step1Actions.append(sendStep1);
+      if (input.step1Sent) {
+        step1Actions.append(
+          createBadge(
+            ru ? 'Отправлено — ожидание подтверждения' : 'Sent — awaiting confirmation',
+            'neutral'
+          )
+        );
+      }
       if (input.step1Result.tx.signed) {
         step1Actions.append(
           createBadge(ru ? 'Подписанный PQ BOC готов' : 'Signed PQ BOC ready', 'ok')
         );
-      } else {
+      } else if (input.step1Result.tx.requiresPqSignature) {
         step1Actions.append(
           createBadge(
             ru ? 'Перед отправкой требуется подпись' : 'Signature required before send',
@@ -1147,8 +1233,17 @@ export function renderMigrationSection(input: MigrationPanelInput): HTMLElement 
       );
       sendStep2.type = 'button';
       sendStep2.id = 'btn-migration-step2-send';
+      if (input.step2Sent) sendStep2.disabled = true;
       sendStep2.addEventListener('click', () => input.callbacks.onTonConnectSendStep2?.());
       step2Actions.append(sendStep2);
+      if (input.step2Sent) {
+        step2Actions.append(
+          createBadge(
+            ru ? 'Отправлено — ожидание подтверждения' : 'Sent — awaiting confirmation',
+            'neutral'
+          )
+        );
+      }
     }
   }
   stepsGrid.append(step2);

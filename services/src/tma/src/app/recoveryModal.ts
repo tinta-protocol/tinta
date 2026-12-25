@@ -41,6 +41,7 @@ export interface RecoveryModalProps {
   onToggleConfirm: (checked: boolean) => void;
   onRestoreInput: (value: string) => void;
   onRestoreFileSelected: (jsonText: string) => void;
+  onRestoreFileError?: (message: string) => void;
   onSubmitRestore: () => void;
   onSwitchMode: (mode: 'backup' | 'restore') => void;
   onCompleteOrClose: () => void;
@@ -414,9 +415,28 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
       fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
     if (!file) return;
     if (typeof FileReader !== 'function') return;
+    const maxRecoveryFileBytes = 128 * 1024;
+    if (!Number.isFinite(file.size) || file.size > maxRecoveryFileBytes) {
+      props.onRestoreFileError?.(
+        tr(
+          'Файл слишком большой (максимум 128 КБ).',
+          'File is too large (maximum 128 KB).'
+        )
+      );
+      fileInput.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.addEventListener('load', () => {
       if (typeof reader.result === 'string') props.onRestoreFileSelected(reader.result);
+    });
+    reader.addEventListener('error', () => {
+      props.onRestoreFileError?.(
+        tr(
+          'Не удалось прочитать файл восстановления.',
+          'Could not read the recovery file.'
+        )
+      );
     });
     reader.readAsText(file);
     fileInput.value = '';

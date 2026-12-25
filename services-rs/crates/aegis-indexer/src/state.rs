@@ -256,6 +256,8 @@ pub struct UserPositionRecord {
     pub refund_l: String,
     #[serde(default = "default_zero_string")]
     pub refund_c: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_initialized: Option<bool>,
 }
 
 /// Real PQ account metadata decoded from `getPqState(positionAddress)`
@@ -326,6 +328,7 @@ impl PositionTelemetry {
             is_sunset: self.is_sunset,
             refund_l: self.refund_l,
             refund_c: self.refund_c,
+            pq_initialized: None,
         }
     }
 }
@@ -362,6 +365,28 @@ pub struct UserAccountRecord {
     pub positions: Vec<UserPositionRecord>,
 }
 
+/// Hard upper bound on persisted real poll snapshots per market (high-res ring).
+pub const MAX_HISTORY_POINTS_PER_MARKET: usize = 2_048;
+/// Ticks within this window update the latest snapshot in place so timestamps
+/// remain strictly increasing; 2s ensures fast polls still add real points.
+pub const HISTORY_DEDUP_WINDOW_SEC: u64 = 2;
+/// Seconds per hourly retention bucket.
+pub const HISTORY_HOUR_SEC: u64 = 3_600;
+/// Up to 8760 hourly buckets per market = 365 days (1y lookback).
+pub const MAX_HOURLY_HISTORY_POINTS_PER_MARKET: usize = 8_760;
+
+/// One genuine poll-tick snapshot of a market (real on-chain state + oracle USD
+/// price). Serialized camelCase to match TMA `parseMarketHistoryResponse`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketHistoryPoint {
+    pub timestamp_sec: u64,
+    pub tvl_usd: f64,
+    pub supply_apr_pct: f64,
+    pub borrow_apr_pct: f64,
+    pub utilization_pct: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexerState {
@@ -375,6 +400,227 @@ pub struct IndexerState {
     pub discovery: DiscoveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryTelemetry>,
+    /// Real snapshots observed on completed live poll ticks only (never
+    /// synthesized/interpolated/backfilled). Missing in legacy checkpoints.
+    #[serde(default)]
+    pub market_history: BTreeMap<u16, Vec<MarketHistoryPoint>>,
+    /// Real hourly rollups (latest genuine snapshot per hour, capped at 8760
+    /// = 1 year) for 7d/30d/90d/1y queries. Missing in legacy checkpoints.
+    #[serde(default)]
+    pub market_history_hourly: BTreeMap<u16, Vec<MarketHistoryPoint>>,
+}
+
+struct MarketIrmParams {
+    u_star_pct: f64,
+    k_d: f64,
+    k_u: f64,
+    reserve_factor_pct: f64,
+    r_star_apr_pct: f64,
+    r_min_apr_pct: f64,
+    r_max_apr_pct: f64,
+}
+
+fn market_irm_params(market_id: u16) -> MarketIrmParams {
+    // Exact parity with `services/src/tma/src/irmChart.ts`
+    // (DEFAULT_MARKET_IRM_PARAMS + DEFAULT_MARKET_RSTAR_APR_PCT) and
+    // `contracts/wrappers/MarketConfigs.ts`.
+    match market_id {
+        0 => MarketIrmParams {
+            u_star_pct: 85.0,
+            k_d: 4.0,
+            k_u: 6.0,
+            reserve_factor_pct: 10.0,
+            r_star_apr_pct: 6.0,
+            r_min_apr_pct: 0.1,
+            r_max_apr_pct: 300.0,
+        },
+        1 => MarketIrmParams {
+            u_star_pct: 88.0,
+            k_d: 4.0,
+            k_u: 6.0,
+            reserve_factor_pct: 10.0,
+            r_star_apr_pct: 5.5,
+            r_min_apr_pct: 0.1,
+            r_max_apr_pct: 300.0,
+        },
+        _ => MarketIrmParams {
+            u_star_pct: 92.0,
+            k_d: 4.0,
+            k_u: 5.0,
+            reserve_factor_pct: 5.0,
+            r_star_apr_pct: 10.7,
+            r_min_apr_pct: 0.1,
+            r_max_apr_pct: 200.0,
+        },
+    }
+}
+
+/// Exact adaptive C1 IRM rates (%) mirroring `irmChart.ts::computeIrmRates`.
+/// Returns `(supply_apr_pct, borrow_apr_pct)`.
+pub fn compute_market_irm_aprs(market_id: u16, utilization_pct: f64) -> (f64, f64) {
+    let params = market_irm_params(market_id);
+    let util = if utilization_pct.is_finite() {
+        utilization_pct
+    } else {
+        0.0
+    };
+    let u = (util / 100.0).clamp(0.0, 1.0);
+    let u_star = (params.u_star_pct / 100.0).clamp(0.1, 0.99);
+    let kd = if params.k_d > 1.0 { params.k_d } else { 4.0 };
+    let ku = if params.k_u > 1.0 { params.k_u } else { 6.0 };
+    let kd_term = 1.0 - 1.0 / kd;
+    let multiplier = if u < u_star {
+        let e = -(u_star - u) / u_star;
+        1.0 - kd_term * (-e)
+    } else {
+        let e = (u - u_star) / (1.0 - u_star);
+        let lambda =
+            (1.0 - (kd_term / u_star) * ((1.0 - u_star) / (ku - 1.0))).max(0.0);
+        1.0 + (ku - 1.0) * ((1.0 - lambda) * e + lambda * e * e)
+    };
+    let lo = params.r_min_apr_pct.min(params.r_max_apr_pct);
+    let hi = params.r_min_apr_pct.max(params.r_max_apr_pct);
+    let borrow_apr_pct = (params.r_star_apr_pct * multiplier).clamp(lo, hi);
+    let supply_apr_pct = borrow_apr_pct * u * (1.0 - params.reserve_factor_pct / 100.0);
+    (supply_apr_pct, borrow_apr_pct)
+}
+
+fn units_to_finite_number(units: u128, decimals: u32) -> f64 {
+    let scale = 10u128.pow(decimals);
+    let whole = (units / scale) as f64;
+    let frac = (units % scale) as f64;
+    let value = whole + frac / 10f64.powi(decimals as i32);
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+impl IndexerState {
+    /// Records one real poll-tick snapshot per market using genuine on-chain
+    /// telemetry and oracle feed USD prices. Returns `true` when any stored
+    /// point (high-res or hourly) changed. Skips cleanly when feed prices are
+    /// missing/non-finite/non-positive (never invents or backfills fake points
+    /// or timestamps). Deliberately has no oracle-age gate: Testnet manual
+    /// epoch pushes may have `oracleAgeSec > 60` while still being real ticks.
+    pub fn record_market_history_snapshot(
+        &mut self,
+        now_sec: u64,
+        feed_prices_usd: Option<&BTreeMap<u16, f64>>,
+    ) -> bool {
+        if now_sec == 0 {
+            return false;
+        }
+        let Some(prices) = feed_prices_usd else {
+            return false;
+        };
+        let mut snapshots: Vec<(u16, MarketHistoryPoint)> = Vec::new();
+        for market in &self.markets {
+            let Ok(cfg) = aegis_core::liquidation::market_config(market.market_id) else {
+                continue;
+            };
+            let Some(&loan_price_usd) = prices.get(&cfg.loan_feed_id) else {
+                continue;
+            };
+            if !loan_price_usd.is_finite() || loan_price_usd <= 0.0 {
+                continue;
+            }
+            let Ok(s_total) = market.s_total.trim().parse::<u128>() else {
+                continue;
+            };
+            if !market.utilization_pct.is_finite() {
+                continue;
+            }
+            let utilization_pct = market.utilization_pct.clamp(0.0, 100.0);
+            let tvl_tokens = units_to_finite_number(s_total, cfg.loan_decimals);
+            let tvl_usd = tvl_tokens * loan_price_usd;
+            if !tvl_usd.is_finite() || tvl_usd < 0.0 {
+                continue;
+            }
+            let (supply_apr_pct, borrow_apr_pct) =
+                compute_market_irm_aprs(market.market_id, utilization_pct);
+            if !supply_apr_pct.is_finite() || !borrow_apr_pct.is_finite() {
+                continue;
+            }
+            snapshots.push((
+                market.market_id,
+                MarketHistoryPoint {
+                    timestamp_sec: now_sec,
+                    tvl_usd,
+                    supply_apr_pct,
+                    borrow_apr_pct,
+                    utilization_pct,
+                },
+            ));
+        }
+        let mut changed = false;
+        for (market_id, point) in snapshots {
+            // High-resolution ring: in-place update within 2s, otherwise append.
+            let history = self.market_history.entry(market_id).or_default();
+            let mut append_high_res = history.is_empty();
+            if let Some(last) = history.last_mut() {
+                let within_dedup = now_sec <= last.timestamp_sec
+                    || now_sec - last.timestamp_sec <= HISTORY_DEDUP_WINDOW_SEC;
+                if within_dedup {
+                    let ts = last.timestamp_sec.max(now_sec);
+                    let updated = MarketHistoryPoint {
+                        timestamp_sec: ts,
+                        ..point.clone()
+                    };
+                    if *last != updated {
+                        *last = updated;
+                        changed = true;
+                    }
+                } else {
+                    append_high_res = true;
+                }
+            }
+            if append_high_res {
+                history.push(point.clone());
+                if history.len() > MAX_HISTORY_POINTS_PER_MARKET {
+                    let excess = history.len() - MAX_HISTORY_POINTS_PER_MARKET;
+                    history.drain(0..excess);
+                }
+                changed = true;
+            }
+            // Hourly tier: update the current hour bucket in place with the
+            // latest real snapshot, append a new bucket across hour boundaries.
+            let hourly = self.market_history_hourly.entry(market_id).or_default();
+            if update_hourly_history_bucket(hourly, &point) {
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn update_hourly_history_bucket(history: &mut Vec<MarketHistoryPoint>, point: &MarketHistoryPoint) -> bool {
+    let now_sec = point.timestamp_sec;
+    if let Some(last) = history.last_mut() {
+        let last_hour = last.timestamp_sec / HISTORY_HOUR_SEC;
+        let now_hour = now_sec / HISTORY_HOUR_SEC;
+        if now_sec <= last.timestamp_sec || now_hour <= last_hour {
+            // Same hour (or clock moved backwards): update in place while
+            // keeping timestamps strictly increasing.
+            let ts = last.timestamp_sec.max(now_sec);
+            let updated = MarketHistoryPoint {
+                timestamp_sec: ts,
+                ..point.clone()
+            };
+            if *last != updated {
+                *last = updated;
+                return true;
+            }
+            return false;
+        }
+    }
+    history.push(point.clone());
+    if history.len() > MAX_HOURLY_HISTORY_POINTS_PER_MARKET {
+        let excess = history.len() - MAX_HOURLY_HISTORY_POINTS_PER_MARKET;
+        history.drain(0..excess);
+    }
+    true
 }
 
 fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
@@ -579,6 +825,8 @@ pub fn create_empty_live_indexer_state(now_ts: u64) -> IndexerState {
         accounts: BTreeMap::new(),
         discovery: DiscoveryState::default(),
         registry: None,
+        market_history: BTreeMap::new(),
+        market_history_hourly: BTreeMap::new(),
     }
 }
 
@@ -647,6 +895,7 @@ pub fn create_default_indexer_state(now_ts: u64) -> IndexerState {
                     is_sunset: false,
                     refund_l: "0".to_string(),
                     refund_c: "0".to_string(),
+                    pq_initialized: None,
                 },
                 UserPositionRecord {
                     market_id: 2,
@@ -669,6 +918,7 @@ pub fn create_default_indexer_state(now_ts: u64) -> IndexerState {
                     is_sunset: false,
                     refund_l: "0".to_string(),
                     refund_c: "0".to_string(),
+                    pq_initialized: None,
                 },
             ],
         },
@@ -683,6 +933,8 @@ pub fn create_default_indexer_state(now_ts: u64) -> IndexerState {
         accounts,
         discovery: DiscoveryState::default(),
         registry: None,
+        market_history: BTreeMap::new(),
+        market_history_hourly: BTreeMap::new(),
     }
 }
 
@@ -739,6 +991,73 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
     }
     if state.epoch_root_hex.len() > 128 || state.epoch_id.len() > 32 {
         return Err(CoreError::invalid("indexer epoch metadata exceeds bounds"));
+    }
+    if state.market_history.len() > 3 {
+        return Err(CoreError::invalid(format!(
+            "indexer market history has unexpected market count {}",
+            state.market_history.len()
+        )));
+    }
+    if state.market_history_hourly.len() > 3 {
+        return Err(CoreError::invalid(format!(
+            "indexer hourly market history has unexpected market count {}",
+            state.market_history_hourly.len()
+        )));
+    }
+    for (market_id, points) in &state.market_history {
+        validate_history_points(
+            *market_id,
+            "history",
+            points,
+            MAX_HISTORY_POINTS_PER_MARKET,
+        )?;
+    }
+    for (market_id, points) in &state.market_history_hourly {
+        validate_history_points(
+            *market_id,
+            "hourly history",
+            points,
+            MAX_HOURLY_HISTORY_POINTS_PER_MARKET,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_history_points(
+    market_id: u16,
+    label: &str,
+    points: &[MarketHistoryPoint],
+    cap: usize,
+) -> CoreResult<()> {
+    if points.len() > cap {
+        return Err(CoreError::invalid(format!(
+            "market {market_id} {label} exceeds cap {cap}"
+        )));
+    }
+    let mut prev_ts: Option<u64> = None;
+    for point in points {
+        if point.timestamp_sec == 0
+            || !point.tvl_usd.is_finite()
+            || point.tvl_usd < 0.0
+            || !point.supply_apr_pct.is_finite()
+            || point.supply_apr_pct < 0.0
+            || !point.borrow_apr_pct.is_finite()
+            || point.borrow_apr_pct < 0.0
+            || !point.utilization_pct.is_finite()
+            || !(0.0..=100.0).contains(&point.utilization_pct)
+        {
+            return Err(CoreError::invalid(format!(
+                "market {market_id} {label} contains invalid point values"
+            )));
+        }
+        if let Some(prev) = prev_ts {
+            if point.timestamp_sec <= prev {
+                return Err(CoreError::invalid(format!(
+                    "market {market_id} {label} timestamps must be strictly increasing"
+                )));
+            }
+        }
+        prev_ts = Some(point.timestamp_sec);
     }
     Ok(())
 }
@@ -879,5 +1198,271 @@ mod tests {
         assert!(kinds.contains(&AlertKind::LowTonGasReserve));
         // Stale oracle key uses marketId 0..2.
         assert!(alerts.iter().any(|a| a.key == "oracle-stale:0"));
+    }
+
+    #[test]
+    fn market_history_records_monotonic_dedup_caps_and_skips_without_prices() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 74.29;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+        // No feed prices -> skip cleanly (never fabricate points/timestamps).
+        assert!(!state.record_market_history_snapshot(100, None));
+        let empty = BTreeMap::new();
+        assert!(!state.record_market_history_snapshot(100, Some(&empty)));
+        assert!(state.market_history.is_empty());
+        assert!(state.market_history_hourly.is_empty());
+
+        assert!(state.record_market_history_snapshot(1_700_000_000, Some(&prices)));
+        let h = state.market_history.get(&0).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].timestamp_sec, 1_700_000_000);
+        let hh = state.market_history_hourly.get(&0).unwrap();
+        assert_eq!(hh.len(), 1);
+        assert_eq!(hh[0].timestamp_sec, 1_700_000_000);
+
+        // Within 2s updates the latest point in place, advancing timestamp
+        // monotonically and overwriting its values with the latest snapshot.
+        state.markets[0].utilization_pct = 80.0;
+        assert!(state.record_market_history_snapshot(1_700_000_002, Some(&prices)));
+        let h = state.market_history.get(&0).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].timestamp_sec, 1_700_000_002);
+        assert_eq!(h[0].utilization_pct, 80.0);
+        // Repeated identical tick at the same timestamp is idempotent.
+        assert!(!state.record_market_history_snapshot(1_700_000_002, Some(&prices)));
+        assert_eq!(state.market_history[&0][0].timestamp_sec, 1_700_000_002);
+        // Earlier timestamp never moves history time backwards.
+        assert!(!state.record_market_history_snapshot(1_700_000_001, Some(&prices)));
+        assert_eq!(state.market_history[&0][0].timestamp_sec, 1_700_000_002);
+        // Beyond 2s appends a real monotonic point.
+        assert!(state.record_market_history_snapshot(1_700_000_005, Some(&prices)));
+        let h = state.market_history.get(&0).unwrap();
+        assert_eq!(h.len(), 2);
+        assert!(h[1].timestamp_sec > h[0].timestamp_sec);
+
+        // Bounded cap trims oldest real points while staying strictly monotonic.
+        for i in 0..(MAX_HISTORY_POINTS_PER_MARKET + 10) {
+            let ts = 1_700_001_000 + (i as u64) * 60;
+            state.record_market_history_snapshot(ts, Some(&prices));
+        }
+        let h = state.market_history.get(&0).unwrap();
+        assert_eq!(h.len(), MAX_HISTORY_POINTS_PER_MARKET);
+        assert!(h
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+        assert!(state.market_history.contains_key(&1));
+        assert!(state.market_history.contains_key(&2));
+        assert!(state.market_history_hourly.contains_key(&1));
+        assert!(state.market_history_hourly.contains_key(&2));
+        validate_indexer_state(&state).unwrap();
+        let mut bad = state.clone();
+        bad.market_history.get_mut(&0).unwrap().reverse();
+        assert!(validate_indexer_state(&bad).is_err());
+        let mut bad_hourly = state.clone();
+        bad_hourly.market_history_hourly.get_mut(&0).unwrap().reverse();
+        assert!(validate_indexer_state(&bad_hourly).is_err());
+    }
+
+    #[test]
+    fn history_dedup_2s_preserves_fast_poll_points_and_rolls_up_hourly_buckets() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 74.29;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+
+        // 5s polls (> 2s dedup, previously collapsed by the 15s dedup window)
+        // preserve a genuine point per tick.
+        let base = 1_700_000_000u64;
+        for i in 0..4u64 {
+            state.markets[0].utilization_pct = 74.0 + i as f64;
+            assert!(state.record_market_history_snapshot(base + i * 5, Some(&prices)));
+        }
+        let h = state.market_history.get(&0).unwrap();
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.iter().map(|p| p.timestamp_sec).collect::<Vec<_>>(),
+            vec![base, base + 5, base + 10, base + 15]
+        );
+
+        // Hourly rollup updates the current hour bucket in place and appends a
+        // new bucket when crossing an hour boundary.
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 70.0;
+        let hour_end = (base / HISTORY_HOUR_SEC + 1) * HISTORY_HOUR_SEC;
+        let start = hour_end - 10;
+        assert!(state.record_market_history_snapshot(start, Some(&prices)));
+        state.markets[0].utilization_pct = 71.5;
+        assert!(state.record_market_history_snapshot(start + 5, Some(&prices)));
+        let hourly = state.market_history_hourly.get(&0).unwrap();
+        assert_eq!(hourly.len(), 1);
+        assert_eq!(hourly[0].timestamp_sec, start + 5);
+        assert_eq!(hourly[0].utilization_pct, 71.5);
+        // High-res ring also preserved both real points (5s apart > 2s).
+        assert_eq!(state.market_history[&0].len(), 2);
+
+        state.markets[0].utilization_pct = 73.0;
+        assert!(state.record_market_history_snapshot(hour_end, Some(&prices)));
+        let hourly = state.market_history_hourly.get(&0).unwrap();
+        assert_eq!(hourly.len(), 2);
+        assert_eq!(hourly[0].timestamp_sec, start + 5);
+        assert_eq!(hourly[1].timestamp_sec, hour_end);
+        assert_eq!(hourly[1].utilization_pct, 73.0);
+        assert_eq!(state.market_history[&0].len(), 3);
+        validate_indexer_state(&state).unwrap();
+    }
+
+    #[test]
+    fn hourly_history_retains_one_year_for_long_lookback_windows() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 74.29;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+        let base = 1_700_000_000 - (1_700_000_000 % HISTORY_HOUR_SEC);
+        let total_hours = MAX_HOURLY_HISTORY_POINTS_PER_MARKET + 48;
+        for i in 0..total_hours as u64 {
+            assert!(state.record_market_history_snapshot(
+                base + i * HISTORY_HOUR_SEC,
+                Some(&prices)
+            ));
+        }
+        let hourly = state.market_history_hourly.get(&0).unwrap();
+        assert_eq!(hourly.len(), MAX_HOURLY_HISTORY_POINTS_PER_MARKET);
+        assert_eq!(hourly[0].timestamp_sec, base + 48 * HISTORY_HOUR_SEC);
+        assert_eq!(
+            hourly.last().unwrap().timestamp_sec,
+            base + (total_hours as u64 - 1) * HISTORY_HOUR_SEC
+        );
+        assert!(hourly
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+        // High-res ring stays bounded and keeps the most recent points.
+        let high = state.market_history.get(&0).unwrap();
+        assert_eq!(high.len(), MAX_HISTORY_POINTS_PER_MARKET);
+        assert_eq!(
+            high.last().unwrap().timestamp_sec,
+            hourly.last().unwrap().timestamp_sec
+        );
+        let last = hourly.last().unwrap().timestamp_sec;
+        // 7d / 30d / 90d / 1y lookback all retain hourly coverage.
+        for window in [7 * 86_400u64, 30 * 86_400, 90 * 86_400, 365 * 86_400] {
+            assert!(
+                hourly
+                    .iter()
+                    .any(|p| p.timestamp_sec <= last.saturating_sub(window) + HISTORY_HOUR_SEC),
+                "window {window} coverage missing"
+            );
+        }
+        validate_indexer_state(&state).unwrap();
+    }
+
+    #[test]
+    fn testnet_history_records_when_oracle_age_gt_60_and_skips_bad_prices() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 74.29;
+        // Manual Testnet epoch pushes can leave oracleAgeSec > 60; real poll
+        // ticks must still be recorded.
+        state.markets[0].oracle_age_sec = 3_600;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+        assert!(state.record_market_history_snapshot(1_700_000_000, Some(&prices)));
+        assert!(!state.market_history.is_empty());
+        let len_before = state.market_history[&0].len();
+
+        // Missing, zero, negative or non-finite prices are skipped only.
+        let mut bad_prices = BTreeMap::new();
+        bad_prices.insert(0, 0.0);
+        bad_prices.insert(1, f64::NAN);
+        bad_prices.insert(2, -1.0);
+        assert!(!state.record_market_history_snapshot(1_700_000_100, Some(&bad_prices)));
+        assert_eq!(state.market_history[&0].len(), len_before);
+        let missing_prices = BTreeMap::new();
+        assert!(!state.record_market_history_snapshot(1_700_000_200, Some(&missing_prices)));
+        assert_eq!(state.market_history[&0].len(), len_before);
+    }
+
+    #[test]
+    fn market_history_tvl_and_irm_match_tma_compute_market_metrics() {
+        // Frontend irmChart.ts/computeMarketMetrics parity values.
+        let (s0, b0) = compute_market_irm_aprs(0, 74.29);
+        assert!((s0 - 3.63255813).abs() < 1e-6, "{s0}");
+        assert!((b0 - 5.433).abs() < 1e-6, "{b0}");
+        let (s1, b1) = compute_market_irm_aprs(1, 72.45);
+        assert!((s1 - 3.1109916796875).abs() < 1e-6, "{s1}");
+        assert!((b1 - 4.77109375).abs() < 1e-6, "{b1}");
+        let (s2, b2) = compute_market_irm_aprs(2, 89.42);
+        assert!((s2 - 8.898366198858692).abs() < 1e-6, "{s2}");
+        assert!((b2 - 10.47495108695652).abs() < 1e-6, "{b2}");
+        // Zero borrow: supplier yield is exactly 0.0%; borrow follows c(0)=1/kD.
+        for (mid, r_star) in [(0u16, 6.0), (1, 5.5), (2, 10.7)] {
+            let (supply, borrow) = compute_market_irm_aprs(mid, 0.0);
+            assert_eq!(supply, 0.0);
+            assert!((borrow - r_star / 4.0).abs() < 1e-9, "{mid} {borrow}");
+        }
+
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string(); // 2,450,000 USDT (6 dec)
+        state.markets[0].utilization_pct = 74.29;
+        state.markets[1].s_total = "980000000000".to_string(); // 980,000 USDT (6 dec)
+        state.markets[1].utilization_pct = 72.45;
+        state.markets[2].s_total = "520000000000000".to_string(); // 520,000 TON (9 dec)
+        state.markets[2].utilization_pct = 89.42;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.7516692655231698f64);
+        prices.insert(1, 0.9995601935148535f64);
+        prices.insert(2, 0.8975725340249885f64);
+        assert!(state.record_market_history_snapshot(1_700_000_000, Some(&prices)));
+        let p0 = &state.market_history[&0][0];
+        assert!((p0.tvl_usd - 2_448_922.474111391).abs() < 1e-6, "{}", p0.tvl_usd);
+        assert!((p0.supply_apr_pct - s0).abs() < 1e-9);
+        assert!((p0.borrow_apr_pct - b0).abs() < 1e-9);
+        assert_eq!(p0.utilization_pct, 74.29);
+        let p1 = &state.market_history[&1][0];
+        assert!((p1.tvl_usd - 979_568.9896445564).abs() < 1e-6, "{}", p1.tvl_usd);
+        let p2 = &state.market_history[&2][0];
+        assert!((p2.tvl_usd - 390_868.0180720483).abs() < 1e-6, "{}", p2.tvl_usd);
+        // JSON keys match TMA parseMarketHistoryResponse schema exactly.
+        let json = serde_json::to_value(p0).unwrap();
+        for key in [
+            "timestampSec",
+            "tvlUsd",
+            "supplyAprPct",
+            "borrowAprPct",
+            "utilizationPct",
+        ] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_without_market_history_deserializes_backward_compatibly() {
+        let state = create_empty_live_indexer_state(1_700_000_000);
+        let mut value = serde_json::to_value(&state).unwrap();
+        value.as_object_mut().unwrap().remove("marketHistory");
+        value.as_object_mut().unwrap().remove("marketHistoryHourly");
+        let parsed: IndexerState = serde_json::from_value(value).unwrap();
+        assert!(parsed.market_history.is_empty());
+        assert!(parsed.market_history_hourly.is_empty());
+        validate_indexer_state(&parsed).unwrap();
+
+        // Checkpoints predating the hourly tier still load the high-res ring.
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy.as_object_mut().unwrap().remove("marketHistoryHourly");
+        let parsed: IndexerState = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.market_history_hourly.is_empty());
+        validate_indexer_state(&parsed).unwrap();
     }
 }

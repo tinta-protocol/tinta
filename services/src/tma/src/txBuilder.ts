@@ -23,7 +23,8 @@
 import './bufferShim';
 import { Address, beginCell, Cell, contractAddress } from '@ton/core';
 import { bytesToHexLower, sha256Bytes } from './pqKeystore';
-import { resolveBasechainAddress } from './walletAdapter';
+import { canonicalizeTonAddress, resolveBasechainAddress } from './walletAdapter';
+import { displayTokenSymbol } from './app/format';
 
 export const WAD = 1_000_000_000_000_000_000n;
 export const VIRTUAL_SHARES = 1_000_000n;
@@ -36,6 +37,7 @@ export const DEFAULT_SIGNATURE_HEIGHT = 12;
 
 export const OP_POOL_CLAIM_REFUND = 0xae300001;
 export const OP_WTON_WRAP = 0xae600001;
+export const OP_POS_INIT = 0xae100001;
 
 export const TX_OPCODES = {
   JETTON_TRANSFER: 0x0f8a7ea5,
@@ -63,6 +65,7 @@ export const TX_GAS = {
   JETTON_TOTAL_ATTACHED_TON: 250_000_000n,
   USER_OP_ATTACHED_TON: 400_000_000n,
   WTON_WRAP_GAS_RESERVE: 40_000_000n,
+  WTON_INTERNAL_TRANSFER_GAS: 30_000_000n,
   CLAIM_REFUND_ATTACHED_TON: 150_000_000n,
   CLAIM_REFUND_GAS_FLOOR: 90_000_000n,
 } as const;
@@ -71,6 +74,8 @@ export const MIN_OP_GAS_USER = TX_GAS.MIN_OP_GAS_USER;
 export const JETTON_TRANSFER_GAS = TX_GAS.JETTON_TRANSFER_GAS;
 export const MIN_OP_GAS_SUPPLY = TX_GAS.MIN_OP_GAS_SUPPLY;
 export const MIN_OP_GAS_REP = TX_GAS.MIN_OP_GAS_REP;
+export const WTON_WRAP_GAS_RESERVE = TX_GAS.WTON_WRAP_GAS_RESERVE;
+export const WTON_INTERNAL_TRANSFER_GAS = TX_GAS.WTON_INTERNAL_TRANSFER_GAS;
 
 export interface TxMarketConfig {
   marketId: number;
@@ -178,6 +183,8 @@ export type TxAction =
 
 export type UserAction = TxAction;
 
+export type OneClickWtonSubOp = 'supply' | 'deposit_col' | 'repay';
+
 export const TX_ACTIONS: readonly TxAction[] = [
   'supply',
   'deposit_col',
@@ -212,6 +219,19 @@ export function isShareAction(action: TxAction): boolean {
 
 export function isDirectPoolAction(action: TxAction): boolean {
   return action === 'claim_refund';
+}
+
+/**
+ * Pure eligibility check for 1-click native GRAM -> wTON wrap + Pool deposit:
+ *   - Market 0 (TON collat / USDT loan): deposit_col uses native GRAM collateral
+ *   - Market 2 (tsTON / GRAM loan): supply and repay use native GRAM loan asset
+ * Market 1 (tsTON / USDT) has no native GRAM leg.
+ */
+export function canUseOneClickWtonWrap(marketId: number, action: TxAction): boolean {
+  if (!Number.isInteger(marketId)) return false;
+  if (marketId === 0) return action === 'deposit_col';
+  if (marketId === 2) return action === 'supply' || action === 'repay';
+  return false;
 }
 
 export function actionRequiresPqSignature(action: TxAction): boolean {
@@ -573,6 +593,9 @@ export interface BuildTransactionParams {
   forwardPayload?: Cell | null;
   /** One-click Market 0 collateral deposit: mint to Pool + SUBOP_DEPOSIT_COL notification. */
   oneClickDepositCol?: boolean;
+  /** One-click native GRAM wrap + Pool deposit for any eligible market/action:
+   *  mint to Pool + SUBOP_SUPPLY / SUBOP_DEPOSIT_COL / SUBOP_REPAY notification. */
+  oneClickWtonSubOp?: OneClickWtonSubOp | null;
 }
 
 export interface BuiltTxBreakdownItem {
@@ -624,10 +647,13 @@ export interface BuiltTransaction {
   userJettonWalletAddress: Address | null;
   wtonMasterAddress: Address | null;
   oneClickDepositCol: boolean;
+  oneClickWtonSubOp: OneClickWtonSubOp | null;
   /** Address TON Connect Send must deliver the message to (never the Pool
    *  contract for TEP-74 jetton actions). */
   destinationAddress: Address | null;
   amount: bigint | null;
+  /** Asset-denominated amount for share actions (withdraw_col / withdraw_sup / emergency_exit). */
+  assetAmount?: bigint | null;
   shares: bigint | null;
   leafIdx: number | null;
   validUntil: number | null;
@@ -667,6 +693,164 @@ export function isDeterministicUserPositionPlaceholder(
   } catch {
     return false;
   }
+}
+
+const PLACEHOLDER_REPEATED_BYTE_HEX = new Set([
+  '00',
+  'a0',
+  'a1',
+  'a2',
+  'a3',
+  'a4',
+  'aa',
+  'b0',
+  'b1',
+  'b2',
+  'c0',
+  'c1',
+  'c2',
+  'cc',
+  'd0',
+  'd1',
+  'd2',
+]);
+
+/**
+ * True for null/undefined/empty/malformed addresses and known deterministic
+ * placeholder/demo raw addresses (0xa0/0xb0 zero-padded txBuilder defaults,
+ * all-zero, and repeated-byte demo fixtures such as 0:b0b0…, 0:aaaa…, 0:cccc…).
+ * Real deployed Basechain addresses return false.
+ */
+export function isPlaceholderAddress(address: string | null | undefined): boolean {
+  if (typeof address !== 'string') return true;
+  const trimmed = address.trim();
+  if (trimmed.length === 0) return true;
+  let raw: string;
+  try {
+    raw = canonicalizeTonAddress(trimmed).raw.toLowerCase();
+  } catch {
+    return true;
+  }
+  const hex = raw.slice(2);
+  if (!/^[0-9a-f]{64}$/.test(hex)) return true;
+  if (/^0{64}$/.test(hex)) return true;
+  // Deterministic txBuilder pool/UserPosition placeholders:
+  // 0xa0/0xb0 + 60 zero hex chars + marketId byte.
+  if (/^[ab]0(0{60})[0-9a-f]{2}$/.test(hex)) return true;
+  // Repeated-byte demo/placeholder fixtures (e.g. 0:b0b0…, 0:aaaa…, 0:cccc…).
+  const byte = hex.slice(0, 2);
+  if (PLACEHOLDER_REPEATED_BYTE_HEX.has(byte) && hex === byte.repeat(32)) return true;
+  return false;
+}
+
+export interface BuildPosInitTxParams {
+  userPositionAddress: AddressInput;
+  opId: bigint;
+  xmssRootHex: string;
+  pkSeedHex: string;
+  height: number;
+  networkId: number;
+  tep911BackupHashHex?: string | null;
+  attachedTonNano?: bigint;
+}
+
+export interface BuiltPosInitTx {
+  destinationAddress: string;
+  attachedTonNano: bigint;
+  payloadCell: Cell;
+  payloadBocBase64: string;
+  networkId: number;
+  opId: bigint;
+  xmssRootHex: string;
+  height: number;
+}
+
+function parseStrictHex256(value: string, field: string): { hex: string; bigint: bigint } {
+  if (typeof value !== 'string') {
+    throw new TypeError(`${field} must be a 64-character hex string`);
+  }
+  const trimmed = value.trim();
+  const withoutPrefix =
+    trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+  if (!/^[0-9a-fA-F]{64}$/.test(withoutPrefix)) {
+    throw new RangeError(`${field} must be exactly 64 hex characters (32 bytes)`);
+  }
+  const hex = withoutPrefix.toLowerCase();
+  return { hex, bigint: BigInt(`0x${hex}`) };
+}
+
+/**
+ * Builds the exact `OP_POS_INIT` (0xae100001) payload matching
+ * `contracts/wrappers/UserPosition.ts::packPosInit` and
+ * `contracts/contracts/user_position.tolk`:
+ *   op:u32 || opId:u64 || xmssRoot:u256 || pkSeed:u256 || height:u8 ||
+ *   networkId:i32 || tep911BackupHash:u256
+ */
+export function buildPosInitTx(params: BuildPosInitTxParams): BuiltPosInitTx {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('buildPosInitTx expects a parameters object');
+  }
+  const userPosition = resolveBasechainAddress(params.userPositionAddress, 'userPositionAddress');
+  if (userPosition.workChain !== 0) {
+    throw new RangeError('userPositionAddress must be a Basechain (workchain 0) address');
+  }
+  if (isPlaceholderAddress(userPosition.toRawString())) {
+    throw new RangeError(
+      'userPositionAddress must be a real deployed Basechain address (placeholder addresses are rejected)'
+    );
+  }
+  if (typeof params.opId !== 'bigint') {
+    throw new TypeError('opId must be a bigint');
+  }
+  if (params.opId < 0n || params.opId > 0xffffffffffffffffn) {
+    throw new RangeError('opId must be a uint64 (0 <= opId <= 2^64-1)');
+  }
+  const xmssRoot = parseStrictHex256(params.xmssRootHex, 'xmssRootHex');
+  const pkSeed = parseStrictHex256(params.pkSeedHex, 'pkSeedHex');
+  const rawBackup = params.tep911BackupHashHex;
+  let tep911BackupHash = 0n;
+  if (rawBackup !== undefined && rawBackup !== null && String(rawBackup).trim() !== '') {
+    tep911BackupHash = parseStrictHex256(rawBackup, 'tep911BackupHashHex').bigint;
+  }
+  if (
+    typeof params.height !== 'number' ||
+    !Number.isInteger(params.height) ||
+    params.height < 2 ||
+    params.height > 16
+  ) {
+    throw new RangeError('height must be an integer in [2, 16]');
+  }
+  if (
+    typeof params.networkId !== 'number' ||
+    !Number.isInteger(params.networkId) ||
+    params.networkId < -2147483648 ||
+    params.networkId > 2147483647
+  ) {
+    throw new RangeError('networkId must be an int32');
+  }
+  const attachedTonNano = params.attachedTonNano ?? 50_000_000n;
+  if (typeof attachedTonNano !== 'bigint' || attachedTonNano <= 0n) {
+    throw new RangeError('attachedTonNano must be a positive bigint');
+  }
+  const payloadCell = beginCell()
+    .storeUint(OP_POS_INIT, 32)
+    .storeUint(params.opId, 64)
+    .storeUint(xmssRoot.bigint, 256)
+    .storeUint(pkSeed.bigint, 256)
+    .storeUint(params.height, 8)
+    .storeInt(params.networkId, 32)
+    .storeUint(tep911BackupHash, 256)
+    .endCell();
+  return {
+    destinationAddress: userPosition.toString({ bounceable: true, urlSafe: true }),
+    attachedTonNano,
+    payloadCell,
+    payloadBocBase64: payloadCell.toBoc().toString('base64'),
+    networkId: params.networkId,
+    opId: params.opId,
+    xmssRootHex: xmssRoot.hex,
+    height: params.height,
+  };
 }
 
 function normalizeJettonWalletCode(input: Cell | Uint8Array | string): Cell {
@@ -797,6 +981,8 @@ export interface ActionPreSignContext {
   leafIdx?: number;
   liveMode?: boolean;
   nowSec?: number;
+  /** Emergency exit side: false = supply side (blocked while insolvent/halted). */
+  exitIsCol?: boolean;
   market: {
     paused?: boolean;
     haltedInsolvent?: boolean;
@@ -878,6 +1064,11 @@ export function validateActionPreSign(ctx: ActionPreSignContext): string | null 
       const cap = parseGuardCap(guards?.maxSingleWithdraw);
       if (cap !== null && ctx.amount > cap) {
         return `Withdraw amount ${ctx.amount.toString()} exceeds maxSingleWithdraw cap ${cap.toString()}.`;
+      }
+    } else if (ctx.action === 'emergency_exit') {
+      // IsolatedPool blocks supply-side emergency exits while insolvent/halted.
+      if (ctx.market.haltedInsolvent && ctx.exitIsCol === false) {
+        return 'Market is halted insolvent; supply emergency_exit is blocked while insolvent/halted.';
       }
     }
   }
@@ -1003,6 +1194,37 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
       'oneClickDepositCol is only supported for Market 0 (TON wTON collateral)'
     );
   }
+  const oneClickWtonSubOpRequested: OneClickWtonSubOp | null =
+    params.oneClickWtonSubOp ?? null;
+  if (action === 'wton_wrap' && oneClickWtonSubOpRequested !== null) {
+    if (
+      oneClickWtonSubOpRequested !== 'supply' &&
+      oneClickWtonSubOpRequested !== 'deposit_col' &&
+      oneClickWtonSubOpRequested !== 'repay'
+    ) {
+      throw new RangeError(
+        `Unsupported oneClickWtonSubOp: ${String(oneClickWtonSubOpRequested)}`
+      );
+    }
+    if (
+      params.oneClickDepositCol === true &&
+      oneClickWtonSubOpRequested !== 'deposit_col'
+    ) {
+      throw new RangeError(
+        'oneClickDepositCol conflicts with oneClickWtonSubOp (expected deposit_col)'
+      );
+    }
+    if (!canUseOneClickWtonWrap(params.marketId, oneClickWtonSubOpRequested)) {
+      throw new RangeError(
+        `oneClickWtonSubOp ${oneClickWtonSubOpRequested} is not supported for market ${params.marketId}`
+      );
+    }
+  }
+  const oneClickSubOp: OneClickWtonSubOp | null =
+    action === 'wton_wrap'
+      ? oneClickWtonSubOpRequested ??
+        (params.oneClickDepositCol === true ? 'deposit_col' : null)
+      : null;
   const workchain = params.workchain ?? 0;
   if (workchain !== 0) {
     throw new RangeError('Only Basechain (workchain 0) transactions are supported; wc=-1 is rejected');
@@ -1033,6 +1255,7 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
   let attachedOverride: bigint | null = null;
   let gasFloorOverride: bigint | null = null;
   let amountOut: bigint | null = null;
+  let assetAmountOut: bigint | null = null;
   let sharesOut: bigint | null = null;
   let leafIdxOut: number | null = null;
   let validUntilOut: number | null = null;
@@ -1132,19 +1355,25 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     let wrapRecipient = recipient;
     let forwardPayload: Cell | null =
       params.forwardPayload instanceof Cell ? params.forwardPayload : null;
-    if (params.oneClickDepositCol) {
+    if (oneClickSubOp !== null) {
       resolvedPool = resolveAddressOrDefault(
         params.poolAddress,
         getDefaultPoolAddress(params.marketId),
         'poolAddress'
       );
       wrapRecipient = resolvedPool;
+      const oneClickSubOpCode =
+        oneClickSubOp === 'supply'
+          ? TX_OPCODES.SUBOP_SUPPLY
+          : oneClickSubOp === 'deposit_col'
+            ? TX_OPCODES.SUBOP_DEPOSIT_COL
+            : TX_OPCODES.SUBOP_REPAY;
       forwardPayload = buildJettonForwardPayload(
-        TX_OPCODES.SUBOP_DEPOSIT_COL,
+        oneClickSubOpCode,
         opId,
         recipient
       );
-      subOp = TX_OPCODES.SUBOP_DEPOSIT_COL;
+      subOp = oneClickSubOpCode;
     }
     const forwardTonAmount = assertUint(
       params.forwardTonAmount ??
@@ -1164,8 +1393,12 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     body = builder.endCell();
     payloadHash = Uint8Array.from(body.hash());
     payloadHashHex = bytesToHexLower(payloadHash);
-    attachedOverride =
-      mintAmount + forwardTonAmount + TX_GAS.WTON_WRAP_GAS_RESERVE;
+    // wton_master.tolk requires in.valueCoins >= mint + forward + WTON_WRAP_GAS_RESERVE
+    // (40M); the 30M WTON_INTERNAL_TRANSFER_GAS + forward fee are paid from that
+    // reserve (outValue = forward + 30M), leaving a 10M margin at the master.
+    const safeWrapGas =
+      forwardTonAmount + TX_GAS.WTON_WRAP_GAS_RESERVE;
+    attachedOverride = mintAmount + safeWrapGas;
     gasFloorOverride = TX_GAS.MIN_OP_GAS_SUPPLY;
     destinationAddress = resolvedWtonMaster;
   } else {
@@ -1272,6 +1505,9 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     } else if (action === 'withdraw_col' || action === 'withdraw_sup') {
       const shares = assertUint(params.shares ?? params.amount, 'shares', { min: 1n });
       sharesOut = shares;
+      if (typeof params.amount === 'bigint' && params.amount > 0n) {
+        assetAmountOut = params.amount;
+      }
       const isCol = action === 'withdraw_col';
       opcode = isCol ? TX_OPCODES.POS_WITHDRAW_COL : TX_OPCODES.POS_WITHDRAW_SUP;
       payloadHash = computeWithdrawPayloadHash({
@@ -1300,6 +1536,9 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
       // emergency_exit
       const shares = assertUint(params.shares ?? params.amount, 'shares', { min: 1n });
       sharesOut = shares;
+      if (typeof params.amount === 'bigint' && params.amount > 0n) {
+        assetAmountOut = params.amount;
+      }
       if (params.isCol !== undefined && typeof params.isCol !== 'boolean') {
         throw new TypeError('isCol must be a boolean');
       }
@@ -1368,9 +1607,15 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
   });
   breakdown.push({ label: 'opId / queryId', value: opId.toString() });
   if (amountOut !== null) {
-    const decimals = action === 'deposit_col' ? market.colDecimals : market.loanDecimals;
-    const symbol =
-      action === 'deposit_col' || action === 'wton_wrap'
+    const isWrapAction = action === 'wton_wrap';
+    const decimals = isWrapAction
+      ? 9
+      : action === 'deposit_col'
+        ? market.colDecimals
+        : market.loanDecimals;
+    const symbol = isWrapAction
+      ? displayTokenSymbol('TON')
+      : action === 'deposit_col'
         ? market.colSymbol
         : market.loanSymbol;
     breakdown.push({
@@ -1416,12 +1661,20 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     });
     breakdown.push({
       label: 'Wrap recipient',
-      value: `${(params.oneClickDepositCol ? resolvedPool! : recipient).toRawString()}`,
+      value: `${(oneClickSubOp !== null ? resolvedPool! : recipient).toRawString()}`,
     });
+    const oneClickSubOpLabel =
+      oneClickSubOp === 'supply'
+        ? 'SUBOP_SUPPLY'
+        : oneClickSubOp === 'deposit_col'
+          ? 'SUBOP_DEPOSIT_COL'
+          : oneClickSubOp === 'repay'
+            ? 'SUBOP_REPAY'
+            : null;
     breakdown.push({
       label: '1-click forward',
-      value: params.oneClickDepositCol
-        ? `SUBOP_DEPOSIT_COL to Pool ${resolvedPool!.toRawString()} onBehalfOf ${recipient.toRawString()}`
+      value: oneClickSubOp !== null
+        ? `${oneClickSubOpLabel} to Pool ${resolvedPool!.toRawString()} onBehalfOf ${recipient.toRawString()}`
         : params.forwardPayload instanceof Cell
           ? 'custom forward payload attached'
           : 'none',
@@ -1523,10 +1776,12 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     wtonMasterAddress: resolvedWtonMaster,
     oneClickDepositCol:
       action === 'wton_wrap' &&
-      params.oneClickDepositCol === true &&
+      oneClickSubOp === 'deposit_col' &&
       resolvedPool !== null,
+    oneClickWtonSubOp: action === 'wton_wrap' ? oneClickSubOp : null,
     destinationAddress,
     amount: amountOut,
+    assetAmount: assetAmountOut,
     shares: sharesOut,
     leafIdx: leafIdxOut,
     validUntil: validUntilOut,

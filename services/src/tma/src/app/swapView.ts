@@ -11,8 +11,10 @@
 
 import {
   buildStonFiSwapTx,
+  MAX_STONFI_QUOTE_AGE_SEC,
   simulateStonFiSwap,
   STONFI_ATTRIBUTION,
+  STONFI_TOKENS,
   type StonFiSwapSimulation,
   type StonFiTokenId,
 } from '../stonfiClient';
@@ -76,6 +78,8 @@ export interface SwapViewState {
   simulation: StonFiSwapSimulation | null;
   simulationError: string | null;
   simulationLoading: boolean;
+  quoteStatusNotice?: string | null;
+  quoteRefreshPending?: boolean;
   quoteGeneration: number;
   chartTimeframe: SwapChartTimeframe;
   receipt: SwapReceipt | null;
@@ -146,6 +150,8 @@ export function createSwapViewState(): SwapViewState {
     simulation: null,
     simulationError: null,
     simulationLoading: false,
+    quoteStatusNotice: null,
+    quoteRefreshPending: false,
     quoteGeneration: 0,
     chartTimeframe: '7d',
     receipt: null,
@@ -558,6 +564,8 @@ function invalidateSwapQuote(ctx: SwapViewContext): void {
   ctx.state.simulation = null;
   ctx.state.simulationError = null;
   ctx.state.simulationLoading = false;
+  ctx.state.quoteStatusNotice = null;
+  ctx.state.quoteRefreshPending = false;
 }
 
 function quoteErrorText(ctx: SwapViewContext, err: unknown): string {
@@ -565,6 +573,128 @@ function quoteErrorText(ctx: SwapViewContext, err: unknown): string {
     err,
     ctx.tr('Не удалось получить котировку STON.fi', 'Failed to fetch STON.fi quote')
   );
+}
+
+function demoQuotePrice(ctx: SwapViewContext, token: StonFiTokenId): number {
+  const live = tokenUsdPrice(ctx.livePrices(), token);
+  if (live !== null && Number.isFinite(live) && live > 0) return live;
+  if (token === 'USDT') return 1;
+  if (token === 'GRAM') return 0.74;
+  return 0.88;
+}
+
+function decimalToUnitsString(value: number, decimals: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '1';
+  const fixed = Math.max(0, value).toFixed(decimals);
+  const dot = fixed.indexOf('.');
+  const whole = dot === -1 ? fixed : fixed.slice(0, dot);
+  const frac = dotsafeFraction(dot === -1 ? '' : fixed.slice(dot + 1), decimals);
+  const digits = `${whole}${frac}`.replace(/^0+(?=\d)/, '');
+  return digits.length > 0 && /[1-9]/.test(digits) ? digits : '1';
+}
+
+function dotsafeFraction(raw: string, decimals: number): string {
+  if (decimals <= 0) return '';
+  return `${raw}${'0'.repeat(decimals)}`.slice(0, decimals);
+}
+
+function buildDemoSwapSimulation(
+  ctx: SwapViewContext,
+  amount: number,
+  offerToken: StonFiTokenId,
+  askToken: StonFiTokenId,
+  slippagePct: number
+): StonFiSwapSimulation {
+  const offerPrice = demoQuotePrice(ctx, offerToken);
+  const askPrice = demoQuotePrice(ctx, askToken);
+  const grossAsk = (amount * offerPrice) / askPrice;
+  const notionalUsd = amount * offerPrice;
+  const priceImpactPct = Math.min(3, Math.max(0.05, notionalUsd / 50_000));
+  const feePct = 0.3;
+  const askAmountRaw = grossAsk * (1 - priceImpactPct / 100) * (1 - feePct / 100);
+  const offerDecimals = STONFI_TOKENS[offerToken].decimals;
+  const askDecimals = STONFI_TOKENS[askToken].decimals;
+  const smallestAskUnit = 1 / 10 ** askDecimals;
+  const askAmount = Math.max(smallestAskUnit, askAmountRaw);
+  const clampedSlippage = Math.min(15, Math.max(0.1, slippagePct));
+  const minAskAmount = Math.max(
+    smallestAskUnit,
+    askAmount * (1 - clampedSlippage / 100)
+  );
+  return {
+    offerToken,
+    askToken,
+    offerAmount: amount,
+    offerUnits: decimalToUnitsString(amount, offerDecimals),
+    askAmount,
+    askUnits: decimalToUnitsString(askAmount, askDecimals),
+    minAskAmount,
+    minAskUnits: decimalToUnitsString(minAskAmount, askDecimals),
+    swapRate: askAmount / amount,
+    priceImpactPct,
+    feePct,
+    feeUnits: decimalToUnitsString(
+      Math.max(smallestAskUnit, (amount * feePct) / 100),
+      offerDecimals
+    ),
+    forwardGasNano: '300000000',
+    estimatedGasTon: 0.35,
+    routerAddress: '',
+    routerMajorVersion: 2,
+    routerMinorVersion: 2,
+    ptonMasterAddress: '',
+    ptonVersion: '2.1',
+    poolAddress: '',
+    slippagePct: clampedSlippage,
+    simulatedAtSec: Math.floor(Date.now() / 1000),
+  };
+}
+
+function markSimulationSuccess(ctx: SwapViewContext, simulation: StonFiSwapSimulation): void {
+  const state = ctx.state;
+  state.simulation = simulation;
+  state.simulationError = null;
+  state.simulationLoading = false;
+  if (state.quoteRefreshPending) {
+    state.quoteRefreshPending = false;
+    state.quoteStatusNotice = ctx.tr(
+      'Котировка обновлена — нажмите «Обменять» ещё раз',
+      'Quote refreshed — click Swap again'
+    );
+  } else {
+    state.quoteStatusNotice = null;
+  }
+}
+
+function isSwapQuoteStale(simulation: StonFiSwapSimulation, nowSec: number): boolean {
+  if (
+    typeof simulation.simulatedAtSec !== 'number' ||
+    !Number.isFinite(simulation.simulatedAtSec) ||
+    simulation.simulatedAtSec <= 0
+  ) {
+    return true;
+  }
+  const ageSec = nowSec - simulation.simulatedAtSec;
+  return ageSec >= 85 || ageSec > MAX_STONFI_QUOTE_AGE_SEC;
+}
+
+function isStaleStonFiQuoteError(err: unknown): boolean {
+  const message = errorMessage(err, '');
+  return /stale ston\.fi swap quote/i.test(message);
+}
+
+function triggerStaleSwapQuoteRefresh(ctx: SwapViewContext): void {
+  const state = ctx.state;
+  state.receipt = null;
+  state.simulationError = null;
+  state.simulationLoading = true;
+  scheduleSwapSimulation(ctx, 0, { preserveStatusNotice: true });
+  state.quoteRefreshPending = true;
+  state.quoteStatusNotice = ctx.tr(
+    'Котировка устарела — обновляем live-котировку…',
+    'Quote expired — refreshing live quote…'
+  );
+  refreshSwapDom(ctx);
 }
 
 async function runSwapSimulation(
@@ -581,11 +711,31 @@ async function runSwapSimulation(
       state.simulation = null;
       state.simulationError = null;
       state.simulationLoading = false;
+      state.quoteStatusNotice = null;
+      state.quoteRefreshPending = false;
     }
     refreshSwapDom(ctx);
     return;
   }
   const requestMode = ctx.mode();
+  if (requestMode === 'demo') {
+    // Demo Mode is fully offline: derive a deterministic local quote from the
+    // demo token prices and never call the live STON.fi simulate API.
+    const simulation = buildDemoSwapSimulation(
+      ctx,
+      amount,
+      offerToken,
+      askToken,
+      slippagePct
+    );
+    if (state.quoteGeneration !== generation || ctx.mode() !== 'demo') return;
+    if (state.offerToken !== offerToken || state.askToken !== askToken) return;
+    if (state.slippagePct !== slippagePct) return;
+    if (parseOfferAmount(state.offerInput) !== amount) return;
+    markSimulationSuccess(ctx, simulation);
+    refreshSwapDom(ctx);
+    return;
+  }
   try {
     const simulation = await simulateStonFiSwap({
       offerToken,
@@ -598,6 +748,8 @@ async function runSwapSimulation(
         state.simulation = null;
         state.simulationError = null;
         state.simulationLoading = false;
+        state.quoteStatusNotice = null;
+        state.quoteRefreshPending = false;
       }
       refreshSwapDom(ctx);
       return;
@@ -606,15 +758,15 @@ async function runSwapSimulation(
     if (state.offerToken !== offerToken || state.askToken !== askToken) return;
     if (state.slippagePct !== slippagePct) return;
     if (parseOfferAmount(state.offerInput) !== amount) return;
-    state.simulation = simulation;
-    state.simulationError = null;
-    state.simulationLoading = false;
+    markSimulationSuccess(ctx, simulation);
   } catch (err) {
     if (ctx.mode() === 'testnet') {
       if (state.quoteGeneration === generation) {
         state.simulation = null;
         state.simulationError = null;
         state.simulationLoading = false;
+        state.quoteStatusNotice = null;
+        state.quoteRefreshPending = false;
       }
       refreshSwapDom(ctx);
       return;
@@ -623,11 +775,17 @@ async function runSwapSimulation(
     state.simulation = null;
     state.simulationError = quoteErrorText(ctx, err);
     state.simulationLoading = false;
+    state.quoteStatusNotice = null;
+    state.quoteRefreshPending = false;
   }
   refreshSwapDom(ctx);
 }
 
-export function scheduleSwapSimulation(ctx: SwapViewContext, delayMs = SWAP_QUOTE_DEBOUNCE_MS): void {
+export function scheduleSwapSimulation(
+  ctx: SwapViewContext,
+  delayMs = SWAP_QUOTE_DEBOUNCE_MS,
+  opts: { preserveStatusNotice?: boolean } = {}
+): void {
   const state = ctx.state;
   cancelSwapQuoteTimer(state);
   const generation = ++state.quoteGeneration;
@@ -639,6 +797,10 @@ export function scheduleSwapSimulation(ctx: SwapViewContext, delayMs = SWAP_QUOT
   state.simulation = null;
   state.simulationError = null;
   state.simulationLoading = Boolean(!suppressed && amount && validTokens);
+  if (!opts.preserveStatusNotice) {
+    state.quoteStatusNotice = null;
+    state.quoteRefreshPending = false;
+  }
   refreshSwapDom(ctx);
   if (suppressed || !amount || !validTokens) return;
 
@@ -789,12 +951,17 @@ function updateQuoteDom(ctx: SwapViewContext): void {
   if (status instanceof HTMLElement) {
     const errorText = ctx.mode() === 'testnet' ? null : state.simulationError;
     const loading = ctx.mode() === 'testnet' ? false : state.simulationLoading;
+    const notice = ctx.mode() === 'testnet' ? null : state.quoteStatusNotice ?? null;
     if (errorText) {
       status.textContent = errorText;
       status.className = 'status-line error swap-status';
       status.hidden = false;
     } else if (loading) {
-      status.textContent = ctx.tr('Расчёт курса…', 'Calculating quote…');
+      status.textContent = notice ?? ctx.tr('Расчёт курса…', 'Calculating quote…');
+      status.className = 'status-line swap-status';
+      status.hidden = false;
+    } else if (notice) {
+      status.textContent = notice;
       status.className = 'status-line swap-status';
       status.hidden = false;
     } else {
@@ -997,11 +1164,18 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     state.simulation = null;
     state.simulationError = null;
     state.simulationLoading = false;
+    state.quoteStatusNotice = null;
+    state.quoteRefreshPending = false;
     state.quoteGeneration += 1;
     ctx.showToast(title);
     await ctx.refreshWalletBalances();
     ctx.rerender();
     return { ok: true };
+  }
+
+  if (isSwapQuoteStale(simulation, Math.floor(Date.now() / 1000))) {
+    triggerStaleSwapQuoteRefresh(ctx);
+    return { ok: false, error: 'quote_expired', blocked: 'simulation' };
   }
 
   const expectedChain = expectedChainForMode('mainnet');
@@ -1076,11 +1250,17 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     state.offerInput = '';
     state.simulation = null;
     state.simulationError = null;
+    state.quoteStatusNotice = null;
+    state.quoteRefreshPending = false;
     state.quoteGeneration += 1;
     ctx.showToast(ctx.tr('Транзакция отправлена ✓', 'Transaction submitted ✓'));
     await ctx.refreshWalletBalances();
     return { ok: true };
   } catch (err) {
+    if (isStaleStonFiQuoteError(err)) {
+      triggerStaleSwapQuoteRefresh(ctx);
+      return { ok: false, error: 'quote_expired', blocked: 'simulation' };
+    }
     const detail = errorMessage(err, ctx.tr('Неизвестная ошибка', 'Unknown error'));
     state.receipt = {
       kind: 'error',
@@ -1427,17 +1607,18 @@ function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
   const suppressedStatus = ctx.mode() === 'testnet';
   const statusError = suppressedStatus ? null : state.simulationError;
   const statusLoading = suppressedStatus ? false : state.simulationLoading;
+  const statusNotice = suppressedStatus ? null : state.quoteStatusNotice ?? null;
   const status = el(
     'div',
     'status-line swap-status',
     statusError
       ? statusError
       : statusLoading
-        ? ctx.tr('Расчёт курса…', 'Calculating quote…')
-        : ''
+        ? statusNotice ?? ctx.tr('Расчёт курса…', 'Calculating quote…')
+        : statusNotice ?? ''
   );
   status.id = 'swapQuoteStatus';
-  status.hidden = !statusError && !statusLoading;
+  status.hidden = !statusError && !statusNotice && !statusLoading;
   if (statusError) status.className = 'status-line error swap-status';
   ticket.append(status);
 

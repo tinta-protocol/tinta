@@ -636,6 +636,8 @@ export function getAvailableActionBalance(params: {
   action: string;
   colPriceUsd: number;
   loanPriceUsd: number;
+  /** Emergency exit side: true = collateral only, false/undefined = supply only. */
+  exitIsCol?: boolean;
 }): { amount: number; symbol: string; gasReservedTon?: number } {
   const p: Partial<typeof params> = isPlainRecord(params) ? params : {};
   const market: Partial<Pick<MarketTelemetry, 'marketId' | 'colSymbol' | 'loanSymbol' | 'lltvPct'>> =
@@ -651,6 +653,7 @@ export function getAvailableActionBalance(params: {
   const posCol = position ? nonNegativeNumber(position.colTokens) : 0;
   const posSup = position ? nonNegativeNumber(position.supTokens) : 0;
   const posDebt = position ? nonNegativeNumber(position.debtTokens) : 0;
+  const exitIsCol = p.exitIsCol === true;
 
   let amount = 0;
   let symbol = loanSymbol;
@@ -718,8 +721,13 @@ export function getAvailableActionBalance(params: {
       break;
     }
     case 'emergency_exit': {
-      symbol = loanSymbol;
-      amount = posSup + posCol;
+      if (exitIsCol) {
+        symbol = colSymbol;
+        amount = posCol;
+      } else {
+        symbol = loanSymbol;
+        amount = posSup;
+      }
       break;
     }
     case 'claim_refund': {
@@ -823,6 +831,8 @@ export function applyLocalTestAction(
     amount: number;
     colPriceUsd: number;
     loanPriceUsd: number;
+    /** Emergency exit side: true = collateral only, false = supply only, undefined = legacy both. */
+    exitIsCol?: boolean;
   }
 ): LocalTestActionResult {
   const p: Partial<typeof params> = isPlainRecord(params) ? params : {};
@@ -833,6 +843,7 @@ export function applyLocalTestAction(
   const amount = typeof p.amount === 'number' && Number.isFinite(p.amount) ? p.amount : NaN;
   const colPriceUsd = nonNegativeNumber(p.colPriceUsd);
   const loanPriceUsd = nonNegativeNumber(p.loanPriceUsd);
+  const exitIsColRaw = p.exitIsCol;
 
   if (
     typeof market.marketId !== 'number' ||
@@ -990,8 +1001,11 @@ export function applyLocalTestAction(
           'Emergency exit unavailable with outstanding debt: repay debt first'
         );
       }
-      const supAmount = pos.supTokens;
-      const colAmount = pos.colTokens;
+      const legacyBothSides = exitIsColRaw === undefined;
+      const exitColOnly = exitIsColRaw === true;
+      const exitSupOnly = !legacyBothSides && !exitColOnly;
+      const supAmount = exitColOnly ? 0 : pos.supTokens;
+      const colAmount = exitSupOnly ? 0 : pos.colTokens;
       const loanKey = walletKeyForSymbol(loanSymbol);
       const colKey = walletKeyForSymbol(colSymbol);
       if (supAmount > 0 && !loanKey) {
@@ -1002,8 +1016,8 @@ export function applyLocalTestAction(
       }
       if (loanKey && supAmount > 0) creditWallet(next, loanKey, supAmount);
       if (colKey && colAmount > 0) creditWallet(next, colKey, colAmount);
-      pos.supTokens = 0;
-      pos.colTokens = 0;
+      if (!exitColOnly) pos.supTokens = 0;
+      if (!exitSupOnly) pos.colTokens = 0;
       return commit(-(supAmount * loanPriceUsd + colAmount * colPriceUsd));
     }
 

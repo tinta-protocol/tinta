@@ -206,6 +206,8 @@ interface AppState {
   recoverySavedMethod: 'none' | 'file' | 'code'; recoveryConfirmed: boolean;
   recoveryCodeRevealed: boolean; recoveryRestoreInput: string;
   recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
+  accountNotice: string | null;
+  migrationStep1Sent: boolean; migrationStep2Sent: boolean;
 }
 
 function parseRouteFromHash(hash: string): AppRoute {
@@ -237,6 +239,10 @@ function applyHashQueryParams(hash: string): void {
         state.selectedMarketId = marketId;
         state.poolAddressInput = '';
         state.userPositionAddressInput = '';
+        state.userJettonWalletAddressInput = '';
+        state.wtonMasterInput = '';
+        state.recipientInput = '';
+        state.oneClickDepositCol = false;
         state.chartHoverNormX = null;
         state.chartViewStart = null;
         state.chartViewEnd = null;
@@ -373,12 +379,77 @@ function resolveModeBaseUrl(mode: 'mainnet' | 'testnet'): string {
     : resolveMainnetApiBaseUrl();
 }
 
-const initialNetworkMode = resolveDefaultNetworkMode();
-const initialBaseUrl = resolveModeBaseUrl(initialNetworkMode);
+const NETWORK_MODE_STORAGE_KEY = 'tinta.network.mode.v1';
+
+function isUiModeValue(value: string | null | undefined): value is UiMode {
+  return value === 'mainnet' || value === 'testnet' || value === 'demo';
+}
+
+function readUrlNetworkModeOverride(): UiMode | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const search = new URLSearchParams(window.location.search);
+    const hashParams = parseHashQuery(window.location.hash);
+    const raw = (
+      search.get('network') ??
+      search.get('mode') ??
+      hashParams.get('network') ??
+      hashParams.get('mode') ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    return isUiModeValue(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPersistedNetworkMode(): UiMode | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(NETWORK_MODE_STORAGE_KEY);
+    return isUiModeValue(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistNetworkMode(mode: UiMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(NETWORK_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage may be unavailable in restricted frames; keep in-memory mode.
+  }
+}
+
+function resolveInitialNetworkMode(): UiMode {
+  const urlMode = readUrlNetworkModeOverride();
+  if (urlMode === 'demo') {
+    if (canUseDevMode() && initDevModeUnlocked()) return 'demo';
+  } else if (urlMode) {
+    return urlMode;
+  }
+  const persisted = readPersistedNetworkMode();
+  if (persisted === 'demo') {
+    if (canUseDevMode() && initDevModeUnlocked()) return 'demo';
+  } else if (persisted) {
+    return persisted;
+  }
+  return resolveDefaultNetworkMode();
+}
+
+const initialNetworkMode = resolveInitialNetworkMode();
+const initialBaseUrl =
+  initialNetworkMode === 'demo' ? '' : resolveModeBaseUrl(initialNetworkMode);
 
 const state: AppState = {
   mode: initialNetworkMode, customUrl: initialBaseUrl,
-  client: createIndexerClient({ mode: 'live', baseUrl: initialBaseUrl }), health: null,
+  client:
+    initialNetworkMode === 'demo'
+      ? createIndexerClient({ mode: 'demo', simulateV1SunsetUpgrade: false })
+      : createIndexerClient({ mode: 'live', baseUrl: initialBaseUrl }), health: null,
   healthState: 'loading', healthError: null, marketsResp: null, registry: null, registryConfigured: null,
   registryError: null, dataError: null, loading: true, demoSimulateUpgrade: false, migrationMarketId: null,
   migrationStep1Asset: 'col', migrationStep1Amount: '100', migrationStep2Asset: 'col',
@@ -394,7 +465,9 @@ const state: AppState = {
   busy: null, wasmStatus: 'WASM not loaded yet', wasmReady: false, lang: 'en', route: initialRoute,
   irmUtilPct: null, marketFilter: 'ALL', marketSearch: '', marketSortKey: 'tvl', marketSortDir: -1,
   kytCheckInput: '', kytCheckNotice: null, kytCheckError: null, openPanels: new Set<string>(),
-  pairDropdownOpen: false, livePrices: null, livePriceHistory: {}, realPoolHistory: {},
+  pairDropdownOpen: false,
+  livePrices: initialNetworkMode === 'demo' ? buildDemoFallbackPrices() : null,
+  livePriceHistory: {}, realPoolHistory: {},
   lastTxSent: false, vaultLeftTab: 'key',
   vaultRightTab: 'devices', securityOracleTab: 'feed', settingsOpen: false, settingsTab: 'network',
   inlinePqPrompt: false, walletMenuOpen: false, terminalMoreOpen: false, chartMetric: 'price',
@@ -404,12 +477,16 @@ const state: AppState = {
   chartHoverNormX: null, tradeBottomTab: 'position', sessionFlowsUsd: {}, sessionTxHistory: [],
   walletConnecting: false,
   walletTestAddressInput: DEFAULT_TEST_WALLET_ADDRESS,
-  localLedger: { ton: 0, usdt: 0, tston: 0, positions: {} },
+  localLedger:
+    initialNetworkMode === 'demo'
+      ? loadLocalTestLedger()
+      : { ton: 0, usdt: 0, tston: 0, positions: {} },
   walletBalances: null, localTestApplied: false, devModeUnlocked: initDevModeUnlocked(),
   swap: createSwapViewState(),
   recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
   recoveryRestoreError: null, recoveryKeystoreJson: null,
+  accountNotice: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
 const marketData = createMarketDataHelpers(state);
@@ -618,6 +695,7 @@ function syncLocalTestAccountState(): void {
   if (account) {
     state.account = account;
     state.accountError = null;
+    state.accountNotice = null;
   }
   state.walletBalances = deriveLocalTestWalletBalances(watched.raw);
 }
@@ -866,7 +944,8 @@ function submitRecoveryRestore(): void {
     return;
   }
   try {
-    importKeystoreJson(decoded);
+    const restored = importKeystoreJson(decoded);
+    syncLeafTrackerFromKeystore(restored);
   } catch (err) {
     state.recoveryRestoreError = tr(
       `Не удалось восстановить ключ: ${errorMessage(err, 'некорректный keystore')}`,
@@ -929,6 +1008,10 @@ function buildRecoveryModalNode(): HTMLElement {
     onRestoreFileSelected: (jsonText) => {
       state.recoveryRestoreInput = jsonText.slice(0, 131_072);
       state.recoveryRestoreError = null;
+      render();
+    },
+    onRestoreFileError: (message) => {
+      state.recoveryRestoreError = message;
       render();
     },
     onSubmitRestore: () => { submitRecoveryRestore(); },
@@ -1144,6 +1227,8 @@ function applyCustomUrl(): void {
 }
 
 let lastWalletSyncRaw: string | null = null;
+let lastWalletSyncChain: string | null = null;
+let lastWalletSyncMode: string | null = null;
 let walletSyncInitialized = false;
 let pendingWalletConnectToast: string | null = null;
 let pendingWalletNotice: string | null = null;
@@ -1171,6 +1256,7 @@ function openWalletModal(): void {
 function clearWalletAsyncState(): void {
   state.account = null;
   state.accountError = null;
+  state.accountNotice = null;
   state.kytScreening = null;
   state.kytWidgetResult = null;
   state.kytError = null;
@@ -1230,6 +1316,8 @@ function connectDemoTestWallet(): void {
       'Test wallet connected (local data).'
     );
     lastWalletSyncRaw = null;
+    lastWalletSyncChain = null;
+    lastWalletSyncMode = null;
     walletRequestGen++;
     clearWalletAsyncState();
     const canonical = walletAdapter.connectWatch(DEFAULT_TEST_WALLET_ADDRESS);
@@ -1242,6 +1330,8 @@ function connectDemoTestWallet(): void {
       pendingWalletConnectToast = null;
       pendingWalletNotice = null;
       lastWalletSyncRaw = canonical.raw;
+      lastWalletSyncChain = walletAdapter.connectedChain;
+      lastWalletSyncMode = walletAdapter.mode;
       walletSyncInitialized = true;
       resetWalletSessionState();
       state.walletNotice = tr(
@@ -1269,9 +1359,22 @@ function syncWalletStateFromAdapter(nextState: {
   address: { raw: string } | null;
 }): void {
   const nextRaw = nextState.connected && nextState.address ? nextState.address.raw : null;
-  if (walletSyncInitialized && nextRaw === lastWalletSyncRaw) return;
+  const nextChain = nextState.connected ? walletAdapter.connectedChain : null;
+  const nextMode = nextState.connected ? walletAdapter.mode : null;
+  if (
+    walletSyncInitialized &&
+    nextRaw === lastWalletSyncRaw &&
+    nextChain === lastWalletSyncChain &&
+    nextMode === lastWalletSyncMode
+  ) {
+    return;
+  }
   const prevRaw = lastWalletSyncRaw;
+  const prevChain = lastWalletSyncChain;
+  const prevMode = lastWalletSyncMode;
   lastWalletSyncRaw = nextRaw;
+  lastWalletSyncChain = nextChain;
+  lastWalletSyncMode = nextMode;
   walletSyncInitialized = true;
   if (!nextRaw) {
     if (!prevRaw) return;
@@ -1285,6 +1388,13 @@ function syncWalletStateFromAdapter(nextState: {
     } else {
       showToast(t('toast_wallet_disconnected'));
     }
+    render();
+    return;
+  }
+  if (prevRaw === nextRaw && (prevChain !== nextChain || prevMode !== nextMode)) {
+    // Same address but the wallet switched chain/mode: re-render immediately so
+    // the mismatch banner and CTA gating update without a stale early return.
+    state.chartOpenPopover = null;
     render();
     return;
   }
@@ -1325,6 +1435,8 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
       state.walletError = null;
       if (!walletSyncInitialized || lastWalletSyncRaw !== restored.raw) {
         lastWalletSyncRaw = restored.raw;
+        lastWalletSyncChain = walletAdapter.connectedChain;
+        lastWalletSyncMode = walletAdapter.mode;
         walletSyncInitialized = true;
         resetWalletSessionState();
         state.walletNotice = tr(
@@ -1355,6 +1467,8 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
         `Wallet restored: ${savedWatch}`
       );
       lastWalletSyncRaw = null;
+      lastWalletSyncChain = null;
+      lastWalletSyncMode = null;
       const canonical = walletAdapter.connectWatch(savedWatch);
       pendingWalletConnectToast = null;
       pendingWalletNotice = null;
@@ -1362,6 +1476,8 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
       state.walletError = null;
       if (lastWalletSyncRaw !== canonical.raw) {
         lastWalletSyncRaw = canonical.raw;
+        lastWalletSyncChain = walletAdapter.connectedChain;
+        lastWalletSyncMode = walletAdapter.mode;
         walletSyncInitialized = true;
         resetWalletSessionState();
         state.walletNotice = tr(
@@ -1435,12 +1551,18 @@ function setDevModeUnlocked(unlocked: boolean): void {
 }
 
 function selectMode(mode: UiMode): void {
-  if (state.busy !== null) return;
+  if (state.busy !== null) {
+    showToast(
+      tr('Занято — дождитесь завершения текущей операции', 'Busy — wait for current action to finish')
+    );
+    return;
+  }
   if (mode === 'demo' && (!canUseDevMode() || !state.devModeUnlocked)) {
     showToast(tr('Демо-режим доступен только в режиме разработчика.', 'Demo mode is dev-only.'));
     return;
   }
   const previousMode = state.mode;
+  persistNetworkMode(mode);
   walletRequestGen++;
   state.mode = mode;
   state.swap.quoteGeneration += 1;
@@ -1449,6 +1571,8 @@ function selectMode(mode: UiMode): void {
   state.swap.simulationLoading = false;
   state.swap.receipt = null;
   state.swap.busy = false;
+  state.swap.quoteStatusNotice = null;
+  state.swap.quoteRefreshPending = false;
   resetRealPoolHistoryCache();
   clearLivePricesCache();
   state.livePriceHistory = {};
@@ -1469,18 +1593,33 @@ function selectMode(mode: UiMode): void {
   state.loading = true;
   state.account = null;
   state.accountError = null;
+  state.accountNotice = null;
   state.kytScreening = null;
   state.kytWidgetResult = null;
   state.kytError = null;
   state.built = null;
   state.buildError = null;
   state.signError = null;
+  state.lastSign = null;
   state.localTestApplied = false;
   state.lastTxSent = false;
-  state.walletBalances = null;
+  state.poolAddressInput = '';
+  state.userPositionAddressInput = '';
+  state.userJettonWalletAddressInput = '';
+  state.wtonMasterInput = '';
+  state.recipientInput = '';
+  state.oneClickDepositCol = false;
+  state.sessionTxHistory = [];
+  state.sessionFlowsUsd = {};
+  state.kytCheckInput = '';
+  state.kytCheckNotice = null;
+  state.kytCheckError = null;
   state.migrationStep1 = null;
   state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
   state.migrationError = null;
+  state.walletBalances = null;
   state.chartOpenPopover = null;
   if (mode === 'demo') {
     state.localLedger = loadLocalTestLedger();
@@ -1499,7 +1638,11 @@ function selectMode(mode: UiMode): void {
     return;
   }
   if (state.livePrices && previousMode === 'demo') state.livePrices = null;
-  if (isDefaultTestWalletAddress(walletAdapter.address?.raw)) {
+  if (previousMode === 'demo' && walletAdapter.mode === 'watch') {
+    suppressNextDisconnectToast = true;
+    walletAdapter.disconnect();
+  } else if (isDefaultTestWalletAddress(walletAdapter.address?.raw)) {
+    suppressNextDisconnectToast = true;
     walletAdapter.disconnect();
   }
   const baseUrl = resolveModeBaseUrl(mode);
@@ -1602,18 +1745,18 @@ function buildWalletPopover(): HTMLElement {
   });
   pop.append(recoveryBtn);
 
-  if (canUseDevMode()) {
-    const pqLink = button(
-      t('wallet_pq_settings_link'),
-      'text-toggle wallet-pq-link',
-      'wallet-pq-settings-link'
-    );
-    pqLink.addEventListener('click', () => {
-      state.walletMenuOpen = false;
-      openSettings('pq');
-    });
-    pop.append(pqLink);
-  }
+  // Always available once a wallet is connected (production included): lets
+  // users find/create/unlock/inspect their WOTS+C signing key from the popover.
+  const pqLink = button(
+    t('wallet_pq_settings_link'),
+    'text-toggle wallet-pq-link',
+    'wallet-pq-settings-link'
+  );
+  pqLink.addEventListener('click', () => {
+    state.walletMenuOpen = false;
+    openSettings('pq');
+  });
+  pop.append(pqLink);
   return pop;
 }
 
@@ -1626,6 +1769,8 @@ function handleSelectMigrationMarket(marketId: number): void {
   state.migrationMarketId = marketId;
   state.migrationStep1 = null;
   state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
   state.migrationError = null;
   render();
 }
@@ -1918,6 +2063,12 @@ function openTradeForMarket(
     state.inlinePqPrompt = false;
     if (opts.action !== 'supply' && opts.action !== 'borrow') state.terminalMoreOpen = true;
   }
+  state.poolAddressInput = '';
+  state.userPositionAddressInput = '';
+  state.userJettonWalletAddressInput = '';
+  state.wtonMasterInput = '';
+  state.recipientInput = '';
+  state.oneClickDepositCol = false;
   if (opts.amount !== undefined) state.amountInput = sanitizeAmountInput(opts.amount);
   resetChartViewState();
   state.pairDropdownOpen = false;
@@ -2216,7 +2367,7 @@ function tradeCtx(): TradeViewContext {
       state.mode === 'demo' && isDefaultTestWalletAddress(walletAdapter.address?.raw),
     isLocalLoopback: () => state.mode === 'demo' && isLocalLoopbackClient(state.client),
     isLocalTestMode: () => isLocalTestModeActive(),
-    applyLocalTestAction: (market, action, amount, colPriceUsd, loanPriceUsd) => {
+    applyLocalTestAction: (market, action, amount, colPriceUsd, loanPriceUsd, exitIsCol) => {
       if (state.mode !== 'demo') {
         return {
           ok: false,
@@ -2232,6 +2383,7 @@ function tradeCtx(): TradeViewContext {
         amount,
         colPriceUsd,
         loanPriceUsd,
+        ...(exitIsCol !== undefined ? { exitIsCol } : {}),
       });
       if (result.ok) {
         state.localLedger = result.nextState;
@@ -2350,8 +2502,16 @@ function tradeCtx(): TradeViewContext {
     buildPostTradeHfDelta: (market, snapshot) => buildPostTradeHfDelta(tradeCtx(), market, snapshot),
     onOpenSettings: (tab) => openSettings(tab ?? 'pq'),
     keystoreVault, walletAddressRaw: () => walletAdapter.address?.raw ?? null,
-    walletMode: walletAdapter.mode,
-    walletSendTransaction: walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    // Live getters: this context is memoized before TON Connect connects, so
+    // plain values would freeze walletMode/sendTransaction to their initial state.
+    get walletMode() {
+      return walletAdapter.mode;
+    },
+    get walletSendTransaction() {
+      return walletAdapter.sendTransaction
+        ? walletAdapter.sendTransaction.bind(walletAdapter)
+        : null;
+    },
     walletConnectedChain,
     runKytScreenedAction, fetchAccount, nextOpId, syncLeafTrackerFromKeystore, reconcileKeystoreFromVault,
     setPendingFocus: (id) => { pendingFocusId = id; },
@@ -2503,14 +2663,22 @@ function settingsCtx(): SettingsPanelsContext {
     actionDisplayLabel, currentMarket, currentMetrics, sortedMarkets,
     leafTracker: keystoreRuntime.getLeafTracker(),
     leafTrackerBroken: keystoreRuntime.getLeafTrackerBroken(),
-    tonConnectReady: walletAdapter.mode === 'tonconnect',
+    get tonConnectReady() {
+      return walletAdapter.mode === 'tonconnect';
+    },
     currentNetworkId, nextOpId, fetchAccount, runKytScreenedAction,
     localTestAccountFor: (address) => buildLocalTestAccountIfApplicable(address),
     fetchOracleProofIfNeeded: (marketId, action, hasDebt) =>
       fetchOracleProofIfNeeded(tradeCtx(), marketId, action, hasDebt),
     walletAddressRaw: () => walletAdapter.address?.raw ?? null,
-    walletMode: walletAdapter.mode,
-    walletSendTransaction: walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    get walletMode() {
+      return walletAdapter.mode;
+    },
+    get walletSendTransaction() {
+      return walletAdapter.sendTransaction
+        ? walletAdapter.sendTransaction.bind(walletAdapter)
+        : null;
+    },
     walletConnectedChain,
     walletGeneration: () => walletRequestGen,
     resolveTonConnectDestination: (built) => resolveTonConnectDestinationFor(built, state.mode),
@@ -2518,6 +2686,13 @@ function settingsCtx(): SettingsPanelsContext {
     setDevModeUnlocked: (unlocked) => setDevModeUnlocked(unlocked),
     devModeAvailable: canUseDevMode,
     connectDemoWallet: () => connectDemoTestWallet(),
+    disconnectDemoWallet: () => {
+      if (walletAdapter.mode === 'watch') {
+        suppressNextDisconnectToast = true;
+        walletAdapter.disconnect();
+      }
+      state.walletBalances = null;
+    },
     resetTestBalances: () => resetTestBalances(),
     refreshNetworkData: () => {
       void reloadData();
@@ -2703,6 +2878,9 @@ function render(): void {
   if (state.accountError) {
     main.append(el('div', 'banner compact', state.accountError));
   }
+  if (state.accountNotice) {
+    main.append(el('div', 'banner compact', state.accountNotice));
+  }
   if (state.loading) {
     main.append(el('div', 'status-line', t('loading_indexer')));
   }
@@ -2830,6 +3008,10 @@ window.addEventListener(
 
 walletAdapter.setTonConnectUiLanguage('en');
 subscribeWalletChanges();
+if (state.mode === 'demo') {
+  state.devModeUnlocked = true;
+  if (!walletAdapter.address) connectDemoTestWallet();
+}
 normalizeActiveTradeAction();
 render();
 void reloadData();

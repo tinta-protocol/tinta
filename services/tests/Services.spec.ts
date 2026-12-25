@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as http from 'http';
 import * as path from 'path';
+import * as vm from 'vm';
 import { createHash } from 'crypto';
 import { spawnSync } from 'child_process';
 import { EventEmitter } from 'events';
@@ -252,6 +253,7 @@ import {
   formatMigrationDeadlineUtc,
   hasUpgradeAvailable,
   MigrationPanelError,
+  renderMigrationSection,
   selectPositionForPool,
   selectUpgradeRegistryMarkets,
   selectV1MigrationPosition,
@@ -287,20 +289,25 @@ import {
   type PoolChartPoint,
 } from '../src/tma/src/poolChart';
 import {
+  activatePqKeyOnChain,
+  createTradeActions,
   ensureLivePriceHistory,
+  evaluatePosInitRequirement,
   formatExchangeChartTime,
   normalizeMarketHistoryPoints,
   poolChartPointsFromRealHistory,
   priceSeriesForChart,
   priceSeriesFromHistory,
   redrawExchangeChart,
+  sessionBuiltAmountDetails,
+  validateOracleProofFreshness,
   type TradeViewContext,
 } from '../src/tma/src/app/tradeView';
 import {
   drawMarketSparklines,
   type MarketsViewContext,
 } from '../src/tma/src/app/marketsView';
-import { actionApplyCustomUrl } from '../src/tma/src/app/settingsPanels';
+import { actionApplyCustomUrl, actionRefreshLivePrices } from '../src/tma/src/app/settingsPanels';
 import {
   fetchTonApiMarketHistory,
   onchainMarketEventsUrl,
@@ -331,7 +338,10 @@ import {
 } from '../src/tma/src/stonfiClient';
 import { I18N, localizeActionLabel } from '../src/tma/src/app/i18n';
 import {
+  applyLocalTestAction,
   computeLiquidationMetrics,
+  createInitialLocalTestLedger,
+  getAvailableActionBalance,
   resolvePendingWdColAssetsTokens,
   resolvePendingWdColAssetsUnits,
 } from '../src/tma/src/app/localLedger';
@@ -379,11 +389,13 @@ import {
   buildDepositColTx,
   buildEmergencyExitTx,
   buildJettonForwardPayload,
+  buildPosInitTx,
   buildRepayTx,
   buildSupplyTx,
   buildTransaction,
   buildWithdrawColTx,
   buildWithdrawSupTx,
+  canUseOneClickWtonWrap,
   computeBorrowPayloadHash,
   computeEmergencyExitPayloadHash,
   computeWithdrawPayloadHash,
@@ -396,7 +408,9 @@ import {
   getTxMarketConfig,
   HF_INFINITY_WAD,
   isDeterministicUserPositionPlaceholder,
+  isPlaceholderAddress,
   isTonConnectChainMismatch,
+  OP_POS_INIT,
   packWotsSignatureCell as packPqWotsSignatureCell,
   resolveMarketShareTotals,
   resolveNetworkId,
@@ -7491,7 +7505,7 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
     expect(example).toMatch(/^KYT_BLOCK_SEVERITY=severe$/m);
     expect(example).toMatch(/^KYT_CACHE_TTL_SEC=300$/m);
     expect(example).toMatch(/^KYT_TIMEOUT_MS=5000$/m);
-    expect(example).toMatch(/^KYT_REQUIRE_NONEMPTY_DENYLIST=false$/m);
+    expect(example).toMatch(/^KYT_REQUIRE_NONEMPTY_DENYLIST=true$/m);
   });
 
   it('AUD2-L10 CI + sync-wasm pin and verify the exact WASM SHA-256 parity', () => {
@@ -8589,6 +8603,122 @@ describe('SIM E2E remediation regressions', () => {
     ).toThrow(/wtonMasterAddress/);
   });
 
+  it('SIM-M1b: 1-click native GRAM wrap forwards SUBOP_SUPPLY/DEPOSIT_COL/REPAY to the Pool', () => {
+    expect(canUseOneClickWtonWrap(0, 'deposit_col')).toBe(true);
+    expect(canUseOneClickWtonWrap(0, 'supply')).toBe(false);
+    expect(canUseOneClickWtonWrap(0, 'repay')).toBe(false);
+    expect(canUseOneClickWtonWrap(2, 'supply')).toBe(true);
+    expect(canUseOneClickWtonWrap(2, 'repay')).toBe(true);
+    expect(canUseOneClickWtonWrap(2, 'deposit_col')).toBe(false);
+    expect(canUseOneClickWtonWrap(1, 'supply')).toBe(false);
+    expect(canUseOneClickWtonWrap(1, 'deposit_col')).toBe(false);
+    expect(canUseOneClickWtonWrap(1, 'repay')).toBe(false);
+
+    const amount = 2_000_000_000n;
+    const cases: Array<{
+      marketId: number;
+      subOp: 'supply' | 'deposit_col' | 'repay';
+      code: number;
+      opId: bigint;
+    }> = [
+      { marketId: 0, subOp: 'deposit_col', code: TX_OPCODES.SUBOP_DEPOSIT_COL, opId: 41n },
+      { marketId: 2, subOp: 'supply', code: TX_OPCODES.SUBOP_SUPPLY, opId: 42n },
+      { marketId: 2, subOp: 'repay', code: TX_OPCODES.SUBOP_REPAY, opId: 43n },
+    ];
+    for (const c of cases) {
+      const built = buildTransaction({
+        marketId: c.marketId,
+        action: 'wton_wrap',
+        opId: c.opId,
+        amount,
+        owner: ownerAddr,
+        recipient: ownerAddr,
+        poolAddress: poolAddr,
+        wtonMasterAddress: v1PoolAddr,
+        oneClickWtonSubOp: c.subOp,
+      });
+      expect(built.opcode).toBe(0xae600001);
+      expect(built.destinationAddress?.equals(v1PoolAddr)).toBe(true);
+      expect(built.wtonMasterAddress?.equals(v1PoolAddr)).toBe(true);
+      expect(built.subOp).toBe(c.code);
+      expect(built.subOpHex).toBe(`0x${c.code.toString(16).padStart(2, '0')}`);
+      expect(built.attachedTonNano).toBeGreaterThan(amount);
+      expect(built.attachedTonNano).toBe(
+        amount + TX_GAS.JETTON_FORWARD_TON + TX_GAS.WTON_WRAP_GAS_RESERVE
+      );
+      expect(built.oneClickWtonSubOp).toBe(c.subOp);
+      expect(built.oneClickDepositCol).toBe(c.subOp === 'deposit_col');
+
+      const body = Cell.fromBoc(Buffer.from(built.bocHex, 'hex'))[0]!.beginParse();
+      expect(body.loadUint(32)).toBe(0xae600001);
+      expect(body.loadUintBig(64)).toBe(c.opId);
+      expect(body.loadAddress().equals(poolAddr)).toBe(true); // mint recipient = Pool
+      expect(body.loadCoins()).toBe(amount);
+      expect(body.loadCoins()).toBe(TX_GAS.JETTON_FORWARD_TON);
+      expect(body.loadBit()).toBe(true);
+      const fwd = body.loadRef().beginParse();
+      expect(fwd.loadUint(8)).toBe(c.code);
+      expect(fwd.loadUintBig(64)).toBe(c.opId);
+      expect(fwd.loadAddress().equals(ownerAddr)).toBe(true);
+      expect(fwd.remainingBits).toBe(0);
+    }
+
+    // Backward compatibility: legacy oneClickDepositCol === oneClickWtonSubOp 'deposit_col'.
+    const legacy = buildTransaction({
+      marketId: 0,
+      action: 'wton_wrap',
+      opId: 44n,
+      amount,
+      owner: ownerAddr,
+      recipient: ownerAddr,
+      poolAddress: poolAddr,
+      wtonMasterAddress: v1PoolAddr,
+      oneClickDepositCol: true,
+    });
+    const modern = buildTransaction({
+      marketId: 0,
+      action: 'wton_wrap',
+      opId: 44n,
+      amount,
+      owner: ownerAddr,
+      recipient: ownerAddr,
+      poolAddress: poolAddr,
+      wtonMasterAddress: v1PoolAddr,
+      oneClickWtonSubOp: 'deposit_col',
+    });
+    expect(legacy.bocHex).toBe(modern.bocHex);
+    expect(legacy.attachedTonNano).toBe(modern.attachedTonNano);
+    expect(legacy.oneClickDepositCol).toBe(true);
+    expect(legacy.oneClickWtonSubOp).toBe('deposit_col');
+
+    const base = {
+      action: 'wton_wrap' as const,
+      opId: 45n,
+      amount,
+      owner: ownerAddr,
+      recipient: ownerAddr,
+      poolAddress: poolAddr,
+      wtonMasterAddress: v1PoolAddr,
+    };
+    expect(() =>
+      buildTransaction({ ...base, marketId: 0, oneClickWtonSubOp: 'supply' })
+    ).toThrow(/not supported for market 0/);
+    expect(() =>
+      buildTransaction({ ...base, marketId: 2, oneClickWtonSubOp: 'deposit_col' })
+    ).toThrow(/not supported for market 2/);
+    expect(() =>
+      buildTransaction({ ...base, marketId: 1, oneClickWtonSubOp: 'supply' })
+    ).toThrow(/not supported for market 1/);
+    expect(() =>
+      buildTransaction({
+        ...base,
+        marketId: 0,
+        oneClickDepositCol: true,
+        oneClickWtonSubOp: 'repay',
+      })
+    ).toThrow(/conflicts/);
+  });
+
   it('SIM-H8 builds claim_refund bodies and exposes refundL/refundC in positions', () => {
     const claim = buildTransaction({
       marketId: 0,
@@ -9076,6 +9206,112 @@ describe('Standalone Aegis App invariants (app.html / app.css / appMain.ts)', ()
     expect(main).not.toMatch(/\.style\./);
     expect(main).not.toMatch(/innerHTML/);
     expect(main).not.toContain('Launch App');
+  });
+
+  it('cached tradeCtx wallet getters stay live after TON Connect and production popover keeps PQ signing link', async () => {
+    const appMain = fs.readFileSync(path.join(tmaRoot, 'src/appMain.ts'), 'utf8');
+
+    // Execute the actual memoized cachedTradeCtx object literal with a mutable
+    // wallet adapter stub: getters must reflect connection changes after cache.
+    const literalStart = appMain.indexOf('cachedTradeCtx = {');
+    expect(literalStart).toBeGreaterThan(-1);
+    const literalEnd = appMain.indexOf('\n  };\n  return cachedTradeCtx;', literalStart);
+    expect(literalEnd).toBeGreaterThan(literalStart);
+    const objectLiteral = appMain.slice(
+      literalStart + 'cachedTradeCtx = '.length,
+      literalEnd + '\n  }'.length
+    );
+    const walletAdapter: {
+      mode: 'watch' | 'tonconnect' | null;
+      sendTransaction: ((tx: unknown) => Promise<{ boc?: string } | void>) | null;
+    } = { mode: null, sendTransaction: null };
+    const stub = (): void => undefined;
+    const sandbox: Record<string, unknown> = {
+      walletAdapter,
+      state: {},
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      sortedMarkets: [],
+      currentMarket: stub,
+      currentMetrics: stub,
+      resolveActivePositionRecord: stub,
+      resolveSelectedPoolAddress: stub,
+      currentNetworkId: () => -239,
+      hasLiveStoredKeystore: () => false,
+      copyText: () => Promise.resolve(true),
+      showToast: stub,
+      render: stub,
+      invalidateDraft: stub,
+      actionDisplayLabel: stub,
+      handleActionSelect: stub,
+      canUseDevMode: () => false,
+      keystoreVault: {},
+      walletConnectedChain: () => null,
+      runKytScreenedAction: stub,
+      fetchAccount: stub,
+      nextOpId: () => 1n,
+      syncLeafTrackerFromKeystore: stub,
+      reconcileKeystoreFromVault: stub,
+      openWalletModal: stub,
+    };
+    const ctx = vm.runInNewContext(`(${objectLiteral})`, sandbox) as {
+      walletMode: 'watch' | 'tonconnect' | null;
+      walletSendTransaction: ((tx: unknown) => Promise<unknown>) | null;
+    };
+    expect(ctx.walletMode).toBeNull();
+    expect(ctx.walletSendTransaction).toBeNull();
+
+    const sent: Array<{ self: unknown; tx: unknown }> = [];
+    walletAdapter.sendTransaction = function (this: unknown, tx: unknown) {
+      sent.push({ self: this, tx });
+      return Promise.resolve({ boc: 'boc' });
+    };
+    walletAdapter.mode = 'tonconnect';
+    expect(ctx.walletMode).toBe('tonconnect');
+    const sendFn = ctx.walletSendTransaction;
+    expect(typeof sendFn).toBe('function');
+    await sendFn!({ x: 1 });
+    expect(sent).toEqual([{ self: walletAdapter, tx: { x: 1 } }]);
+
+    walletAdapter.mode = null;
+    walletAdapter.sendTransaction = null;
+    expect(ctx.walletMode).toBeNull();
+    expect(ctx.walletSendTransaction).toBeNull();
+
+    // settingsCtx uses live getters for the same wallet-binding fields.
+    const settingsStart = appMain.indexOf('function settingsCtx');
+    const settingsEnd = appMain.indexOf('\nfunction ', settingsStart + 1);
+    const settingsFn = appMain.slice(settingsStart, settingsEnd);
+    expect(settingsFn).toMatch(
+      /get\s+tonConnectReady\(\)\s*\{\s*return walletAdapter\.mode === 'tonconnect';\s*\}/
+    );
+    expect(settingsFn).toMatch(/get\s+walletMode\(\)\s*\{\s*return walletAdapter\.mode;\s*\}/);
+    expect(settingsFn).toMatch(/get\s+walletSendTransaction\(\)\s*\{/);
+
+    // Production wallet popover always exposes PQ signing key link once connected.
+    const popoverStart = appMain.indexOf('function buildWalletPopover');
+    const popoverEnd = appMain.indexOf('\nfunction ', popoverStart + 1);
+    const popoverFn = appMain.slice(popoverStart, popoverEnd);
+    expect(popoverStart).toBeGreaterThan(-1);
+    expect(popoverFn).toContain('if (!watched) return pop;');
+    expect(popoverFn).toContain("'text-toggle wallet-pq-link'");
+    expect(popoverFn).toContain("openSettings('pq')");
+    expect(popoverFn).not.toContain('canUseDevMode');
+
+    // Locked production invariants: bottom settings button and migration tab
+    // still stay behind dev-mode gating.
+    const bottomStart = appMain.indexOf('function buildBottomBar');
+    const bottomEnd = appMain.indexOf('\nfunction ', bottomStart + 1);
+    const bottomFn = appMain.slice(bottomStart, bottomEnd);
+    expect(bottomFn.indexOf('if (canUseDevMode())')).toBeGreaterThan(-1);
+    expect(bottomFn.indexOf("'bottomSettingsBtn'")).toBeGreaterThan(
+      bottomFn.indexOf('if (canUseDevMode())')
+    );
+    const drawerStart = appMain.indexOf('function buildSettingsDrawer');
+    const drawerEnd = appMain.indexOf('\nfunction ', drawerStart + 1);
+    const drawerFn = appMain.slice(drawerStart, drawerEnd);
+    expect(drawerFn).toContain('const showMigrationTab =');
+    expect(drawerFn).toContain('canUseDevMode() ||');
   });
 });
 
@@ -12857,15 +13093,32 @@ describe('Key recovery modal helpers & /history 404 caching', () => {
     expect(typeof buildRecoveryModal).toBe('function');
   });
 
-  it('apiClient: caches missing /history endpoint (404/405/501) per base URL', async () => {
+  it('apiClient: does not cache transient /history 404 but caches 405/501 per base URL', async () => {
     clearUnsupportedHistoryBaseUrls();
     const calls: string[] = [];
+    let historyStatus = 404;
     const fetchImpl = (async (input: unknown) => {
       calls.push(String(input));
+      if (historyStatus === 404) {
+        return {
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ error: 'not_found' }),
+        };
+      }
       return {
-        ok: false,
-        status: 404,
-        text: async () => JSON.stringify({ error: 'not_found' }),
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              timestampSec: 1766260000,
+              tvlUsd: 1234,
+              supplyAprPct: 4.5,
+              borrowAprPct: 6.5,
+              utilizationPct: 70,
+            },
+          ]),
       };
     }) as unknown as typeof fetch;
     const baseUrl = 'http://127.0.0.1:8191';
@@ -12875,9 +13128,23 @@ describe('Key recovery modal helpers & /history 404 caching', () => {
     });
     await expect(client.fetchMarketHistory(0, '7d')).resolves.toBeNull();
     await expect(client.fetchMarketHistory(0, '7d')).resolves.toBeNull();
-    await expect(client.fetchMarketHistory(1, '30d')).resolves.toBeNull();
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect(calls[0]).toContain(`${baseUrl}/api/v1/markets/0/history?timeframe=7d`);
+
+    // HTTP 404 is transient and NOT cached: when the endpoint recovers to 200,
+    // the same client retries the network and returns parsed history.
+    historyStatus = 200;
+    const recovered = await client.fetchMarketHistory(0, '7d');
+    expect(calls).toHaveLength(3);
+    expect(recovered).toEqual([
+      {
+        timestampSec: 1766260000,
+        tvlUsd: 1234,
+        supplyAprPct: 4.5,
+        borrowAprPct: 6.5,
+        utilizationPct: 70,
+      },
+    ]);
 
     // A different base URL is tracked independently (405).
     const calls2: string[] = [];
@@ -12895,6 +13162,7 @@ describe('Key recovery modal helpers & /history 404 caching', () => {
     });
     await expect(client2.fetchMarketHistory(0, '7d')).resolves.toBeNull();
     await expect(client2.fetchMarketHistory(0, '7d')).resolves.toBeNull();
+    await expect(client2.fetchMarketHistory(1, '30d')).resolves.toBeNull();
     expect(calls2).toHaveLength(1);
 
     // 501 is cached as well.
@@ -12916,9 +13184,9 @@ describe('Key recovery modal helpers & /history 404 caching', () => {
     expect(calls3).toHaveLength(1);
 
     clearUnsupportedHistoryBaseUrls();
-    // After clearing, the same client hits the network again.
-    await expect(client.fetchMarketHistory(0, '7d')).resolves.toBeNull();
-    expect(calls).toHaveLength(2);
+    // After clearing, the cached 405 client hits the network again.
+    await expect(client2.fetchMarketHistory(0, '7d')).resolves.toBeNull();
+    expect(calls2).toHaveLength(2);
   });
 });
 
@@ -13720,5 +13988,1006 @@ describe('Blind review #25c fixes: origins, legal pages, preview status, dilutio
 
     const styles = fs.readFileSync(path.join(tmaRoot, 'src/styles.css'), 'utf8');
     expect(styles).toMatch(/\.rate-ticker-item\s*\{[^}]*flex-wrap:\s*nowrap/s);
+  });
+});
+
+describe('Wave-6 regressions', () => {
+  const wave6Owner = new Address(0, Buffer.from('55'.repeat(32), 'hex'));
+  const wave6Pool = new Address(0, Buffer.from('61'.repeat(32), 'hex'));
+  const wave6Wton = new Address(0, Buffer.from('62'.repeat(32), 'hex'));
+  const wave6RealTestnet = 'EQAl4KTNCKtuWqXYWKLmdhA65B2LYaOrdYuasC2wx1DxQY_J';
+
+  it('isPlaceholderAddress rejects empty/zero/demo placeholders and accepts real testnet addresses', () => {
+    for (const bad of [
+      null,
+      undefined,
+      '',
+      '   ',
+      'not-a-ton-address',
+      `0:${'0'.repeat(64)}`,
+      `0:${'b0'.repeat(32)}`,
+      `0:${'aa'.repeat(32)}`,
+      `0:${'cc'.repeat(32)}`,
+      getDefaultPoolAddress(0).toRawString(),
+      getDefaultUserPositionAddress(0).toRawString(),
+    ]) {
+      expect(isPlaceholderAddress(bad)).toBe(true);
+    }
+    expect(isPlaceholderAddress(wave6RealTestnet)).toBe(false);
+    expect(isPlaceholderAddress(canonicalizeTonAddress(wave6RealTestnet).raw)).toBe(false);
+  });
+
+  it('buildPosInitTx matches the exact OP_POS_INIT cell layout and rejects placeholders/heights', () => {
+    const xmssRootHex = '11'.repeat(32);
+    const pkSeedHex = '22'.repeat(32);
+    const backupHex = '33'.repeat(32);
+    const opId = 0x0102030405060708n;
+    const height = 12;
+    const networkId = -3;
+    const userPos = new Address(0, Buffer.from('91'.repeat(32), 'hex'));
+    const built = buildPosInitTx({
+      userPositionAddress: userPos,
+      opId,
+      xmssRootHex,
+      pkSeedHex,
+      height,
+      networkId,
+      tep911BackupHashHex: backupHex,
+    });
+    expect(OP_POS_INIT).toBe(0xae100001);
+    const expected = beginCell()
+      .storeUint(OP_POS_INIT, 32)
+      .storeUint(opId, 64)
+      .storeUint(BigInt(`0x${xmssRootHex}`), 256)
+      .storeUint(BigInt(`0x${pkSeedHex}`), 256)
+      .storeUint(height, 8)
+      .storeInt(networkId, 32)
+      .storeUint(BigInt(`0x${backupHex}`), 256)
+      .endCell();
+    expect(built.payloadCell.equals(expected)).toBe(true);
+    const slice = built.payloadCell.beginParse();
+    expect(slice.loadUint(32)).toBe(OP_POS_INIT);
+    expect(slice.loadUintBig(64)).toBe(opId);
+    expect(slice.loadUintBig(256)).toBe(BigInt(`0x${xmssRootHex}`));
+    expect(slice.loadUintBig(256)).toBe(BigInt(`0x${pkSeedHex}`));
+    expect(slice.loadUint(8)).toBe(height);
+    expect(slice.loadInt(32)).toBe(networkId);
+    expect(slice.loadUintBig(256)).toBe(BigInt(`0x${backupHex}`));
+    expect(slice.remainingBits).toBe(0);
+    expect(slice.remainingRefs).toBe(0);
+    expect(built.destinationAddress).toBe(
+      userPos.toString({ bounceable: true, urlSafe: true })
+    );
+    expect(built.payloadBocBase64).toBe(built.payloadCell.toBoc().toString('base64'));
+
+    // Optional backup hash defaults to zero; a real deployed testnet address works.
+    const noBackup = buildPosInitTx({
+      userPositionAddress: wave6RealTestnet,
+      opId: 7n,
+      xmssRootHex,
+      pkSeedHex,
+      height: 2,
+      networkId: -239,
+      tep911BackupHashHex: null,
+    });
+    const noBackupSlice = noBackup.payloadCell.beginParse();
+    expect(noBackupSlice.loadUint(32)).toBe(OP_POS_INIT);
+    expect(noBackupSlice.loadUintBig(64)).toBe(7n);
+    expect(noBackupSlice.loadUintBig(256)).toBe(BigInt(`0x${xmssRootHex}`));
+    expect(noBackupSlice.loadUintBig(256)).toBe(BigInt(`0x${pkSeedHex}`));
+    expect(noBackupSlice.loadUint(8)).toBe(2);
+    expect(noBackupSlice.loadInt(32)).toBe(-239);
+    expect(noBackupSlice.loadUintBig(256)).toBe(0n);
+    expect(noBackupSlice.remainingBits).toBe(0);
+
+    for (const badAddress of [
+      '',
+      `0:${'0'.repeat(64)}`,
+      `0:${'b0'.repeat(32)}`,
+      getDefaultUserPositionAddress(0).toRawString(),
+    ]) {
+      expect(() =>
+        buildPosInitTx({
+          userPositionAddress: badAddress,
+          opId,
+          xmssRootHex,
+          pkSeedHex,
+          height,
+          networkId,
+        })
+      ).toThrow(/empty|placeholder|real deployed/i);
+    }
+    for (const badHeight of [1, 17, 0, 2.5]) {
+      expect(() =>
+        buildPosInitTx({
+          userPositionAddress: userPos,
+          opId,
+          xmssRootHex,
+          pkSeedHex,
+          height: badHeight,
+          networkId,
+        })
+      ).toThrow(/height/);
+    }
+  });
+
+  it('wton_wrap breakdown uses 9-decimal GRAM on Market 0 deposit_col and Market 2 supply/repay', () => {
+    const amount = 1_000_000_000n;
+    const amountRow = (built: ReturnType<typeof buildTransaction>): string => {
+      const row = built.breakdown.find((item) => item.label === 'Amount');
+      expect(row).toBeDefined();
+      return row!.value;
+    };
+    const market0 = buildTransaction({
+      marketId: 0,
+      action: 'wton_wrap',
+      opId: 1n,
+      amount,
+      owner: wave6Owner,
+      recipient: wave6Owner,
+      poolAddress: wave6Pool,
+      wtonMasterAddress: wave6Wton,
+      oneClickWtonSubOp: 'deposit_col',
+    });
+    expect(market0.oneClickWtonSubOp).toBe('deposit_col');
+    expect(amountRow(market0)).toBe('1 GRAM (1000000000 base units)');
+    expect(amountRow(market0)).not.toContain('1,000 GRAM');
+    expect(amountRow(market0)).not.toContain('1000 GRAM');
+    for (const subOp of ['supply', 'repay'] as const) {
+      const built = buildTransaction({
+        marketId: 2,
+        action: 'wton_wrap',
+        opId: 2n,
+        amount,
+        owner: wave6Owner,
+        recipient: wave6Owner,
+        poolAddress: wave6Pool,
+        wtonMasterAddress: wave6Wton,
+        oneClickWtonSubOp: subOp,
+      });
+      expect(built.oneClickWtonSubOp).toBe(subOp);
+      expect(amountRow(built)).toBe('1 GRAM (1000000000 base units)');
+      expect(amountRow(built)).not.toContain('tsTON');
+      expect(amountRow(built)).not.toContain('1,000 GRAM');
+    }
+  });
+
+  it('localLedger emergency_exit respects exitIsCol for available balance and applied state', () => {
+    const market = { marketId: 0, colSymbol: 'TON', loanSymbol: 'USDT', lltvPct: 77 };
+    const position = { colTokens: 2, supTokens: 3, debtTokens: 0 };
+    const balances = { ton: 1, usdt: 1, tston: 1 };
+    const colAvail = getAvailableActionBalance({
+      balances,
+      position,
+      market,
+      action: 'emergency_exit',
+      exitIsCol: true,
+      colPriceUsd: 5,
+      loanPriceUsd: 1,
+    });
+    expect(colAvail.amount).toBe(2);
+    expect(colAvail.symbol).toBe('TON');
+    const supAvail = getAvailableActionBalance({
+      balances,
+      position,
+      market,
+      action: 'emergency_exit',
+      exitIsCol: false,
+      colPriceUsd: 5,
+      loanPriceUsd: 1,
+    });
+    expect(supAvail.amount).toBe(3);
+    expect(supAvail.symbol).toBe('USDT');
+
+    const base = createInitialLocalTestLedger();
+    const ledger = {
+      ...base,
+      ton: 5,
+      usdt: 7,
+      tston: 0,
+      positions: {
+        ...base.positions,
+        0: {
+          marketId: 0,
+          colTokens: 2,
+          supTokens: 3,
+          debtTokens: 0,
+          refundLoanTokens: 0,
+          refundColTokens: 0,
+        },
+      },
+    };
+    const colExit = applyLocalTestAction(ledger, {
+      market,
+      action: 'emergency_exit',
+      amount: 0,
+      colPriceUsd: 5,
+      loanPriceUsd: 1,
+      exitIsCol: true,
+    });
+    expect(colExit.ok).toBe(true);
+    expect(colExit.nextState.positions[0].colTokens).toBe(0);
+    expect(colExit.nextState.positions[0].supTokens).toBe(3);
+    expect(colExit.nextState.ton).toBe(7);
+    expect(colExit.nextState.usdt).toBe(7);
+    expect(colExit.flowUsdDelta).toBeCloseTo(-10, 9);
+
+    const supExit = applyLocalTestAction(ledger, {
+      market,
+      action: 'emergency_exit',
+      amount: 0,
+      colPriceUsd: 5,
+      loanPriceUsd: 1,
+      exitIsCol: false,
+    });
+    expect(supExit.ok).toBe(true);
+    expect(supExit.nextState.positions[0].colTokens).toBe(2);
+    expect(supExit.nextState.positions[0].supTokens).toBe(0);
+    expect(supExit.nextState.ton).toBe(5);
+    expect(supExit.nextState.usdt).toBe(10);
+    expect(supExit.flowUsdDelta).toBeCloseTo(-3, 9);
+
+    // appMain tradeCtx wrapper forwards the 6th exitIsCol argument to the ledger.
+    const appMainSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(appMainSrc).toContain(
+      'applyLocalTestAction: (market, action, amount, colPriceUsd, loanPriceUsd, exitIsCol) =>'
+    );
+    expect(appMainSrc).toContain('...(exitIsCol !== undefined ? { exitIsCol } : {}),');
+  });
+
+  it('migrationPanel: repay exit forwards jetton routing metadata and requires no PQ signature', () => {
+    const registryMarket = DEMO_REGISTRY_UPGRADE.markets[0]!;
+    const explicitWallet = new Address(0, Buffer.from('77'.repeat(32), 'hex'));
+    const withExplicit = buildMigrationStep1ExitTx({
+      registryMarket,
+      asset: 'repay',
+      opId: 10n,
+      amount: 5_000_000n,
+      owner: wave6Owner,
+      recipient: wave6Owner,
+      userJettonWalletAddress: explicitWallet,
+    });
+    expect(withExplicit.tx.action).toBe('repay');
+    expect(withExplicit.tx.requiresPqSignature).toBe(false);
+    expect(withExplicit.tx.userJettonWalletAddress?.equals(explicitWallet)).toBe(true);
+    expect(withExplicit.tx.destinationAddress?.equals(explicitWallet)).toBe(true);
+    expect(withExplicit.tx.poolAddress?.toRawString()).toBe(registryMarket.sunsetPoolAddr);
+
+    const walletCode = beginCell().storeUint(0x1234abcd, 32).endCell();
+    const master = new Address(0, Buffer.from('88'.repeat(32), 'hex'));
+    const withMetadata = buildMigrationStep1ExitTx({
+      registryMarket,
+      asset: 'repay',
+      opId: 11n,
+      amount: 5_000_000n,
+      owner: wave6Owner,
+      recipient: wave6Owner,
+      jettonMasterAddress: master,
+      jettonWalletCode: walletCode,
+      jettonLayout: 0,
+      jettonHasSilentBounceFlag: true,
+    });
+    const expectedWallet = deriveUserJettonWalletAddress({
+      owner: wave6Owner,
+      master,
+      walletCode,
+      layout: 0,
+      hasSilentBounceFlag: true,
+    });
+    expect(withMetadata.tx.requiresPqSignature).toBe(false);
+    expect(withMetadata.tx.userJettonWalletAddress?.equals(expectedWallet)).toBe(true);
+    expect(withMetadata.tx.destinationAddress?.equals(expectedWallet)).toBe(true);
+  });
+
+  it('migrationPanel: step1Sent/step2Sent disable Send buttons and show awaiting confirmation', () => {
+    class FakeTextNode {
+      constructor(readonly text: string) {}
+    }
+    class FakeElementNode {
+      id = '';
+      className = '';
+      textContent = '';
+      disabled = false;
+      type = '';
+      htmlFor = '';
+      value = '';
+      children: Array<FakeElementNode | FakeTextNode | string> = [];
+      constructor(readonly tagName: string) {}
+      append(...children: Array<FakeElementNode | FakeTextNode | string>): void {
+        this.children.push(...children);
+      }
+      appendChild(child: FakeElementNode | FakeTextNode | string): unknown {
+        this.children.push(child);
+        return child;
+      }
+      addEventListener(_type: string, _fn: () => void): void {}
+      setAttribute(): void {}
+    }
+    const previousDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => new FakeElementNode(tag),
+      createTextNode: (text: string) => new FakeTextNode(text),
+    };
+    try {
+      const market = DEMO_REGISTRY_UPGRADE.markets[0]!;
+      const step1Result = buildMigrationStep1ExitTx({
+        registryMarket: market,
+        asset: 'col',
+        opId: 21n,
+        amount: 100n,
+        owner: wave6Owner,
+        demoMode: true,
+      });
+      const step2Result = buildMigrationStep2DepositTx({
+        registryMarket: market,
+        asset: 'sup',
+        opId: 22n,
+        amount: 100n,
+        owner: wave6Owner,
+      });
+      const noop = (): void => undefined;
+      const render = (step1Sent: boolean, step2Sent: boolean): FakeElementNode =>
+        renderMigrationSection({
+          registry: DEMO_REGISTRY_UPGRADE,
+          registryError: null,
+          demoUpgradeSimulated: true,
+          demoMode: true,
+          markets: [
+            { marketId: 0, name: 'TON / USDT', colSymbol: 'TON', loanSymbol: 'USDT' },
+          ],
+          selectedMarketId: 0,
+          migrationMarketId: 0,
+          step1Asset: 'col',
+          step1Amount: '100',
+          step2Asset: 'sup',
+          step2Amount: '100',
+          step1Result,
+          step2Result,
+          step1Sent,
+          step2Sent,
+          tonConnectReady: true,
+          error: null,
+          nowMs: Date.now(),
+          lang: 'en',
+          callbacks: {
+            onSelectMarket: noop,
+            onStep1AssetChange: noop,
+            onStep1AmountInput: noop,
+            onBuildStep1: noop,
+            onStep2AssetChange: noop,
+            onStep2AmountInput: noop,
+            onBuildStep2: noop,
+            onTonConnectSendStep1: noop,
+            onTonConnectSendStep2: noop,
+          },
+        }) as unknown as FakeElementNode;
+
+      const findById = (node: FakeElementNode, id: string): FakeElementNode | null => {
+        if (node.id === id) return node;
+        for (const child of node.children) {
+          if (child instanceof FakeElementNode) {
+            const found = findById(child, id);
+            if (found) return found;
+          }
+        }
+        return null;
+      };
+      const collectText = (node: FakeElementNode): string[] => {
+        const out: string[] = [];
+        if (node.textContent) out.push(node.textContent);
+        for (const child of node.children) {
+          if (child instanceof FakeElementNode) out.push(...collectText(child));
+          else if (child instanceof FakeTextNode) out.push(child.text);
+          else out.push(child);
+        }
+        return out;
+      };
+
+      const sent = render(true, true);
+      expect(findById(sent, 'btn-migration-step1-send')?.disabled).toBe(true);
+      expect(findById(sent, 'btn-migration-step2-send')?.disabled).toBe(true);
+      expect(collectText(sent).filter((t) => t === 'Sent — awaiting confirmation')).toHaveLength(
+        2
+      );
+
+      const unsent = render(false, false);
+      expect(findById(unsent, 'btn-migration-step1-send')?.disabled).toBe(false);
+      expect(findById(unsent, 'btn-migration-step2-send')?.disabled).toBe(false);
+      expect(collectText(unsent)).not.toContain('Sent — awaiting confirmation');
+    } finally {
+      if (previousDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = previousDocument;
+      }
+    }
+  });
+});
+
+
+describe('Wave 6 #46a frontend regression fixes', () => {
+  const realOwnerRaw = `0:${'55'.repeat(32)}`;
+  const realPoolRaw = `0:${'61'.repeat(32)}`;
+  const realV2PoolRaw = `0:${'62'.repeat(32)}`;
+  const realPosRaw = `0:${'63'.repeat(32)}`;
+
+  const makeProof = (overrides: Record<string, unknown> = {}) => ({
+    marketId: 0,
+    epochId: '200',
+    epochRootHex: 'aa'.repeat(32),
+    colFeedId: 0,
+    loanFeedId: 1,
+    colPriceWad: '5000000000000000000',
+    loanPriceWad: '1000000000000000000',
+    sampleTs: 1_000,
+    dualProofBocBase64: '',
+    dualProofCell: null,
+    ...overrides,
+  });
+
+  it('#46a P1-1: oracle proof freshness compares epochId and epochRootHex from health/marketsResp', () => {
+    const market = DEMO_MARKETS[0]!;
+    const makeCtx = (state: Record<string, unknown>) =>
+      ({
+        state: { mode: 'testnet', ...state },
+        tr: (_ru: string, en: string) => en,
+      }) as unknown as TradeViewContext;
+    const proofOk = makeProof({ epochRootHex: `0x${'AA'.repeat(32)}` });
+
+    const healthCtx = makeCtx({
+      health: { epochId: '200', epochRootHex: 'aa'.repeat(32) },
+    });
+    expect(
+      validateOracleProofFreshness(healthCtx, market, proofOk as any, 'borrow', false, 1_010)
+    ).toBeNull();
+    expect(
+      validateOracleProofFreshness(
+        healthCtx,
+        market,
+        makeProof({ epochId: '201' }) as any,
+        'borrow',
+        false,
+        1_010
+      )
+    ).toMatch(/epoch|эпох/i);
+    expect(
+      validateOracleProofFreshness(
+        healthCtx,
+        market,
+        makeProof({ epochRootHex: 'bb'.repeat(32) }) as any,
+        'borrow',
+        false,
+        1_010
+      )
+    ).toMatch(/root|корень/i);
+
+    const marketsCtx = makeCtx({
+      health: null,
+      marketsResp: { epochId: '300', epochRootHex: 'cc'.repeat(32) },
+    });
+    expect(
+      validateOracleProofFreshness(
+        marketsCtx,
+        market,
+        makeProof({ epochId: '301', epochRootHex: 'cc'.repeat(32) }) as any,
+        'borrow',
+        false,
+        1_010
+      )
+    ).toMatch(/epoch|эпох/i);
+    expect(
+      validateOracleProofFreshness(
+        marketsCtx,
+        market,
+        makeProof({ epochId: '300', epochRootHex: 'dd'.repeat(32) }) as any,
+        'borrow',
+        false,
+        1_010
+      )
+    ).toMatch(/root|корень/i);
+  });
+
+  it('#46a P1-2: non-default signatureHeight is honored by preview buildTransaction and migration Step 1', () => {
+    const owner = new Address(0, Buffer.from('55'.repeat(32), 'hex'));
+    const userPos = new Address(0, Buffer.from('63'.repeat(32), 'hex'));
+    const baseBuild = {
+      marketId: 0,
+      action: 'withdraw_col' as const,
+      opId: 1n,
+      amount: 10n,
+      shares: 10n,
+      owner,
+      userPositionAddress: userPos,
+      preview: true,
+      leafIdx: 5_000,
+      signatureHeight: 13,
+    };
+    const built13 = buildTransaction(baseBuild);
+    expect(built13.leafIdx).toBe(5_000);
+    expect(built13.requiresPqSignature).toBe(true);
+    expect(() => buildTransaction({ ...baseBuild, signatureHeight: 12 })).toThrow(
+      /out of range|height/i
+    );
+    expect(() =>
+      buildTransaction({ ...baseBuild, leafIdx: 1_500, signatureHeight: 10 })
+    ).toThrow(/out of range|height/i);
+    expect(
+      buildTransaction({ ...baseBuild, leafIdx: 100, signatureHeight: 10 }).leafIdx
+    ).toBe(100);
+
+    const registryMarket = {
+      marketId: 0,
+      activeVersion: 2,
+      activePoolAddr: realV2PoolRaw,
+      activeCodeHash: '9c'.repeat(32),
+      sunsetVersion: 1,
+      sunsetPoolAddr: realPoolRaw,
+      migrationDeadline: DEMO_MIGRATION_DEADLINE,
+    };
+    const preview13 = buildMigrationStep1ExitTx({
+      registryMarket: registryMarket as any,
+      asset: 'col',
+      opId: 2n,
+      amount: 10n,
+      owner,
+      liveMode: true,
+      v1UserPositionAddress: userPos,
+      preview: true,
+      leafIdx: 5_000,
+      signatureHeight: 13,
+    });
+    expect(preview13.tx.leafIdx).toBe(5_000);
+    expect(() =>
+      buildMigrationStep1ExitTx({
+        registryMarket: registryMarket as any,
+        asset: 'col',
+        opId: 2n,
+        amount: 10n,
+        owner,
+        liveMode: true,
+        v1UserPositionAddress: userPos,
+        preview: true,
+        leafIdx: 5_000,
+      })
+    ).toThrow(/out of range|height/i);
+  });
+
+  it('#46a P1-3/P1-4: parses pqInitialized and gates OP_POS_INIT per deployed active position', async () => {
+    const rawBase = { ...DEMO_ACCOUNT.positions[0]! };
+    expect(parseUserPositionRecord({ ...rawBase, pqInitialized: true }).pqInitialized).toBe(true);
+    expect(parseUserPositionRecord({ ...rawBase, pqInitialized: false }).pqInitialized).toBe(false);
+    expect(parseUserPositionRecord(rawBase).pqInitialized).toBeUndefined();
+    expect(() => parseUserPositionRecord({ ...rawBase, pqInitialized: 'yes' })).toThrow(
+      /pqInitialized/
+    );
+
+    const position = (overrides: Record<string, unknown> = {}) => ({
+      marketId: 0,
+      marketName: 'TON / USDT',
+      colAmount: '0',
+      supAmount: '0',
+      debtAmount: '0',
+      healthFactor: 1,
+      pendingWdCol: '0',
+      pendingWdSup: '0',
+      positionAddress: realPosRaw,
+      poolAddress: realPoolRaw,
+      isSunset: false,
+      ...overrides,
+    });
+    const initializedAccount = {
+      address: realOwnerRaw,
+      xmssHeight: 12,
+      xmssRootHex: 'ab'.repeat(32),
+      positions: [],
+    };
+    const makeCtx = (opts: {
+      positions?: any[];
+      account?: any;
+      wallet?: string;
+      selectedPool?: string | null;
+      action?: string;
+      sendFn?: jest.Mock;
+      keystore?: any;
+      market?: any;
+    } = {}) => {
+      const positions = opts.positions ?? [];
+      const account =
+        opts.account === undefined
+          ? { ...initializedAccount, positions }
+          : opts.account === null
+            ? null
+            : opts.account;
+      const state: any = {
+        mode: 'testnet',
+        action: opts.action ?? 'borrow',
+        userPositionAddressInput: '',
+        walletMode: 'tonconnect',
+        busy: null,
+        signError: null,
+        buildError: null,
+        inlinePqPrompt: false,
+        unlockedKeystore: opts.keystore ?? null,
+        account,
+        selectedMarketId: 0,
+        sessionFlowsUsd: {},
+        sessionTxHistory: [],
+      };
+      const ctx: any = {
+        state,
+        tr: (_ru: string, en: string) => en,
+        t: (key: string) => key,
+        walletAddressRaw: () => opts.wallet ?? realOwnerRaw,
+        resolveSelectedPoolAddress: () =>
+          opts.selectedPool === undefined ? realPoolRaw : opts.selectedPool,
+        resolveActivePositionRecord: (marketId: number) =>
+          (state.account?.positions ?? []).find((p: any) => p.marketId === marketId) ?? null,
+        keystoreVault: null,
+        currentNetworkId: () => -3,
+        walletMode: 'tonconnect',
+        walletSendTransaction: opts.sendFn ?? jest.fn(),
+        walletConnectedChain: () => '-3',
+        showToast: () => undefined,
+        rerender: () => undefined,
+        onOpenSettings: () => undefined,
+        nextOpId: () => 1n,
+      };
+      return ctx as TradeViewContext;
+    };
+    const market = DEMO_MARKETS[0]!;
+
+    const noPositionCtx = makeCtx({ positions: [] });
+    const noPositionGate = evaluatePosInitRequirement(noPositionCtx, market);
+    expect(noPositionGate.required).toBe(true);
+    expect(noPositionGate.needsDepositFirst).toBe(true);
+
+    const placeholderPosCtx = makeCtx({
+      positions: [position({ positionAddress: `0:${'b0'.repeat(32)}` })],
+    });
+    expect(evaluatePosInitRequirement(placeholderPosCtx, market).needsDepositFirst).toBe(true);
+
+    const wrongPoolCtx = makeCtx({
+      positions: [position({ poolAddress: `0:${'62'.repeat(32)}` })],
+      selectedPool: realPoolRaw,
+    });
+    expect(evaluatePosInitRequirement(wrongPoolCtx, market).needsDepositFirst).toBe(true);
+
+    const falseCtx = makeCtx({
+      positions: [
+        position({ marketId: 0, pqInitialized: false }),
+        position({ marketId: 1, poolAddress: realV2PoolRaw, positionAddress: `0:${'64'.repeat(32)}`, pqInitialized: true }),
+      ],
+    });
+    const falseGate = evaluatePosInitRequirement(falseCtx, market);
+    expect(falseGate.required).toBe(true);
+    expect(falseGate.needsDepositFirst).toBe(false);
+
+    const trueCtx = makeCtx({
+      positions: [position({ pqInitialized: true })],
+      account: { address: realOwnerRaw, xmssHeight: 0, xmssRootHex: '', positions: [position({ pqInitialized: true })] },
+    });
+    expect(evaluatePosInitRequirement(trueCtx, market).required).toBe(false);
+
+    const legacySingleCtx = makeCtx({
+      positions: [position()],
+    });
+    expect(evaluatePosInitRequirement(legacySingleCtx, market).required).toBe(false);
+
+    const legacyMultiCtx = makeCtx({
+      positions: [
+        position({ marketId: 0 }),
+        position({
+          marketId: 1,
+          poolAddress: realV2PoolRaw,
+          positionAddress: `0:${'64'.repeat(32)}`,
+        }),
+      ],
+    });
+    const legacyMultiGate = evaluatePosInitRequirement(legacyMultiCtx, market);
+    expect(legacyMultiGate.required).toBe(true);
+    expect(legacyMultiGate.needsDepositFirst).toBe(false);
+
+    const keystore = {
+      public: {
+        root_hex: 'ab'.repeat(32),
+        pk_seed_hex: 'cd'.repeat(32),
+        height: 12,
+      },
+    };
+    const sendFn = jest.fn().mockResolvedValue(undefined);
+    const activateNoPosCtx = makeCtx({ positions: [], sendFn, keystore });
+    await activatePqKeyOnChain(activateNoPosCtx, market);
+    expect(sendFn).not.toHaveBeenCalled();
+    expect(activateNoPosCtx.state.signError).toContain(
+      'Deposit supply or collateral on this market first to deploy your position contract'
+    );
+
+    const sendMismatch = jest.fn().mockResolvedValue(undefined);
+    const activateOwnerMismatchCtx = makeCtx({
+      positions: [position({ pqInitialized: false })],
+      wallet: `0:${'66'.repeat(32)}`,
+      sendFn: sendMismatch,
+      keystore,
+    });
+    await activatePqKeyOnChain(activateOwnerMismatchCtx, market);
+    expect(sendMismatch).not.toHaveBeenCalled();
+    expect(activateOwnerMismatchCtx.state.signError).toMatch(/owner|владел/i);
+  });
+
+  it('#46a P1-5: live migration rejects placeholder/repeated-byte v1/v2 pools and v1 UserPosition', () => {
+    const makeMarket = (overrides: Record<string, unknown> = {}) => ({
+      marketId: 0,
+      activeVersion: 2,
+      activePoolAddr: realV2PoolRaw,
+      activeCodeHash: '9c'.repeat(32),
+      sunsetVersion: 1,
+      sunsetPoolAddr: realPoolRaw,
+      migrationDeadline: DEMO_MIGRATION_DEADLINE,
+      ...overrides,
+    });
+    const placeholders = [
+      `0:${'b0'.repeat(32)}`,
+      `0:${'c1'.repeat(32)}`,
+      `0:${'00'.repeat(32)}`,
+      `0:${'aa'.repeat(32)}`,
+    ];
+    for (const field of ['sunsetPoolAddr', 'activePoolAddr'] as const) {
+      for (const bad of placeholders) {
+        expect(() =>
+          verifyRegistryMarket(makeMarket({ [field]: bad }) as any, { liveMode: true })
+        ).toThrow(/placeholder|Live Mode/i);
+        expect(() =>
+          verifyRegistryMarket(makeMarket({ [field]: bad }) as any, { demoMode: false })
+        ).toThrow(/placeholder/i);
+        expect(() =>
+          verifyRegistryMarket(makeMarket({ [field]: bad }) as any, { liveMode: false })
+        ).not.toThrow();
+      }
+    }
+    const owner = new Address(0, Buffer.from('55'.repeat(32), 'hex'));
+    for (const bad of placeholders) {
+      expect(() =>
+        buildMigrationStep1ExitTx({
+          registryMarket: makeMarket() as any,
+          asset: 'col',
+          opId: 1n,
+          amount: 10n,
+          owner,
+          liveMode: true,
+          v1UserPositionAddress: bad,
+        })
+      ).toThrow(/placeholder|Live Mode/i);
+      expect(() =>
+        buildMigrationStep2DepositTx({
+          registryMarket: makeMarket({ activePoolAddr: bad }) as any,
+          asset: 'sup',
+          opId: 1n,
+          amount: 10n,
+          owner,
+          liveMode: true,
+        })
+      ).toThrow(/placeholder|Live Mode/i);
+    }
+    expect(() =>
+      buildMigrationStep1ExitTx({
+        registryMarket: makeMarket({ sunsetPoolAddr: `0:${'b0'.repeat(32)}` }) as any,
+        asset: 'col',
+        opId: 1n,
+        amount: 10n,
+        owner,
+        liveMode: true,
+        v1UserPositionAddress: realPosRaw,
+      })
+    ).toThrow(/placeholder|Live Mode/i);
+    expect(() =>
+      buildMigrationStep2DepositTx({
+        registryMarket: makeMarket({ activePoolAddr: `0:${'b0'.repeat(32)}` }) as any,
+        asset: 'sup',
+        opId: 1n,
+        amount: 10n,
+        owner,
+        demoMode: true,
+      })
+    ).not.toThrow();
+  });
+
+  it('#46a P1-6: validateActionPreSign blocks supply emergency_exit while halted insolvent', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const base = {
+      marketId: 0,
+      action: 'emergency_exit' as const,
+      amount: 10n,
+      owner: realOwnerRaw,
+      userPositionAddress: realPosRaw,
+      hasDebt: false,
+      validUntil: nowSec + 600,
+      leafIdx: 2,
+      nowSec,
+      liveMode: true,
+      market: {
+        paused: false,
+        haltedInsolvent: true,
+        sunsetMode: false,
+        securityGuards: null,
+      },
+    };
+    expect(validateActionPreSign({ ...base, exitIsCol: false })).toMatch(
+      /halted|insolvent|emergency_exit/i
+    );
+    expect(validateActionPreSign({ ...base, exitIsCol: true })).toBeNull();
+  });
+
+  it('#46a P2-7: actionRefreshLivePrices discards stale result after mode/demo switch', async () => {
+    const livePricesModule = require('../src/tma/src/livePrices');
+    const makeCtx = (mode: 'mainnet' | 'testnet' | 'demo') =>
+      ({
+        state: {
+          mode,
+          client: {},
+          busy: null,
+          livePrices: null,
+        },
+        rerender: jest.fn(),
+      }) as unknown as Parameters<typeof actionRefreshLivePrices>[0];
+    for (const nextMode of ['demo', 'mainnet'] as const) {
+      let resolveFetch!: (value: any) => void;
+      const pending = new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+      const spy = jest
+        .spyOn(livePricesModule, 'fetchLiveMarketPrices')
+        .mockReturnValue(pending as any);
+      try {
+        const ctx = makeCtx('testnet');
+        const task = actionRefreshLivePrices(ctx);
+        ctx.state.mode = nextMode;
+        resolveFetch({
+          TON: { priceUsd: 5 },
+          tsTON: { priceUsd: 5 },
+          USDT: { priceUsd: 1 },
+          tstonPerTon: 1,
+          sourcesUsed: ['test'],
+          fetchedAtSec: 123,
+        });
+        await task;
+        expect(ctx.state.livePrices).toBeNull();
+        expect(ctx.rerender).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it('#46a P2-8: actionApplyCustomUrl resets swap simulation/receipt/quote generation', () => {
+    const swap = {
+      offerToken: 'GRAM',
+      askToken: 'USDT',
+      offerInput: '1',
+      slippagePct: 1,
+      simulation: { ok: true } as any,
+      simulationError: 'old error',
+      simulationLoading: true,
+      quoteStatusNotice: 'old notice',
+      quoteRefreshPending: true,
+      quoteGeneration: 4,
+      chartTimeframe: '7d',
+      receipt: { tx: true } as any,
+      busy: true,
+    };
+    const state: any = {
+      mode: 'demo',
+      devModeUnlocked: true,
+      built: { old: true },
+      buildError: 'err',
+      signError: 'err',
+      lastTxSent: true,
+      localTestApplied: true,
+      swap,
+      customUrl: '',
+      livePrices: { stale: true },
+      walletBalances: { stale: true },
+    };
+    const ctx = {
+      state,
+      tr: (_ru: string, en: string) => en,
+      rerender: () => undefined,
+      devModeAvailable: () => true,
+      disconnectDemoWallet: jest.fn(),
+    } as unknown as Parameters<typeof actionApplyCustomUrl>[0];
+    actionApplyCustomUrl(ctx);
+    expect(state.mode).not.toBe('demo');
+    expect(swap.quoteGeneration).toBe(5);
+    expect(swap.simulation).toBeNull();
+    expect(swap.simulationError).toBeNull();
+    expect(swap.simulationLoading).toBe(false);
+    expect(swap.receipt).toBeNull();
+    expect(swap.busy).toBe(false);
+    expect(swap.quoteStatusNotice).toBeNull();
+    expect(swap.quoteRefreshPending).toBe(false);
+    expect(state.livePrices).toBeNull();
+  });
+
+  it('#46a P2-9: one-click wton_wrap session tracking uses real sub-op labels and flows', async () => {
+    const market = DEMO_MARKETS[0]!;
+    const state: any = {
+      lang: 'en',
+      mode: 'demo',
+      route: 'trade',
+      selectedMarketId: market.marketId,
+      selectedSlot: 0,
+      account: null,
+      action: 'deposit_col',
+      amountInput: '2',
+      guardInput: '',
+      exitIsCol: true,
+      claimIsCol: false,
+      recipientInput: '',
+      poolAddressInput: '',
+      userPositionAddressInput: '',
+      userJettonWalletAddressInput: '',
+      wtonMasterInput: `0:${'a2'.repeat(32)}`,
+      oneClickDepositCol: false,
+      priceDropPct: 0,
+      built: null,
+      buildError: null,
+      signError: null,
+      busy: null,
+      inlinePqPrompt: false,
+      walletNotice: null,
+      localTestApplied: false,
+      lastTxSent: false,
+      registry: null,
+      livePrices: null,
+      sessionFlowsUsd: {},
+      sessionTxHistory: [],
+    };
+    const ctx = {
+      state,
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      currentMarket: () => market,
+      currentMetrics: (m: any) => computeMarketMetrics(m),
+      sortedMarkets: () => [market],
+      resolveActivePositionRecord: () => null,
+      resolveSelectedPoolAddress: () => realPoolRaw,
+      ownerRaw: () => realOwnerRaw,
+      walletAddressRaw: () => realOwnerRaw,
+      walletMode: 'watch',
+      walletSendTransaction: null,
+      currentNetworkId: () => -239,
+      actionDisplayLabel: (action: string) => localizeActionLabel('en', action),
+      showToast: () => undefined,
+      rerender: () => undefined,
+      nextOpId: () => 9_876_543n,
+      runKytScreenedAction: async (_actors: any, _label: any, action: any) => ({
+        allowed: true,
+        result: await action(),
+      }),
+      isLocalTestMode: () => false,
+      keystoreVault: null,
+      fetchAccount: async () => undefined,
+      syncLeafTrackerFromKeystore: () => undefined,
+      reconcileKeystoreFromVault: () => null,
+      hasLiveStoredKeystore: () => false,
+      setPendingFocus: () => undefined,
+      openWalletModal: () => undefined,
+      unlockKeystore: async () => undefined,
+      createEncryptedKeystore: async () => undefined,
+      invalidateDraft: () => undefined,
+    } as unknown as TradeViewContext;
+
+    const actions = createTradeActions(ctx);
+    await actions.handleBuild(true);
+    expect(state.built?.action).toBe('wton_wrap');
+    expect(state.built?.oneClickWtonSubOp).toBe('deposit_col');
+    const details = sessionBuiltAmountDetails(state.built!, market, true);
+    expect(details.isColToken).toBe(true);
+    expect(state.sessionTxHistory).toHaveLength(1);
+    expect(state.sessionTxHistory[0].actionLabel).toBe(localizeActionLabel('en', 'deposit_col'));
+    expect(state.sessionTxHistory[0].actionLabel).not.toBe(localizeActionLabel('en', 'wton_wrap'));
+    expect(state.sessionFlowsUsd[0]).toBeGreaterThan(0);
   });
 });

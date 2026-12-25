@@ -864,6 +864,14 @@ function currentNetworkId(): number {
   });
 }
 
+function legacyWalletChainMismatch(): boolean {
+  if (state.mode === 'demo') return false;
+  return isTonConnectChainMismatch({
+    connectedChain: walletAdapter.connectedChain,
+    expectedNetworkId: currentNetworkId(),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Keystore + signing actions
 // ---------------------------------------------------------------------------
@@ -1405,7 +1413,6 @@ async function refreshData(): Promise<void> {
     state.health = null;
     state.healthState = 'error';
     state.healthError = null;
-    state.marketsResp = null;
     state.dataError = errorMessage(
       err,
       ui('Не удалось получить данные индексера', 'Failed to query indexer')
@@ -1444,6 +1451,12 @@ function selectMode(mode: UiMode): void {
   state.migrationStep1 = null;
   state.migrationStep2 = null;
   state.migrationError = null;
+  state.poolAddressInput = '';
+  state.userPositionAddressInput = '';
+  state.userJettonWalletAddressInput = '';
+  state.wtonMasterInput = '';
+  state.recipientInput = '';
+  state.oneClickDepositCol = false;
   const previousExplicitNetwork =
     state.mode === 'mainnet' || state.mode === 'testnet' ? state.mode : null;
   state.customUrlSelected = mode === 'custom';
@@ -1851,6 +1864,14 @@ function migrationJettonMetadata(
 
 async function handleBuildMigrationStep1(): Promise<void> {
   if (state.busy) return;
+  if (legacyWalletChainMismatch()) {
+    state.migrationError = ui(
+      'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+      'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+    );
+    render();
+    return;
+  }
   state.busy = ui('Подготовка миграции (шаг 1)…', 'Preparing migration Step 1…');
   try {
     state.migrationError = null;
@@ -2170,6 +2191,14 @@ async function handleBuildMigrationStep1(): Promise<void> {
 
 async function handleBuildMigrationStep2(): Promise<void> {
   if (state.busy) return;
+  if (legacyWalletChainMismatch()) {
+    state.migrationError = ui(
+      'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+      'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+    );
+    render();
+    return;
+  }
   state.busy = ui('Подготовка миграции (шаг 2)…', 'Preparing migration Step 2…');
   try {
     state.migrationError = null;
@@ -3103,6 +3132,14 @@ async function handleSignAndBuild(): Promise<void> {
     state.signError = ui(
       'Эта транзакция уже подписана. Сбросьте черновик или измените параметры перед новой подписью.',
       'This transaction is already signed. Reset the draft or change parameters before signing again.'
+    );
+    render();
+    return;
+  }
+  if (legacyWalletChainMismatch()) {
+    state.signError = ui(
+      'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+      'Wallet is connected to a different TON network — switch networks in your wallet or settings'
     );
     render();
     return;
@@ -6365,6 +6402,10 @@ function selectMarket(marketId: number): void {
   state.irmUtilPct = null;
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
+  state.userJettonWalletAddressInput = '';
+  state.wtonMasterInput = '';
+  state.recipientInput = '';
+  state.oneClickDepositCol = false;
   state.built = null;
   state.buildError = null;
   state.signError = null;
@@ -6384,6 +6425,10 @@ function openTerminalModal(
       state.irmUtilPct = null;
       state.poolAddressInput = '';
       state.userPositionAddressInput = '';
+      state.userJettonWalletAddressInput = '';
+      state.wtonMasterInput = '';
+      state.recipientInput = '';
+      state.oneClickDepositCol = false;
     }
   }
   if (opts.action && TX_ACTIONS.includes(opts.action)) {

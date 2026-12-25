@@ -10,7 +10,9 @@
  */
 
 import {
+  buildPosInitTx,
   buildTransaction,
+  canUseOneClickWtonWrap,
   convertAssetsToShares,
   formatUnitsDisplay,
   getDefaultPoolAddress,
@@ -19,7 +21,10 @@ import {
   isDeterministicUserPositionPlaceholder,
   isDirectPoolAction,
   isJettonAction,
+  isPlaceholderAddress,
   isShareAction,
+  isTonConnectChainMismatch,
+  OP_POS_INIT,
   resolveMarketShareTotals,
   simulateHealthFactor,
   validateActionPreSign,
@@ -670,7 +675,13 @@ export interface TradeState {
   route: 'markets' | 'trade' | 'swap';
   selectedMarketId: number;
   selectedSlot: number;
-  account: { positions?: UserPositionRecord[] } | null;
+  account: {
+    address?: string;
+    positions?: UserPositionRecord[];
+    xmssHeight?: number;
+    xmssRootHex?: string;
+    tep911BackupHash?: string | null;
+  } | null;
   accountError: string | null;
   walletError: string | null;
   registry: ProtocolRegistryResponse | null;
@@ -746,7 +757,12 @@ export interface TradeState {
   chartHoverNormX: number | null;
   tradeBottomTab: 'position' | 'liquidity' | 'history';
   kytScreening: KytActorScreening | null;
-  health?: { epochId?: string | null; epochTs?: number | null } | null;
+  health?: {
+    epochId?: string | null;
+    epochTs?: number | null;
+    epochRootHex?: string | null;
+  } | null;
+  marketsResp?: { epochId?: string | null; epochRootHex?: string | null } | null;
   livePrices: LiveMarketPricesSnapshot | null;
   livePriceHistory: Record<string, LivePriceHistoryResult>;
   realPoolHistory: Record<string, MarketHistoryPoint[] | null>;
@@ -826,7 +842,8 @@ export interface TradeViewContext {
     action: TxAction,
     amount: number,
     colPriceUsd: number,
-    loanPriceUsd: number
+    loanPriceUsd: number,
+    exitIsCol?: boolean
   ): LocalTestActionResult;
   refreshWalletAfterSend(): Promise<void>;
   onChartPopoverToggle(kind: ChartPopoverKind): void;
@@ -1071,9 +1088,12 @@ function refundAmountsForMarket(
 
 /**
  * Returns the secondary/conditional actions currently applicable to a market.
- * Core 4 are always present; emergency_exit is conditional on paused/sunset or
- * unlocked dev mode; claim_refund only when the active position actually carries
- * a refund; wton_wrap stays dev-only on TON markets.
+ * The primary tabs (supply / deposit_col / borrow) are always present;
+ * deposit_col stays in this allow-list so the shared action selector accepts
+ * the promoted primary tab, and the ticket filters it out of the "More" grid.
+ * emergency_exit is conditional on paused/sunset or unlocked dev mode;
+ * claim_refund only when the active position actually carries a refund;
+ * wton_wrap stays dev-only on TON markets.
  */
 export function getVisibleSecondaryActions(
   ctx: TradeViewContext,
@@ -1095,7 +1115,7 @@ export function normalizeActionForCurrentMarket(ctx: TradeViewContext): void {
   const market = ctx.currentMarket();
   const state = ctx.state;
   if (!market) return;
-  if (state.action === 'supply' || state.action === 'borrow') return;
+  if (state.action === 'supply' || state.action === 'borrow' || state.action === 'deposit_col') return;
   const allowed = getVisibleSecondaryActions(ctx, market);
   if (!allowed.includes(state.action)) {
     state.action = 'supply';
@@ -1365,6 +1385,7 @@ export function orderPresetBaseUnits(
       : null,
     market,
     action,
+    exitIsCol: ctx.state.exitIsCol,
     colPriceUsd: livePrices?.colPriceUsd ?? 0,
     loanPriceUsd: livePrices?.loanPriceUsd ?? 0,
   });
@@ -1655,6 +1676,313 @@ export function fetchOracleProofForContext(
   return fetchOracleProofIfNeeded(ctx, marketId, action, hasDebt);
 }
 
+/** On-chain oracle bandwidth bound `T_MAX_BW` (seconds): proofs older than this are stale. */
+const ORACLE_PROOF_MAX_AGE_SEC = 60;
+
+function normalizeOracleEpochId(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 && trimmed !== '0' ? trimmed : null;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return String(Math.trunc(raw));
+  }
+  return null;
+}
+
+function normalizeOracleRootHex(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const noPrefix = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+  if (noPrefix.length === 0) return null;
+  return noPrefix.toLowerCase();
+}
+
+function resolveCurrentOracleEpoch(ctx: TradeViewContext): {
+  epochId: string | null;
+  epochRootHex: string | null;
+} {
+  const state = ctx.state;
+  return {
+    epochId:
+      normalizeOracleEpochId(state.health?.epochId) ??
+      normalizeOracleEpochId(state.marketsResp?.epochId),
+    epochRootHex:
+      normalizeOracleRootHex(state.health?.epochRootHex) ??
+      normalizeOracleRootHex(state.marketsResp?.epochRootHex),
+  };
+}
+
+function actionNeedsOracleProof(action: TxAction, hasDebt: boolean): boolean {
+  return (
+    action === 'borrow' ||
+    ((action === 'withdraw_col' || action === 'emergency_exit') && hasDebt)
+  );
+}
+
+/**
+ * Live-mode pre-sign guard: reject stale / cross-epoch oracle proofs before a
+ * WOTS+C leaf is burned on a guaranteed NACK.
+ */
+export function validateOracleProofFreshness(
+  ctx: TradeViewContext,
+  market: MarketTelemetry,
+  proof: OracleDualProof | null,
+  action: TxAction,
+  hasDebt: boolean,
+  nowSec: number
+): string | null {
+  if (ctx.state.mode === 'demo') return null;
+  if (!actionNeedsOracleProof(action, hasDebt)) return null;
+  if (!proof) return null;
+  void market;
+  const currentEpoch = resolveCurrentOracleEpoch(ctx);
+  if (currentEpoch.epochId !== null && proof.epochId.trim() !== currentEpoch.epochId) {
+    return ctx.tr(
+      `Доказательство оракула устарело: эпоха #${proof.epochId} не совпадает с активной эпохой #${currentEpoch.epochId}. Дождитесь нового пуша эпохи оракула перед подписью — лист WOTS+C не будет потрачен.`,
+      `Oracle proof epoch #${proof.epochId} does not match active epoch #${currentEpoch.epochId} — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).`
+    );
+  }
+  const proofRootHex = normalizeOracleRootHex(proof.epochRootHex);
+  if (currentEpoch.epochRootHex !== null && proofRootHex !== currentEpoch.epochRootHex) {
+    return ctx.tr(
+      'Корень эпохи оракула в доказательстве не совпадает с активным корнем эпохи — дождитесь нового пуша эпохи оракула перед подписью (лист WOTS+C не будет потрачен).',
+      'Oracle proof epoch root does not match the active epoch root — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).'
+    );
+  }
+  const sampleTs = Number(proof.sampleTs);
+  const ageSec = nowSec - sampleTs;
+  if (!Number.isFinite(sampleTs) || ageSec > ORACLE_PROOF_MAX_AGE_SEC) {
+    const ageText = Number.isFinite(sampleTs)
+      ? `${Math.max(0, Math.floor(ageSec))}s`
+      : 'unknown';
+    return ctx.tr(
+      `Доказательство оракула устарело (возраст ${ageText} > ${ORACLE_PROOF_MAX_AGE_SEC}с). Дождитесь нового пуша эпохи оракула перед подписью — лист WOTS+C не будет потрачен.`,
+      `Oracle proof is stale (age ${ageText} > ${ORACLE_PROOF_MAX_AGE_SEC}s) — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).`
+    );
+  }
+  return null;
+}
+
+function resolveEffectiveUserPositionAddress(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): string {
+  const explicit = ctx.state.userPositionAddressInput.trim();
+  if (explicit) return explicit;
+  const record = ctx.resolveActivePositionRecord(market.marketId);
+  return record?.positionAddress?.trim() ?? '';
+}
+
+function resolveLocalPqKeystore(ctx: TradeViewContext): AegisPqKeystoreV1 | null {
+  if (ctx.state.unlockedKeystore) return ctx.state.unlockedKeystore;
+  const vault = ctx.keystoreVault;
+  if (!vault) return null;
+  try {
+    return vault.loadKeystore();
+  } catch {
+    return null;
+  }
+}
+
+function isAccountPqInitialized(
+  account: TradeViewContext['state']['account'] | null | undefined
+): boolean {
+  if (!account) return false;
+  const height = Number(account.xmssHeight ?? 0);
+  const rawRoot = typeof account.xmssRootHex === 'string' ? account.xmssRootHex.trim() : '';
+  const root =
+    rawRoot.startsWith('0x') || rawRoot.startsWith('0X') ? rawRoot.slice(2) : rawRoot;
+  return Number.isFinite(height) && height > 0 && root.length > 0 && !/^0+$/.test(root);
+}
+
+export interface PosInitRequirement {
+  required: boolean;
+  needsDepositFirst: boolean;
+  userPositionAddress: string;
+  keystore: AegisPqKeystoreV1 | null;
+}
+
+function normalizeCanonicalAddressKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    return canonicalizeTonAddress(trimmed).raw.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function addressesCanonicallyMatch(
+  left: string | null | undefined,
+  right: string | null | undefined
+): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  try {
+    return (
+      canonicalizeTonAddress(left.trim()).raw.toLowerCase() ===
+      canonicalizeTonAddress(right.trim()).raw.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveDeployedActivePosition(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): UserPositionRecord | null {
+  const marketId = market.marketId;
+  const rawPositions = ctx.state.account?.positions ?? [];
+  const candidates = rawPositions.filter((p) => p && p.marketId === marketId);
+  const resolved =
+    typeof ctx.resolveActivePositionRecord === 'function'
+      ? ctx.resolveActivePositionRecord(marketId)
+      : null;
+  const all: UserPositionRecord[] = [];
+  if (resolved && resolved.marketId === marketId) all.push(resolved);
+  for (const candidate of candidates) {
+    if (!all.includes(candidate)) all.push(candidate);
+  }
+  const nonSunset = all.filter((p) => p.isSunset !== true);
+  const selectedPoolKey = normalizeCanonicalAddressKey(
+    typeof ctx.resolveSelectedPoolAddress === 'function'
+      ? ctx.resolveSelectedPoolAddress(marketId)
+      : null
+  );
+  if (selectedPoolKey) {
+    const exact = nonSunset.find(
+      (p) => normalizeCanonicalAddressKey(p.poolAddress) === selectedPoolKey
+    );
+    if (exact) return exact;
+    const legacy = nonSunset.find((p) => !normalizeCanonicalAddressKey(p.poolAddress));
+    if (legacy) return legacy;
+    return null;
+  }
+  return nonSunset[0] ?? null;
+}
+
+/**
+ * 1-click on-chain PQ key activation gate (OP_POS_INIT): a live PQ action
+ * targeting a real UserPosition cannot sign until the deployed position for
+ * this active pool is PQ-initialized; otherwise the first WOTS+C leaf is wasted.
+ */
+export function evaluatePosInitRequirement(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): PosInitRequirement {
+  const activePos = resolveDeployedActivePosition(ctx, market);
+  const deployedAddress = activePos?.positionAddress?.trim() ?? '';
+  const hasDeployedPosition = deployedAddress.length > 0 && !isPlaceholderAddress(deployedAddress);
+  const explicitAddress = ctx.state.userPositionAddressInput.trim();
+  const userPositionAddress =
+    (explicitAddress && !isPlaceholderAddress(explicitAddress) ? explicitAddress : '') ||
+    deployedAddress ||
+    explicitAddress ||
+    resolveEffectiveUserPositionAddress(ctx, market);
+  const inactive: PosInitRequirement = {
+    required: false,
+    needsDepositFirst: false,
+    userPositionAddress,
+    keystore: null,
+  };
+  if (ctx.state.mode === 'demo') return inactive;
+  if (!actionRequiresPqSignature(ctx.state.action)) return inactive;
+  if (!ctx.walletAddressRaw()) return inactive;
+  if (!hasDeployedPosition) {
+    return {
+      required: true,
+      needsDepositFirst: true,
+      userPositionAddress,
+      keystore: resolveLocalPqKeystore(ctx),
+    };
+  }
+  const keystore = resolveLocalPqKeystore(ctx);
+  if (activePos?.pqInitialized === true) return inactive;
+  if (activePos?.pqInitialized === false) {
+    return {
+      required: true,
+      needsDepositFirst: false,
+      userPositionAddress,
+      keystore,
+    };
+  }
+  const account = ctx.state.account;
+  const positionCount = account?.positions?.length ?? 0;
+  if (positionCount <= 1 && isAccountPqInitialized(account)) return inactive;
+  return {
+    required: true,
+    needsDepositFirst: false,
+    userPositionAddress,
+    keystore,
+  };
+}
+
+function posInitDepositFirstMessage(ctx: TradeViewContext): string {
+  return ctx.tr(
+    'Сначала внесите поставку или залог на этот рынок, чтобы развернуть контракт позиции.',
+    'Deposit supply or collateral on this market first to deploy your position contract'
+  );
+}
+
+function posInitRequiredMessage(ctx: TradeViewContext, gate?: PosInitRequirement): string {
+  if (gate?.needsDepositFirst) return posInitDepositFirstMessage(ctx);
+  return ctx.tr(
+    'PQ-ключ ещё не активирован в сети для этого UserPosition (OP_POS_INIT). Активируйте его один раз перед подписью — лист WOTS+C не будет потрачен.',
+    'PQ key is not activated on-chain for this UserPosition yet (OP_POS_INIT). Activate it once before signing — no WOTS+C leaf will be spent.'
+  );
+}
+
+function isTradeWalletChainMismatch(ctx: TradeViewContext): boolean {
+  if (ctx.state.mode === 'demo') return false;
+  if (ctx.walletMode !== 'tonconnect') return false;
+  const connectedChain =
+    typeof ctx.walletConnectedChain === 'function' ? ctx.walletConnectedChain() : null;
+  return isTonConnectChainMismatch({
+    connectedChain,
+    expectedNetworkId: ctx.currentNetworkId(),
+  });
+}
+
+function walletChainMismatchMessage(ctx: TradeViewContext): string {
+  return ctx.tr(
+    'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+    'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+  );
+}
+
+function resolvePoolAddressForGuard(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): string {
+  const selected = ctx.resolveSelectedPoolAddress(market.marketId);
+  const raw = selected && selected.trim() ? selected.trim() : ctx.state.poolAddressInput.trim();
+  return raw;
+}
+
+function contractAddressNotConfiguredMessage(ctx: TradeViewContext): string {
+  return ctx.tr(
+    'Адрес контракта не настроен в реестре — пул или адрес назначения не сконфигурирован (placeholder). Сборка и отправка в Live Mode остановлены.',
+    'Contract address not configured in registry — pool or destination address is a placeholder; build and send are blocked in Live Mode.'
+  );
+}
+
+function livePlaceholderGuardError(
+  ctx: TradeViewContext,
+  market: MarketTelemetry,
+  destination?: string | null
+): string | null {
+  if (ctx.state.mode === 'demo') return null;
+  if (isPlaceholderAddress(resolvePoolAddressForGuard(ctx, market))) {
+    return contractAddressNotConfiguredMessage(ctx);
+  }
+  if (destination && isPlaceholderAddress(destination)) {
+    return contractAddressNotConfiguredMessage(ctx);
+  }
+  return null;
+}
+
 export async function prepareBuildParams(
   ctx: TradeViewContext,
   opts: {
@@ -1666,8 +1994,14 @@ export async function prepareBuildParams(
     action?: TxAction;
   }
 ): Promise<PreparedActionParams> {
-  const action = opts.action ?? ctx.state.action;
   const market = opts.market;
+  const uiAction = opts.action ?? ctx.state.action;
+  const oneClickWtonSubOp: 'supply' | 'deposit_col' | 'repay' | null =
+    canUseOneClickWtonWrap(market.marketId, uiAction) &&
+    (uiAction === 'supply' || uiAction === 'deposit_col' || uiAction === 'repay')
+      ? uiAction
+      : null;
+  const action: TxAction = oneClickWtonSubOp !== null ? 'wton_wrap' : uiAction;
   const owner = ctx.ownerRaw();
   if (!owner) {
     return {
@@ -1752,6 +2086,17 @@ export async function prepareBuildParams(
   );
   if (proofError) return { error: proofError };
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  const proofFreshnessError = validateOracleProofFreshness(
+    ctx,
+    market,
+    proof,
+    action,
+    hasDebt,
+    nowSec
+  );
+  if (proofFreshnessError) return { error: proofFreshnessError };
+
   let userPositionRaw =
     ctx.state.userPositionAddressInput.trim() ||
     (position?.positionAddress ? position.positionAddress.trim() : '');
@@ -1769,10 +2114,9 @@ export async function prepareBuildParams(
     };
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
   const preSignError = validateActionPreSign({
     marketId: market.marketId,
-    action,
+    action: uiAction,
     amount,
     owner,
     userPositionAddress: userPositionRaw || undefined,
@@ -1783,6 +2127,7 @@ export async function prepareBuildParams(
     leafIdx: actionRequiresPqSignature(action) ? opts.leafIdx : undefined,
     liveMode: ctx.state.mode !== 'demo',
     nowSec,
+    exitIsCol: ctx.state.exitIsCol,
     market,
   });
   if (preSignError) return { error: preSignError };
@@ -1817,23 +2162,47 @@ export async function prepareBuildParams(
       market.loanJettonHasSilentBounceFlag ?? market.jettonHasSilentBounceFlag ?? false;
   }
 
-  const wtonMasterAddress =
-    action === 'wton_wrap'
-      ? ctx.state.wtonMasterInput.trim() ||
-        ctx.state.registry?.wtonMasterAddr?.trim() ||
-        (ctx.isLocalTestMode && ctx.isLocalTestMode() ? `0:${'a2'.repeat(32)}` : undefined)
-      : undefined;
-  if (action === 'wton_wrap' && !wtonMasterAddress) {
-    return {
-      error: ctx.tr(
-        'Адрес мастера wTON недоступен — настройте ProtocolRegistry или укажите явный wtonMasterAddress.',
-        'wTON master address is unavailable — configure ProtocolRegistry or enter an explicit wtonMasterAddress.'
-      ),
+  let wtonMasterAddress: string | undefined;
+  if (action === 'wton_wrap') {
+    const marketMeta = market as MarketTelemetry & {
+      wtonMasterAddr?: string;
+      wtonMasterAddress?: string;
     };
+    const marketWtonRaw = marketMeta.wtonMasterAddr ?? marketMeta.wtonMasterAddress;
+    const marketWton = typeof marketWtonRaw === 'string' ? marketWtonRaw.trim() : '';
+    const resolvedWtonMaster =
+      ctx.state.wtonMasterInput.trim() ||
+      ctx.state.registry?.wtonMasterAddr?.trim() ||
+      marketWton;
+    if (resolvedWtonMaster) {
+      if (ctx.state.mode !== 'demo' && isPlaceholderAddress(resolvedWtonMaster)) {
+        return {
+          error: ctx.tr(
+            'Адрес мастера wTON в реестре не настроен (placeholder) — укажите реальный wtonMasterAddress перед сборкой в Live Mode.',
+            'wTON master address is not configured in the registry (placeholder) — configure ProtocolRegistry or enter a real wtonMasterAddress before building in Live Mode.'
+          ),
+        };
+      }
+      wtonMasterAddress = resolvedWtonMaster;
+    } else if (
+      ctx.state.mode === 'demo' &&
+      ctx.isLocalTestMode &&
+      ctx.isLocalTestMode()
+    ) {
+      wtonMasterAddress = `0:${'a2'.repeat(32)}`;
+    } else {
+      return {
+        error: ctx.tr(
+          'Адрес мастера wTON недоступен — настройте ProtocolRegistry или укажите явный wtonMasterAddress.',
+          'wTON master address is unavailable — configure ProtocolRegistry or enter an explicit wtonMasterAddress.'
+        ),
+      };
+    }
   }
 
   const poolRaw =
     ctx.resolveSelectedPoolAddress(market.marketId) ?? ctx.state.poolAddressInput.trim();
+  const signingKeystore = resolveLocalPqKeystore(ctx);
   return {
     proof,
     position,
@@ -1852,6 +2221,7 @@ export async function prepareBuildParams(
       leafIdx: opts.leafIdx,
       validUntil: opts.validUntil,
       signature: null,
+      ...(signingKeystore ? { signatureHeight: signingKeystore.public.height } : {}),
       oracleDualProof: proof?.dualProofCell ?? null,
       isCol,
       networkId: ctx.currentNetworkId(),
@@ -1866,8 +2236,12 @@ export async function prepareBuildParams(
           }
         : {}),
       ...(wtonMasterAddress ? { wtonMasterAddress } : {}),
+      ...(oneClickWtonSubOp !== null ? { oneClickWtonSubOp } : {}),
       oneClickDepositCol:
-        action === 'wton_wrap' && ctx.state.oneClickDepositCol && market.marketId === 0,
+        action === 'wton_wrap' &&
+        oneClickWtonSubOp === null &&
+        ctx.state.oneClickDepositCol &&
+        market.marketId === 0,
     },
   };
 }
@@ -2098,6 +2472,7 @@ function ticketAvailableBalanceInfo(
     },
     market,
     action,
+    exitIsCol: ctx.state.exitIsCol,
     colPriceUsd: livePrices?.colPriceUsd ?? 0,
     loanPriceUsd: livePrices?.loanPriceUsd ?? 0,
   });
@@ -2127,7 +2502,11 @@ function ticketAvailableBalanceInfo(
       ? 'TON'
       : action === 'deposit_col' || action === 'withdraw_col'
         ? market.colSymbol
-        : market.loanSymbol
+        : action === 'emergency_exit'
+          ? ctx.state.exitIsCol
+            ? market.colSymbol
+            : market.loanSymbol
+          : market.loanSymbol
   );
   const needsWalletBalance =
     action === 'supply' || action === 'deposit_col' || action === 'repay' || action === 'wton_wrap';
@@ -2247,6 +2626,8 @@ function isOrderPrimaryDisabled(
 ): boolean {
   if (ctx.state.busy !== null) return true;
   if (!ctx.walletAddressRaw()) return false;
+  if (isTradeWalletChainMismatch(ctx)) return true;
+  if (evaluatePosInitRequirement(ctx, market).required) return true;
   if (guard !== null) return true;
   if (ctx.state.action === 'claim_refund') return false;
   const decimals = actionDecimals(ctx, market);
@@ -2480,7 +2861,7 @@ export function ensureOnchainMarketHistory(
         network,
         poolAddress,
         market: meta,
-        limit: 12,
+        limit: 30,
       });
       if (result !== null) {
         onchainHistoryCache.set(key, {
@@ -3785,23 +4166,72 @@ export function redrawInlineIrmChart(ctx: TradeViewContext): void {
 // Session tracking helpers
 // ---------------------------------------------------------------------------
 
+function effectiveSessionAction(built: BuiltTransaction): TxAction {
+  return built.action === 'wton_wrap' && built.oneClickWtonSubOp
+    ? built.oneClickWtonSubOp
+    : built.action;
+}
+
 export function sessionBuiltAmountDetails(
   built: BuiltTransaction,
-  market: MarketTelemetry
+  market: MarketTelemetry,
+  exitIsColFallback = false
 ): { decimals: number; symbol: string; isColToken: boolean } {
   const cfg = getTxMarketConfig(market.marketId);
-  if (built.action === 'deposit_col' || built.action === 'withdraw_col') {
+  const action = effectiveSessionAction(built);
+  if (action === 'deposit_col' || action === 'withdraw_col') {
     return { decimals: cfg.colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true };
   }
-  if (built.action === 'emergency_exit') {
-    return built.isCol === true
+  if (action === 'emergency_exit') {
+    const isColSide =
+      built.isCol === null || built.isCol === undefined ? exitIsColFallback : built.isCol;
+    return isColSide
       ? { decimals: cfg.colDecimals, symbol: displayTokenSymbol(market.colSymbol), isColToken: true }
       : { decimals: cfg.loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
   }
-  if (built.action === 'wton_wrap') {
+  if (action === 'wton_wrap') {
     return { decimals: 9, symbol: displayTokenSymbol('TON'), isColToken: false };
   }
   return { decimals: cfg.loanDecimals, symbol: displayTokenSymbol(market.loanSymbol), isColToken: false };
+}
+
+function effectiveLocalTestAction(built: BuiltTransaction): TxAction {
+  if (built.action === 'wton_wrap' && built.oneClickWtonSubOp !== null) {
+    return built.oneClickWtonSubOp;
+  }
+  return built.action;
+}
+
+/**
+ * Asset-denominated amount for receipt / session history / local ledger.
+ * Share actions (withdraw_col / withdraw_sup / emergency_exit) carry their
+ * asset amount in `assetAmount` (the wire `amount` is null for them); fall
+ * back to the current draft input if an older built object lacks it.
+ */
+function resolveBuiltAssetAmount(
+  built: BuiltTransaction,
+  market: MarketTelemetry,
+  amountInput: string,
+  exitIsColFallback = false
+): bigint | null {
+  if (built.assetAmount !== undefined && built.assetAmount !== null && built.assetAmount > 0n) {
+    return built.assetAmount;
+  }
+  if (built.amount !== null && built.amount > 0n) return built.amount;
+  if (isShareAction(built.action)) {
+    const isCol =
+      built.action === 'withdraw_col'
+        ? true
+        : built.action === 'emergency_exit'
+          ? built.isCol === null || built.isCol === undefined
+            ? exitIsColFallback
+            : built.isCol
+          : false;
+    const decimals = actionDecimalsFor(market, built.action, isCol);
+    const parsed = parseDecimalUnits(amountInput, decimals);
+    return parsed !== null && parsed > 0n ? parsed : null;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -3983,6 +4413,215 @@ export function buildOutputBody(ctx: TradeViewContext): HTMLElement {
   return wrap;
 }
 
+export async function activatePqKeyOnChain(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): Promise<void> {
+  if (ctx.state.busy !== null) return;
+  const gate = evaluatePosInitRequirement(ctx, market);
+  const activePos = resolveDeployedActivePosition(ctx, market);
+  const deployedAddress = activePos?.positionAddress?.trim() ?? '';
+  if (
+    gate.needsDepositFirst ||
+    !activePos ||
+    !deployedAddress ||
+    isPlaceholderAddress(deployedAddress)
+  ) {
+    ctx.state.signError = posInitDepositFirstMessage(ctx);
+    ctx.showToast(ctx.t('toast_error'));
+    ctx.rerender();
+    return;
+  }
+  const explicitInput = ctx.state.userPositionAddressInput.trim();
+  const userPositionAddress =
+    (explicitInput && !isPlaceholderAddress(explicitInput) ? explicitInput : '') ||
+    deployedAddress;
+  if (!userPositionAddress || isPlaceholderAddress(userPositionAddress)) {
+    ctx.state.signError = contractAddressNotConfiguredMessage(ctx);
+    ctx.showToast(ctx.t('toast_error'));
+    ctx.rerender();
+    return;
+  }
+  const keystore = resolveLocalPqKeystore(ctx);
+  if (!keystore) {
+    ctx.onOpenSettings('pq');
+    return;
+  }
+  const networkId = ctx.currentNetworkId();
+  const sendFn = ctx.walletSendTransaction;
+  if (ctx.walletMode !== 'tonconnect' || !sendFn) {
+    ctx.state.signError = ctx.tr(
+      'Подключите кошелёк через TON Connect перед активацией PQ-ключа в сети.',
+      'Connect a wallet via TON Connect before activating the PQ key on-chain.'
+    );
+    ctx.showToast(ctx.t('toast_error'));
+    ctx.rerender();
+    return;
+  }
+  const connectedChain =
+    typeof ctx.walletConnectedChain === 'function' ? ctx.walletConnectedChain() : null;
+  if (isTonConnectChainMismatch({ connectedChain, expectedNetworkId: networkId })) {
+    ctx.state.signError = walletChainMismatchMessage(ctx);
+    ctx.showToast(ctx.t('toast_error'));
+    ctx.rerender();
+    return;
+  }
+  const accountAddress = ctx.state.account?.address;
+  if (
+    typeof accountAddress === 'string' &&
+    accountAddress.trim().length > 0 &&
+    !addressesCanonicallyMatch(ctx.walletAddressRaw(), accountAddress)
+  ) {
+    ctx.state.signError = ctx.tr(
+      'Подключённый кошелёк не совпадает с владельцем проиндексированной позиции (account.address) — активация PQ-ключа остановлена.',
+      'Connected wallet does not match the indexed position owner (account.address) — PQ key activation blocked.'
+    );
+    ctx.showToast(ctx.t('toast_error'));
+    ctx.rerender();
+    return;
+  }
+  ctx.state.busy = ctx.tr('Активация PQ-ключа в сети…', 'Activating PQ key on-chain…');
+  ctx.state.buildError = null;
+  ctx.state.signError = null;
+  ctx.state.inlinePqPrompt = false;
+  ctx.rerender();
+  try {
+    const backupHash = ctx.state.account?.tep911BackupHash;
+    const posInit = buildPosInitTx({
+      userPositionAddress,
+      opId: ctx.nextOpId(),
+      xmssRootHex: keystore.public.root_hex,
+      pkSeedHex: keystore.public.pk_seed_hex,
+      height: keystore.public.height,
+      networkId,
+      tep911BackupHashHex: typeof backupHash === 'string' && backupHash.trim() ? backupHash : null,
+    });
+    const request = toTonConnectRequest({
+      destination: posInit.destinationAddress,
+      amountNano: posInit.attachedTonNano,
+      payloadBase64: posInit.payloadBocBase64,
+      network: String(posInit.networkId),
+    });
+    const liveChain =
+      typeof ctx.walletConnectedChain === 'function' ? ctx.walletConnectedChain() : null;
+    if (isTonConnectChainMismatch({ connectedChain: liveChain, expectedNetworkId: networkId })) {
+      ctx.state.signError = walletChainMismatchMessage(ctx);
+      ctx.showToast(ctx.t('toast_error'));
+      return;
+    }
+    await sendFn(request);
+    const opLabel = `0x${OP_POS_INIT.toString(16).padStart(8, '0')}`;
+    ctx.state.walletNotice = ctx.tr(
+      `Активация PQ-ключа отправлена (OP_POS_INIT ${opLabel}, сеть ${networkId}). Дождитесь подтверждения и повторите действие.`,
+      `PQ key activation submitted (OP_POS_INIT ${opLabel}, network ${networkId}). Wait for confirmation, then retry the action.`
+    );
+    ctx.showToast(
+      ctx.tr(
+        'Активация PQ-ключа отправлена — дождитесь подтверждения, затем повторите',
+        'PQ key activation submitted — wait for confirmation, then retry'
+      )
+    );
+    if (typeof ctx.refreshWalletAfterSend === 'function') {
+      await ctx.refreshWalletAfterSend();
+    }
+    try {
+      await ctx.fetchAccount();
+    } catch {
+      // Account refresh after activation is best-effort.
+    }
+  } catch (err) {
+    ctx.state.signError = ctx.tr(
+      `Не удалось отправить активацию PQ-ключа: ${errorMessage(err, 'неизвестная ошибка')}`,
+      `PQ key activation failed: ${errorMessage(err, 'unknown error')}`
+    );
+    ctx.showToast(ctx.t('toast_error'));
+  } finally {
+    ctx.state.busy = null;
+    ctx.rerender();
+  }
+}
+
+export function buildPosInitPrompt(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): HTMLElement | null {
+  const gate = evaluatePosInitRequirement(ctx, market);
+  if (!gate.required) return null;
+  const panel = el('div', 'pos-init-prompt stack');
+  panel.id = 'pos-init-prompt';
+  const head = el('div', 'row between');
+  if (gate.needsDepositFirst) {
+    head.append(
+      el(
+        'span',
+        'micro-label',
+        ctx.tr('Контракт позиции ещё не развёрнут', 'Position contract not deployed')
+      ),
+      badge(ctx.tr('Сначала депозит', 'Deposit first'), 'warn')
+    );
+    panel.append(head);
+    panel.append(el('div', 'hint', posInitDepositFirstMessage(ctx)));
+    panel.append(
+      el(
+        'div',
+        'hint',
+        ctx.tr(
+          'OP_POS_INIT не отправляется, пока на этом рынке нет развёрнутого UserPosition.',
+          'OP_POS_INIT is not sent until a deployed UserPosition exists on this market.'
+        )
+      )
+    );
+    return panel;
+  }
+  head.append(
+    el('span', 'micro-label', ctx.tr('Активация PQ-ключа в сети', 'On-chain PQ key activation')),
+    badge(ctx.tr('Один раз', '1-time'), 'warn')
+  );
+  panel.append(head);
+  panel.append(
+    el(
+      'div',
+      'hint',
+      ctx.tr(
+        'Для этого UserPosition ещё не зарегистрирован корень PQ-ключа. Подпись WOTS+C заблокирована до OP_POS_INIT — лист ключа не будет потрачен.',
+        'This UserPosition has no registered PQ key root yet. WOTS+C signing is blocked until OP_POS_INIT runs once — no key leaf will be wasted.'
+      )
+    )
+  );
+  const opLabel = `OP_POS_INIT 0x${OP_POS_INIT.toString(16).padStart(8, '0')}`;
+  const actions = el('div', 'form-actions');
+  if (gate.keystore) {
+    panel.append(
+      el(
+        'div',
+        'micro-label pos-init-op',
+        `${opLabel} · root ${shortAddr(gate.keystore.public.root_hex, 6, 6)} · h=${gate.keystore.public.height}`
+      )
+    );
+    const activateBtn = button(
+      ctx.tr('Активировать PQ-ключ в сети (один раз)', 'Activate PQ key on-chain (1-time)'),
+      'btn-ceramic sm',
+      'btn-pos-init-activate'
+    );
+    activateBtn.disabled = ctx.state.busy !== null;
+    activateBtn.addEventListener('click', () => {
+      void activatePqKeyOnChain(ctx, market);
+    });
+    actions.append(activateBtn);
+  } else {
+    panel.append(el('div', 'micro-label pos-init-op', opLabel));
+    const openBtn = button(
+      ctx.tr('Создать / разблокировать PQ-ключ →', 'Create / unlock PQ key →'),
+      'btn-ceramic sm',
+      'btn-pos-init-open-key'
+    );
+    openBtn.addEventListener('click', () => ctx.onOpenSettings('pq'));
+    actions.append(openBtn);
+  }
+  panel.append(actions);
+  return panel;
+}
+
 export function buildInlinePqPrompt(ctx: TradeViewContext): HTMLElement {
   const panel = el('div', 'inline-pq-prompt stack');
   panel.id = 'inline-pq-prompt';
@@ -4052,10 +4691,16 @@ export function buildTxReceiptCard(ctx: TradeViewContext, market: MarketTelemetr
   if (!built) return null;
   const card = el('div', 'tx-receipt-card');
   card.id = 'txReceiptCard';
-  const details = sessionBuiltAmountDetails(built, market);
+  const details = sessionBuiltAmountDetails(built, market, ctx.state.exitIsCol);
+  const assetAmount = resolveBuiltAssetAmount(
+    built,
+    market,
+    ctx.state.amountInput,
+    ctx.state.exitIsCol
+  );
   const amountText =
-    built.amount !== null && built.amount > 0n
-      ? `${formatUnitsCompact(built.amount, details.decimals)} ${details.symbol}`
+    assetAmount !== null && assetAmount > 0n
+      ? `${formatUnitsCompact(assetAmount, details.decimals)} ${details.symbol}`
       : built.action === 'claim_refund'
         ? ctx.tr('возврат', 'refund')
         : '—';
@@ -4099,9 +4744,9 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   }
 
   const controlsSection = el('div', 'stack');
-  const addActionBtn = (parent: HTMLElement, action: TxAction): void => {
+  const addActionBtn = (parent: HTMLElement, action: TxAction, label?: string): void => {
     const actionBtn = button(
-      ctx.actionDisplayLabel(action),
+      label ?? ctx.actionDisplayLabel(action),
       `action-tab${ctx.state.action === action ? ' active' : ''}`,
       `modal-action-${action}`
     );
@@ -4110,8 +4755,9 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     parent.append(actionBtn);
   };
   const primaryTabs = el('div', 'action-tabs order-main-tabs');
-  addActionBtn(primaryTabs, 'supply');
-  addActionBtn(primaryTabs, 'borrow');
+  addActionBtn(primaryTabs, 'supply', ctx.tr('Внести', 'Supply'));
+  addActionBtn(primaryTabs, 'deposit_col', ctx.tr('Залог', 'Collateral'));
+  addActionBtn(primaryTabs, 'borrow', ctx.tr('Занять', 'Borrow'));
   controlsSection.append(primaryTabs);
   const moreToggle = button(
     `${ctx.t('modal_more_actions')} ${ctx.state.terminalMoreOpen ? '▴' : '▾'}`,
@@ -4124,7 +4770,9 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   tabsRow.append(primaryTabs, moreToggle);
   controlsSection.append(tabsRow);
   if (ctx.state.terminalMoreOpen) {
-    const secondaryActions = getVisibleSecondaryActions(ctx, market);
+    const secondaryActions = getVisibleSecondaryActions(ctx, market).filter(
+      (action) => action !== 'deposit_col' && action !== 'supply' && action !== 'borrow'
+    );
     const secondaryGrid = el('div', 'secondary-actions');
     for (const action of secondaryActions) addActionBtn(secondaryGrid, action);
     controlsSection.append(secondaryGrid);
@@ -4191,6 +4839,18 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   );
   amountField.append(presetStrip);
   form.append(amountField);
+  if (canUseOneClickWtonWrap(market.marketId, ctx.state.action)) {
+    const wrapCaption = el(
+      'div',
+      'hint order-wrap-caption',
+      ctx.tr(
+        'Автообёртка нативного GRAM → wTON за 1 транзакцию',
+        'Auto-wraps native GRAM → wTON in 1 transaction'
+      )
+    );
+    wrapCaption.id = 'orderOneClickWrapCaption';
+    form.append(wrapCaption);
+  }
 
   if (ctx.state.action === 'emergency_exit') {
     const exitSelect = selectInput(
@@ -4296,6 +4956,8 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   if (ctx.state.inlinePqPrompt && !ctx.state.unlockedKeystore) {
     card.append(buildInlinePqPrompt(ctx));
   }
+  const posInitPrompt = buildPosInitPrompt(ctx, market);
+  if (posInitPrompt) card.append(posInitPrompt);
 
   const inlineStatus = el('div', `status-line order-inline-status${ctx.state.built ? ' ok' : ''}`);
   inlineStatus.id = 'orderStatusLine';
@@ -5473,15 +6135,40 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   const epochPrefix = epochId ? `Epoch #${epochId} · ` : '';
 
   // On-chain oracle epoch price (strictly the contract-reported price) is kept
-  // separate from the live off-chain spot price feed.
-  const epochMetrics = computeMarketMetrics(market);
-  const epochPrice = epochMetrics.oraclePairPrice;
-  const oracleEpochPriceText =
-    Number.isFinite(epochPrice) && epochPrice > 0
-      ? market.marketId === 2
-        ? `${epochPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
-        : fmtPriceUsd(epochPrice)
-      : '—';
+  // separate from the live off-chain spot price feed. Live Mode must never
+  // render synthetic DEFAULT_ORACLE_PRICES values as an epoch price.
+  let oracleEpochPriceText = '—';
+  if (ctx.state.mode === 'demo') {
+    const epochPrice = computeMarketMetrics(market).oraclePairPrice;
+    if (Number.isFinite(epochPrice) && epochPrice > 0) {
+      oracleEpochPriceText =
+        market.marketId === 2
+          ? `${epochPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
+          : fmtPriceUsd(epochPrice);
+    }
+  } else {
+    const finitePositive = (value: number | undefined): number | null =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+    const actualPair = finitePositive(market.pairPrice);
+    const actualOracleUsd = finitePositive(market.oraclePriceUsd);
+    if (actualPair !== null) {
+      oracleEpochPriceText =
+        market.marketId === 2
+          ? `${actualPair.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
+          : fmtPriceUsd(actualPair);
+    } else if (actualOracleUsd !== null) {
+      if (market.marketId === 2) {
+        const loanUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
+        if (loanUsd !== null && loanUsd > 0) {
+          oracleEpochPriceText = `${(actualOracleUsd / loanUsd).toFixed(4)} ${displayTokenSymbol(
+            market.loanSymbol
+          )}`;
+        }
+      } else {
+        oracleEpochPriceText = fmtPriceUsd(actualOracleUsd);
+      }
+    }
+  }
   addDepth(
     ctx.tr('Цена эпохи оракула', 'Oracle epoch price'),
     `${oracleEpochPriceText} · ${freshLabel} · ${epochPrefix}${ageText}`
@@ -5514,119 +6201,488 @@ export function formatOnchainEventTime(timestampSec: number): string {
   return `${shortLabel} ${hh}:${mm}`;
 }
 
+type TxTapeScope = 'onchain' | 'session';
+type TxTapeFilter = 'all' | 'inflow' | 'outflow' | 'liquidation';
+type TxTapeTimeMode = 'clock' | 'ago';
+
+const txTapeState = {
+  scope: 'onchain' as TxTapeScope,
+  filter: 'all' as TxTapeFilter,
+  timeMode: 'clock' as TxTapeTimeMode,
+  lastMarketId: null as number | null,
+  lastMode: null as 'mainnet' | 'testnet' | 'demo' | null,
+};
+
+const TX_TAPE_MONTHS = [
+  'JAN',
+  'FEB',
+  'MAR',
+  'APR',
+  'MAY',
+  'JUN',
+  'JUL',
+  'AUG',
+  'SEP',
+  'OCT',
+  'NOV',
+  'DEC',
+];
+
+const TX_TAPE_ACTION_SHORT: Readonly<Record<string, string>> = {
+  supply: 'SUPPLY',
+  'deposit collateral': 'COLLATERAL',
+  borrow: 'BORROW',
+  'borrow request': 'BORROW',
+  repay: 'REPAY',
+  'withdraw supply': 'WITHDRAW',
+  'withdraw collateral': 'WD COLLATERAL',
+  liquidation: 'LIQUIDATE',
+  'emergency exit': 'EXIT',
+  'position init': 'POSITION',
+  'retry release': 'RETRY',
+  'recover lock': 'RECOVER',
+  'claim refund': 'REFUND',
+};
+
+function resolveTapePoolAddress(ctx: TradeViewContext, market: MarketTelemetry | null): string {
+  if (!market) return '';
+  try {
+    return (ctx.resolveSelectedPoolAddress(market.marketId) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function formatTapeDateChip(timestampSec: number): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
+  const d = new Date(timestampSec * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const month = TX_TAPE_MONTHS[d.getMonth()] ?? '';
+  return `${month} ${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatTapeClock(timestampSec: number): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
+  const d = new Date(timestampSec * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function formatTapeAgo(timestampSec: number, pending: boolean): string {
+  if (pending) return 'Pending';
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '—';
+  const d = new Date(timestampSec * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - timestampSec);
+  if (diff < 60) return 'Just now';
+  if (diff < 3_600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86_400) return `${Math.floor(diff / 3_600)}h ago`;
+  return `${Math.floor(diff / 86_400)}d ago`;
+}
+
+function shortTapeActionLabel(label: string): string {
+  const key = label.trim().toLowerCase().replace(/\s+/g, ' ');
+  const mapped = TX_TAPE_ACTION_SHORT[key];
+  if (mapped) return mapped;
+  const upper = label.trim().toUpperCase();
+  if (!upper) return '—';
+  return upper.length > 16 ? `${upper.slice(0, 15)}…` : upper;
+}
+
+function formatTapeUsdValue(value: number | null): { text: string; className: string } {
+  if (value === null || !Number.isFinite(value) || value <= 0) {
+    return { text: '—', className: 'tx-val-empty' };
+  }
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) {
+    return { text: `$${(abs / 1_000_000_000).toFixed(2)}B`, className: 'tx-val-lg' };
+  }
+  if (abs >= 1_000_000) {
+    return { text: `$${(abs / 1_000_000).toFixed(2)}M`, className: 'tx-val-lg' };
+  }
+  if (abs >= 1_000) {
+    const grouped = Math.round(abs).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return { text: `$${grouped}`, className: 'tx-val-lg' };
+  }
+  if (abs >= 10) return { text: `$${abs.toFixed(2)}`, className: 'tx-val-md' };
+  if (abs >= 0.01) return { text: `$${abs.toFixed(2)}`, className: 'tx-val-sm' };
+  return { text: '<$0.01', className: 'tx-val-sm' };
+}
+
+function resolveTapeTokenPriceUsd(
+  ctx: TradeViewContext,
+  market: MarketTelemetry | null,
+  tokenSymbol: string
+): number | null {
+  const rawUpper = tokenSymbol.trim().toUpperCase();
+  const upper = rawUpper === 'WTON' ? 'GRAM' : rawUpper;
+  if (!upper) return null;
+  const snapshot = ctx.state.livePrices;
+  if (upper === 'GRAM' || upper === 'TON') {
+    const live = resolveLiveTokenPriceUsd(snapshot, 'TON');
+    if (live !== null) return live;
+  } else if (upper === 'TSTON') {
+    const live = resolveLiveTokenPriceUsd(snapshot, 'tsTON');
+    if (live !== null) return live;
+  } else if (upper === 'USDT') {
+    return resolveLiveTokenPriceUsd(snapshot, 'USDT') ?? 1.0;
+  } else {
+    return null;
+  }
+  if (!market) return null;
+  try {
+    const metrics = ctx.currentMetrics(market);
+    const wantsTon = upper === 'GRAM' || upper === 'TON';
+    const matches = (symbol: string): boolean => {
+      const normalized = symbol.trim().toUpperCase();
+      return normalized === upper || (wantsTon && (normalized === 'TON' || normalized === 'GRAM'));
+    };
+    if (matches(market.colSymbol)) {
+      const price = metrics.oracleColPriceUsd;
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+    if (matches(market.loanSymbol)) {
+      const price = metrics.oracleLoanPriceUsd;
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+  } catch {
+    // Oracle metrics unavailable; USD value stays blank.
+  }
+  return null;
+}
+
+function resolveTapeEntryUsd(
+  ctx: TradeViewContext,
+  market: MarketTelemetry | null,
+  item: OnchainHistoryEntry
+): number | null {
+  if (item.amountNum === null || !Number.isFinite(item.amountNum) || item.amountNum <= 0) {
+    return null;
+  }
+  if (!item.tokenSymbol) return null;
+  const price = resolveTapeTokenPriceUsd(ctx, market, item.tokenSymbol);
+  if (price === null || !Number.isFinite(price) || price <= 0) return null;
+  const usd = item.amountNum * price;
+  return Number.isFinite(usd) && usd > 0 ? usd : null;
+}
+
+function filterTapeEntries(
+  entries: OnchainHistoryEntry[],
+  filter: TxTapeFilter
+): OnchainHistoryEntry[] {
+  if (filter === 'all') return entries;
+  return entries.filter((entry) => entry.direction === filter);
+}
+
+function buildTapeTable(headers: Array<{ label: string; className: string }>): {
+  table: HTMLTableElement;
+  tbody: HTMLTableSectionElement;
+} {
+  const table = el('table', 'tx-tape-table');
+  const thead = el('thead');
+  const headRow = el('tr');
+  for (const header of headers) {
+    const th = el('th', header.className, header.label);
+    th.setAttribute('scope', 'col');
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = el('tbody');
+  table.append(thead, tbody);
+  return { table, tbody };
+}
+
+function buildTapeTimeCell(
+  timestampSec: number,
+  pending: boolean,
+  timeMode: TxTapeTimeMode
+): HTMLTableCellElement {
+  const td = el('td', 'tx-col-time');
+  const wrap = el('span', 'tx-time-wrap');
+  const hasTime = Number.isFinite(timestampSec) && timestampSec > 0;
+  const chipText = hasTime ? formatTapeDateChip(timestampSec) : pending ? 'PENDING' : '—';
+  const chip = el('span', `tx-date-chip${hasTime ? '' : ' is-empty'}`, chipText);
+  const timeText =
+    timeMode === 'ago' ? formatTapeAgo(timestampSec, pending) : formatTapeClock(timestampSec);
+  wrap.append(chip, el('span', 'tx-time-text', timeText));
+  td.append(wrap);
+  return td;
+}
+
+function buildOnchainTapeRow(
+  ctx: TradeViewContext,
+  market: MarketTelemetry | null,
+  item: OnchainHistoryEntry,
+  timeMode: TxTapeTimeMode
+): HTMLTableRowElement {
+  const row = el('tr', `tx-tape-row is-${item.direction}`);
+  row.append(buildTapeTimeCell(item.timestampSec, item.pending, timeMode));
+
+  const typeTd = el('td', 'tx-col-type');
+  const pill = el('span', `tx-action-pill is-${item.direction}`, shortTapeActionLabel(item.actionLabel));
+  pill.title = item.actionLabel;
+  typeTd.append(pill);
+  row.append(typeTd);
+
+  const amountTd = el(
+    'td',
+    `tx-col-amount tx-amount-cell${item.amountText ? '' : ' tx-muted-dash'}`,
+    item.amountText || '—'
+  );
+  row.append(amountTd);
+
+  const usdText = formatTapeUsdValue(resolveTapeEntryUsd(ctx, market, item));
+  const valueTd = el(
+    'td',
+    `tx-col-value tx-value-cell ${usdText.className}`,
+    usdText.text
+  );
+  row.append(valueTd);
+
+  const actorTd = el('td', 'tx-col-account');
+  if (item.actorAddress && item.actorExplorerUrl) {
+    const actor = el('a', 'tx-actor-link', shortAddr(item.actorAddress, 4, 4)) as HTMLAnchorElement;
+    actor.href = item.actorExplorerUrl;
+    actor.target = '_blank';
+    actor.rel = 'noopener noreferrer';
+    actor.title = item.actorAddress;
+    actorTd.append(actor);
+  } else {
+    actorTd.append(el('span', 'tx-muted-dash', '—'));
+  }
+  row.append(actorTd);
+
+  const txTd = el('td', 'tx-col-tx');
+  const txWrap = el('span', 'tx-tx-wrap');
+  const statusKind = item.pending ? 'is-pending' : item.success ? 'is-ok' : 'is-failed';
+  const statusTitle = item.pending ? 'Pending' : item.success ? 'Confirmed' : 'Failed';
+  const dot = el('span', `tx-status-dot ${statusKind}`);
+  dot.title = statusTitle;
+  dot.setAttribute('role', 'img');
+  dot.setAttribute('aria-label', statusTitle);
+  txWrap.append(dot);
+  const explorer = el('a', 'tx-explorer-btn', '↗') as HTMLAnchorElement;
+  explorer.href = item.explorerUrl;
+  explorer.target = '_blank';
+  explorer.rel = 'noopener noreferrer';
+  explorer.title = 'Open transaction in explorer';
+  explorer.setAttribute('aria-label', 'Open transaction in explorer');
+  txWrap.append(explorer);
+  txTd.append(txWrap);
+  row.append(txTd);
+  return row;
+}
+
+function buildSessionTapeRow(
+  item: TradeSessionTx,
+  timeMode: TxTapeTimeMode
+): HTMLTableRowElement {
+  const row = el('tr', 'tx-tape-row is-neutral');
+  row.append(buildTapeTimeCell(item.timeSec, false, timeMode));
+  row.append(el('td', 'tx-col-market', item.marketLabel || '—'));
+
+  const typeTd = el('td', 'tx-col-type');
+  typeTd.append(el('span', 'tx-session-type', item.actionLabel || '—'));
+  row.append(typeTd);
+
+  const amountTd = el(
+    'td',
+    `tx-col-amount tx-amount-cell${item.amountText ? '' : ' tx-muted-dash'}`,
+    item.amountText || '—'
+  );
+  row.append(amountTd);
+
+  const statusTd = el('td', 'tx-col-status');
+  const signed = Boolean(item.signed);
+  statusTd.append(
+    el('span', `tx-session-pill ${signed ? 'is-signed' : 'is-built'}`, signed ? 'signed' : 'built')
+  );
+  row.append(statusTd);
+
+  row.append(el('td', 'tx-col-hash tx-mono-cell', item.hashShort || '—'));
+  return row;
+}
+
+function buildTapeEmptyFrame(message: string, action?: HTMLElement): HTMLElement {
+  const frame = el('div', 'tx-tape-frame');
+  const empty = el('div', 'tx-tape-empty');
+  empty.append(el('span', 'tx-tape-empty-text', message));
+  if (action) empty.append(action);
+  frame.append(empty);
+  return frame;
+}
+
 function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry | null): HTMLElement {
   const wrap = el('div', 'stack');
-  wrap.append(el('div', 'micro-label', ctx.tr('История операций за сессию', 'Session transaction history')));
-  if (ctx.state.sessionTxHistory.length === 0) {
-    wrap.append(
-      el(
-        'div',
-        'hint',
-        ctx.tr(
-          'Пока нет собранных или подписанных транзакций в этой сессии.',
-          'No built or signed transactions in this session yet.'
-        )
-      )
-    );
-  } else {
-    const list = el('div', 'tx-history-list');
-    for (let i = ctx.state.sessionTxHistory.length - 1; i >= 0; i--) {
-      const item = ctx.state.sessionTxHistory[i];
-      const d = new Date(item.timeSec * 1000);
-      const timeText = Number.isFinite(d.getTime())
-        ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
-            d.getSeconds()
-          ).padStart(2, '0')}`
-        : '—';
-      const row = el('div', 'tx-history-row');
-      row.append(
-        el('span', 'mono', timeText),
-        el('span', undefined, `${item.marketLabel} · ${item.actionLabel} · ${item.amountText}`),
-        badge(item.signed ? ctx.tr('подписано', 'signed') : ctx.tr('собрано', 'built'), item.signed ? 'ok' : 'neutral'),
-        el('span', 'mono', item.hashShort)
-      );
-      list.append(row);
-    }
-    wrap.append(list);
+  const poolAddr = resolveTapePoolAddress(ctx, market);
+  const hasOnchain = Boolean(market && ctx.state.mode !== 'demo' && poolAddr);
+
+  if (
+    market &&
+    (txTapeState.lastMarketId !== market.marketId || txTapeState.lastMode !== ctx.state.mode)
+  ) {
+    txTapeState.lastMarketId = market.marketId;
+    txTapeState.lastMode = ctx.state.mode;
+    txTapeState.scope = hasOnchain ? 'onchain' : 'session';
+    txTapeState.filter = 'all';
   }
-  if (market && ctx.state.mode !== 'demo' && ctx.resolveSelectedPoolAddress(market.marketId)) {
+  // Demo / pool-less markets always render local session rows only.
+  const scope: TxTapeScope = hasOnchain && txTapeState.scope === 'onchain' ? 'onchain' : 'session';
+
+  let onchainState: OnchainHistoryUiState = { status: 'unavailable', entries: [] };
+  if (hasOnchain && market) {
     ensureOnchainMarketHistory(ctx, market);
-    const onchainState = getOnchainMarketHistoryState(ctx, market);
-    wrap.append(
-      el(
-        'div',
-        'micro-label',
-        onchainState.status === 'ready'
-          ? ctx.tr(`Активность рынка on-chain (${onchainState.network})`, `On-chain market activity (${onchainState.network})`)
-          : ctx.tr('Активность рынка on-chain', 'On-chain market activity')
-      )
-    );
-    if (onchainState.status === 'ready') {
-      if (onchainState.entries.length === 0) {
-        wrap.append(
-          el(
-            'div',
-            'hint',
-            onchainState.rawEventCount > 0
-              ? ctx.tr(
-                  'В последних on-chain событиях нет пользовательских операций (только системные).',
-                  'No user transactions in recent on-chain events (system events only).'
-                )
-              : ctx.tr(
-                  'Пока нет on-chain активности по этому рынку.',
-                  'No on-chain activity for this market yet.'
-                )
-          )
-        );
-      } else {
-        const list = el('div', 'tx-history-list');
-        for (const item of onchainState.entries) {
-          const row = el('div', 'tx-history-row');
-          const summary = item.amountText
-            ? `${item.actionLabel} · ${item.amountText}`
-            : item.actionLabel;
-          row.append(
-            el('span', 'mono', formatOnchainEventTime(item.timestampSec)),
-            el('span', undefined, summary)
-          );
-          if (item.pending) row.append(badge(ctx.tr('в ожидании', 'pending'), 'warn'));
-          else if (!item.success) row.append(badge(ctx.tr('ошибка', 'failed'), 'danger'));
-          const link = el('a', 'tx-history-link', ctx.tr('Транзакция ↗', 'Tx ↗')) as HTMLAnchorElement;
-          link.href = item.explorerUrl;
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          row.append(link);
-          list.append(row);
-        }
-        wrap.append(list);
-      }
-    } else if (onchainState.status === 'error') {
-      wrap.append(
-        el(
-          'div',
-          'hint',
-          ctx.tr(
-            'On-chain история временно недоступна.',
-            'On-chain history temporarily unavailable.'
-          )
-        )
-      );
-      const retry = button(ctx.tr('Повторить', 'Retry'), 'tx-tech-toggle', 'onchainHistoryRetry');
-      retry.addEventListener('click', () => {
-        ensureOnchainMarketHistory(ctx, market, true);
+    onchainState = getOnchainMarketHistoryState(ctx, market);
+  }
+  const onchainEntries = onchainState.status === 'ready' ? onchainState.entries : [];
+  const sessionEntries = ctx.state.sessionTxHistory ?? [];
+  const hasLiquidation = onchainEntries.some((entry) => entry.direction === 'liquidation');
+
+  const toolbar = el('div', 'tx-tape-toolbar');
+
+  const seg = el('div', 'tx-tape-seg');
+  seg.setAttribute('role', 'tablist');
+  seg.setAttribute('aria-label', 'Activity source');
+  const makeScopeButton = (key: TxTapeScope, label: string, count: number): HTMLButtonElement => {
+    const active = scope === key;
+    const btn = button(`${label} (${count})`, `tx-tape-seg-btn${active ? ' active' : ''}`);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      if (txTapeState.scope === key) return;
+      txTapeState.scope = key;
+      ctx.rerender();
+    });
+    return btn;
+  };
+  if (hasOnchain) {
+    seg.append(makeScopeButton('onchain', 'On-chain', onchainEntries.length));
+  }
+  seg.append(makeScopeButton('session', 'Session', sessionEntries.length));
+  toolbar.append(seg);
+
+  if (scope === 'onchain') {
+    const filters = el('div', 'tx-tape-filters');
+    const defs: Array<[TxTapeFilter, string]> = [
+      ['all', 'All'],
+      ['inflow', 'Inflows'],
+      ['outflow', 'Outflows'],
+    ];
+    if (hasLiquidation || txTapeState.filter === 'liquidation') {
+      defs.push(['liquidation', 'Liquidations']);
+    }
+    for (const [key, label] of defs) {
+      const active = txTapeState.filter === key;
+      const chip = button(label, `tx-tape-chip${active ? ' active' : ''}`);
+      chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+      chip.addEventListener('click', () => {
+        if (txTapeState.filter === key) return;
+        txTapeState.filter = key;
         ctx.rerender();
       });
-      wrap.append(retry);
-    } else {
+      filters.append(chip);
+    }
+    toolbar.append(filters);
+  }
+
+  const controls = el('div', 'tx-tape-controls');
+  const timeToggle = el('div', 'tx-tape-time');
+  const makeTimeButton = (mode: TxTapeTimeMode, label: string): HTMLButtonElement => {
+    const active = txTapeState.timeMode === mode;
+    const btn = button(label, `tx-tape-ctrl${active ? ' active' : ''}`);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      if (txTapeState.timeMode === mode) return;
+      txTapeState.timeMode = mode;
+      ctx.rerender();
+    });
+    return btn;
+  };
+  timeToggle.append(makeTimeButton('clock', 'Clock'), makeTimeButton('ago', 'Ago'));
+  controls.append(timeToggle);
+  if (hasOnchain && market) {
+    const refresh = button('↻', 'tx-tape-ctrl tx-tape-refresh');
+    refresh.title = 'Refresh on-chain activity';
+    refresh.setAttribute('aria-label', 'Refresh on-chain activity');
+    refresh.addEventListener('click', () => {
+      ensureOnchainMarketHistory(ctx, market, true);
+      ctx.rerender();
+    });
+    controls.append(refresh);
+  }
+  toolbar.append(controls);
+  wrap.append(toolbar);
+
+  if (scope === 'session') {
+    if (sessionEntries.length === 0) {
       wrap.append(
-        el(
-          'div',
-          'hint',
-          ctx.tr('Загрузка on-chain активности…', 'Loading on-chain activity…')
+        buildTapeEmptyFrame('No built or signed transactions in this session yet.')
+      );
+    } else {
+      const { table, tbody } = buildTapeTable([
+        { label: 'TIME', className: 'tx-col-time' },
+        { label: 'MARKET', className: 'tx-col-market' },
+        { label: 'TYPE', className: 'tx-col-type' },
+        { label: 'AMOUNT', className: 'tx-col-amount' },
+        { label: 'STATUS', className: 'tx-col-status' },
+        { label: 'HASH', className: 'tx-col-hash' },
+      ]);
+      for (let i = sessionEntries.length - 1; i >= 0; i--) {
+        tbody.append(buildSessionTapeRow(sessionEntries[i], txTapeState.timeMode));
+      }
+      const frame = el('div', 'tx-tape-frame');
+      const scroll = el('div', 'tx-tape-scroll');
+      scroll.append(table);
+      frame.append(scroll);
+      wrap.append(frame);
+    }
+  } else if (onchainState.status === 'ready') {
+    if (onchainEntries.length === 0) {
+      wrap.append(
+        buildTapeEmptyFrame(
+          onchainState.rawEventCount > 0
+            ? 'No user transactions in recent on-chain events (system events only).'
+            : 'No on-chain activity for this market yet.'
         )
       );
+    } else {
+      const filtered = filterTapeEntries(onchainEntries, txTapeState.filter);
+      if (filtered.length === 0) {
+        wrap.append(buildTapeEmptyFrame('No matching activity for this filter.'));
+      } else {
+        const { table, tbody } = buildTapeTable([
+          { label: 'TIME', className: 'tx-col-time' },
+          { label: 'TYPE', className: 'tx-col-type' },
+          { label: 'AMOUNT', className: 'tx-col-amount' },
+          { label: 'VALUE', className: 'tx-col-value' },
+          { label: 'ACCOUNT', className: 'tx-col-account' },
+          { label: 'TX', className: 'tx-col-tx' },
+        ]);
+        for (const item of filtered) {
+          tbody.append(buildOnchainTapeRow(ctx, market, item, txTapeState.timeMode));
+        }
+        const frame = el('div', 'tx-tape-frame');
+        const scroll = el('div', 'tx-tape-scroll');
+        scroll.append(table);
+        frame.append(scroll);
+        wrap.append(frame);
+      }
     }
+  } else if (onchainState.status === 'error') {
+    const retry = button('Retry', 'tx-tech-toggle', 'onchainHistoryRetry');
+    retry.addEventListener('click', () => {
+      if (!market) return;
+      ensureOnchainMarketHistory(ctx, market, true);
+      ctx.rerender();
+    });
+    wrap.append(buildTapeEmptyFrame('On-chain history temporarily unavailable.', retry));
+  } else {
+    wrap.append(buildTapeEmptyFrame('Loading on-chain activity…'));
   }
+
   if (market && ctx.state.lastSign) {
     const sigRow = el('div', 'badge-row');
     sigRow.append(
@@ -5639,9 +6695,10 @@ function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry |
     wrap.append(sigRow);
   }
 
-  const outOpen = ctx.state.openPanels.has('output');
+  const openPanels = ctx.state.openPanels;
+  const outOpen = Boolean(openPanels && typeof openPanels.has === 'function' && openPanels.has('output'));
   const outToggle = button(
-    ctx.tr('Технические детали (BOC)', 'Technical details (BOC)'),
+    'Technical details (BOC)',
     `tx-tech-toggle${outOpen ? ' active' : ''}`,
     'toggle-output-panel'
   );
@@ -5847,6 +6904,7 @@ function previewLeafIdx(): number {
 
 async function handleBuild(preview = true): Promise<void> {
   if (state.busy) return;
+  const lastSentBeforeBuild = state.lastTxSent;
   state.signError = null;
   state.buildError = null;
   state.lastTxSent = false;
@@ -5856,6 +6914,40 @@ async function handleBuild(preview = true): Promise<void> {
     state.buildError = tr('Рынок не выбран.', 'No market selected.');
     render();
     return;
+  }
+  if (isTradeWalletChainMismatch(tradeCtx())) {
+    state.built = null;
+    state.buildError = walletChainMismatchMessage(tradeCtx());
+    state.inlinePqPrompt = false;
+    showToast(t('toast_error'));
+    render();
+    return;
+  }
+  const buildPlaceholderError = livePlaceholderGuardError(
+    tradeCtx(),
+    market,
+    actionRequiresPqSignature(state.action)
+      ? resolveEffectiveUserPositionAddress(tradeCtx(), market)
+      : undefined
+  );
+  if (buildPlaceholderError) {
+    state.built = null;
+    state.buildError = buildPlaceholderError;
+    state.inlinePqPrompt = false;
+    showToast(t('toast_error'));
+    render();
+    return;
+  }
+  if (state.account !== null) {
+    const posGate = evaluatePosInitRequirement(tradeCtx(), market);
+    if (posGate.required) {
+      state.built = null;
+      state.buildError = posInitRequiredMessage(tradeCtx(), posGate);
+      state.inlinePqPrompt = false;
+      showToast(t('toast_error'));
+      render();
+      return;
+    }
   }
   const buildGuard = evaluateUnsafeActionGuard(tradeCtx(), market);
   if (buildGuard) {
@@ -5885,7 +6977,36 @@ async function handleBuild(preview = true): Promise<void> {
           await fetchAccount();
           if (!draftStillMatches(snapshot, 'build')) return;
         }
-        const opId = state.built && !state.built.signed ? state.built.opId : nextOpId();
+        if (isTradeWalletChainMismatch(tradeCtx())) {
+          state.built = null;
+          state.buildError = walletChainMismatchMessage(tradeCtx());
+          return;
+        }
+        const livePlaceholderError = livePlaceholderGuardError(
+          tradeCtx(),
+          market,
+          actionRequiresPqSignature(state.action)
+            ? resolveEffectiveUserPositionAddress(tradeCtx(), market)
+            : undefined
+        );
+        if (livePlaceholderError) {
+          state.built = null;
+          state.buildError = livePlaceholderError;
+          return;
+        }
+        {
+          const posGate = evaluatePosInitRequirement(tradeCtx(), market);
+          if (posGate.required) {
+            state.built = null;
+            state.buildError = posInitRequiredMessage(tradeCtx(), posGate);
+            state.inlinePqPrompt = false;
+            return;
+          }
+        }
+        const opId =
+          state.built && !state.built.signed && !lastSentBeforeBuild
+            ? state.built.opId
+            : nextOpId();
         const validUntil = Math.floor(Date.now() / 1000) + 600;
         const prepared = await prepareBuildParams(tradeCtx(), {
           market,
@@ -5902,7 +7023,11 @@ async function handleBuild(preview = true): Promise<void> {
           return;
         }
         try {
-          state.built = buildTransaction(prepared.params);
+          const buildKeystore = resolveLocalPqKeystore(tradeCtx());
+          state.built = buildTransaction({
+            ...prepared.params,
+            ...(buildKeystore ? { signatureHeight: buildKeystore.public.height } : {}),
+          });
           state.buildError = null;
           recordSessionTransaction(state.built, false);
         } catch (err) {
@@ -5949,11 +7074,21 @@ async function handleSignAndBuild(): Promise<void> {
     return;
   }
   if (state.built?.signed === true) {
-    showToast(
-      tr('Операция уже подписана — повторная подпись отключена', 'Already signed — signing again is disabled')
-    );
+    if (state.lastTxSent) {
+      showToast(tr('Операция уже отправлена', 'Transaction already sent'));
+      return;
+    }
+    state.signError = null;
+    state.buildError = null;
+    state.inlinePqPrompt = false;
+    if (isLocalTestMode()) {
+      await applyLocalTestBuiltAction();
+      return;
+    }
+    await handleTonConnectSend();
     return;
   }
+  const lastSentBeforeSign = state.lastTxSent;
   const guardMarket = currentMarket();
   if (guardMarket) {
     const guard = evaluateUnsafeActionGuard(tradeCtx(), guardMarket);
@@ -5965,6 +7100,43 @@ async function handleSignAndBuild(): Promise<void> {
       showToast(t('toast_error'));
       render();
       return;
+    }
+    if (isTradeWalletChainMismatch(tradeCtx())) {
+      state.built = null;
+      state.buildError = walletChainMismatchMessage(tradeCtx());
+      state.signError = state.buildError;
+      state.inlinePqPrompt = false;
+      showToast(t('toast_error'));
+      render();
+      return;
+    }
+    const signPlaceholderError = livePlaceholderGuardError(
+      tradeCtx(),
+      guardMarket,
+      actionRequiresPqSignature(state.action)
+        ? resolveEffectiveUserPositionAddress(tradeCtx(), guardMarket)
+        : undefined
+    );
+    if (signPlaceholderError) {
+      state.built = null;
+      state.buildError = signPlaceholderError;
+      state.signError = signPlaceholderError;
+      state.inlinePqPrompt = false;
+      showToast(t('toast_error'));
+      render();
+      return;
+    }
+    if (state.account !== null) {
+      const posGate = evaluatePosInitRequirement(tradeCtx(), guardMarket);
+      if (posGate.required) {
+        state.built = null;
+        state.buildError = posInitRequiredMessage(tradeCtx(), posGate);
+        state.signError = state.buildError;
+        state.inlinePqPrompt = false;
+        showToast(t('toast_error'));
+        render();
+        return;
+      }
     }
   }
   state.signError = null;
@@ -6034,9 +7206,39 @@ async function handleSignAndBuild(): Promise<void> {
           await fetchAccount();
           if (!draftStillMatches(snapshot, 'both')) return;
         }
+        if (isTradeWalletChainMismatch(tradeCtx())) {
+          state.built = null;
+          state.buildError = walletChainMismatchMessage(tradeCtx());
+          state.signError = state.buildError;
+          return;
+        }
+        const signLivePlaceholderError = livePlaceholderGuardError(
+          tradeCtx(),
+          market,
+          resolveEffectiveUserPositionAddress(tradeCtx(), market)
+        );
+        if (signLivePlaceholderError) {
+          state.built = null;
+          state.buildError = signLivePlaceholderError;
+          state.signError = signLivePlaceholderError;
+          return;
+        }
+        {
+          const posGate = evaluatePosInitRequirement(tradeCtx(), market);
+          if (posGate.required) {
+            state.built = null;
+            state.buildError = posInitRequiredMessage(tradeCtx(), posGate);
+            state.signError = state.buildError;
+            state.inlinePqPrompt = false;
+            return;
+          }
+        }
         const leafIdx = slot * capacity + slotInfo.next_leaf;
         const validUntil = Math.floor(Date.now() / 1000) + 600;
-        const opId = state.built && !state.built.signed ? state.built.opId : nextOpId();
+        const opId =
+          state.built && !state.built.signed && !lastSentBeforeSign
+            ? state.built.opId
+            : nextOpId();
         const prepared = await prepareBuildParams(tradeCtx(), {
           market,
           opId,
@@ -6064,6 +7266,7 @@ async function handleSignAndBuild(): Promise<void> {
           leafIdx,
           liveMode: state.mode !== 'demo',
           nowSec: Math.floor(Date.now() / 1000),
+          exitIsCol: state.exitIsCol,
           market,
         });
         if (preSignRefusal) {
@@ -6074,7 +7277,10 @@ async function handleSignAndBuild(): Promise<void> {
         }
         let preview: BuiltTransaction;
         try {
-          preview = buildTransaction(prepared.params);
+          preview = buildTransaction({
+            ...prepared.params,
+            signatureHeight: keystore.public.height,
+          });
         } catch (err) {
           state.buildError = errorMessage(
             err,
@@ -6089,6 +7295,30 @@ async function handleSignAndBuild(): Promise<void> {
             'PQ-действие не сформировало PQ-сообщение.',
             'PQ action did not produce a PQ message.'
           );
+          return;
+        }
+        if (isTradeWalletChainMismatch(tradeCtx())) {
+          state.built = null;
+          state.buildError = walletChainMismatchMessage(tradeCtx());
+          state.signError = state.buildError;
+          return;
+        }
+        const signHasDebt = positionHasDebt(
+          resolveActivePositionRecord(market.marketId),
+          getTxMarketConfig(market.marketId).loanDecimals
+        );
+        const freshProofError = validateOracleProofFreshness(
+          tradeCtx(),
+          market,
+          prepared.proof ?? null,
+          state.action,
+          signHasDebt,
+          Math.floor(Date.now() / 1000)
+        );
+        if (freshProofError) {
+          state.built = null;
+          state.buildError = freshProofError;
+          state.signError = freshProofError;
           return;
         }
         state.busy = tr(
@@ -6153,6 +7383,7 @@ async function handleSignAndBuild(): Promise<void> {
           const signedParams = {
             ...prepared.params,
             preview: false,
+            signatureHeight: keystore.public.height,
             signature: result.signature as WotsSignatureInput,
             leafIdx: result.reservation.leafIdx,
             validUntil,
@@ -6255,17 +7486,33 @@ async function applyLocalTestBuiltAction(): Promise<void> {
     render();
     return;
   }
-  const details = sessionBuiltAmountDetails(built, market);
+  const isOneClickWrap = built.action === 'wton_wrap' && built.oneClickWtonSubOp !== null;
+  const attemptedAction = effectiveLocalTestAction(built);
+  const details = sessionBuiltAmountDetails(built, market, state.exitIsCol);
+  const appliedIsCol =
+    attemptedAction === 'deposit_col' ||
+    attemptedAction === 'withdraw_col' ||
+    (attemptedAction === 'emergency_exit' && state.exitIsCol);
+  const appliedDecimals = isOneClickWrap
+    ? actionDecimalsFor(market, attemptedAction, appliedIsCol)
+    : details.decimals;
+  const assetAmount = resolveBuiltAssetAmount(
+    built,
+    market,
+    state.amountInput,
+    state.exitIsCol
+  );
   const amountHuman =
-    built.amount !== null && built.amount > 0n
-      ? unitsToNumber(built.amount, details.decimals)
+    assetAmount !== null && assetAmount > 0n
+      ? unitsToNumber(assetAmount, appliedDecimals)
       : 0;
   const result = ctx.applyLocalTestAction(
     market,
-    built.action,
+    attemptedAction,
     amountHuman,
     livePrices.colPriceUsd,
-    livePrices.loanPriceUsd
+    livePrices.loanPriceUsd,
+    state.exitIsCol
   );
   if (!result.ok) {
     const message = tr(
@@ -6285,16 +7532,23 @@ async function applyLocalTestBuiltAction(): Promise<void> {
   state.buildError = null;
   state.signError = null;
   recordSessionTransaction(built, true, { flowUsdDelta: result.flowUsdDelta });
+  const noticeAction = isOneClickWrap ? attemptedAction : built.action;
   state.walletNotice = tr(
-    `Операция применена локально (тест): ${actionDisplayLabel(built.action)} · ${displayPairLabel(market.colSymbol, market.loanSymbol)}`,
-    `Operation applied locally (test): ${actionDisplayLabel(built.action)} · ${displayPairLabel(market.colSymbol, market.loanSymbol)}`
+    `Операция применена локально (тест): ${actionDisplayLabel(noticeAction)} · ${displayPairLabel(market.colSymbol, market.loanSymbol)}`,
+    `Operation applied locally (test): ${actionDisplayLabel(noticeAction)} · ${displayPairLabel(market.colSymbol, market.loanSymbol)}`
   );
   showToast(tr('Применено локально (тест) ✓', 'Applied locally (test) ✓'));
   render();
 }
 
 async function finishPrimaryAction(): Promise<void> {
-  if (!state.built || state.buildError || state.signError) return;
+  if (!state.built) return;
+  if (state.built.signed === true && !state.lastTxSent && !state.localTestApplied) {
+    state.signError = null;
+    state.buildError = null;
+  } else if (state.buildError || state.signError) {
+    return;
+  }
   if (isLocalTestMode()) {
     await applyLocalTestBuiltAction();
     return;
@@ -6328,6 +7582,14 @@ async function handlePrimaryAction(): Promise<void> {
     showToast(
       tr('Операция уже применена локально', 'Operation already applied locally')
     );
+    return;
+  }
+  if (state.built?.signed === true && !state.lastTxSent) {
+    state.signError = null;
+    state.buildError = null;
+    state.inlinePqPrompt = false;
+    await handleSignAndBuild();
+    render();
     return;
   }
   const snapshot = captureDraftSnapshot();
@@ -6456,8 +7718,9 @@ async function handleInlinePqSubmit(mode: 'unlock' | 'create', password: string)
     state.signError = null;
     state.buildError = null;
     render();
+    const resendingSigned = state.built?.signed === true && !state.lastTxSent;
     await handleSignAndBuild();
-    if (!state.inlinePqPrompt) await finishPrimaryAction();
+    if (!state.inlinePqPrompt && !resendingSigned) await finishPrimaryAction();
   } else {
     ctx.setPendingFocus('inline-pq-password');
     render();
@@ -6605,7 +7868,11 @@ async function handleTonConnectSend(): Promise<void> {
             return;
           }
           try {
-            const preview = buildTransaction(prepared.params);
+            const sendKeystore = resolveLocalPqKeystore(tradeCtx());
+            const preview = buildTransaction({
+              ...prepared.params,
+              ...(sendKeystore ? { signatureHeight: sendKeystore.public.height } : {}),
+            });
             if (preview.requiresPqSignature && !preview.signed) {
               state.signError = tr(
                 'Подпишите это PQ-действие ключом WOTS+C перед отправкой через TON Connect.',
@@ -6633,11 +7900,32 @@ async function handleTonConnectSend(): Promise<void> {
             );
           return;
         }
+        if (state.mode !== 'demo') {
+          const poolRaw =
+            built.poolAddress?.toRawString() ?? resolvePoolAddressForGuard(tradeCtx(), market);
+          const builtDestRaw = built.destinationAddress?.toRawString() ?? '';
+          if (
+            isPlaceholderAddress(poolRaw) ||
+            (builtDestRaw.length > 0 && isPlaceholderAddress(builtDestRaw))
+          ) {
+            state.signError = contractAddressNotConfiguredMessage(tradeCtx());
+            return;
+          }
+        }
         const dest = resolveTonConnectDestination(built);
         if (!dest.address) {
           state.signError =
             dest.error ?? tr('Некорректный адрес TON Connect.', 'Invalid TON Connect Send destination.');
           return;
+        }
+        if (state.mode !== 'demo') {
+          const destRaw = dest.address.toRawString();
+          const poolRaw =
+            built.poolAddress?.toRawString() ?? resolvePoolAddressForGuard(tradeCtx(), market);
+          if (isPlaceholderAddress(destRaw) || isPlaceholderAddress(poolRaw)) {
+            state.signError = contractAddressNotConfiguredMessage(tradeCtx());
+            return;
+          }
         }
         if (!draftStillMatches(snapshot, 'both')) return;
         const networkId = built.pqMessage?.networkId ?? currentNetworkId();
@@ -6664,6 +7952,7 @@ async function handleTonConnectSend(): Promise<void> {
           await sendFn(request);
           recordSessionTransaction(built, true);
           state.lastTxSent = true;
+          state.built = null;
           state.walletNotice = tr(
             `TON Connect Send отправлен (${actionDisplayLabel(built.action)}, рынок #${built.marketId}, сеть ${networkId}).`,
             `TON Connect Send submitted (${built.actionLabel}, market #${built.marketId}, network ${networkId}).`
@@ -6671,7 +7960,12 @@ async function handleTonConnectSend(): Promise<void> {
           if (typeof ctx.refreshWalletAfterSend === 'function') {
             await ctx.refreshWalletAfterSend();
           }
-          showToast(t('toast_tx_sent'));
+          showToast(
+            tr(
+              'Отправлено в кошелёк — ожидаем подтверждение сети',
+              'Submitted to wallet — awaiting on-chain confirmation'
+            )
+          );
         } catch (err) {
           state.signError = tr(
             `TON Connect Send не выполнен: ${errorMessage(err, 'неизвестная ошибка')}`,
@@ -6714,19 +8008,26 @@ const recordedSessionOps = new Map<string, TradeSessionTx>();
 const recordedFlowOps = new Set<string>();
 
 function sessionFlowDeltaUsd(built: BuiltTransaction, market: MarketTelemetry): number {
-  if (built.amount === null || built.amount <= 0n) return 0;
-  const isInflow = built.action === 'supply' || built.action === 'deposit_col';
+  const effectiveAction = effectiveSessionAction(built);
+  const assetAmount = resolveBuiltAssetAmount(
+    built,
+    market,
+    state.amountInput,
+    state.exitIsCol
+  );
+  if (assetAmount === null || assetAmount <= 0n) return 0;
+  const isInflow = effectiveAction === 'supply' || effectiveAction === 'deposit_col';
   const isOutflow =
-    built.action === 'withdraw_sup' ||
-    built.action === 'withdraw_col' ||
-    built.action === 'emergency_exit';
+    effectiveAction === 'withdraw_sup' ||
+    effectiveAction === 'withdraw_col' ||
+    effectiveAction === 'emergency_exit';
   if (!isInflow && !isOutflow) return 0;
   const metrics = currentMetrics(market);
-  const details = sessionBuiltAmountDetails(built, market);
+  const details = sessionBuiltAmountDetails(built, market, state.exitIsCol);
   const tokenPriceUsd = details.isColToken
     ? metrics.oracleColPriceUsd
     : metrics.oracleLoanPriceUsd;
-  const usd = unitsToNumber(built.amount, details.decimals) * tokenPriceUsd;
+  const usd = unitsToNumber(assetAmount, details.decimals) * tokenPriceUsd;
   if (!Number.isFinite(usd) || usd <= 0) return 0;
   return isInflow ? usd : -usd;
 }
@@ -6754,18 +8055,25 @@ function recordSessionTransaction(
     }
     return;
   }
-  const details = sessionBuiltAmountDetails(built, market);
+  const effectiveAction = effectiveSessionAction(built);
+  const details = sessionBuiltAmountDetails(built, market, state.exitIsCol);
+  const assetAmount = resolveBuiltAssetAmount(
+    built,
+    market,
+    state.amountInput,
+    state.exitIsCol
+  );
   const amountText =
-    built.amount !== null
-      ? `${formatUnitsCompact(built.amount, details.decimals)} ${details.symbol}`
-      : built.action === 'claim_refund'
+    assetAmount !== null && assetAmount > 0n
+      ? `${formatUnitsCompact(assetAmount, details.decimals)} ${details.symbol}`
+      : effectiveAction === 'claim_refund'
         ? tr('возврат', 'refund')
         : '—';
   const hashSource = built.payloadHashHex || built.bocHex || '';
   const entry: TradeSessionTx = {
     timeSec: Math.floor(Date.now() / 1000),
     marketLabel: displayPairLabel(market.colSymbol, market.loanSymbol),
-    actionLabel: actionDisplayLabel(built.action),
+    actionLabel: actionDisplayLabel(effectiveAction),
     amountText,
     signed,
     hashShort: hashSource ? `${hashSource.slice(0, 10)}…` : '—',
