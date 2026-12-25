@@ -19,7 +19,7 @@ pub const MAX_RESPONSE_BYTES_HARD_CAP: usize = 4_000_000;
 /// `dedust_pools_catalog` cap path may exceed `MAX_RESPONSE_BYTES_HARD_CAP`.
 pub const DEDUST_POOLS_MAX_RESPONSE_BYTES: usize = 36 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
@@ -33,6 +33,43 @@ pub struct HttpRequest {
     /// `api.dedust.io` is always accepted). Kept crate-private so arbitrary
     /// callers cannot widen the 36 MiB cap to attacker-controlled URLs.
     pub(crate) dedust_catalog_host: Option<String>,
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "x-api-key"
+            | "x-tonapi-key"
+            | "cookie"
+            | "proxy-authorization"
+    )
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if is_sensitive_header_name(name) {
+                    (name.clone(), "<redacted>".to_string())
+                } else {
+                    (name.clone(), value.clone())
+                }
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("dedust_pools_catalog", &self.dedust_pools_catalog)
+            .field("dedust_catalog_host", &self.dedust_catalog_host)
+            .finish()
+    }
 }
 
 impl HttpRequest {
@@ -348,6 +385,29 @@ mod tests {
         assert!(validate_https_url("https://user:pass@api.example.com", "X", true).is_err());
         assert!(validate_https_url("ftp://api.example.com", "X", true).is_err());
         assert!(validate_https_url("not a url", "X", true).is_err());
+    }
+
+    #[test]
+    fn http_request_debug_redacts_sensitive_headers_case_insensitively() {
+        let req = HttpRequest::get("https://api.example.com/x", 1_000)
+            .header("Authorization", "Bearer dummy-secret-auth")
+            .header("X-API-KEY", "dummy-secret-x-api-key")
+            .header("X-TonAPI-Key", "dummy-secret-tonapi")
+            .header("Cookie", "session=dummy-secret-cookie")
+            .header("Proxy-Authorization", "Basic dummy-secret-proxy")
+            .header("X-Public", "visible-value");
+        let debug = format!("{req:?}");
+        for secret in [
+            "dummy-secret-auth",
+            "dummy-secret-x-api-key",
+            "dummy-secret-tonapi",
+            "dummy-secret-cookie",
+            "dummy-secret-proxy",
+        ] {
+            assert!(!debug.contains(secret), "secret leaked in {debug}");
+        }
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("visible-value"));
     }
 
     #[test]

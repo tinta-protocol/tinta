@@ -483,6 +483,68 @@ impl Cell {
                 "BOC trailing bytes inside cell section".to_string(),
             ));
         }
+        // H-1: bound the *expanded* DAG-to-tree size before any recursive
+        // cloning/building. A tiny BOC whose cells each reference a shared
+        // child 4 times has only linear unique cells but expands to 4^depth
+        // nodes when materialized as owned `Cell` trees. Memoize subtree node
+        // counts per raw cell (saturating arithmetic) and reject any root whose
+        // expanded tree would exceed MAX_BOC_CELLS (or depth MAX_BOC_DEPTH)
+        // before cloning starts.
+        let mut subtree_nodes: Vec<usize> = vec![0; raw_cells.len()];
+        // 0 = unvisited, 1 = visiting (cycle guard), 2 = done.
+        let mut visit_state: Vec<u8> = vec![0; raw_cells.len()];
+        fn compute_subtree_nodes(
+            idx: usize,
+            raw: &[RawCell],
+            memo: &mut [usize],
+            state: &mut [u8],
+            depth: usize,
+        ) -> CoreResult<usize> {
+            if state[idx] == 2 {
+                return Ok(memo[idx]);
+            }
+            if state[idx] == 1 {
+                return Err(CoreError::Protocol("cyclic BOC references".to_string()));
+            }
+            if depth > MAX_BOC_DEPTH {
+                return Err(CoreError::InvalidInput(format!(
+                    "boc expanded cell graph exceeds limit: BOC cell nesting exceeds max depth {MAX_BOC_DEPTH}"
+                )));
+            }
+            let entry = raw
+                .get(idx)
+                .ok_or_else(|| CoreError::Protocol("BOC ref index out of range".to_string()))?;
+            state[idx] = 1;
+            let mut total = 1usize;
+            for &r in &entry.refs {
+                let child = compute_subtree_nodes(r, raw, memo, state, depth + 1)?;
+                total = total.saturating_add(child);
+                if total > MAX_BOC_CELLS {
+                    return Err(CoreError::InvalidInput(
+                        "boc expanded cell graph exceeds limit".to_string(),
+                    ));
+                }
+            }
+            state[idx] = 2;
+            memo[idx] = total;
+            Ok(total)
+        }
+        let mut expanded_total = 0usize;
+        for &idx in &root_indices {
+            let expanded = compute_subtree_nodes(
+                idx,
+                &raw_cells,
+                &mut subtree_nodes,
+                &mut visit_state,
+                0,
+            )?;
+            expanded_total = expanded_total.saturating_add(expanded);
+            if expanded_total > MAX_BOC_CELLS {
+                return Err(CoreError::InvalidInput(
+                    "boc expanded cell graph exceeds limit".to_string(),
+                ));
+            }
+        }
         let mut built: Vec<Option<Cell>> = vec![None; raw_cells.len()];
         fn build_cell(
             idx: usize,
@@ -970,4 +1032,64 @@ mod tests {
         assert!(a.read_uint_bits(usize::MAX, 1).is_err());
     }
 
+    /// Minimal 4-ref DAG BOC: `depth` cells each referencing the next level 4
+    /// times plus one leaf. Only `depth + 1` unique cells, but 4^depth
+    /// expanded nodes when materialized. For depth 10 this is exactly 73 bytes;
+    /// for depth 12, 85 bytes.
+    fn four_ref_dag_bomb_boc(depth: usize) -> Vec<u8> {
+        let cells_num = depth + 1;
+        let total_cell_size = depth * 6 + 2;
+        assert_eq!(cells_num, cells_num as u8 as usize);
+        assert!(total_cell_size <= 255);
+        let mut out = Vec::with_capacity(11 + total_cell_size);
+        out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
+        out.push(0x01); // no idx, no crc, size_bytes = 1
+        out.push(0x01); // offset_bytes = 1
+        out.push(cells_num as u8);
+        out.push(1); // roots
+        out.push(0); // absent
+        out.push(total_cell_size as u8);
+        out.push(0); // root index 0
+        for i in 0..depth {
+            out.push(4); // 4 refs, ordinary, level 0
+            out.push(0); // no data bits
+            for _ in 0..4 {
+                out.push((i + 1) as u8);
+            }
+        }
+        out.push(0); // leaf cell: no refs, no data
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn dag_bomb_bocs_are_rejected_fast_before_expansion() {
+        let bomb10 = four_ref_dag_bomb_boc(10);
+        assert_eq!(bomb10.len(), 73);
+        let start = std::time::Instant::now();
+        let err = Cell::from_boc(&bomb10).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(
+                &err,
+                CoreError::InvalidInput(msg) if msg == "boc expanded cell graph exceeds limit"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_millis(10), "{elapsed:?}");
+
+        let bomb12 = four_ref_dag_bomb_boc(12);
+        assert_eq!(bomb12.len(), 85);
+        let start = std::time::Instant::now();
+        let err = Cell::from_boc(&bomb12).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(
+                &err,
+                CoreError::InvalidInput(msg) if msg == "boc expanded cell graph exceeds limit"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_millis(10), "{elapsed:?}");
+    }
 }

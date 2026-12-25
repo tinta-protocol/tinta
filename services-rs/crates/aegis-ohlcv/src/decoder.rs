@@ -946,4 +946,74 @@ mod tests {
         assert_eq!(OP_STONFI_PAY_VAULT_V2, 0x6338_1632);
         assert_eq!(STONFI_SUCCESS_EXIT_CODE, 0xc643_70e5);
     }
+
+    fn four_ref_dag_bomb_boc(depth: usize) -> Vec<u8> {
+        let cells_num = depth + 1;
+        let total_cell_size = depth * 6 + 2;
+        let mut out = Vec::with_capacity(11 + total_cell_size);
+        out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
+        out.push(0x01);
+        out.push(0x01);
+        out.push(cells_num as u8);
+        out.push(1);
+        out.push(0);
+        out.push(total_cell_size as u8);
+        out.push(0);
+        for i in 0..depth {
+            out.push(4);
+            out.push(0);
+            for _ in 0..4 {
+                out.push((i + 1) as u8);
+            }
+        }
+        out.push(0);
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn decode_swap_transaction_rejects_dag_bomb_bocs_fast() {
+        let market = crate::pools::pool_by_market_id(0).unwrap();
+        for (depth, expected_len) in [(10usize, 73usize), (12, 85)] {
+            let bomb = four_ref_dag_bomb_boc(depth);
+            assert_eq!(bomb.len(), expected_len);
+            let tx = RawTonTransaction {
+                hash: "ab".repeat(32),
+                lt: 1,
+                utime: 1_700_000_000,
+                success: Some(true),
+                aborted: Some(false),
+                compute_phase: Some(RawComputePhase {
+                    skipped: Some(false),
+                    success: Some(true),
+                    exit_code: Some(0),
+                }),
+                action_phase: Some(RawActionPhase {
+                    success: Some(true),
+                    result_code: Some(0),
+                    skipped_actions: Some(0),
+                    total_actions: None,
+                }),
+                in_msg: Some(RawTonMessage {
+                    msg_type: Some("int_msg".to_string()),
+                    bounced: Some(false),
+                    op_code: None,
+                    raw_body: Some(hex::encode(&bomb)),
+                }),
+                out_msgs: vec![],
+                ..Default::default()
+            };
+            let start = std::time::Instant::now();
+            let err = decode_swap_transaction(&market, &tx).unwrap_err();
+            let elapsed = start.elapsed();
+            match err {
+                DecodeError::InvalidBoc(msg) => assert!(
+                    msg.contains("boc expanded cell graph exceeds limit"),
+                    "{msg}"
+                ),
+                other => panic!("unexpected decode error: {other:?}"),
+            }
+            assert!(elapsed < std::time::Duration::from_millis(10), "{elapsed:?}");
+        }
+    }
 }

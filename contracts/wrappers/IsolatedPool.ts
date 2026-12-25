@@ -120,6 +120,7 @@ export function buildIsolatedPoolData(cfg: IsolatedPoolInitConfig): Cell {
     .storeUint(0, 128) // accountedCExtra
     .storeUint(0, 32)  // skimSeq
     .storeUint(0n, 128) // badDebtPauseBaseline
+    .storeUint(0n, 128) // reserveWithdrawnCumulative
     .storeBit(false)   // recentSettled map<uint64, RecentSettledEntry>
     .storeBit(false)   // settledArchive map<uint64, RecentSettledEntry>
     .endCell();

@@ -31,7 +31,7 @@ pub const DEFAULT_MIN_REQUEST_SPACING_MS: u64 = 500;
 pub const MAX_SYNC_PAGES: usize = 1000;
 
 /// Fetcher configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TonApiFetcherConfig {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -40,6 +40,20 @@ pub struct TonApiFetcherConfig {
     pub min_request_spacing_ms: u64,
     pub retry_attempts: usize,
     pub retry_base_delay_ms: u64,
+}
+
+impl std::fmt::Debug for TonApiFetcherConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TonApiFetcherConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("page_limit", &self.page_limit)
+            .field("min_request_spacing_ms", &self.min_request_spacing_ms)
+            .field("retry_attempts", &self.retry_attempts)
+            .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+            .finish()
+    }
 }
 
 impl Default for TonApiFetcherConfig {
@@ -733,6 +747,19 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("Bearer test-key")
         );
+    }
+
+    #[test]
+    fn fetcher_config_debug_redacts_api_key() {
+        let cfg = TonApiFetcherConfig {
+            api_key: Some("dummy-super-secret-tonapi-key".to_string()),
+            ..TonApiFetcherConfig::default()
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("dummy-super-secret-tonapi-key"), "{debug}");
+        assert!(debug.contains("Some(\"<redacted>\")"), "{debug}");
+        let none = format!("{:?}", TonApiFetcherConfig::default());
+        assert!(none.contains("api_key: None"), "{none}");
     }
 
     #[tokio::test]

@@ -1663,7 +1663,7 @@ export class AegisPqKeystoreVault {
     this.storage.removeItem(this.storageKey);
   }
 
-  /** Backing ciphertext storage (used for the cross-tab atomic lease lock). */
+  /** Backing ciphertext storage. */
   backingStorage(): StorageLike {
     return this.storage;
   }
@@ -1947,17 +1947,14 @@ export function extractCommittedKeystoreFromError(
 // ------------------------------------------------------------
 
 export const AEGIS_KEYSTORE_LOCK_NAME = 'aegis-pq-keystore-v1';
-export const AEGIS_KEYSTORE_LOCK_STORAGE_PREFIX = 'aegis-pq-lock:';
-const LOCK_LEASE_TTL_MS = 30_000;
-const LOCK_ACQUIRE_TIMEOUT_MS = 20_000;
 
 export interface KeystoreLockManagerLike {
   request<T>(name: string, callback: () => T | Promise<T>): Promise<T>;
 }
 
-/** Thrown when neither Web Locks nor any backing storage is available. */
+/** Thrown when the Web Locks API (`navigator.locks.request`) is unavailable (fail-closed). */
 export class KeystoreLockUnavailableError extends Error {
-  constructor(message = 'Cross-tab keystore lock unavailable: neither Web Locks nor backing storage is available (fail-closed)') {
+  constructor(message = 'Cross-tab keystore lock unavailable: Web Locks API (navigator.locks.request) is unavailable (fail-closed)') {
     super(message);
     this.name = 'KeystoreLockUnavailableError';
   }
@@ -1984,7 +1981,7 @@ export function getAegisKeystoreLockManager(): KeystoreLockManagerLike | null {
     const locks = nav?.locks as KeystoreLockManagerLike | undefined;
     if (locks && typeof locks.request === 'function') return locks;
   } catch {
-    // SecurityError / unavailable navigator: fall back to no-lock path.
+    // SecurityError / unavailable navigator: caller fails closed.
   }
   return null;
 }
@@ -2016,165 +2013,27 @@ async function withInProcessKeystoreMutex<T>(
   }
 }
 
-function getDefaultKeystoreLockStorage(): StorageLike | null {
-  try {
-    const candidate = (globalThis as { localStorage?: StorageLike }).localStorage;
-    if (
-      candidate &&
-      typeof candidate.getItem === 'function' &&
-      typeof candidate.setItem === 'function' &&
-      typeof candidate.removeItem === 'function'
-    ) {
-      return candidate;
-    }
-  } catch {
-    // localStorage can throw SecurityError in sandboxed/private contexts.
-  }
-  return null;
-}
-
-function randomLockOwnerToken(): string {
-  try {
-    const cryptoObj = (globalThis as { crypto?: Crypto }).crypto;
-    if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
-      const bytes = new Uint8Array(16);
-      cryptoObj.getRandomValues(bytes);
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    }
-  } catch {
-    // Fall through to a best-effort nonce (lock metadata contains no secret).
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-interface StorageLockLease {
-  owner: string;
-  version: number;
-  expiresAt: number;
-}
-
-async function withStorageBackedKeystoreLease<T>(
-  storage: StorageLike,
-  lockName: string,
-  operation: () => Promise<T>
-): Promise<T> {
-  const key = `${AEGIS_KEYSTORE_LOCK_STORAGE_PREFIX}${lockName}`;
-  const owner = randomLockOwnerToken();
-  const startedAt = Date.now();
-  let acquiredVersion = 0;
-
-  for (;;) {
-    const now = Date.now();
-    let current: StorageLockLease | null = null;
-    let maxVersion = 0;
-    const raw = storage.getItem(key);
-    if (raw !== null) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<StorageLockLease> | null;
-        if (
-          parsed &&
-          typeof parsed.owner === 'string' &&
-          typeof parsed.version === 'number' &&
-          Number.isInteger(parsed.version) &&
-          parsed.version >= 0 &&
-          typeof parsed.expiresAt === 'number'
-        ) {
-          current = {
-            owner: parsed.owner,
-            version: parsed.version,
-            expiresAt: parsed.expiresAt,
-          };
-          maxVersion = parsed.version;
-        }
-      } catch {
-        // Corrupt lock metadata is treated as expired with version 0.
-      }
-    }
-    if (current && current.owner !== owner && current.expiresAt > now) {
-      if (Date.now() - startedAt > LOCK_ACQUIRE_TIMEOUT_MS) {
-        throw new KeystoreLockUnavailableError(
-          `Timed out acquiring cross-tab keystore lease ${key}`
-        );
-      }
-      await delayMs(8 + Math.floor(Math.random() * 12));
-      continue;
-    }
-    const nextVersion = maxVersion + 1;
-    const lease: StorageLockLease = {
-      owner,
-      version: nextVersion,
-      expiresAt: now + LOCK_LEASE_TTL_MS,
-    };
-    storage.setItem(key, JSON.stringify(lease));
-    // Versioned CAS verification: re-read and confirm our owner/version won.
-    await delayMs(1);
-    const verifyRaw = storage.getItem(key);
-    let verified: StorageLockLease | null = null;
-    try {
-      verified = verifyRaw ? (JSON.parse(verifyRaw) as StorageLockLease) : null;
-    } catch {
-      verified = null;
-    }
-    if (verified && verified.owner === owner && verified.version === nextVersion) {
-      acquiredVersion = nextVersion;
-      break;
-    }
-    if (Date.now() - startedAt > LOCK_ACQUIRE_TIMEOUT_MS) {
-      throw new KeystoreLockUnavailableError(
-        `Timed out acquiring cross-tab keystore lease ${key}`
-      );
-    }
-    await delayMs(8 + Math.floor(Math.random() * 12));
-  }
-
-  try {
-    return await operation();
-  } finally {
-    const raw = storage.getItem(key);
-    if (raw !== null) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<StorageLockLease> | null;
-        if (parsed && parsed.owner === owner && parsed.version === acquiredVersion) {
-          storage.removeItem(key);
-        }
-      } catch {
-        // Never remove lock metadata we cannot verify as ours.
-      }
-    }
-  }
-}
-
 /**
- * Serializes keystore read-modify-write operations across tabs:
- *   1. Web Locks API (`navigator.locks.request`) when available;
- *   2. otherwise an in-process async mutex queue + `localStorage`-backed
- *      atomic lease lock (`aegis-pq-lock:<lockName>`) with version CAS;
- *   3. FAIL CLOSED with `KeystoreLockUnavailableError` when neither Web
- *      Locks nor backing storage is available.
+ * Serializes keystore read-modify-write operations across tabs with the Web
+ * Locks API (`navigator.locks.request`).
+ *
+ * FAIL CLOSED immediately with `KeystoreLockUnavailableError` when Web Locks
+ * is unavailable: a non-atomic localStorage lease is not safe enough to guard
+ * WOTS+C one-time leaf reservation (older WebViews could otherwise reuse a
+ * leaf across tabs).
  */
 export async function withAegisKeystoreLock<T>(
   operation: () => Promise<T>,
   lockManager: KeystoreLockManagerLike | null = getAegisKeystoreLockManager(),
-  lockName: string = AEGIS_KEYSTORE_LOCK_NAME,
-  storage?: StorageLike | null
+  lockName: string = AEGIS_KEYSTORE_LOCK_NAME
 ): Promise<T> {
-  if (lockManager && typeof lockManager.request === 'function') {
-    return withInProcessKeystoreMutex(lockName, () =>
-      lockManager.request(lockName, () => operation())
-    );
-  }
-  const backingStorage = storage === undefined ? getDefaultKeystoreLockStorage() : storage;
-  if (!backingStorage) {
+  if (!lockManager || typeof lockManager.request !== 'function') {
     throw new KeystoreLockUnavailableError(
-      `Refusing unserialized keystore access for ${lockName}: neither Web Locks nor localStorage backing storage is available`
+      `Refusing unserialized keystore access for ${lockName}: Web Locks API (navigator.locks.request) is unavailable`
     );
   }
   return withInProcessKeystoreMutex(lockName, () =>
-    withStorageBackedKeystoreLease(backingStorage, lockName, operation)
+    lockManager.request(lockName, () => operation())
   );
 }
 
@@ -2297,8 +2156,7 @@ export async function signWithAegisPqKeystoreFromVault(
       });
     },
     params.lockManager,
-    params.lockName,
-    params.vault.backingStorage()
+    params.lockName
   );
 }
 
@@ -2386,8 +2244,7 @@ export async function reserveNextAegisPqKeystoreLeaf(
       };
     },
     params.lockManager,
-    params.lockName,
-    params.vault.backingStorage()
+    params.lockName
   );
 }
 

@@ -3091,7 +3091,62 @@ function hexOf(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('hex');
 }
 
+const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+function setTestNavigator(value: unknown): void {
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value,
+  });
+}
+
+function restoreTestNavigator(): void {
+  if (originalNavigatorDescriptor) {
+    Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+  } else {
+    delete (globalThis as { navigator?: unknown }).navigator;
+  }
+}
+
+/** Installs an in-process mock of the Web Locks API (`navigator.locks.request`). */
+function installInProcessNavigatorLocks(): {
+  locks: { request<T>(name: string, callback: () => T | Promise<T>): Promise<T> };
+  calls: string[];
+} {
+  const tails = new Map<string, Promise<unknown>>();
+  const calls: string[] = [];
+  const locks = {
+    request<T>(name: string, callback: () => T | Promise<T>): Promise<T> {
+      calls.push(name);
+      const previous = tails.get(name) ?? Promise.resolve();
+      const run = previous.then(
+        () => callback(),
+        () => callback()
+      );
+      tails.set(
+        name,
+        run.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return run;
+    },
+  };
+  setTestNavigator({ locks });
+  return { locks, calls };
+}
+
 describe('TMA Real WASM + aegis-pq-keystore v1 Interop', () => {
+  beforeEach(() => {
+    installInProcessNavigatorLocks();
+  });
+
+  afterEach(() => {
+    restoreTestNavigator();
+  });
+
   it('derives golden XMSS roots and sparse H=12 WOTS+C signature via real aegis_pq_wasm.wasm', async () => {
     const wasm = await loadAegisWasm(REAL_WASM_PATH);
     const loadWasm = () => loadAegisWasm(REAL_WASM_PATH);
@@ -8135,6 +8190,14 @@ describe('TMA KYT Screening Gate (OFAC / sanctions / exploit)', () => {
 // ============================================================
 
 describe('SIM E2E remediation regressions', () => {
+  beforeEach(() => {
+    installInProcessNavigatorLocks();
+  });
+
+  afterEach(() => {
+    restoreTestNavigator();
+  });
+
   const ownerAddr = new Address(0, Buffer.from('11'.repeat(32), 'hex'));
   const recipientAddr = new Address(0, Buffer.from('22'.repeat(32), 'hex'));
   const poolAddr = new Address(0, Buffer.from('33'.repeat(32), 'hex'));
@@ -8925,8 +8988,9 @@ describe('SIM E2E remediation regressions', () => {
     expect(mainSrc).toContain('issuedOpIds');
   });
 
-  it('SIM-H7 serializes concurrent lockManager=null vault signers and fails closed without storage', async () => {
+  it('SIM-H7 serializes concurrent vault signers via navigator.locks.request without legacy localStorage lease', async () => {
     const realWasm = await loadAegisWasm(REAL_WASM_PATH);
+    const lockMock = installInProcessNavigatorLocks();
     const passphrase = 'sim-h7-lock-pass';
     const ks = await createAegisPqKeystore({
       masterSeed: u8(0x66),
@@ -8955,7 +9019,6 @@ describe('SIM E2E remediation regressions', () => {
         slot: 0,
         message,
         wasm: realWasm,
-        lockManager: null,
       }),
       signWithAegisPqKeystoreFromVault({
         vault,
@@ -8964,9 +9027,9 @@ describe('SIM E2E remediation regressions', () => {
         slot: 0,
         message,
         wasm: realWasm,
-        lockManager: null,
       }),
     ]);
+    expect(lockMock.calls).toEqual([AEGIS_KEYSTORE_LOCK_NAME, AEGIS_KEYSTORE_LOCK_NAME]);
     const fulfilled = results.filter(
       (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof signWithAegisPqKeystoreFromVault>>> =>
         r.status === 'fulfilled'
@@ -8979,25 +9042,81 @@ describe('SIM E2E remediation regressions', () => {
     expect(vault.loadKeystore()!.public.slots[0].next_leaf).toBe(1);
     expect(storage.getItem(`aegis-pq-lock:${AEGIS_KEYSTORE_LOCK_NAME}`)).toBeNull();
 
-    // Fail closed when neither Web Locks nor backing storage is available.
-    const g = globalThis as { localStorage?: unknown };
-    const originalLocalStorage = g.localStorage;
-    try {
-      delete g.localStorage;
-      await expect(
-        withAegisKeystoreLock(async () => 1, null, 'sim-lock-fail-closed', null)
-      ).rejects.toBeInstanceOf(KeystoreLockUnavailableError);
-    } finally {
-      if (originalLocalStorage !== undefined) g.localStorage = originalLocalStorage;
-    }
     const pqSrc = fs.readFileSync(
       path.resolve(__dirname, '../src/tma/src/pqKeystore.ts'),
       'utf8'
     );
-    expect(pqSrc).toContain('aegis-pq-lock:');
     expect(pqSrc).toContain('KeystoreLockUnavailableError');
     expect(pqSrc).toContain('withInProcessKeystoreMutex');
-    expect(pqSrc).toContain('withStorageBackedKeystoreLease');
+    expect(pqSrc).not.toContain('withStorageBackedKeystoreLease');
+    expect(pqSrc).not.toContain('aegis-pq-lock:');
+  }, 60000);
+
+  it('#74b M-02 fails closed with KeystoreLockUnavailableError when navigator.locks is missing', async () => {
+    const realWasm = await loadAegisWasm(REAL_WASM_PATH);
+    const passphrase = 'm02-missing-locks-pass';
+    const ks = await createAegisPqKeystore({
+      masterSeed: u8(0x68),
+      pkSeed: u8(0x79),
+      height: 4,
+      passphrase,
+      wasm: realWasm,
+    });
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    vault.saveKeystore(ks);
+    const snapshot = vault.loadKeystore()!;
+    const storageBefore = Array.from(storage.items.entries());
+    const setItemCalls: string[] = [];
+    const originalSetItem = storage.setItem.bind(storage);
+    storage.setItem = (key, value) => {
+      setItemCalls.push(key);
+      originalSetItem(key, value);
+    };
+    let leafSignCalls = 0;
+    const countingWasm: AegisWasmLike = {
+      computeXmssRoot: (p) => realWasm.computeXmssRoot(p),
+      msgHash: (p) => realWasm.msgHash!(p),
+      signWots: (p) => {
+        leafSignCalls++;
+        return realWasm.signWots(p);
+      },
+      verifyWots: (p) => realWasm.verifyWots(p),
+    };
+    const message = {
+      workchain: 0,
+      contractAddr: u8(0x44),
+      networkId: -239,
+      validUntil: futureValidUntil,
+      payloadHash: u8(0x55),
+    };
+
+    // Simulate older WebViews where navigator.locks is unavailable.
+    setTestNavigator({});
+    let lockOperationRan = false;
+    await expect(
+      withAegisKeystoreLock(async () => {
+        lockOperationRan = true;
+        return 1;
+      })
+    ).rejects.toBeInstanceOf(KeystoreLockUnavailableError);
+    expect(lockOperationRan).toBe(false);
+
+    await expect(
+      signWithAegisPqKeystoreFromVault({
+        vault,
+        expectedKeystore: snapshot,
+        passphrase,
+        slot: 0,
+        message,
+        wasm: countingWasm,
+      })
+    ).rejects.toBeInstanceOf(KeystoreLockUnavailableError);
+    expect(leafSignCalls).toBe(0);
+    expect(setItemCalls).toEqual([]);
+    expect(vault.loadKeystore()).toEqual(ks);
+    expect(Array.from(storage.items.entries())).toEqual(storageBefore);
+    expect(storage.getItem(`aegis-pq-lock:${AEGIS_KEYSTORE_LOCK_NAME}`)).toBeNull();
   }, 60000);
 });
 

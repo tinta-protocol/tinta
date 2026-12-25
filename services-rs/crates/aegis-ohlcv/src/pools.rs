@@ -34,6 +34,21 @@ use serde::{Deserialize, Serialize};
 /// Number of canonical Aegis OHLCV markets (`0..4`).
 pub const CANONICAL_MARKET_COUNT: usize = 5;
 
+/// Canonical mainnet jetton master of tsTON (base token for markets 1 and 2).
+pub const TSTON_MASTER: &str = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
+/// Canonical mainnet jetton master of STON (base token for markets 3 and 4).
+pub const STON_MASTER: &str = "EQA2kCVNwVsil2EM2mB0SkXytxCqQjS4mttjDpnXmwG9T6bO";
+
+/// Returns the canonical mainnet base-token jetton master for markets whose
+/// historical charts are sourced from TonAPI (markets 1..=4).
+pub fn base_token_master(market_id: u8) -> Option<&'static str> {
+    match market_id {
+        1 | 2 => Some(TSTON_MASTER),
+        3 | 4 => Some(STON_MASTER),
+        _ => None,
+    }
+}
+
 /// STON.fi router/pool contract generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +260,21 @@ mod tests {
             assert_eq!(pool_by_market_id(exp.0).as_ref(), Some(p));
         }
         assert!(pool_by_market_id(5).is_none());
+        // Canonical mainnet base-token masters for TonAPI historical charts
+        // match the token addresses wired into the live-verified pool configs.
+        assert_eq!(
+            TSTON_MASTER,
+            "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav"
+        );
+        assert_eq!(
+            STON_MASTER,
+            "EQA2kCVNwVsil2EM2mB0SkXytxCqQjS4mttjDpnXmwG9T6bO"
+        );
+        assert_eq!(base_token_master(0), None);
+        assert_eq!(base_token_master(1), Some(TSTON_MASTER));
+        assert_eq!(base_token_master(2), Some(TSTON_MASTER));
+        assert_eq!(base_token_master(3), Some(STON_MASTER));
+        assert_eq!(base_token_master(4), Some(STON_MASTER));
     }
 
     #[test]

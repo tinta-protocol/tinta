@@ -11,6 +11,7 @@ import {
   buildIsolatedPoolData,
   packJettonDerivation,
   packPoolWithdrawReserve,
+  packRepayForwardPayload,
 } from '../wrappers/IsolatedPool';
 import {
   MockJettonMaster,
@@ -373,6 +374,61 @@ async function setupReserveWorld(
   };
 }
 
+async function queueAndExecuteReserveWithdraw(
+  w: Awaited<ReturnType<typeof setupReserveWorld>>,
+  govOpId: bigint,
+  payload: Cell,
+  valueCoins = 80_000_000n
+) {
+  const txId = (await w.timelock!.getGovState()).nextTxId;
+  // Each signed governance operation consumes a distinct XMSS leaf (slots [0,1] active).
+  const leafIdx = Number(txId - 1n);
+  const qHash = hashGovQueuePayload({
+    opId: govOpId,
+    target: w.pool.address,
+    valueCoins,
+    delayOverride: 0,
+    opPayload: payload,
+  });
+  const validUntil = w.bc.now! + 600;
+  const sigs = w.govKeys.map((k, i) => ({
+    signerId: i,
+    signature: k.kp.sign(
+      leafIdx,
+      validUntil,
+      computeMsgHashForAddress(
+        w.timelock!.address,
+        NETWORK_ID,
+        leafIdx,
+        validUntil,
+        qHash
+      )
+    ),
+  }));
+  const qRes = await w.timelock!.sendQueue(w.relayer.getSender(), 600_000_000n, {
+    opId: govOpId,
+    target: w.pool.address,
+    valueCoins,
+    delayOverride: 0,
+    opPayload: payload,
+    sigs,
+  });
+  expect(
+    findExitCode(qRes.transactions, w.timelock!.address, Opcodes.GOV_QUEUE)
+  ).toBe(0);
+  w.bc.now! += DEFAULT_TIMELOCK_DELAY + 1;
+  const execRes = await w.timelock!.sendExecute(
+    w.relayer.getSender(),
+    250_000_000n,
+    govOpId + 1n,
+    txId
+  );
+  expect(
+    findExitCode(execRes.transactions, w.timelock!.address, Opcodes.GOV_EXECUTE)
+  ).toBe(0);
+  return execRes;
+}
+
 describe('IsolatedPool timelocked reserve withdrawal', () => {
   let codes: Codes;
 
@@ -475,9 +531,11 @@ describe('IsolatedPool timelocked reserve withdrawal', () => {
     expect(stAfter.sShares).toBe(1_000_000n);
     expect(stAfter.bTotal).toBe(0n);
     expect(stAfter.cTotal).toBe(777n);
+    // Cumulative cushion is anchored to rReserve + withdrawnCumulative = 10e9,
+    // so after withdrawing 80% the remaining 2e9 is entirely locked as cushion.
     expect(await w.pool.getWithdrawableReserve()).toEqual({
-      withdrawable: 1_600_000_000n,
-      minCushion: 400_000_000n,
+      withdrawable: 0n,
+      minCushion: 2_000_000_000n,
     });
     const treasuryHash = addrHashBigInt(w.treasury.address);
     expect((await w.pool.getRefundBalances(treasuryHash)).refundL).toBe(withdrawable);
@@ -738,5 +796,189 @@ describe('IsolatedPool timelocked reserve withdrawal', () => {
     expect((await quarantined.pool.getPoolState()).rReserve).toBe(
       10_000_000_000n
     );
+  });
+
+  it('M-1: user SUBOP_REPAY with same (recipientHash, opId) cannot block timelocked reserve withdrawal', async () => {
+    const rReserve = 1_000_000_000n;
+    const w = await setupReserveWorld(codes, 'wd-m1-domain-sep', {
+      rReserve,
+      bTotal: 0n,
+      sTotal: 50_000_000_000n,
+      withTimelock: true,
+    });
+
+    // Attacker sends 1-unit loan jetton to the Pool with SUBOP_REPAY(opId=777, target=treasury).
+    await w.loanMaster.sendMint(w.deployer.getSender(), 120_000_000n, {
+      queryId: 700n,
+      toAddress: w.attacker.address,
+      jettonAmount: 1_000n,
+    });
+    const attackerLoanJW = w.bc.openContract(
+      MockJettonWallet.createFromAddress(
+        deriveMockJettonWalletAddress(
+          w.attacker.address,
+          w.loanMaster.address,
+          w.walletCode
+        )
+      )
+    );
+    const repayRes = await attackerLoanJW.sendTransfer(
+      w.attacker.getSender(),
+      250_000_000n,
+      {
+        queryId: 777n,
+        amount: 1n,
+        destination: w.pool.address,
+        responseDestination: w.attacker.address,
+        forwardTonAmount: 150_000_000n,
+        forwardPayload: packRepayForwardPayload(777n, w.treasury.address),
+      }
+    );
+    const notifTx = findTx(
+      repayRes.transactions,
+      w.pool.address,
+      Opcodes.JETTON_TRANSFER_NOTIFICATION
+    );
+    expect(notifTx).toBeDefined();
+    expect(exitCodeOf(notifTx!)).toBe(0);
+    expect((await w.pool.getEscrowCounts()).processed).toBeGreaterThanOrEqual(1);
+
+    // Timelocked OP_POOL_WITHDRAW_RESERVE with the SAME opId=777 and recipient=treasury
+    // must still succeed (its replay key is domain-separated from user opKeys).
+    const withdrawable = 800_000_000n;
+    const payload = packPoolWithdrawReserve(
+      777n,
+      w.treasury.address,
+      withdrawable
+    );
+    const execRes = await queueAndExecuteReserveWithdraw(w, 9001n, payload);
+    const withdrawTx = findTx(
+      execRes.transactions,
+      w.pool.address,
+      OP_POOL_WITHDRAW_RESERVE
+    );
+    expect(withdrawTx).toBeDefined();
+    expect(exitCodeOf(withdrawTx!)).toBe(0);
+    const stAfter = await w.pool.getPoolState();
+    expect(stAfter.rReserve).toBe(200_000_000n);
+    expect(
+      (await w.pool.getRefundBalances(addrHashBigInt(w.treasury.address))).refundL
+    ).toBe(withdrawable);
+
+    // Same-op replay of the withdrawal itself MUST still fail with ERR_DUPLICATE_OP.
+    const replayExec = await queueAndExecuteReserveWithdraw(w, 9003n, payload);
+    expect(
+      findExitCode(
+        replayExec.transactions,
+        w.pool.address,
+        OP_POOL_WITHDRAW_RESERVE
+      )
+    ).toBe(ErrorCodes.ERR_DUPLICATE_OP);
+    expect((await w.pool.getPoolState()).rReserve).toBe(200_000_000n);
+  });
+
+  it('M-2: cumulative high-water cushion locks 20% of total reserve historically and only allows 80% of new inflow', async () => {
+    const w = await setupReserveWorld(codes, 'wd-m2-cumulative', {
+      rReserve: 1_000n,
+      bTotal: 0n,
+      sTotal: 50_000_000_000n,
+    });
+    expect(await w.pool.getWithdrawableReserve()).toEqual({
+      withdrawable: 800n,
+      minCushion: 200n,
+    });
+
+    const first = await w.pool.sendWithdrawReserve(
+      w.guardian.getSender(),
+      50_000_000n,
+      60n,
+      w.treasury.address,
+      800n
+    );
+    expect(
+      findExitCode(first.transactions, w.pool.address, OP_POOL_WITHDRAW_RESERVE)
+    ).toBe(0);
+    let st = await w.pool.getPoolState();
+    expect(st.rReserve).toBe(200n);
+    expect(await w.pool.getWithdrawableReserve()).toEqual({
+      withdrawable: 0n,
+      minCushion: 200n,
+    });
+
+    // Repeated withdrawal cannot drain below the 20% historical cushion.
+    const second = await w.pool.sendWithdrawReserve(
+      w.guardian.getSender(),
+      50_000_000n,
+      61n,
+      w.treasury.address,
+      1n
+    );
+    expect(
+      findExitCode(second.transactions, w.pool.address, OP_POOL_WITHDRAW_RESERVE)
+    ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+    expect((await w.pool.getPoolState()).rReserve).toBe(200n);
+
+    // New reserve inflow of 500: total base = 700 + 800 = 1500 -> cushion = 300,
+    // so only 400 (80% of new inflow) becomes withdrawable.
+    const inflow = 500n;
+    const actualBalanceL =
+      st.sTotal - st.bTotal + st.rReserve + st.accountedLExtra + inflow;
+    const skim = await w.pool.sendSkimExcess(
+      w.guardian.getSender(),
+      50_000_000n,
+      62n,
+      inflow,
+      actualBalanceL,
+      w.poolLoanJW,
+      false
+    );
+    expect(
+      findExitCode(skim.transactions, w.pool.address, Opcodes.POOL_SKIM_EXCESS)
+    ).toBe(0);
+    st = await w.pool.getPoolState();
+    expect(st.rReserve).toBe(700n);
+    expect(await w.pool.getWithdrawableReserve()).toEqual({
+      withdrawable: 400n,
+      minCushion: 300n,
+    });
+
+    const tooMuch = await w.pool.sendWithdrawReserve(
+      w.guardian.getSender(),
+      50_000_000n,
+      63n,
+      w.treasury.address,
+      401n
+    );
+    expect(
+      findExitCode(tooMuch.transactions, w.pool.address, OP_POOL_WITHDRAW_RESERVE)
+    ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+
+    const third = await w.pool.sendWithdrawReserve(
+      w.guardian.getSender(),
+      50_000_000n,
+      64n,
+      w.treasury.address,
+      400n
+    );
+    expect(
+      findExitCode(third.transactions, w.pool.address, OP_POOL_WITHDRAW_RESERVE)
+    ).toBe(0);
+    st = await w.pool.getPoolState();
+    expect(st.rReserve).toBe(300n);
+    expect(await w.pool.getWithdrawableReserve()).toEqual({
+      withdrawable: 0n,
+      minCushion: 300n,
+    });
+
+    const fourth = await w.pool.sendWithdrawReserve(
+      w.guardian.getSender(),
+      50_000_000n,
+      65n,
+      w.treasury.address,
+      1n
+    );
+    expect(
+      findExitCode(fourth.transactions, w.pool.address, OP_POOL_WITHDRAW_RESERVE)
+    ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
   });
 });

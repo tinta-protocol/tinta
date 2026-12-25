@@ -99,6 +99,8 @@ pub struct IndexerConfig {
     pub ohlcv_backfill_days: u32,
     pub ohlcv_tonapi_api_key: Option<String>,
     pub ohlcv_tonapi_min_spacing_ms: u64,
+    /// Best-effort history seeding for long-horizon `1h`/`1d` charts.
+    pub ohlcv_seed_history: bool,
 }
 
 /// Optional live jetton derivation metadata exposed on `/api/v1/markets/:id`
@@ -150,6 +152,7 @@ impl std::fmt::Debug for IndexerConfig {
                 "ohlcv_tonapi_min_spacing_ms",
                 &self.ohlcv_tonapi_min_spacing_ms,
             )
+            .field("ohlcv_seed_history", &self.ohlcv_seed_history)
             .finish_non_exhaustive()
     }
 }
@@ -442,6 +445,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         0,
         60_000,
     )?;
+    let ohlcv_seed_history = parse_boolean_env(env, "INDEXER_OHLCV_SEED_HISTORY", true)?;
 
     Ok(IndexerConfig {
         host,
@@ -479,6 +483,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         ohlcv_backfill_days,
         ohlcv_tonapi_api_key,
         ohlcv_tonapi_min_spacing_ms,
+        ohlcv_seed_history,
     })
 }
 
@@ -2248,6 +2253,7 @@ impl IndexerDaemon {
                 backfill_days: config.ohlcv_backfill_days,
                 api_key: config.ohlcv_tonapi_api_key.clone(),
                 min_spacing_ms: config.ohlcv_tonapi_min_spacing_ms,
+                seed_history: config.ohlcv_seed_history,
             })))
         } else {
             None
@@ -2745,6 +2751,7 @@ mod tests {
             ohlcv_backfill_days: DEFAULT_BACKFILL_DAYS,
             ohlcv_tonapi_api_key: None,
             ohlcv_tonapi_min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
+            ohlcv_seed_history: true,
         }
     }
 

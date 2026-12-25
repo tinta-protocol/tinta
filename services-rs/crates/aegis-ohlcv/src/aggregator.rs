@@ -448,6 +448,9 @@ struct BucketState {
     sell_count: u64,
     open_key: OrderKey,
     close_key: OrderKey,
+    /// `true` for externally seeded historical horizon buckets. Live on-chain
+    /// swaps replace seeded buckets wholesale instead of merging with them.
+    seeded: bool,
 }
 
 impl BucketState {
@@ -466,6 +469,7 @@ impl BucketState {
             sell_count: u64::from(!swap.is_buy),
             open_key: key.clone(),
             close_key: key,
+            seeded: false,
         }
     }
 
@@ -576,6 +580,7 @@ impl BucketState {
             close_utime: self.close_key.utime,
             close_lt: self.close_key.lt,
             close_tx_hash: self.close_key.tx_hash.clone(),
+            seeded: self.seeded,
         }
     }
 }
@@ -741,6 +746,7 @@ fn apply_swap_to_map(
     max_len: usize,
     open_time: u64,
     swap: &DecodedSwap,
+    replace_seeded: bool,
 ) -> CoreResult<bool> {
     if !map.contains_key(&open_time) && map.len() >= max_len {
         if map
@@ -753,11 +759,30 @@ fn apply_swap_to_map(
         }
     }
     if let Some(bucket) = map.get_mut(&open_time) {
-        bucket.apply(swap)?;
+        if replace_seeded && bucket.seeded {
+            *bucket = BucketState::new(swap, open_time);
+        } else {
+            bucket.apply(swap)?;
+        }
     } else {
         map.insert(open_time, BucketState::new(swap, open_time));
     }
     Ok(true)
+}
+
+fn human_volume_to_units(value: f64, scale: u128) -> u128 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let units = (value * scale as f64).round();
+    if !units.is_finite() || units <= 0.0 {
+        return 0;
+    }
+    if units >= u128::MAX as f64 {
+        u128::MAX
+    } else {
+        units as u128
+    }
 }
 
 fn parse_saved_buckets(
@@ -788,11 +813,6 @@ fn parse_saved_buckets(
         if b.low > b.open || b.low > b.close || b.high < b.open || b.high < b.close {
             return Err(CoreError::invalid(format!(
                 "checkpoint {label} bucket OHLC inconsistent"
-            )));
-        }
-        if b.quote_units_sum == 0 || b.base_units_sum == 0 || b.trade_count == 0 {
-            return Err(CoreError::invalid(format!(
-                "checkpoint {label} bucket has zero sums/count"
             )));
         }
         if b.buy_count.checked_add(b.sell_count) != Some(b.trade_count) {
@@ -840,6 +860,7 @@ fn parse_saved_buckets(
                 lt: b.close_lt,
                 tx_hash: b.close_tx_hash,
             },
+            seeded: b.seeded,
         };
         if map.insert(b.open_time, state).is_some() {
             return Err(CoreError::invalid(format!(
@@ -1052,24 +1073,130 @@ impl OhlcvAggregator {
         let d1_open = Timeframe::D1.bucket_start(swap.utime);
 
         let inserted_m1 =
-            apply_swap_to_map(&mut self.buckets, self.max_candles, m1_open, swap)?;
+            apply_swap_to_map(&mut self.buckets, self.max_candles, m1_open, swap, false)?;
         apply_swap_to_map(
             &mut self.hourly_horizon,
             self.max_hourly_candles,
             h1_open,
             swap,
+            true,
         )?;
         apply_swap_to_map(
             &mut self.daily_horizon,
             self.max_daily_candles,
             d1_open,
             swap,
+            true,
         )?;
         if inserted_m1 {
             self.seen.insert(seen_key, swap.utime);
         }
         self.enforce_retention();
         Ok(IngestOutcome::Inserted)
+    }
+
+    /// Seeds one externally sourced historical `1h` or `1d` candle into the
+    /// compact long-horizon tier. Returns `true` only when a new bucket was
+    /// inserted: an existing bucket at the same timestamp (including any live
+    /// on-chain STON.fi bucket) is never overwritten. Later live swaps replace
+    /// seeded buckets wholesale instead of merging with them.
+    pub fn seed_historical_candle(&mut self, tf: Timeframe, candle: Candle) -> bool {
+        if tf != Timeframe::H1 && tf != Timeframe::D1 {
+            return false;
+        }
+        if candle.open_time == 0
+            || !candle.open.is_finite()
+            || !candle.high.is_finite()
+            || !candle.low.is_finite()
+            || !candle.close.is_finite()
+            || !candle.volume_quote.is_finite()
+            || !candle.volume_base.is_finite()
+            || candle.open <= 0.0
+            || candle.high <= 0.0
+            || candle.low <= 0.0
+            || candle.close <= 0.0
+            || candle.volume_quote < 0.0
+            || candle.volume_base < 0.0
+            || candle.low > candle.open
+            || candle.low > candle.close
+            || candle.high < candle.open
+            || candle.high < candle.close
+            || candle.high < candle.low
+        {
+            return false;
+        }
+        let bucket_start = tf.bucket_start(candle.open_time);
+        if bucket_start == 0 {
+            return false;
+        }
+        let quote_units_sum = human_volume_to_units(candle.volume_quote, self.market.quote_scale());
+        let base_units_sum = human_volume_to_units(candle.volume_base, self.market.base_scale());
+        let trade_count = candle.trade_count;
+        let buy_count = candle.buy_count.min(trade_count);
+        let sell_count = trade_count.saturating_sub(buy_count);
+        let order_key = OrderKey {
+            utime: bucket_start,
+            lt: 0,
+            tx_hash: "historical-seed".to_string(),
+        };
+        let state = BucketState {
+            open_time: bucket_start,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            quote_units_sum,
+            base_units_sum,
+            trade_count,
+            buy_count,
+            sell_count,
+            open_key: order_key.clone(),
+            close_key: order_key,
+            seeded: true,
+        };
+        let inserted = match tf {
+            Timeframe::H1 => {
+                let max_len = self.max_hourly_candles;
+                let map = &mut self.hourly_horizon;
+                if map.contains_key(&bucket_start) {
+                    false
+                } else if map.len() >= max_len
+                    && map
+                        .keys()
+                        .next()
+                        .copied()
+                        .is_some_and(|oldest| bucket_start < oldest)
+                {
+                    false
+                } else {
+                    map.insert(bucket_start, state);
+                    true
+                }
+            }
+            Timeframe::D1 => {
+                let max_len = self.max_daily_candles;
+                let map = &mut self.daily_horizon;
+                if map.contains_key(&bucket_start) {
+                    false
+                } else if map.len() >= max_len
+                    && map
+                        .keys()
+                        .next()
+                        .copied()
+                        .is_some_and(|oldest| bucket_start < oldest)
+                {
+                    false
+                } else {
+                    map.insert(bucket_start, state);
+                    true
+                }
+            }
+            _ => false,
+        };
+        if inserted {
+            self.enforce_retention();
+        }
+        inserted
     }
 
     fn enforce_retention(&mut self) {
@@ -1352,6 +1479,8 @@ struct SavedBucket {
     close_utime: u64,
     close_lt: u64,
     close_tx_hash: String,
+    #[serde(default)]
+    seeded: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2129,5 +2258,122 @@ mod tests {
         assert_eq!(h1.len(), DEFAULT_MAX_HOURLY_CANDLES);
         assert_eq!(h1[0].open_time, start + 30 * 3600);
         assert_eq!(h1.last().unwrap().open_time, start + 749 * 3600);
+    }
+
+    #[test]
+    fn seeded_historical_candles_never_overwrite_live_and_survive_checkpoint() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("seeded.json");
+        let mut agg = OhlcvAggregator::new(market.clone());
+        let day0 = Timeframe::D1.bucket_start(1_798_214_400);
+        let live_day = day0 + 200 * 86_400;
+        let live_swap = swap(
+            &market,
+            live_day + 60,
+            42,
+            "live-d200",
+            9.99,
+            1_000_000_000,
+            1_000_000,
+            true,
+        );
+        assert_eq!(agg.ingest_swap(&live_swap).unwrap(), IngestOutcome::Inserted);
+
+        let mk_candle = |tf: Timeframe, ts: u64, price: f64, volume: f64, trades: u64| Candle {
+            open_time: tf.bucket_start(ts),
+            open: price,
+            high: price * 1.02,
+            low: price * 0.98,
+            close: price * 1.01,
+            volume_quote: volume,
+            volume_base: volume / price,
+            trade_count: trades,
+            buy_count: trades / 2,
+            sell_count: trades - trades / 2,
+        };
+
+        let mut inserted = 0u64;
+        for d in 0..365u64 {
+            let ts = day0 + d * 86_400;
+            let price = 1.0 + (d % 50) as f64 * 0.01;
+            let candle = mk_candle(Timeframe::D1, ts, price, 10.0, 4);
+            if agg.seed_historical_candle(Timeframe::D1, candle) {
+                inserted += 1;
+            }
+        }
+        // 364 new daily buckets seeded; the live day was skipped.
+        assert_eq!(inserted, 364);
+        assert_eq!(agg.daily_horizon_count(), 365);
+        // Re-seeding the live bucket fails and leaves L1 untouched.
+        assert!(!agg.seed_historical_candle(
+            Timeframe::D1,
+            mk_candle(Timeframe::D1, live_day, 123.0, 999.0, 1),
+        ));
+        let live_candle = agg.candle(Timeframe::D1, live_day).unwrap();
+        assert!((live_candle.close - 9.99).abs() < 1e-12);
+        assert_eq!(live_candle.trade_count, 1);
+        assert!((live_candle.volume_quote - 1.0).abs() < 1e-12);
+
+        // Seeded price-only candle (zero volume/count) also persists cleanly.
+        let hour = Timeframe::H1.bucket_start(day0);
+        assert!(agg.seed_historical_candle(
+            Timeframe::H1,
+            mk_candle(Timeframe::H1, hour + 17, 2.5, 0.0, 0),
+        ));
+        // One live hourly bucket (day 200) + the newly seeded price-only hour.
+        assert_eq!(agg.hourly_horizon_count(), 2);
+        // Unsupported timeframe for seeding is rejected.
+        assert!(!agg.seed_historical_candle(
+            Timeframe::M5,
+            mk_candle(Timeframe::M5, hour, 2.5, 1.0, 1),
+        ));
+
+        // 3M and 1Y chart windows are fully served from the daily horizon.
+        let d1 = agg.candles(Timeframe::D1);
+        assert_eq!(d1.len(), 365);
+        let since_3m = day0 + 364 * 86_400 - 89 * 86_400;
+        assert_eq!(agg.candles_since(Timeframe::D1, since_3m).len(), 90);
+        assert_eq!(agg.candles_since(Timeframe::D1, day0).len(), 365);
+
+        agg.save_checkpoint(&path).unwrap();
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.daily_horizon_count(), 365);
+        assert_eq!(loaded.hourly_horizon_count(), 2);
+        let loaded_d1 = loaded.candles(Timeframe::D1);
+        assert_eq!(loaded_d1.len(), 365);
+        assert_eq!(loaded_d1[0].open_time, d1[0].open_time);
+        assert_eq!(loaded_d1[364].open_time, d1[364].open_time);
+        assert!((loaded_d1[364].close - d1[364].close).abs() < 1e-12);
+        let loaded_h1 = loaded.candles(Timeframe::H1);
+        assert_eq!(loaded_h1.len(), 2);
+        assert_eq!(loaded_h1[0].open_time, hour);
+        assert!((loaded_h1[0].close - 2.525).abs() < 1e-12);
+        // Loaded seeded bucket still refuses overwrite by a later seed.
+        assert!(!loaded
+            .clone()
+            .seed_historical_candle(Timeframe::H1, mk_candle(Timeframe::H1, hour, 50.0, 1.0, 1)));
+
+        // A live swap arriving after seeding replaces the seeded bucket
+        // wholesale instead of merging with external historical prices.
+        let mut live_later = loaded;
+        let late_swap = swap(
+            &market,
+            hour + 120,
+            99,
+            "live-hour",
+            7.77,
+            1_000_000_000,
+            7_770_000,
+            false,
+        );
+        assert_eq!(
+            live_later.ingest_swap(&late_swap).unwrap(),
+            IngestOutcome::Inserted
+        );
+        let h = live_later.candle(Timeframe::H1, hour).unwrap();
+        assert!((h.close - 7.77).abs() < 1e-12);
+        assert_eq!(h.trade_count, 1);
+        assert!((h.volume_quote - 7.77).abs() < 1e-12);
     }
 }

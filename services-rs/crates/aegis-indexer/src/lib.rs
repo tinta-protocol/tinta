@@ -11,7 +11,10 @@ pub use daemon::{
     FileFeedProvider, IndexerConfig, IndexerDaemon, IndexerDaemonDeps, MarketPatch,
     OracleFeedProvider, RpcTelemetryFetcher, StaticFeedProvider, TelemetryBatch, TelemetryFetcher,
 };
-pub use ohlcv::{OhlcvPoint, OhlcvResponse, OhlcvRuntime, OhlcvRuntimeConfig};
+pub use ohlcv::{
+    derive_ohlcv_candles, parse_binance_klines, parse_tonapi_rates_chart, HistoricalPricePoint,
+    OhlcvPoint, OhlcvResponse, OhlcvRuntime, OhlcvRuntimeConfig,
+};
 pub use server::{
     build_router, CorsConfig, IndexerServerState, Metrics, RateLimitDecision, RateLimiter,
     CSP_HEADER, MAX_URL_LENGTH,

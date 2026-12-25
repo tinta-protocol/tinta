@@ -130,6 +130,7 @@ struct PoolExtraLedgers {
     accountedCExtra: uint128
     skimSeq: uint32
     badDebtPauseBaseline: uint128
+    reserveWithdrawnCumulative: uint128
     recentSettled: map<uint64, RecentSettledEntry>
     settledArchive: map<uint64, RecentSettledEntry>
 }
@@ -527,9 +528,12 @@ fun processedOpKey(ownerHash: uint256, opId: uint64): uint256 {
 }
 
 @inline
-fun calcReserveCushion(rReserve: int, bTotal: int): (int, int) {
-    // Ceiling 20% of rReserve and ceiling 0.50% of bTotal; larger cushion always remains.
-    val pctReserve = (rReserve * 2000 + 9999) / 10000;
+fun calcReserveCushion(rReserve: int, bTotal: int, withdrawnCum: int): (int, int) {
+    // Ceiling 20% of cumulative reserve ever accumulated (rReserve + withdrawnCum) and
+    // ceiling 0.50% of bTotal; larger cushion always remains. Anchoring the 20% floor to
+    // cumulative reserve prevents repeated withdrawals from ratcheting the cushion down.
+    val totalReserveBase = rReserve + withdrawnCum;
+    val pctReserve = (totalReserveBase * 2000 + 9999) / 10000;
     val pctBorrow = (bTotal * 50 + 9999) / 10000;
     val minCushion = pctReserve >= pctBorrow ? pctReserve : pctBorrow;
     val withdrawable = rReserve > minCushion ? (rReserve - minCushion) : 0;
@@ -1505,7 +1509,16 @@ fun handleWithdrawReserve(
     assert(recWc == 0) throw ERR_INVALID_PARAM;
     assert(amount > 0) throw ERR_ZERO_AMOUNT;
     var aux = st.aux.load();
-    val opKey = processedOpKey(recHash, opId);
+    // Domain-separated replay key: user-triggerable op keys are
+    // sha256(ownerHash || opId) (320 bits), so prefixing the withdraw opcode
+    // (352-bit preimage) prevents a user op with the same (recipientHash, opId)
+    // from poisoning processedOps and blocking timelocked reserve withdrawals.
+    val opKey = sha256_1b_u(
+        beginCell()
+            .storeUint(OP_POOL_WITHDRAW_RESERVE, 32)
+            .storeUint(recHash, 256)
+            .storeUint(opId, 64)
+    );
     assert(!aux.processedOps.exists(opKey)) throw ERR_DUPLICATE_OP;
     var sGrp = st.state.load();
     var ledgers = sGrp.ledgers.load();
@@ -1513,10 +1526,14 @@ fun handleWithdrawReserve(
     val dyn = sGrp.dynamic.load();
     val (withdrawable, _minCushion) = calcReserveCushion(
         ledgers.rReserve as int,
-        ledgers.bTotal as int
+        ledgers.bTotal as int,
+        extra.reserveWithdrawnCumulative as int
     );
     assert(amount <= withdrawable) throw ERR_INSUFFICIENT_LIQUIDITY;
     ledgers.rReserve = ((ledgers.rReserve as int) - amount) as uint128;
+    extra.reserveWithdrawnCumulative = clampUint128(
+        (extra.reserveWithdrawnCumulative as int) + amount
+    );
     addRefund(mutate aux, mutate extra, false, recHash, amount);
     aux.processedOps.set(opKey, 1);
     aux.processedCount = ((aux.processedCount as int) + 1) as uint32;
@@ -2514,11 +2531,11 @@ fun onInternalMessage(in: InMessage) {
         var sGrp = st.state.load();
         var ledgers = sGrp.ledgers.load();
         var extra = sGrp.extraLedgers.load();
-        var dyn = sGrp.dynamic.load();
         var esc = st.escrows.load();
         var aux = st.aux.load();
 
         if (op == OP_CREDIT_ACK) {
+            var dyn = sGrp.dynamic.load();
             val key = processedOpKey(ownerHash, opId);
             val found = esc.escrowIn.get(key);
             if (found.isFound) {
@@ -2538,6 +2555,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         if (op == OP_WD_COL_REQ || op == OP_WD_SUP_REQ || op == OP_EMERGENCY_EXIT_REQ) {
+            var dyn = sGrp.dynamic.load();
             val params = cfg.params.load();
             validateIrmConfigLoaded(params);
             val isCol = body.loadBool();
@@ -2696,6 +2714,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         if (op == OP_BRW_REQ) {
+            var dyn = sGrp.dynamic.load();
             val params = cfg.params.load();
             validateIrmConfigLoaded(params);
             val amount = body.loadUint(128) as int;
@@ -2879,6 +2898,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         if (op == OP_BRW_ABORT) {
+            var dyn = sGrp.dynamic.load();
             val opKey = processedOpKey(ownerHash, opId);
             val lookup = esc.escrowOut.get(opKey);
             if (!lookup.isFound) { return; }
@@ -2901,6 +2921,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         if (op == OP_REP_SETTLE) {
+            var dyn = sGrp.dynamic.load();
             var opKey: uint256 = 0;
             val dsb = body.loadUint(128) as int;
             val actualPay = body.loadUint(128) as int;
@@ -2949,9 +2970,16 @@ fun onInternalMessage(in: InMessage) {
             assert(popped.isFound) throw ERR_DUPLICATE_OP;
             val liqEntry = popped.loadValue();
             assert(liqEntry.targetOwnerHash == ownerHash) throw ERR_UNAUTHORIZED;
+            // Lazy dynamic-cell load: skip full PoolDynamic deserialization when dt <= 0
+            // (the common same-block settle path), while preserving accrual semantics.
             val dynCellBefore = sGrp.dynamic;
-            val prevAccrualTs = dyn.lastAccrualTs;
-            accrueIrm(mutate ledgers, mutate dyn, cfg.params);
+            val prevAccrualTs = dynCellBefore.beginParse().loadUint(32) as int;
+            var dynCellAfter = dynCellBefore;
+            if ((blockchain.now() as int) > prevAccrualTs) {
+                var dynNow = dynCellBefore.load();
+                accrueIrm(mutate ledgers, mutate dynNow, cfg.params);
+                dynCellAfter = dynNow.toCell();
+            }
             // Bound snapshot deltas against live ledgers (no silent saturating truncation)
             val liqAmt = liqEntry.amount as int;
             val bSharesNow = ledgers.bShares as int;
@@ -3054,11 +3082,7 @@ fun onInternalMessage(in: InMessage) {
                     }
                 }
             }
-            if (dyn.lastAccrualTs == prevAccrualTs) {
-                saveAllStateWithDynCell(mutate st, ledgers, extra, dynCellBefore, esc, aux);
-            } else {
-                saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
-            }
+            saveAllStateWithDynCell(mutate st, ledgers, extra, dynCellAfter, esc, aux);
 
             if (sendAmt > 0 && canDirectSend) {
                 val payerAddr = address.fromWorkchainAndHash(myWc, liqEntry.payerHash);
@@ -3394,6 +3418,12 @@ get fun getSecurityGuards(): (int, int, int, int, int, int) {
 
 get fun getWithdrawableReserve(): (int, int) {
     val st = PoolStorage.load();
-    val l = st.state.load().ledgers.load();
-    return calcReserveCushion(l.rReserve as int, l.bTotal as int);
+    val sGrp = st.state.load();
+    val l = sGrp.ledgers.load();
+    val extra = sGrp.extraLedgers.load();
+    return calcReserveCushion(
+        l.rReserve as int,
+        l.bTotal as int,
+        extra.reserveWithdrawnCumulative as int
+    );
 }

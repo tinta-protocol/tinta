@@ -446,17 +446,12 @@ fn attach_security_headers(resp: &mut Response) {
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
 }
 
-fn attach_cors_headers(resp: &mut Response, cors: &CorsConfig, origin: &str) {
+fn attach_cors_headers(resp: &mut Response, _cors: &CorsConfig, origin: &str) {
     if let Ok(value) = HeaderValue::from_str(origin) {
         resp.headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
     }
-    if cors.allow_credentials() {
-        resp.headers_mut().insert(
-            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-            HeaderValue::from_static("true"),
-        );
-    }
+    // Non-cookie public API: never emit `Access-Control-Allow-Credentials`.
 }
 
 fn finalize_response(
@@ -1961,7 +1956,7 @@ mod tests {
         assert!(CorsConfig::new(vec!["http://api.example.com"], true).is_err());
         assert!(CorsConfig::new(Vec::<String>::new(), true).is_err());
         let (app, _state) = test_app(vec!["https://app.example.com"], 100.0, 100);
-        // Allowed origin receives exact ACAO and credentials.
+        // Allowed origin receives exact ACAO and never credentials.
         let resp = app
             .clone()
             .oneshot(
@@ -1978,12 +1973,10 @@ mod tests {
             resp.headers().get("access-control-allow-origin").unwrap(),
             "https://app.example.com"
         );
-        assert_eq!(
-            resp.headers()
-                .get("access-control-allow-credentials")
-                .unwrap(),
-            "true"
-        );
+        assert!(resp
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none());
         assert_eq!(resp.headers().get("vary").unwrap(), "Origin");
         // Disallowed origin rejected with 403 and no ACAO.
         let resp = app
@@ -4132,6 +4125,7 @@ mod tests {
             backfill_days: 7,
             api_key: None,
             min_spacing_ms: 0,
+            seed_history: false,
         }))
     }
 
