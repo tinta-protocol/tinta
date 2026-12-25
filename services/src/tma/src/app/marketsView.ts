@@ -34,15 +34,12 @@ import {
 import type { UiLang } from './i18n';
 import {
   badge,
-  formatGuardAmount,
   formatHfNumber,
   formatUsd,
   formatUnitsCompact,
-  formatWad,
   marketHumanSubtitle,
   progressBar,
   resolveLiveTokenPriceUsd,
-  safeBigIntString,
 } from './tradeView';
 
 export type MarketSortKey = 'symbol' | 'tvl' | 'supplyApy' | 'borrowApy' | 'maxLtv' | 'util';
@@ -242,51 +239,11 @@ function buildMarketRow(ctx: MarketsViewContext, market: MarketTelemetry): HTMLT
     }
   });
 
-  const tooltipBits: string[] = [];
-  tooltipBits.push(
-    metrics.paused ? ctx.tr('ПАУЗА', 'PAUSED') : metrics.sunset ? 'SUNSET' : ctx.tr('АКТИВЕН', 'ACTIVE')
+  const pairName = displayPairLabel(market.colSymbol, market.loanSymbol);
+  const tooltip = ctx.tr(
+    `${pairName} · Доходность ${metrics.supplyAprPct.toFixed(2)}% · Займ ${metrics.borrowAprPct.toFixed(2)}%`,
+    `${pairName} · Supply ${metrics.supplyAprPct.toFixed(2)}% · Borrow ${metrics.borrowAprPct.toFixed(2)}%`
   );
-  tooltipBits.push(
-    `CB ${metrics.cbUtilizationPct.toFixed(1)}%${
-      metrics.cbTriggered
-        ? ctx.tr(' (сработал)', ' (triggered)')
-        : metrics.cbWarning
-          ? ctx.tr(' (предупреждение)', ' (warning)')
-          : ''
-    }`
-  );
-  tooltipBits.push(`${ctx.tr('В карантине', 'Quarantined')} ${metrics.quarantinedCount}`);
-  const guards = metrics.securityGuards;
-  if (guards) {
-    if (guards.maxPriceJumpBps !== undefined) {
-      tooltipBits.push(`maxPriceJumpBps=${guards.maxPriceJumpBps}`);
-    }
-    if (guards.maxSingleBorrow !== undefined) {
-      tooltipBits.push(`maxSingleBorrow=${formatGuardAmount(guards.maxSingleBorrow)}`);
-    }
-    if (guards.maxSingleWithdraw !== undefined) {
-      tooltipBits.push(`maxSingleWithdraw=${formatGuardAmount(guards.maxSingleWithdraw)}`);
-    }
-    if (guards.badDebtAutoPauseBps !== undefined) {
-      tooltipBits.push(`badDebtAutoPauseBps=${guards.badDebtAutoPauseBps}`);
-    }
-    if (guards.anchorColPriceWad !== undefined) {
-      tooltipBits.push(`anchorCol=$${formatWad(safeBigIntString(guards.anchorColPriceWad), 4)}`);
-    }
-    if (guards.anchorLoanPriceWad !== undefined) {
-      tooltipBits.push(`anchorLoan=$${formatWad(safeBigIntString(guards.anchorLoanPriceWad), 4)}`);
-    }
-  }
-  if (liveReady && metrics.guardedTvlCapProgressPct !== null && metrics.guardedTvlCapUsd !== null) {
-    tooltipBits.push(
-      `guardedTvlCap=${metrics.guardedTvlCapProgressPct.toFixed(0)}% of ${formatUsd(metrics.guardedTvlCapUsd)}`
-    );
-  }
-  const technicalLine = ctx.tr(
-    `Рынок #${market.marketId} · Basechain wc=0`,
-    `Market #${market.marketId} · Basechain wc=0`
-  );
-  const tooltip = `${technicalLine} · ${tooltipBits.join(' · ')}`;
   rowEl.title = tooltip;
 
   const assetTd = el('td');
@@ -574,6 +531,15 @@ export function drawMarketSparklines(ctx: MarketsViewContext): void {
     'canvas.sparkline-canvas[data-spark-market]'
   );
   const demoMode = ctx.state.mode === 'demo';
+  const dpr = Math.max(
+    1,
+    Math.min(
+      3,
+      (typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number'
+        ? window.devicePixelRatio
+        : 1) || 1
+    )
+  );
   canvases.forEach((canvas) => {
     const marketId = Number(canvas.dataset.sparkMarket);
     const market = ctx.sortedMarkets().find((m) => m.marketId === marketId);
@@ -587,8 +553,19 @@ export function drawMarketSparklines(ctx: MarketsViewContext): void {
       context = null;
     }
     if (!context) return;
-    const width = canvas.width || 76;
-    const height = canvas.height || 24;
+    const rect =
+      typeof canvas.getBoundingClientRect === 'function'
+        ? canvas.getBoundingClientRect()
+        : { width: 76, height: 24 };
+    const cssW = Math.max(76, Math.round(rect.width || 76));
+    const cssH = Math.max(24, Math.round(rect.height || 24));
+    const targetW = Math.max(1, Math.round(cssW * dpr));
+    const targetH = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    if (typeof context.setTransform === 'function') {
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
     const history = demoMode
       ? undefined
       : ctx.state.livePriceHistory[`${market.marketId}:7d`];
@@ -607,11 +584,11 @@ export function drawMarketSparklines(ctx: MarketsViewContext): void {
     }
     if (values.length < 2) {
       canvas.dataset.sparkState = 'empty';
-      drawSparklinePlaceholder(context, width, height);
+      drawSparklinePlaceholder(context, cssW, cssH);
       return;
     }
     canvas.dataset.sparkState = 'ready';
     const positive = values[values.length - 1] >= values[0];
-    drawMiniSparkline(context, width, height, values, positive);
+    drawMiniSparkline(context, cssW, cssH, values, positive);
   });
 }

@@ -100,6 +100,7 @@ import {
 } from './format';
 import {
   fetchTonApiMarketHistoryResult,
+  tonviewerAddressUrl,
   type OnchainHistoryEntry,
   type OnchainNetwork,
 } from './onchainHistory';
@@ -730,6 +731,17 @@ export type ChartOptionKey =
   | 'showMa7'
   | 'showEma20';
 
+export type TradeAction = TxAction;
+
+export interface PendingTradeTx {
+  marketId: number;
+  action: TradeAction;
+  amountInput: string;
+  amountLabel: string;
+  sentAtMs: number;
+  explorerUrl: string | null;
+}
+
 export interface TradeState {
   lang: UiLang;
   mode: 'mainnet' | 'testnet' | 'demo';
@@ -830,11 +842,13 @@ export interface TradeState {
   sessionFlowsUsd: Record<number, number>;
   sessionTxHistory: TradeSessionTx[];
   lastTxSent: boolean;
+  pendingTradeTx?: PendingTradeTx | null;
   localTestApplied: boolean;
   irmUtilPct: number | null;
   localLedger: LocalTestLedgerState;
   walletBalances: WalletTokenBalances | null;
   devModeUnlocked: boolean;
+  dataError?: string | null;
 }
 
 export interface TradeViewContext {
@@ -895,6 +909,15 @@ export interface TradeViewContext {
   walletSendTransaction: ((tx: TonConnectRequest) => Promise<{ boc?: string } | void>) | null;
   walletConnectedChain?(): string | null;
   cancelPendingWalletTx?: () => void;
+  hasPendingWalletTx?: () => boolean;
+  onTradeTxSent?: (info: {
+    marketId: number;
+    action: TradeAction;
+    amountInput: string;
+    amountLabel: string;
+  }) => void;
+  onDismissPendingTradeTx?: () => void;
+  onRetryMarkets?: () => void;
   isPosInitConfirming?(positionAddress: string): boolean;
   onPosInitSubmitted?(positionAddress: string): void;
   verifyPosInitOnChain?(positionAddress: string): Promise<boolean>;
@@ -915,6 +938,75 @@ export interface TradeViewContext {
   onChartLineStyleSelect(style: PoolChartLineStyle): void;
   onChartOptionToggle(key: ChartOptionKey): void;
   onChartResetView(): void;
+}
+
+/**
+ * Humanize raw pre-sign / validation errors for production users. Developer
+ * mode keeps the full diagnostic strings so debugging is not obscured.
+ */
+export function humanizePreSignError(ctx: TradeViewContext, message: string): string {
+  if (!message) return message;
+  const devMode = tradeDevModeAvailable(ctx) || Boolean(ctx.state?.devModeUnlocked);
+  if (devMode) return message;
+  const lower = message.toLowerCase();
+  if (lower.includes('0xb0') || lower.includes('userposition')) {
+    return ctx.tr(
+      'Позиция для этого рынка ещё не готова. Обновите данные и повторите.',
+      'Your position for this market is not ready yet. Refresh and try again.'
+    );
+  }
+  if (
+    (lower.includes('wots+c') || lower.includes('oracle') || lower.includes('оракул')) &&
+    (lower.includes('oracle') ||
+      lower.includes('оракул') ||
+      lower.includes('leaf') ||
+      lower.includes('лист'))
+  ) {
+    return ctx.tr(
+      'Цена оракула обновляется. Подождите несколько секунд и повторите.',
+      'Oracle price is updating. Wait a few seconds and try again.'
+    );
+  }
+  if (lower.includes('wots+c')) {
+    return ctx.tr(
+      'Действие пока нельзя подписать. Повторите попытку.',
+      'This action cannot be signed yet. Please try again.'
+    );
+  }
+  if (lower.includes('nack')) {
+    return ctx.tr(
+      'Операция сейчас недоступна для этого рынка. Проверьте статус рынка и повторите позже.',
+      'This action is temporarily unavailable for this market. Check market status and try again later.'
+    );
+  }
+  if (lower.includes('base units')) {
+    return ctx.tr(
+      'Некорректная сумма для этого рынка. Проверьте сумму и повторите.',
+      'Invalid amount for this market. Check the amount and try again.'
+    );
+  }
+  if (lower.includes('maxsingleborrow') || lower.includes('maxsinglewithdraw')) {
+    return ctx.tr(
+      'Сумма превышает лимит одной транзакции для этого рынка.',
+      "Amount exceeds this market's per-transaction limit."
+    );
+  }
+  if (lower.includes('validuntil') || lower.includes('leafidx')) {
+    return ctx.tr(
+      'Сессия подписи истекла. Повторите действие.',
+      'Signing session expired. Please try again.'
+    );
+  }
+  return message;
+}
+
+function isPendingTradeTxDuplicate(ctx: TradeViewContext, market: MarketTelemetry): boolean {
+  const pending = ctx.state.pendingTradeTx;
+  if (!pending) return false;
+  if (pending.marketId !== market.marketId) return false;
+  if (pending.action !== ctx.state.action) return false;
+  if (pending.amountInput !== ctx.state.amountInput) return false;
+  return Date.now() - pending.sentAtMs < 15_000;
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,6 +2559,27 @@ export function fillTradePreview(
     kytChipText,
     kyt.kind === 'neutral' ? '' : kyt.kind
   );
+  const previewAction = ctx.state.action;
+  const oracleAgeSec = ctx.currentMetrics(market)?.oracleAgeSec;
+  if (
+    (previewAction === 'borrow' ||
+      previewAction === 'withdraw_col' ||
+      previewAction === 'withdraw_sup') &&
+    typeof oracleAgeSec === 'number' &&
+    Number.isFinite(oracleAgeSec) &&
+    oracleAgeSec > 60
+  ) {
+    const oracleNotice = el(
+      'div',
+      'sim-note hint oracle-refresh-notice',
+      ctx.tr(
+        'Цена оракула обновляется — займы и выводы могут ненадолго приостановиться между обновлениями',
+        'Oracle price refreshing — borrows pause briefly between updates'
+      )
+    );
+    oracleNotice.id = 'oracleRefreshNotice';
+    host.append(oracleNotice);
+  }
   const hintInfo = orderYieldHintInfo(ctx, market);
   if (hintInfo.text) {
     const hint = el(
@@ -2588,6 +2701,83 @@ function ticketAvailableBalanceInfo(
   return { label, value, clickable };
 }
 
+/**
+ * Pre-sign balance guard. Returns `insufficient: true` only when a live
+ * available balance is known and the entered amount exceeds it; loading or
+ * unavailable balances are skipped so the UI never blocks on stale data.
+ */
+export function checkAmountAgainstAvailableBalance(
+  ctx: TradeViewContext,
+  market: MarketTelemetry
+): { insufficient: boolean; message: string | null; availableText: string | null } {
+  const ok = { insufficient: false, message: null, availableText: null };
+  const action = ctx.state.action;
+  if (action === 'claim_refund') return ok;
+  if (typeof ctx.walletAddressRaw !== 'function' || !ctx.walletAddressRaw()) return ok;
+  const decimals = actionDecimals(ctx, market);
+  const parsed = parseDecimalUnits(ctx.state.amountInput, decimals);
+  if (parsed === null || parsed <= 0n) return ok;
+  const entered = unitsToNumber(parsed, decimals);
+  if (!Number.isFinite(entered) || entered <= 0) return ok;
+  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
+  const balances = presetWalletBalances(ctx);
+  const needsWalletBalance =
+    action === 'supply' || action === 'deposit_col' || action === 'repay' || action === 'wton_wrap';
+  if (needsWalletBalance && (balances === null || balances === undefined)) return ok;
+  if (action === 'borrow' && livePrices === null) return ok;
+  const record =
+    typeof ctx.resolveActivePositionRecord === 'function'
+      ? ctx.resolveActivePositionRecord(market.marketId)
+      : null;
+  const needsPositionCapacity =
+    action === 'borrow' ||
+    action === 'withdraw_col' ||
+    action === 'withdraw_sup' ||
+    action === 'emergency_exit';
+  if (
+    needsPositionCapacity &&
+    (ctx.state.account === null || ctx.state.account === undefined) &&
+    !record
+  ) {
+    return ok;
+  }
+  if (
+    action === 'withdraw_col' &&
+    record &&
+    positionHasDebt(record, getTxMarketConfig(market.marketId).loanDecimals) &&
+    livePrices === null
+  ) {
+    return ok;
+  }
+  const amounts = positionHumanAmounts(market, record);
+  const available = getAvailableActionBalance({
+    balances: balances ?? null,
+    position: {
+      colTokens: amounts.colTokens,
+      supTokens: amounts.supTokens,
+      debtTokens: amounts.debtTokens,
+    },
+    market,
+    action,
+    exitIsCol: ctx.state.exitIsCol,
+    colPriceUsd: livePrices?.colPriceUsd ?? 0,
+    loanPriceUsd: livePrices?.loanPriceUsd ?? 0,
+  });
+  if (!Number.isFinite(available.amount)) return ok;
+  const availableSafe = Math.max(0, available.amount);
+  if (entered <= availableSafe + 1e-9) return ok;
+  const symbol = actionSymbol(ctx, market);
+  const availableText = `${formatTokenAmountShort(availableSafe)} ${symbol}`;
+  return {
+    insufficient: true,
+    message: ctx.tr(
+      `Недостаточно ${symbol} (доступно: ${availableText})`,
+      `Insufficient ${symbol} balance (available: ${availableText})`
+    ),
+    availableText,
+  };
+}
+
 function fillTicketBalanceRow(
   ctx: TradeViewContext,
   market: MarketTelemetry,
@@ -2604,6 +2794,7 @@ function fillTicketBalanceRow(
     btn.addEventListener('click', () => {
       const max = ctx.modalMaxAmount(market);
       if (!max) return;
+      ctx.state.pendingTradeTx = null;
       ctx.state.amountInput = max;
       const input = document.getElementById('amount-input');
       if (input instanceof HTMLInputElement) input.value = max;
@@ -2690,11 +2881,13 @@ function isOrderPrimaryDisabled(
   guard: UnsafeActionGuard | null
 ): boolean {
   if (ctx.state.busy !== null) return true;
+  if (isPendingTradeTxDuplicate(ctx, market)) return true;
   if (!ctx.walletAddressRaw()) return false;
   if (isTradeWalletChainMismatch(ctx)) return true;
   if (evaluatePosInitRequirement(ctx, market).required) return true;
   if (guard !== null) return true;
   if (ctx.state.action === 'claim_refund') return false;
+  if (checkAmountAgainstAvailableBalance(ctx, market).insufficient) return true;
   const decimals = actionDecimals(ctx, market);
   const parsed = parseDecimalUnits(ctx.state.amountInput, decimals);
   return parsed === null || parsed <= 0n;
@@ -2717,7 +2910,10 @@ export function refreshOrderTicketLiveState(ctx: TradeViewContext): void {
     if (guard) {
       guardRow.append(el('span', undefined, guard.message));
       const addBtn = button(guard.buttonLabel, 'btn-glass sm', 'orderAddCollateralBtn');
-      addBtn.addEventListener('click', () => ctx.onActionSelect('deposit_col'));
+      addBtn.addEventListener('click', () => {
+        ctx.state.pendingTradeTx = null;
+        ctx.onActionSelect('deposit_col');
+      });
       guardRow.append(addBtn);
     }
   }
@@ -4742,38 +4938,69 @@ export function buildPosInitPrompt(
   return panel;
 }
 
+function cleanInlinePqStatusText(ctx: TradeViewContext, status: string): string {
+  return localizeVaultStatus(ctx.state.lang, status)
+    .replace(/Tinta\s+PQ\s+Keystore\s+v1/gi, 'Quantum Key')
+    .replace(/PQ\s+signing\s+key/gi, 'Quantum Key')
+    .replace(/WOTS\s*\+\s*C\s+leaf/gi, 'signing key')
+    .replace(/WOTS\s*\+\s*C/gi, 'Quantum Key');
+}
+
 export function buildInlinePqPrompt(ctx: TradeViewContext): HTMLElement {
   const panel = el('div', 'inline-pq-prompt stack');
   panel.id = 'inline-pq-prompt';
   const hasStored = ctx.hasLiveStoredKeystore();
   if (hasStored) ctx.state.hasStoredKeystore = true;
-  const head = el('div', 'row between');
+  const head = el('div', 'row between inline-pq-head');
   head.append(
-    el('span', 'micro-label', ctx.t('inline_pq_title')),
-    badge(hasStored ? ctx.t('vault_status_locked') : ctx.t('vault_status_none'), hasStored ? 'warn' : 'neutral')
+    el('strong', 'inline-pq-title', 'Quantum Key'),
+    el(
+      'span',
+      'small muted inline-pq-state',
+      hasStored ? ctx.tr('Заблокирован', 'Locked') : ctx.tr('Не настроен', 'Not set up')
+    )
   );
-  panel.append(head, el('div', 'hint', ctx.t('inline_pq_hint')));
+  panel.append(
+    head,
+    el(
+      'div',
+      'hint inline-pq-hint',
+      hasStored
+        ? ctx.tr(
+            'Введите пароль Quantum Key, чтобы подписать операцию. Пароль не покидает браузер.',
+            'Enter your Quantum Key password to sign this action. It never leaves this browser.'
+          )
+        : ctx.tr(
+            'Создайте Quantum Key, чтобы подписывать операции. Пароль не покидает браузер.',
+            'Create a Quantum Key to sign actions. Your password never leaves this browser.'
+          )
+    )
+  );
 
-  const passwordInput = el('input', 'field-input');
+  const passwordInput = el('input', 'field-input inline-pq-password');
   passwordInput.id = 'inline-pq-password';
   passwordInput.type = 'password';
   passwordInput.autocomplete = 'off';
-  passwordInput.placeholder = ctx.t('fig02_password_ph');
-  passwordInput.setAttribute('aria-label', ctx.t('vault_password_label'));
-  panel.append(field(ctx.t('vault_password_label'), passwordInput));
+  passwordInput.placeholder = ctx.tr('Пароль — не сохраняется', 'Password — never stored');
+  passwordInput.setAttribute('aria-label', ctx.tr('Пароль Quantum Key', 'Quantum Key password'));
+  panel.append(field(ctx.tr('Пароль Quantum Key', 'Quantum Key password'), passwordInput));
 
   if (ctx.state.ksStatusKind === 'error' && ctx.state.ksStatus) {
-    panel.append(statusLine(localizeVaultStatus(ctx.state.lang, ctx.state.ksStatus), 'error'));
+    panel.append(statusLine(cleanInlinePqStatusText(ctx, ctx.state.ksStatus), 'error'));
   }
 
-  const row = el('div', 'form-actions');
+  const row = el('div', 'form-actions inline-pq-actions');
   const submit = (mode: 'unlock' | 'create'): void => {
     const pw = passwordInput.value;
     passwordInput.value = '';
     ctx.onInlinePqSubmit(mode, pw);
   };
   if (hasStored) {
-    const unlockBtn = button(ctx.t('inline_pq_unlock'), 'btn-ceramic sm', 'btn-inline-pq-unlock');
+    const unlockBtn = button(
+      ctx.t('inline_pq_unlock'),
+      'btn-ceramic inline-pq-submit',
+      'btn-inline-pq-unlock'
+    );
     unlockBtn.disabled = ctx.state.busy !== null;
     unlockBtn.addEventListener('click', () => submit('unlock'));
     passwordInput.addEventListener('keydown', (event) => {
@@ -4784,7 +5011,11 @@ export function buildInlinePqPrompt(ctx: TradeViewContext): HTMLElement {
     });
     row.append(unlockBtn);
   } else {
-    const createBtn = button(ctx.t('inline_pq_create'), 'btn-ceramic sm', 'btn-inline-pq-create');
+    const createBtn = button(
+      ctx.t('inline_pq_create'),
+      'btn-ceramic inline-pq-submit',
+      'btn-inline-pq-create'
+    );
     createBtn.disabled = ctx.state.busy !== null;
     createBtn.addEventListener('click', () => submit('create'));
     passwordInput.addEventListener('keydown', (event) => {
@@ -4795,14 +5026,22 @@ export function buildInlinePqPrompt(ctx: TradeViewContext): HTMLElement {
     });
     row.append(createBtn);
   }
-  const cancelBtn = button(ctx.t('inline_pq_cancel'), 'btn ghost sm', 'btn-inline-pq-cancel');
+  const cancelBtn = button(
+    ctx.t('inline_pq_cancel'),
+    'text-toggle inline-pq-cancel',
+    'btn-inline-pq-cancel'
+  );
   cancelBtn.disabled = ctx.state.busy !== null;
   cancelBtn.addEventListener('click', () => ctx.onCancelInlinePq());
   row.append(cancelBtn);
-  const openKeySettings = button(ctx.t('inline_pq_open_settings'), 'text-toggle', 'btn-inline-pq-open-settings');
-  openKeySettings.addEventListener('click', () => ctx.onOpenSettings('pq'));
-  row.append(openKeySettings);
   panel.append(row);
+  const openKeySettings = button(
+    ctx.tr('Настройки Quantum Key →', 'Quantum Key settings →'),
+    'text-toggle inline-pq-open-settings',
+    'btn-inline-pq-open-settings'
+  );
+  openKeySettings.addEventListener('click', () => ctx.onOpenSettings('pq'));
+  panel.append(openKeySettings);
   return panel;
 }
 
@@ -4852,6 +5091,94 @@ function tradeDevModeAvailable(ctx: TradeViewContext): boolean {
   return typeof ctx.devModeAvailable === 'function' ? ctx.devModeAvailable() : false;
 }
 
+function buildMarketsLoadError(ctx: TradeViewContext, extraClass = ''): HTMLElement {
+  const box = el(
+    'div',
+    `empty-state trade-error-state${extraClass ? ` ${extraClass}` : ''}`
+  );
+  box.id = 'tradeMarketsError';
+  box.append(
+    el(
+      'strong',
+      'trade-error-title',
+      ctx.tr('Не удалось загрузить рынки', 'Unable to load markets')
+    ),
+    el(
+      'div',
+      'hint',
+      ctx.state.dataError ||
+        ctx.tr('Проверьте соединение и повторите.', 'Check your connection and try again.')
+    )
+  );
+  const retryBtn = button(ctx.tr('Повторить', 'Retry'), 'btn-ceramic sm', 'tradeMarketsRetryBtn');
+  retryBtn.addEventListener('click', () => {
+    if (typeof ctx.onRetryMarkets === 'function') ctx.onRetryMarkets();
+    else ctx.rerender();
+  });
+  box.append(retryBtn);
+  return box;
+}
+
+function buildMarketPlaceholder(ctx: TradeViewContext, loadingText: string): HTMLElement {
+  const markets = typeof ctx.sortedMarkets === 'function' ? ctx.sortedMarkets() : [];
+  if (markets.length === 0 && ctx.state.dataError) {
+    return buildMarketsLoadError(ctx);
+  }
+  return el('div', 'empty-state', loadingText);
+}
+
+function buildPendingTradeBanner(ctx: TradeViewContext, pending: PendingTradeTx): HTMLElement {
+  const banner = el('div', 'pending-tx-banner');
+  banner.id = 'pendingTradeTxBanner';
+  banner.setAttribute('role', 'status');
+  const head = el('div', 'pending-tx-banner-head');
+  head.append(
+    el(
+      'strong',
+      'pending-tx-banner-title',
+      ctx.tr(
+        'Транзакция отправлена · Подтверждается в TON…',
+        'Transaction sent · Confirming on TON…'
+      )
+    )
+  );
+  const dismissBtn = button('×', 'pending-tx-banner-dismiss', 'btnDismissPendingTradeTx');
+  dismissBtn.setAttribute('aria-label', ctx.tr('Скрыть уведомление', 'Dismiss notification'));
+  dismissBtn.addEventListener('click', () => {
+    ctx.state.pendingTradeTx = null;
+    if (typeof ctx.onDismissPendingTradeTx === 'function') ctx.onDismissPendingTradeTx();
+    ctx.rerender();
+  });
+  head.append(dismissBtn);
+  banner.append(head);
+  const meta = el('div', 'pending-tx-banner-meta');
+  const actionLabel =
+    typeof ctx.actionDisplayLabel === 'function'
+      ? ctx.actionDisplayLabel(pending.action)
+      : pending.action;
+  const amountLabel = (pending.amountLabel || '').trim();
+  meta.append(
+    el(
+      'span',
+      'pending-tx-banner-detail',
+      amountLabel ? `${actionLabel} · ${amountLabel}` : actionLabel
+    )
+  );
+  if (pending.explorerUrl) {
+    const explorerLink = el(
+      'a',
+      'pending-tx-banner-link',
+      ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗')
+    );
+    explorerLink.href = pending.explorerUrl;
+    explorerLink.target = '_blank';
+    explorerLink.rel = 'noopener noreferrer';
+    meta.append(explorerLink);
+  }
+  banner.append(meta);
+  return banner;
+}
+
 export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   const card = el('article', 'glass-card order-ticket-card');
   card.id = 'terminal-builder';
@@ -4859,7 +5186,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
 
   const market = ctx.currentMarket();
   if (!market) {
-    card.append(el('div', 'empty-state', ctx.t('modal_no_market')));
+    card.append(buildMarketPlaceholder(ctx, ctx.t('modal_no_market')));
     return card;
   }
 
@@ -4871,7 +5198,10 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
       `modal-action-${action}`
     );
     actionBtn.dataset.action = action;
-    actionBtn.addEventListener('click', () => ctx.onActionSelect(action));
+    actionBtn.addEventListener('click', () => {
+      ctx.state.pendingTradeTx = null;
+      ctx.onActionSelect(action);
+    });
     parent.append(actionBtn);
   };
   const primaryTabs = el('div', 'action-tabs order-main-tabs');
@@ -4880,11 +5210,12 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   addActionBtn(primaryTabs, 'borrow', ctx.tr('Занять', 'Borrow'));
   controlsSection.append(primaryTabs);
   const moreToggle = button(
-    `${ctx.t('modal_more_actions')} ${ctx.state.terminalMoreOpen ? '▴' : '▾'}`,
+    ctx.t('modal_more_actions'),
     `action-more-toggle btn ghost sm${ctx.state.terminalMoreOpen ? ' active' : ''}`,
     'btn-terminal-more-actions'
   );
   moreToggle.setAttribute('aria-expanded', ctx.state.terminalMoreOpen ? 'true' : 'false');
+  moreToggle.append(buildChevronSvg('ink-chevron'));
   moreToggle.addEventListener('click', () => ctx.onMoreToggle());
   const tabsRow = el('div', 'modal-tabs-row');
   tabsRow.append(primaryTabs, moreToggle);
@@ -4909,7 +5240,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   const amountInput = textInput(
     'amount-input',
     ctx.state.amountInput,
-    isClaim ? ctx.t('modal_amount_disabled_ph') : `0 ${symbol}`,
+    isClaim ? ctx.tr('Сумма не требуется', 'No amount needed') : `0 ${symbol}`,
     'field-input mono'
   );
   amountInput.inputMode = 'decimal';
@@ -4917,6 +5248,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   if (isClaim) amountInput.disabled = true;
   amountInput.addEventListener('input', () => {
     const sanitized = sanitizeAmountInput(amountInput.value);
+    ctx.state.pendingTradeTx = null;
     ctx.state.amountInput = sanitized;
     if (amountInput.value !== sanitized) amountInput.value = sanitized;
     ctx.invalidateDraft();
@@ -4942,6 +5274,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     presetBtn.addEventListener('click', () => {
       const next = pct === 100 ? ctx.modalMaxAmount(market) : ctx.presetAmountFor(market, pct);
       if (!next) return;
+      ctx.state.pendingTradeTx = null;
       ctx.state.amountInput = next;
       amountInput.value = next;
       ctx.invalidateDraft();
@@ -4988,6 +5321,7 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
       ctx.state.exitIsCol ? 'col' : 'sup'
     );
     exitSelect.addEventListener('change', () => {
+      ctx.state.pendingTradeTx = null;
       ctx.state.exitIsCol = exitSelect.value !== 'sup';
       ctx.state.built = null;
       ctx.state.buildError = null;
@@ -5002,23 +5336,24 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
       [
         {
           value: 'col',
-          label: `${ctx.tr('Возврат обеспечения refundC', 'Collateral refundC')} (${displayTokenSymbol(market.colSymbol)})`,
+          label: `${ctx.tr('Возврат обеспечения', 'Collateral refund')} (${displayTokenSymbol(market.colSymbol)})`,
         },
         {
           value: 'loan',
-          label: `${ctx.tr('Возврат займа refundL', 'Loan refundL')} (${displayTokenSymbol(market.loanSymbol)})`,
+          label: `${ctx.tr('Возврат займа', 'Loan refund')} (${displayTokenSymbol(market.loanSymbol)})`,
         },
       ],
       ctx.state.claimIsCol ? 'col' : 'loan'
     );
     claimSelect.addEventListener('change', () => {
+      ctx.state.pendingTradeTx = null;
       ctx.state.claimIsCol = claimSelect.value !== 'loan';
       ctx.state.built = null;
       ctx.state.buildError = null;
       ctx.state.signError = null;
       ctx.rerender();
     });
-    form.append(field(ctx.t('modal_claim_asset'), claimSelect, undefined, true));
+    form.append(field(ctx.tr('Актив возврата', 'Refund asset'), claimSelect, undefined, true));
   }
   if (ctx.state.action === 'wton_wrap') {
     const oneClickWrap = el('label', 'checkbox-row');
@@ -5054,10 +5389,17 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
       'btn-glass sm',
       'orderAddCollateralBtn'
     );
-    addCollateralBtn.addEventListener('click', () => ctx.onActionSelect('deposit_col'));
+    addCollateralBtn.addEventListener('click', () => {
+      ctx.state.pendingTradeTx = null;
+      ctx.onActionSelect('deposit_col');
+    });
     unsafeRow.append(addCollateralBtn);
   }
   controlsSection.append(unsafeRow);
+  const pendingTx = ctx.state.pendingTradeTx;
+  if (pendingTx && pendingTx.marketId === market.marketId) {
+    controlsSection.append(buildPendingTradeBanner(ctx, pendingTx));
+  }
   card.append(controlsSection);
 
   const primaryCta = button(ctx.primaryActionLabel(market), 'btn-ceramic tx-primary-cta', 'orderPrimaryCta');
@@ -5070,8 +5412,12 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   const receipt = buildTxReceiptCard(ctx, market);
   if (receipt && !ctx.state.inlinePqPrompt) card.append(receipt);
 
-  if (ctx.state.buildError) card.append(statusLine(ctx.state.buildError, 'error'));
-  if (ctx.state.signError) card.append(statusLine(ctx.state.signError, 'error'));
+  if (ctx.state.buildError) {
+    card.append(statusLine(humanizePreSignError(ctx, ctx.state.buildError), 'error'));
+  }
+  if (ctx.state.signError) {
+    card.append(statusLine(humanizePreSignError(ctx, ctx.state.signError), 'error'));
+  }
   if (ctx.state.inlinePqPrompt && !ctx.state.unlockedKeystore) {
     card.append(buildInlinePqPrompt(ctx));
   }
@@ -5085,7 +5431,14 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   inlineStatus.id = 'orderStatusLine';
   if (ctx.state.busy) {
     inlineStatus.append(el('span', undefined, ctx.state.busy));
-    if (typeof ctx.cancelPendingWalletTx === 'function') {
+    const showCancelWalletBtn =
+      typeof ctx.hasPendingWalletTx === 'function'
+        ? ctx.hasPendingWalletTx()
+        : Boolean(
+            ctx.cancelPendingWalletTx &&
+              /wallet|кошел|activat|активац|send|отправ/i.test(ctx.state.busy ?? '')
+          );
+    if (showCancelWalletBtn && typeof ctx.cancelPendingWalletTx === 'function') {
       const cancelBtn = button(
         ctx.tr('Отмена', 'Cancel'),
         'text-toggle order-inline-cancel',
@@ -5327,10 +5680,20 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
     dropdownBtn.append(
       buildTokenPairIcon(market.colSymbol, market.loanSymbol),
       el('span', undefined, displayPairLabel(market.colSymbol, market.loanSymbol)),
-      buildChevronSvg()
+      buildChevronSvg('pair-dropdown-chevron')
     );
   } else {
-    dropdownBtn.append(el('span', undefined, ctx.t('hero_market_loading')), buildChevronSvg());
+    const unavailable = markets.length === 0 && Boolean(ctx.state.dataError);
+    dropdownBtn.append(
+      el(
+        'span',
+        undefined,
+        unavailable
+          ? ctx.tr('Рынки недоступны', 'Markets unavailable')
+          : ctx.t('hero_market_loading')
+      ),
+      buildChevronSvg()
+    );
   }
   dropdownBtn.disabled = ctx.state.busy !== null;
   dropdownBtn.addEventListener('click', (event) => {
@@ -5345,7 +5708,11 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
     menu.id = 'pairDropdownMenu';
     menu.setAttribute('role', 'menu');
     if (markets.length === 0) {
-      menu.append(el('div', 'small muted', ctx.t('hero_market_loading')));
+      if (ctx.state.dataError) {
+        menu.append(buildMarketsLoadError(ctx, 'pair-dropdown-error'));
+      } else {
+        menu.append(el('div', 'small muted', ctx.t('hero_market_loading')));
+      }
     }
     for (const m of markets) {
       const metrics = ctx.currentMetrics(m);
@@ -5371,6 +5738,7 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
       item.append(ident, info);
       item.addEventListener('click', () => {
         if (ctx.state.busy !== null) return;
+        ctx.state.pendingTradeTx = null;
         ctx.onOpenTrade(m.marketId);
       });
       menu.append(item);
@@ -5378,6 +5746,9 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
     dropdownWrap.append(menu);
   }
   bar.append(dropdownWrap);
+  if (markets.length === 0 && ctx.state.dataError) {
+    bar.append(buildMarketsLoadError(ctx, 'ticker-error-state'));
+  }
 
   if (market) {
     const metrics = ctx.currentMetrics(market);
@@ -5558,10 +5929,11 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
     const tfWrap = el('div', 'chart-dropdown-wrap');
     const tfOther = !isQuickChartTimeframe(ctx.state.chartTimeframe);
     const tfBtn = button(
-      tfOther ? `${timeframeDisplayLabel(ctx, ctx.state.chartTimeframe)} ▾` : '▾',
+      tfOther ? timeframeDisplayLabel(ctx, ctx.state.chartTimeframe) : '',
       `chart-icon-btn chart-tf-more-btn${tfOther ? ' active' : ''}`,
       'chartTimeframeDropdownBtn'
     );
+    tfBtn.append(buildChevronSvg('ink-chevron'));
     tfBtn.setAttribute('aria-haspopup', 'menu');
     tfBtn.setAttribute('aria-expanded', openPopover === 'tf' ? 'true' : 'false');
     tfBtn.setAttribute('aria-label', ctx.tr('Все таймфреймы', 'All timeframes'));
@@ -5600,10 +5972,11 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
 
     const styleWrap = el('div', 'chart-dropdown-wrap');
     const styleBtn = button(
-      `${lineStyleDisplayLabel(ctx, ctx.state.chartLineStyle)} ▾`,
+      lineStyleDisplayLabel(ctx, ctx.state.chartLineStyle),
       `chart-icon-btn${openPopover === 'style' ? ' active' : ''}`,
       'chartStyleBtn'
     );
+    styleBtn.append(buildChevronSvg('ink-chevron'));
     styleBtn.setAttribute('aria-haspopup', 'menu');
     styleBtn.setAttribute('aria-expanded', openPopover === 'style' ? 'true' : 'false');
     styleBtn.setAttribute('aria-label', ctx.tr('Стиль графика', 'Chart style'));
@@ -5773,7 +6146,7 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
 
   if (ctx.state.chartMetric === 'irm') {
     if (!market) {
-      card.append(el('div', 'empty-state', ctx.t('hero_market_loading')));
+      card.append(buildMarketPlaceholder(ctx, ctx.t('hero_market_loading')));
       return card;
     }
     const kinkPct = resolveMarketKinkPct(market.marketId, irmRawMetadata(market));
@@ -5879,7 +6252,7 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
   populatePriceHistoryOverlay(overlay, ctx, market);
   wrap.append(canvas, overlay);
   card.append(wrap);
-  if (!market) card.append(el('div', 'empty-state', ctx.t('hero_market_loading')));
+  if (!market) card.append(buildMarketPlaceholder(ctx, ctx.t('hero_market_loading')));
 
   const TOUCH_PAN_INTENT_PX = 8;
   let dragState: {
@@ -5891,6 +6264,7 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
     end: number;
     active: boolean;
     captured: boolean;
+    isZoomed: boolean;
   } | null = null;
   const captureDragPointer = (pointerId: number): void => {
     if (typeof canvas.setPointerCapture === 'function') {
@@ -5906,6 +6280,8 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
     const length = poolChartLastSeriesLength;
     if (length < 3) return;
     const bounds = chartViewBounds(ctx, length);
+    const span = bounds.end - bounds.start;
+    const isZoomed = span > 0 && span < length - 1;
     const touchLike = event.pointerType === 'touch' || event.pointerType === 'pen';
     dragState = {
       pointerId: event.pointerId,
@@ -5916,7 +6292,15 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
       end: bounds.end,
       active: !touchLike,
       captured: false,
+      isZoomed,
     };
+    if (touchLike && !isZoomed) {
+      const normX = chartPointerNormX(canvas, event.clientX);
+      if (normX !== null) {
+        ctx.state.chartHoverNormX = normX;
+        redrawExchangeChart(ctx);
+      }
+    }
     if (!touchLike) {
       dragState.captured = true;
       captureDragPointer(event.pointerId);
@@ -5927,6 +6311,8 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
     (event) => {
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0) return;
+      const isTouchLikeEvent = event.pointerType === 'touch' || event.pointerType === 'pen';
+      if (isTouchLikeEvent && !dragState) return;
       if (dragState && event.pointerId === dragState.pointerId) {
         if (!dragState.active) {
           const dx = event.clientX - dragState.startX;
@@ -5938,6 +6324,8 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
           if (absDy >= absDx) {
             // Vertical motion belongs to page scrolling; abandon chart panning.
             dragState = null;
+            ctx.state.chartHoverNormX = null;
+            redrawExchangeChart(ctx);
             return;
           }
           dragState.active = true;
@@ -5947,9 +6335,9 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
           }
         }
         if (event.cancelable) event.preventDefault();
-        const length = poolChartLastSeriesLength;
-        const span = dragState.end - dragState.start;
-        if (span > 0 && span < length - 1) {
+        if (dragState.isZoomed) {
+          const length = poolChartLastSeriesLength;
+          const span = dragState.end - dragState.start;
           const dx = event.clientX - dragState.startX;
           const dxFraction = poolChartLastGeometry
             ? poolChartClientDxToPlotFraction(poolChartLastGeometry, dx, rect.width)
@@ -5986,6 +6374,12 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
           setChartView(ctx, nextStart, nextStart + span, length);
           ctx.state.chartHoverNormX = null;
           redrawExchangeChart(ctx);
+        } else {
+          const normX = chartPointerNormX(canvas, event.clientX);
+          if (normX !== null) {
+            ctx.state.chartHoverNormX = normX;
+            redrawExchangeChart(ctx);
+          }
         }
         return;
       }
@@ -5999,6 +6393,7 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
   const endDrag = (event: PointerEvent): void => {
     if (!dragState || event.pointerId !== dragState.pointerId) return;
     const captured = dragState.captured;
+    const wasTouchLike = dragState.pointerType === 'touch' || dragState.pointerType === 'pen';
     dragState = null;
     if (captured && typeof canvas.releasePointerCapture === 'function') {
       try {
@@ -6006,6 +6401,10 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
       } catch {
         // Pointer capture may already be released.
       }
+    }
+    if (wasTouchLike && ctx.state.chartHoverNormX !== null) {
+      ctx.state.chartHoverNormX = null;
+      redrawExchangeChart(ctx);
     }
   };
   canvas.addEventListener('pointerup', endDrag);
@@ -6140,7 +6539,7 @@ function buildPositionTabContent(ctx: TradeViewContext, market: MarketTelemetry 
       const refundRow = el('div', 'form-actions');
       if (refundCUnits > 0n) {
         const claimCBtn = button(
-          `${ctx.t('fig03_claim_c')} (${formatUnitsCompact(refundCUnits, colDec)} ${displayTokenSymbol(market.colSymbol)})`,
+          `${ctx.tr('Возврат обеспечения', 'Collateral refund')} (${formatUnitsCompact(refundCUnits, colDec)} ${displayTokenSymbol(market.colSymbol)})`,
           'btn-glass sm',
           'btn-claim-refund-c'
         );
@@ -6150,7 +6549,7 @@ function buildPositionTabContent(ctx: TradeViewContext, market: MarketTelemetry 
       }
       if (refundLUnits > 0n) {
         const claimLBtn = button(
-          `${ctx.t('fig03_claim_l')} (${formatUnitsCompact(refundLUnits, loanDec)} ${displayTokenSymbol(market.loanSymbol)})`,
+          `${ctx.tr('Возврат займа', 'Loan refund')} (${formatUnitsCompact(refundLUnits, loanDec)} ${displayTokenSymbol(market.loanSymbol)})`,
           'btn-glass sm',
           'btn-claim-refund-l'
         );
@@ -6828,21 +7227,23 @@ function buildHistoryTabContent(ctx: TradeViewContext, market: MarketTelemetry |
     wrap.append(sigRow);
   }
 
-  const openPanels = ctx.state.openPanels;
-  const outOpen = Boolean(openPanels && typeof openPanels.has === 'function' && openPanels.has('output'));
-  const outToggle = button(
-    'Technical details (BOC)',
-    `tx-tech-toggle${outOpen ? ' active' : ''}`,
-    'toggle-output-panel'
-  );
-  outToggle.setAttribute('aria-expanded', outOpen ? 'true' : 'false');
-  outToggle.addEventListener('click', () => ctx.onPanelToggle('output'));
-  wrap.append(outToggle);
-  if (outOpen) {
-    const outputBody = el('div', 'output-body stack');
-    outputBody.id = 'output-panel-body';
-    outputBody.append(buildOutputBody(ctx));
-    wrap.append(outputBody);
+  if (tradeDevModeAvailable(ctx)) {
+    const openPanels = ctx.state.openPanels;
+    const outOpen = Boolean(openPanels && typeof openPanels.has === 'function' && openPanels.has('output'));
+    const outToggle = button(
+      'Technical details (BOC)',
+      `tx-tech-toggle${outOpen ? ' active' : ''}`,
+      'toggle-output-panel'
+    );
+    outToggle.setAttribute('aria-expanded', outOpen ? 'true' : 'false');
+    outToggle.addEventListener('click', () => ctx.onPanelToggle('output'));
+    wrap.append(outToggle);
+    if (outOpen) {
+      const outputBody = el('div', 'output-body stack');
+      outputBody.id = 'output-panel-body';
+      outputBody.append(buildOutputBody(ctx));
+      wrap.append(outputBody);
+    }
   }
   return wrap;
 }
@@ -6878,6 +7279,13 @@ export function buildExchangeBottomCard(ctx: TradeViewContext, market: MarketTel
 
 export function buildTradePage(ctx: TradeViewContext): HTMLElement[] {
   const market = ctx.currentMarket();
+  const markets = typeof ctx.sortedMarkets === 'function' ? ctx.sortedMarkets() : [];
+  if (markets.length === 0 && ctx.state.dataError) {
+    return [buildMarketsLoadError(ctx, 'trade-error-page')];
+  }
+  if (ctx.state.pendingTradeTx && market && ctx.state.pendingTradeTx.marketId !== market.marketId) {
+    ctx.state.pendingTradeTx = null;
+  }
   const ticker = buildExchangeTickerBar(ctx, market);
   const grid = el('div', 'exchange-grid');
   const mainCol = el('div', 'exchange-main-col');
@@ -7037,6 +7445,10 @@ function previewLeafIdx(): number {
 
 async function handleBuild(preview = true): Promise<void> {
   if (state.busy) return;
+  const pendingMarketForBuild = currentMarket();
+  if (pendingMarketForBuild && isPendingTradeTxDuplicate(tradeCtx(), pendingMarketForBuild)) {
+    return;
+  }
   const lastSentBeforeBuild = state.lastTxSent;
   state.signError = null;
   state.buildError = null;
@@ -7091,6 +7503,15 @@ async function handleBuild(preview = true): Promise<void> {
     render();
     return;
   }
+  const buildBalanceCheck = checkAmountAgainstAvailableBalance(tradeCtx(), market);
+  if (buildBalanceCheck.insufficient) {
+    state.built = null;
+    state.buildError = buildBalanceCheck.message;
+    state.inlinePqPrompt = false;
+    showToast(t('toast_error'));
+    render();
+    return;
+  }
   const snapshot = captureDraftSnapshot(market.marketId);
   const owner = snapshot.ownerRaw;
   const recipientRaw = snapshot.recipientInput.trim();
@@ -7136,6 +7557,12 @@ async function handleBuild(preview = true): Promise<void> {
             return;
           }
         }
+        const liveBuildBalanceCheck = checkAmountAgainstAvailableBalance(tradeCtx(), market);
+        if (liveBuildBalanceCheck.insufficient) {
+          state.built = null;
+          state.buildError = liveBuildBalanceCheck.message;
+          return;
+        }
         const opId =
           state.built && !state.built.signed && !lastSentBeforeBuild
             ? state.built.opId
@@ -7150,8 +7577,10 @@ async function handleBuild(preview = true): Promise<void> {
         });
         if (!draftStillMatches(snapshot, 'build')) return;
         if (!prepared.params || prepared.error) {
-          state.buildError =
-            prepared.error ?? tr('Некорректные параметры сборки', 'Invalid build parameters');
+          state.buildError = humanizePreSignError(
+            tradeCtx(),
+            prepared.error ?? tr('Некорректные параметры сборки', 'Invalid build parameters')
+          );
           state.built = null;
           return;
         }
@@ -7165,9 +7594,12 @@ async function handleBuild(preview = true): Promise<void> {
           recordSessionTransaction(state.built, false);
         } catch (err) {
           state.built = null;
-          state.buildError = errorMessage(
-            err,
-            tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+          state.buildError = humanizePreSignError(
+            tradeCtx(),
+            errorMessage(
+              err,
+              tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+            )
           );
         }
       }
@@ -7176,18 +7608,23 @@ async function handleBuild(preview = true): Promise<void> {
       abortStaleDraft('build');
     } else if (!gate.allowed) {
       state.built = null;
-      state.buildError =
+      state.buildError = humanizePreSignError(
+        tradeCtx(),
         gate.error ??
-        tr('KYT-проверка отклонила сборку транзакции', 'KYT screening refused transaction build');
+          tr('KYT-проверка отклонила сборку транзакции', 'KYT screening refused transaction build')
+      );
     }
   } catch (err) {
     if (!draftSnapshotMatches(snapshot)) {
       abortStaleDraft('build');
     } else {
       state.built = null;
-      state.buildError = errorMessage(
-        err,
-        tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+      state.buildError = humanizePreSignError(
+        tradeCtx(),
+        errorMessage(
+          err,
+          tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+        )
       );
     }
   } finally {
@@ -7200,6 +7637,10 @@ async function handleBuild(preview = true): Promise<void> {
 
 async function handleSignAndBuild(): Promise<void> {
   if (state.busy) return;
+  const pendingMarketForSign = currentMarket();
+  if (pendingMarketForSign && isPendingTradeTxDuplicate(tradeCtx(), pendingMarketForSign)) {
+    return;
+  }
   if (state.localTestApplied) {
     showToast(
       tr('Операция уже применена локально', 'Operation already applied locally')
@@ -7270,6 +7711,16 @@ async function handleSignAndBuild(): Promise<void> {
         render();
         return;
       }
+    }
+    const signBalanceCheck = checkAmountAgainstAvailableBalance(tradeCtx(), guardMarket);
+    if (signBalanceCheck.insufficient) {
+      state.built = null;
+      state.buildError = signBalanceCheck.message;
+      state.signError = null;
+      state.inlinePqPrompt = false;
+      showToast(t('toast_error'));
+      render();
+      return;
     }
   }
   state.signError = null;
@@ -7366,6 +7817,13 @@ async function handleSignAndBuild(): Promise<void> {
             return;
           }
         }
+        const liveBalanceCheck = checkAmountAgainstAvailableBalance(tradeCtx(), market);
+        if (liveBalanceCheck.insufficient) {
+          state.built = null;
+          state.buildError = liveBalanceCheck.message;
+          state.signError = liveBalanceCheck.message;
+          return;
+        }
         const leafIdx = slot * capacity + slotInfo.next_leaf;
         const validUntil = Math.floor(Date.now() / 1000) + 600;
         const opId =
@@ -7381,9 +7839,12 @@ async function handleSignAndBuild(): Promise<void> {
         });
         if (!draftStillMatches(snapshot, 'both')) return;
         if (!prepared.params || prepared.error) {
-          state.buildError =
-            prepared.error ?? tr('Некорректные параметры сборки', 'Invalid build parameters');
-          state.signError = prepared.error ?? null;
+          const buildParamsError = humanizePreSignError(
+            tradeCtx(),
+            prepared.error ?? tr('Некорректные параметры сборки', 'Invalid build parameters')
+          );
+          state.buildError = buildParamsError;
+          state.signError = prepared.error ? buildParamsError : null;
           state.built = null;
           return;
         }
@@ -7403,8 +7864,9 @@ async function handleSignAndBuild(): Promise<void> {
           market,
         });
         if (preSignRefusal) {
-          state.signError = preSignRefusal;
-          state.buildError = preSignRefusal;
+          const friendlyRefusal = humanizePreSignError(tradeCtx(), preSignRefusal);
+          state.signError = friendlyRefusal;
+          state.buildError = friendlyRefusal;
           state.built = null;
           return;
         }
@@ -7415,9 +7877,12 @@ async function handleSignAndBuild(): Promise<void> {
             signatureHeight: keystore.public.height,
           });
         } catch (err) {
-          state.buildError = errorMessage(
-            err,
-            tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+          state.buildError = humanizePreSignError(
+            tradeCtx(),
+            errorMessage(
+              err,
+              tr('Не удалось собрать payload транзакции', 'Failed to build transaction payload')
+            )
           );
           state.signError = state.buildError;
           state.built = null;
@@ -7449,9 +7914,10 @@ async function handleSignAndBuild(): Promise<void> {
           Math.floor(Date.now() / 1000)
         );
         if (freshProofError) {
+          const friendlyProofError = humanizePreSignError(tradeCtx(), freshProofError);
           state.built = null;
-          state.buildError = freshProofError;
-          state.signError = freshProofError;
+          state.buildError = friendlyProofError;
+          state.signError = friendlyProofError;
           return;
         }
         state.busy = tr(
@@ -7568,9 +8034,12 @@ async function handleSignAndBuild(): Promise<void> {
             showToast(t('toast_error'));
             return;
           }
-          state.signError = tr(
-            `Ошибка подписи PQ: ${errorMessage(err, 'неизвестная ошибка')}`,
-            `PQ signing failed: ${errorMessage(err, 'unknown error')}`
+          state.signError = humanizePreSignError(
+            tradeCtx(),
+            tr(
+              `Ошибка подписи PQ: ${errorMessage(err, 'неизвестная ошибка')}`,
+              `PQ signing failed: ${errorMessage(err, 'unknown error')}`
+            )
           );
           showToast(t('toast_error'));
         } finally {
@@ -7583,17 +8052,22 @@ async function handleSignAndBuild(): Promise<void> {
       showToast(t('toast_error'));
     } else if (!gate.allowed) {
       state.built = null;
-      state.signError =
-        gate.error ?? tr('KYT-проверка отклонила подпись PQ', 'KYT screening refused PQ signing');
+      state.signError = humanizePreSignError(
+        tradeCtx(),
+        gate.error ?? tr('KYT-проверка отклонила подпись PQ', 'KYT screening refused PQ signing')
+      );
       state.buildError = state.signError;
     }
   } catch (err) {
     if (!draftSnapshotMatches(snapshot)) {
       abortStaleDraft('both');
     } else {
-      state.signError = tr(
-        `Ошибка подписи PQ: ${errorMessage(err, 'неизвестная ошибка')}`,
-        `PQ signing failed: ${errorMessage(err, 'unknown error')}`
+      state.signError = humanizePreSignError(
+        tradeCtx(),
+        tr(
+          `Ошибка подписи PQ: ${errorMessage(err, 'неизвестная ошибка')}`,
+          `PQ signing failed: ${errorMessage(err, 'unknown error')}`
+        )
       );
     }
     showToast(t('toast_error'));
@@ -7862,6 +8336,7 @@ async function handleInlinePqSubmit(mode: 'unlock' | 'create', password: string)
 
 async function handleClaimRefund(isCol: boolean): Promise<void> {
   if (state.busy) return;
+  state.pendingTradeTx = null;
   state.action = 'claim_refund';
   state.claimIsCol = isCol;
   state.built = null;
@@ -7895,7 +8370,7 @@ function resolveTonConnectDestination(built: BuiltTransaction): {
   }
   if (isDirectPoolAction(built.action)) {
     if (!built.poolAddress) {
-      return { address: null, error: 'IsolatedPool address is missing for claim_refund.' };
+      return { address: null, error: 'Refund destination address is missing.' };
     }
     return { address: built.poolAddress, error: null };
   }
@@ -7923,6 +8398,10 @@ function resolveTonConnectDestination(built: BuiltTransaction): {
 
 async function handleTonConnectSend(): Promise<void> {
   if (state.busy) return;
+  const pendingCheckMarket = currentMarket();
+  if (pendingCheckMarket && isPendingTradeTxDuplicate(tradeCtx(), pendingCheckMarket)) {
+    return;
+  }
   state.signError = null;
   state.buildError = null;
   state.lastTxSent = false;
@@ -7970,6 +8449,13 @@ async function handleTonConnectSend(): Promise<void> {
   }
   const recipientRaw = snapshot.recipientInput.trim() || owner;
   const actors = [owner, recipientRaw];
+  let sentSuccessfully = false;
+  let sentInfo: {
+    marketId: number;
+    action: TradeAction;
+    amountInput: string;
+    amountLabel: string;
+  } | null = null;
   state.busy = tr('Отправка через TON Connect…', 'Sending via TON Connect…');
   render();
   try {
@@ -7996,8 +8482,10 @@ async function handleTonConnectSend(): Promise<void> {
           });
           if (!draftStillMatches(snapshot, 'both')) return;
           if (!prepared.params || prepared.error) {
-            state.signError =
-              prepared.error ?? tr('Некорректные параметры отправки', 'Invalid send parameters');
+            state.signError = humanizePreSignError(
+              tradeCtx(),
+              prepared.error ?? tr('Некорректные параметры отправки', 'Invalid send parameters')
+            );
             return;
           }
           try {
@@ -8007,17 +8495,23 @@ async function handleTonConnectSend(): Promise<void> {
               ...(sendKeystore ? { signatureHeight: sendKeystore.public.height } : {}),
             });
             if (preview.requiresPqSignature && !preview.signed) {
-              state.signError = tr(
-                'Подпишите это PQ-действие ключом WOTS+C перед отправкой через TON Connect.',
-                'Sign this PQ action with the WOTS+C keystore before TON Connect Send.'
+              state.signError = humanizePreSignError(
+                tradeCtx(),
+                tr(
+                  'Подпишите это PQ-действие ключом WOTS+C перед отправкой через TON Connect.',
+                  'Sign this PQ action with the WOTS+C keystore before TON Connect Send.'
+                )
               );
               return;
             }
             built = preview;
           } catch (err) {
-            state.signError = errorMessage(
-              err,
-              tr('Не удалось собрать payload TON Connect', 'Failed to build TON Connect payload')
+            state.signError = humanizePreSignError(
+              tradeCtx(),
+              errorMessage(
+                err,
+                tr('Не удалось собрать payload TON Connect', 'Failed to build TON Connect payload')
+              )
             );
             return;
           }
@@ -8047,8 +8541,11 @@ async function handleTonConnectSend(): Promise<void> {
         }
         const dest = resolveTonConnectDestination(built);
         if (!dest.address) {
-          state.signError =
-            dest.error ?? tr('Некорректный адрес TON Connect.', 'Invalid TON Connect Send destination.');
+          state.signError = humanizePreSignError(
+            tradeCtx(),
+            dest.error ??
+              tr('Некорректный адрес TON Connect.', 'Invalid TON Connect Send destination.')
+          );
           return;
         }
         if (state.mode !== 'demo') {
@@ -8083,6 +8580,37 @@ async function handleTonConnectSend(): Promise<void> {
         }
         try {
           await sendFn(request);
+          const pendingAction: TradeAction = state.action;
+          const pendingAmountInput = state.amountInput;
+          const details = sessionBuiltAmountDetails(built, market, state.exitIsCol);
+          const assetAmount = resolveBuiltAssetAmount(
+            built,
+            market,
+            pendingAmountInput,
+            state.exitIsCol
+          );
+          let amountLabel: string;
+          if (assetAmount !== null && assetAmount > 0n) {
+            amountLabel = `${formatUnitsCompact(assetAmount, details.decimals)} ${details.symbol}`;
+          } else if (pendingAction === 'claim_refund') {
+            const sideSymbol = displayTokenSymbol(
+              state.claimIsCol ? market.colSymbol : market.loanSymbol
+            );
+            amountLabel = tr(`Возврат ${sideSymbol}`, `Refund ${sideSymbol}`);
+          } else {
+            amountLabel = `${pendingAmountInput} ${actionSymbol(market)}`;
+          }
+          const explorerUrlRaw = owner
+            ? tonviewerAddressUrl(explorerNetworkForMode(state.mode), owner)
+            : '';
+          state.pendingTradeTx = {
+            marketId: market.marketId,
+            action: pendingAction,
+            amountInput: pendingAmountInput,
+            amountLabel,
+            sentAtMs: Date.now(),
+            explorerUrl: explorerUrlRaw || null,
+          };
           recordSessionTransaction(built, true);
           state.lastTxSent = true;
           state.built = null;
@@ -8090,9 +8618,13 @@ async function handleTonConnectSend(): Promise<void> {
             `TON Connect Send отправлен (${actionDisplayLabel(built.action)}, рынок #${built.marketId}, сеть ${networkId}).`,
             `TON Connect Send submitted (${built.actionLabel}, market #${built.marketId}, network ${networkId}).`
           );
-          if (typeof ctx.refreshWalletAfterSend === 'function') {
-            await ctx.refreshWalletAfterSend();
-          }
+          sentSuccessfully = true;
+          sentInfo = {
+            marketId: market.marketId,
+            action: pendingAction,
+            amountInput: pendingAmountInput,
+            amountLabel,
+          };
           showToast(
             tr(
               'Отправлено в кошелёк — ожидаем подтверждение сети',
@@ -8100,10 +8632,7 @@ async function handleTonConnectSend(): Promise<void> {
             )
           );
         } catch (err) {
-          state.signError = tr(
-            `TON Connect Send не выполнен: ${errorMessage(err, 'неизвестная ошибка')}`,
-            `TON Connect Send failed: ${errorMessage(err, 'unknown error')}`
-          );
+          state.signError = friendlyWalletError(err, ctx.tr);
           showToast(t('toast_error'));
         }
       }
@@ -8112,23 +8641,32 @@ async function handleTonConnectSend(): Promise<void> {
       abortStaleDraft('both');
       showToast(t('toast_error'));
     } else if (!gate.allowed) {
-      state.signError =
+      state.signError = humanizePreSignError(
+        tradeCtx(),
         gate.error ??
-        tr('KYT-проверка отклонила отправку TON Connect', 'KYT screening refused TON Connect Send');
+          tr('KYT-проверка отклонила отправку TON Connect', 'KYT screening refused TON Connect Send')
+      );
       showToast(t('toast_error'));
     }
   } catch (err) {
     if (!draftSnapshotMatches(snapshot)) {
       abortStaleDraft('both');
     } else {
-      state.signError = tr(
-        `TON Connect Send не выполнен: ${errorMessage(err, 'неизвестная ошибка')}`,
-        `TON Connect Send failed: ${errorMessage(err, 'unknown error')}`
-      );
+      state.signError = friendlyWalletError(err, ctx.tr);
     }
     showToast(t('toast_error'));
   } finally {
     state.busy = null;
+    if (sentSuccessfully) {
+      if (sentInfo && typeof ctx.onTradeTxSent === 'function') {
+        try {
+          ctx.onTradeTxSent(sentInfo);
+        } catch {
+          // Consumer notification is best-effort.
+        }
+      }
+      void ctx.refreshWalletAfterSend?.();
+    }
     render();
   }
 }
@@ -8261,7 +8799,7 @@ export function resolveTonConnectDestinationFor(
   }
   if (isDirectPoolAction(built.action)) {
     if (!built.poolAddress) {
-      return { address: null, error: 'IsolatedPool address is missing for claim_refund.' };
+      return { address: null, error: 'Refund destination address is missing.' };
     }
     return { address: built.poolAddress, error: null };
   }

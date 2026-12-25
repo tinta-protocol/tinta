@@ -97,22 +97,23 @@ export function buildShieldSvg(className?: string): SVGSVGElement {
 }
 
 export function buildChevronSvg(className?: string): SVGSVGElement {
+  const resolvedClass = className
+    ? className.split(/\s+/).includes('ink-chevron')
+      ? className
+      : `ink-chevron ${className}`
+    : 'ink-chevron';
   const attrs: Record<string, string> = {
-    width: '14',
-    height: '14',
-    viewBox: '0 0 16 16',
-    fill: 'none',
+    viewBox: '200 220 680 640',
+    width: '12',
+    height: '12',
+    fill: 'currentColor',
+    class: resolvedClass,
     'aria-hidden': 'true',
   };
-  if (className) attrs.class = className;
   const svg = svgNode('svg', attrs);
   svg.append(
     svgNode('path', {
-      d: 'M4 6L8 10L12 6',
-      stroke: 'currentColor',
-      'stroke-width': '1.5',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
+      d: 'M353.593 322.322 C559.477 553.272 545.616 554.963 557.565 554.963 C571.767 554.963 558.235 555.478 736.637 322.322 C971.816 14.963 817.422 816.501 557.565 827.702 C285.455 839.432 86.714 22.95 353.593 322.322 Z',
     })
   );
   return svg;

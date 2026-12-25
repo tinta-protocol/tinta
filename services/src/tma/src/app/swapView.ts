@@ -20,6 +20,7 @@ import {
 } from '../stonfiClient';
 import {
   drawPoolChart,
+  formatPoolHoverTimestampLabel,
   type PoolChartPoint,
   type PoolChartTimeframe,
 } from '../poolChart';
@@ -31,7 +32,9 @@ import type {
 import type { TonConnectRequest } from '../walletAdapter';
 import { sanitizeAmountInput } from '../sanitize';
 import { buildTokenIcon } from '../tokenIcons';
-import { el, button, setChildren } from './dom';
+import { el, button, buildChevronSvg, setChildren } from './dom';
+import { tonviewerAddressUrl } from './onchainHistory';
+import { friendlyWalletError } from './tradeView';
 import {
   displayPairLabel,
   displayTokenSymbol,
@@ -65,8 +68,9 @@ export interface SwapReceipt {
   kind: 'ok' | 'error';
   title: string;
   detail: string;
-  hash?: string;
-  hashLabel?: string;
+  explorerUrl?: string;
+  explorerLabel?: string;
+  balanceUpdating?: boolean;
   timeSec: number;
 }
 
@@ -82,6 +86,7 @@ export interface SwapViewState {
   quoteRefreshPending?: boolean;
   quoteGeneration: number;
   chartTimeframe: SwapChartTimeframe;
+  chartHoverNormX: number | null;
   receipt: SwapReceipt | null;
   busy: boolean;
 }
@@ -154,6 +159,7 @@ export function createSwapViewState(): SwapViewState {
     quoteRefreshPending: false,
     quoteGeneration: 0,
     chartTimeframe: '7d',
+    chartHoverNormX: null,
     receipt: null,
     busy: false,
   };
@@ -296,10 +302,31 @@ const swapHistoryInFlight = new Map<string, number>();
 let swapHistoryGeneration = 0;
 let swapHistoryRequestSeq = 0;
 
+const SWAP_POST_SEND_REFRESH_DELAYS_MS = [4000, 10000] as const;
+const swapPostSendTimers = new Set<ReturnType<typeof setTimeout>>();
+
+/** Cancels delayed post-send balance refreshes (called on disconnect / reset). */
+export function clearSwapPostSendTimers(): void {
+  for (const timer of swapPostSendTimers) clearTimeout(timer);
+  swapPostSendTimers.clear();
+}
+
+function scheduleSwapPostSendRefresh(ctx: SwapViewContext): void {
+  clearSwapPostSendTimers();
+  for (const delayMs of SWAP_POST_SEND_REFRESH_DELAYS_MS) {
+    const timer = setTimeout(() => {
+      swapPostSendTimers.delete(timer);
+      Promise.resolve(ctx.refreshWalletBalances()).catch(() => undefined);
+    }, delayMs);
+    swapPostSendTimers.add(timer);
+  }
+}
+
 export function resetSwapHistoryCache(): void {
   swapHistoryGeneration += 1;
   swapHistoryCache.clear();
   swapHistoryInFlight.clear();
+  clearSwapPostSendTimers();
 }
 
 function historySeries(result: LivePriceHistoryResult | null): PoolChartPoint[] {
@@ -363,6 +390,36 @@ function clearSwapCanvas(canvas: HTMLCanvasElement): void {
   }
 }
 
+function clearSwapChartHoverReadout(): void {
+  const node = document.getElementById('swapChartHoverReadout');
+  if (!(node instanceof HTMLElement)) return;
+  node.textContent = '';
+  node.hidden = true;
+}
+
+function updateSwapChartHoverReadout(
+  ctx: SwapViewContext,
+  hovered: { point: PoolChartPoint } | null,
+  pair: SwapPairMeta,
+  timeframe: SwapChartTimeframe
+): void {
+  const node = document.getElementById('swapChartHoverReadout');
+  if (!(node instanceof HTMLElement)) return;
+  if (!hovered || !hovered.point || !Number.isFinite(hovered.point.priceUsd)) {
+    node.textContent = '';
+    node.hidden = true;
+    return;
+  }
+  const priceText = formatSwapPairRate(pair.id, hovered.point.priceUsd);
+  const timeText = formatPoolHoverTimestampLabel(
+    hovered.point.timestampSec,
+    timeframe as PoolChartTimeframe,
+    ctx.lang()
+  );
+  node.textContent = `${priceText} · ${timeText}`;
+  node.hidden = false;
+}
+
 export function redrawSwapChart(ctx: SwapViewContext): void {
   if (typeof document === 'undefined') return;
   const canvas = document.getElementById('swapChartCanvas');
@@ -375,6 +432,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (mode === 'demo') {
     updateSwapChartHeader(ctx, 'demo');
     clearSwapCanvas(canvas);
+    clearSwapChartHoverReadout();
     setChartOverlay(
       ctx.tr('Демо-режим', 'Demo mode'),
       ctx.tr(
@@ -468,6 +526,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (series.length < 2) {
     updateSwapChartHeader(ctx, result?.source ?? '—');
     clearSwapCanvas(canvas);
+    clearSwapChartHoverReadout();
     const failed = entry !== undefined && entry.failedAtMs !== undefined;
     if (fetching) {
       setChartOverlay(
@@ -513,6 +572,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     context = null;
   }
   if (!context) {
+    clearSwapChartHoverReadout();
     setChartOverlay(
       ctx.tr('График недоступен', 'Chart unavailable'),
       '',
@@ -521,14 +581,14 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     return;
   }
   if (typeof context.setTransform === 'function') context.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawPoolChart(context, {
+  const drawResult = drawPoolChart(context, {
     width: cssW,
     height: cssH,
     series,
     metric: 'price',
     timeframe: timeframe as PoolChartTimeframe,
     lang: ctx.lang(),
-    hoverNormX: null,
+    hoverNormX: ctx.state.chartHoverNormX,
     colSymbol: displayTokenSymbol(pair.base),
     loanSymbol: displayTokenSymbol(pair.quote),
     lineStyle: 'area',
@@ -541,6 +601,7 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
     quoteUnit: pair.quote === 'USDT' ? '$' : displayTokenSymbol(pair.quote),
   });
   setChartOverlay('', '', false);
+  updateSwapChartHoverReadout(ctx, drawResult.hovered, pair, timeframe);
   updateSwapChartHeader(ctx, result?.source);
 }
 
@@ -566,13 +627,27 @@ function invalidateSwapQuote(ctx: SwapViewContext): void {
   ctx.state.simulationLoading = false;
   ctx.state.quoteStatusNotice = null;
   ctx.state.quoteRefreshPending = false;
+  ctx.state.chartHoverNormX = null;
 }
 
-function quoteErrorText(ctx: SwapViewContext, err: unknown): string {
-  return errorMessage(
-    err,
-    ctx.tr('Не удалось получить котировку STON.fi', 'Failed to fetch STON.fi quote')
-  );
+function sanitizeSwapError(ctx: SwapViewContext, err: unknown, fallback?: string): string {
+  const cleaned = friendlyWalletError(err, ctx.tr);
+  if (
+    !cleaned ||
+    /HTTP\s+\d{3}|from\s+\/api\/v1\/|Request timed out|timed out|Malformed JSON|Unexpected token|Failed to fetch|fetch failed|NetworkError|\{[^}]*\}/i.test(
+      cleaned
+    )
+  ) {
+    return (
+      fallback ??
+      ctx.tr('Не удалось выполнить обмен — попробуйте ещё раз', 'Swap could not be completed — try again')
+    );
+  }
+  return cleaned;
+}
+
+function quoteErrorText(ctx: SwapViewContext, _err: unknown): string {
+  return ctx.tr('Котировка недоступна — попробуйте ещё раз', 'Quote unavailable — try again');
 }
 
 function demoQuotePrice(ctx: SwapViewContext, token: StonFiTokenId): number {
@@ -896,7 +971,7 @@ function isPrimaryCtaEnabled(ctx: SwapViewContext): boolean {
   return Boolean(ctx.state.simulation) && !ctx.state.simulationLoading;
 }
 
-function buildReceiptNode(receipt: SwapReceipt): HTMLElement {
+function buildReceiptNode(ctx: SwapViewContext, receipt: SwapReceipt): HTMLElement {
   const node = el(
     'div',
     receipt.kind === 'error' ? 'banner error swap-receipt' : 'tx-receipt-card swap-receipt'
@@ -904,13 +979,21 @@ function buildReceiptNode(receipt: SwapReceipt): HTMLElement {
   node.id = 'swapReceipt';
   node.append(el('div', 'swap-receipt-title', receipt.title));
   if (receipt.detail) node.append(el('div', 'swap-receipt-detail', receipt.detail));
-  if (receipt.hash) {
-    const row = el('div', 'tx-receipt-row');
-    row.append(
-      el('span', 'muted', receipt.hashLabel ?? 'BOC'),
-      el('span', 'mono', receipt.hash)
+  if (receipt.explorerUrl) {
+    const link = el(
+      'a',
+      'swap-receipt-link',
+      receipt.explorerLabel ?? ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗')
     );
-    node.append(row);
+    link.href = receipt.explorerUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    node.append(link);
+  }
+  if (receipt.balanceUpdating) {
+    node.append(
+      el('div', 'swap-receipt-balance', ctx.tr('Баланс обновляется…', 'Balance updating…'))
+    );
   }
   return node;
 }
@@ -979,7 +1062,7 @@ function updateQuoteDom(ctx: SwapViewContext): void {
 
   const receiptHost = document.getElementById('swapReceiptHost');
   if (receiptHost) {
-    if (state.receipt) setChildren(receiptHost, buildReceiptNode(state.receipt));
+    if (state.receipt) setChildren(receiptHost, buildReceiptNode(ctx, state.receipt));
     else setChildren(receiptHost);
   }
 }
@@ -1235,16 +1318,16 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
       ctx.showToast(ctx.tr('Ошибка сети', 'Network mismatch'));
       return { ok: false, error: message, blocked: 'chain' };
     }
-    const sent = await sendTransaction(request);
-    const boc =
-      sent && typeof sent === 'object' && typeof sent.boc === 'string' && sent.boc.length > 0
-        ? sent.boc
-        : null;
+    await sendTransaction(request);
+    const explorerUrl = tonviewerAddressUrl('mainnet', userWalletAddress);
     state.receipt = {
       kind: 'ok',
-      title: ctx.tr('Обмен отправлен', 'Swap submitted'),
+      title: ctx.tr('Обмен отправлен', 'Swap sent'),
       detail: receiptDetail(simulation),
-      ...(boc ? { hash: `${boc.slice(0, 24)}…`, hashLabel: 'BOC' } : {}),
+      ...(explorerUrl
+        ? { explorerUrl, explorerLabel: ctx.tr('Открыть в Tonviewer ↗', 'View on Tonviewer ↗') }
+        : {}),
+      balanceUpdating: true,
       timeSec: Math.floor(Date.now() / 1000),
     };
     state.offerInput = '';
@@ -1253,15 +1336,20 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     state.quoteStatusNotice = null;
     state.quoteRefreshPending = false;
     state.quoteGeneration += 1;
-    ctx.showToast(ctx.tr('Транзакция отправлена ✓', 'Transaction submitted ✓'));
-    await ctx.refreshWalletBalances();
+    ctx.showToast(ctx.tr('Обмен отправлен', 'Swap sent'));
+    scheduleSwapPostSendRefresh(ctx);
+    try {
+      await ctx.refreshWalletBalances();
+    } catch {
+      // Delayed refreshes below recover the balance once the tx settles.
+    }
     return { ok: true };
   } catch (err) {
     if (isStaleStonFiQuoteError(err)) {
       triggerStaleSwapQuoteRefresh(ctx);
       return { ok: false, error: 'quote_expired', blocked: 'simulation' };
     }
-    const detail = errorMessage(err, ctx.tr('Неизвестная ошибка', 'Unknown error'));
+    const detail = sanitizeSwapError(ctx, err);
     state.receipt = {
       kind: 'error',
       title: ctx.tr('Обмен не выполнен', 'Swap failed'),
@@ -1327,6 +1415,7 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
     pill.addEventListener('click', () => {
       if (state.chartTimeframe === tf.id) return;
       state.chartTimeframe = tf.id;
+      state.chartHoverNormX = null;
       ctx.rerender();
     });
     tfPills.append(pill);
@@ -1344,9 +1433,12 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
     formatSwapPairRate(pair.id, liveRate)
   );
   rateEl.id = 'swapChartLiveRate';
+  const hoverReadout = el('span', 'swap-chart-hover-readout mono', '');
+  hoverReadout.id = 'swapChartHoverReadout';
+  hoverReadout.hidden = true;
   const sourceTag = el('span', 'chart-source-tag', 'TonAPI / DeFiLlama');
   sourceTag.id = 'swapChartSource';
-  readout.append(pairLabel, rateEl, sourceTag);
+  readout.append(pairLabel, rateEl, hoverReadout, sourceTag);
   card.append(readout);
 
   const wrap = el('div', 'pool-chart-wrap swap-chart-wrap');
@@ -1365,6 +1457,131 @@ function buildSwapChartCard(ctx: SwapViewContext): HTMLElement {
   wrap.append(canvas, overlay);
   card.append(wrap);
 
+  const TOUCH_PAN_INTENT_PX = 6;
+  let pointerDrag: {
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    active: boolean;
+    captured: boolean;
+  } | null = null;
+  const pointerNormX = (clientX: number): number | null => {
+    if (typeof canvas.getBoundingClientRect === 'function') {
+      const rect = canvas.getBoundingClientRect();
+      if (rect && rect.width > 0) {
+        return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      }
+    }
+    if (typeof canvas.width === 'number' && canvas.width > 0) {
+      return Math.max(0, Math.min(1, clientX / canvas.width));
+    }
+    return null;
+  };
+  const setHoverNormX = (normX: number | null): void => {
+    if (ctx.state.chartHoverNormX === normX) return;
+    ctx.state.chartHoverNormX = normX;
+    redrawSwapChart(ctx);
+  };
+  const capturePointer = (pointerId: number): void => {
+    if (typeof canvas.setPointerCapture === 'function') {
+      try {
+        canvas.setPointerCapture(pointerId);
+      } catch {
+        // Pointer capture can be unavailable in synthetic events.
+      }
+    }
+  };
+  const releasePointer = (pointerId: number, captured: boolean): void => {
+    if (captured && typeof canvas.releasePointerCapture === 'function') {
+      try {
+        canvas.releasePointerCapture(pointerId);
+      } catch {
+        // Pointer capture may already be released.
+      }
+    }
+  };
+  canvas.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && typeof event.button === 'number' && event.button !== 0) {
+      return;
+    }
+    const normX = pointerNormX(event.clientX);
+    if (normX === null) return;
+    const touchLike = event.pointerType === 'touch' || event.pointerType === 'pen';
+    pointerDrag = {
+      pointerId: event.pointerId,
+      pointerType: event.pointerType || 'mouse',
+      startX: event.clientX,
+      startY: typeof event.clientY === 'number' ? event.clientY : 0,
+      active: !touchLike,
+      captured: false,
+    };
+    if (touchLike) {
+      // Touch tap immediately shows price + timestamp at that x.
+      setHoverNormX(normX);
+    } else {
+      pointerDrag.captured = true;
+      capturePointer(event.pointerId);
+      setHoverNormX(normX);
+    }
+  });
+  canvas.addEventListener(
+    'pointermove',
+    (event) => {
+      const normX = pointerNormX(event.clientX);
+      if (normX === null) return;
+      if (pointerDrag && event.pointerId === pointerDrag.pointerId) {
+        if (!pointerDrag.active) {
+          const dx = event.clientX - pointerDrag.startX;
+          const dy =
+            (typeof event.clientY === 'number' ? event.clientY : 0) - pointerDrag.startY;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          if (absDx < TOUCH_PAN_INTENT_PX && absDy < TOUCH_PAN_INTENT_PX) {
+            setHoverNormX(normX);
+            return;
+          }
+          if (absDy >= absDx) {
+            // Vertical swipe belongs to page scrolling; clear the crosshair.
+            pointerDrag = null;
+            setHoverNormX(null);
+            return;
+          }
+          pointerDrag.active = true;
+          if (!pointerDrag.captured) {
+            pointerDrag.captured = true;
+            capturePointer(event.pointerId);
+          }
+        }
+        if (event.cancelable) event.preventDefault();
+        setHoverNormX(normX);
+        return;
+      }
+      if (pointerDrag || event.pointerType === 'touch') return;
+      setHoverNormX(normX);
+    },
+    { passive: false }
+  );
+  const endPointerDrag = (event: PointerEvent, cancelled: boolean): void => {
+    if (!pointerDrag) return;
+    if (typeof event.pointerId === 'number' && event.pointerId !== pointerDrag.pointerId) {
+      return;
+    }
+    const captured = pointerDrag.captured;
+    const pointerId = pointerDrag.pointerId;
+    const wasTouch = pointerDrag.pointerType === 'touch' || pointerDrag.pointerType === 'pen';
+    pointerDrag = null;
+    releasePointer(pointerId, captured);
+    if (wasTouch || cancelled) setHoverNormX(null);
+  };
+  canvas.addEventListener('pointerup', (event) => endPointerDrag(event, false));
+  canvas.addEventListener('pointercancel', (event) => endPointerDrag(event, true));
+  canvas.addEventListener('pointerleave', () => {
+    if (pointerDrag) return;
+    if (ctx.state.chartHoverNormX === null) return;
+    setHoverNormX(null);
+  });
+
   return card;
 }
 
@@ -1379,7 +1596,8 @@ function buildTokenPill(
   pill.setAttribute('aria-pressed', active ? 'true' : 'false');
   pill.append(
     buildTokenIcon(tokenIconSymbol(token), 'swap-token-icon', true),
-    el('span', undefined, displayTokenSymbol(token))
+    el('span', undefined, displayTokenSymbol(token)),
+    buildChevronSvg('ink-chevron')
   );
   pill.addEventListener('click', () => selectSwapToken(ctx, side, token));
   return pill;
@@ -1533,17 +1751,18 @@ function buildSlippageRow(ctx: SwapViewContext): HTMLElement {
 }
 
 function buildSwapTestnetNotice(ctx: SwapViewContext): HTMLElement {
-  const notice = el('div', 'banner error swap-network-notice');
+  const notice = el('div', 'swap-testnet-notice');
   notice.id = 'swapTestnetNotice';
+  notice.setAttribute('role', 'note');
   notice.append(
     el(
       'div',
-      'banner-title',
+      'swap-testnet-title',
       ctx.tr('Обмен STON.fi работает только в Mainnet', 'STON.fi swaps operate on Mainnet only')
     ),
     el(
       'div',
-      'banner-copy',
+      'swap-testnet-copy',
       ctx.tr(
         'Транзакции STON.fi Router недоступны в Testnet. Переключите сеть приложения на Mainnet, чтобы обменивать токены.',
         'STON.fi Router transactions are unavailable on Testnet. Switch the app network to Mainnet to swap tokens.'
@@ -1552,7 +1771,7 @@ function buildSwapTestnetNotice(ctx: SwapViewContext): HTMLElement {
   );
   const switchBtn = button(
     ctx.tr('Переключить на Mainnet', 'Switch to Mainnet'),
-    'btn-glass sm',
+    'btn sm',
     'swapSwitchMainnetBtn'
   );
   switchBtn.addEventListener('click', () => ctx.switchNetworkMode?.('mainnet'));
@@ -1624,7 +1843,7 @@ function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
 
   const receiptHost = el('div', 'swap-receipt-host');
   receiptHost.id = 'swapReceiptHost';
-  if (state.receipt) receiptHost.append(buildReceiptNode(state.receipt));
+  if (state.receipt) receiptHost.append(buildReceiptNode(ctx, state.receipt));
   ticket.append(receiptHost);
 
   const cta = button(

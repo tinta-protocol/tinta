@@ -4,6 +4,7 @@ import {
   computeMarketMetrics,
   DEMO_MARKETS,
   resolveOracleFreshness,
+  type MarketTelemetry,
 } from '../src/tma/src/apiClient';
 import {
   clearLivePricesCache,
@@ -12,10 +13,12 @@ import {
   type LivePriceHistoryResult,
 } from '../src/tma/src/livePrices';
 import {
+  drawMiniSparkline,
   drawPoolChart,
   type PoolChartDrawOptions,
   type PoolChartPoint,
 } from '../src/tma/src/poolChart';
+import { drawMarketSparklines, type MarketsViewContext } from '../src/tma/src/app/marketsView';
 import {
   buildSwapPage,
   createSwapViewState,
@@ -27,9 +30,11 @@ import {
 } from '../src/tma/src/app/swapView';
 import {
   buildExchangeBottomCard,
+  buildExchangeChartCard,
   createMarketDataHelpers,
   poolChartSourceText,
   priceSeriesForChart,
+  redrawExchangeChart,
   type TradeViewContext,
 } from '../src/tma/src/app/tradeView';
 import {
@@ -1462,5 +1467,291 @@ describe('ChartsAndSwapFixes: onchainHistory', () => {
         fetchImpl: rejectingFetch,
       })
     ).resolves.toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 8: consumer UX, Retina sparklines and mobile touch chart scrubbing
+// ---------------------------------------------------------------------------
+
+describe('ChartsAndSwapFixes: Wave 8 regressions', () => {
+  function makeTradeTouchCtx(): TradeViewContext {
+    const market = DEMO_MARKETS[0]!;
+    const state: any = {
+      lang: 'en',
+      mode: 'demo',
+      route: 'trade',
+      selectedMarketId: market.marketId,
+      action: 'supply',
+      amountInput: '',
+      exitIsCol: true,
+      claimIsCol: true,
+      oneClickDepositCol: false,
+      built: null,
+      buildError: null,
+      signError: null,
+      busy: null,
+      chartMetric: 'price',
+      chartTimeframe: '7d',
+      chartLineStyle: 'line',
+      chartLogScale: false,
+      chartShowVolume: true,
+      chartShowGrid: true,
+      chartShowLastLine: true,
+      chartShowMa7: false,
+      chartShowEma20: false,
+      chartOpenPopover: null,
+      chartViewStart: null,
+      chartViewEnd: null,
+      chartHoverNormX: null,
+      livePrices: null,
+      livePriceHistory: {},
+      realPoolHistory: {},
+      sessionFlowsUsd: {},
+      walletBalances: null,
+      account: null,
+      terminalMoreOpen: false,
+      pairDropdownOpen: false,
+    };
+    const ctx: any = {
+      state,
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      currentMarket: () => market,
+      currentMetrics: (m: MarketTelemetry) => computeMarketMetrics(m),
+      resolveActivePositionRecord: () => null,
+      resolveSelectedPoolAddress: () => null,
+      walletAddressRaw: () => null,
+      walletMode: null,
+      walletSendTransaction: null,
+      walletConnectedChain: () => null,
+      currentNetworkId: () => -239,
+      showToast: () => undefined,
+      rerender: () => undefined,
+      onOpenSettings: () => undefined,
+      onChartModeSelect: () => undefined,
+      onTimeframeSelect: () => undefined,
+      onChartPopoverToggle: () => undefined,
+      onChartLineStyleSelect: () => undefined,
+      onChartOptionToggle: () => undefined,
+      onChartResetView: () => undefined,
+      onPairDropdownToggle: () => undefined,
+      onOpenTrade: () => undefined,
+      sortedMarkets: () => [market],
+    };
+    return ctx as TradeViewContext;
+  }
+
+  function touchEvent(
+    type: string,
+    clientX: number,
+    clientY: number
+  ): {
+    type: string;
+    pointerId: number;
+    pointerType: string;
+    clientX: number;
+    clientY: number;
+    button: number;
+    cancelable: boolean;
+    preventDefault: jest.Mock;
+    stopPropagation: jest.Mock;
+  } {
+    return {
+      type,
+      pointerId: 7,
+      pointerType: 'touch',
+      clientX,
+      clientY,
+      button: 0,
+      cancelable: true,
+      preventDefault: jest.fn(),
+      stopPropagation: jest.fn(),
+    };
+  }
+
+  it('poolChart: drawMiniSparkline downsamples 168 7-day points while preserving start/end trend', () => {
+    const ascending = createRecordingChartContext();
+    const up = Array.from({ length: 168 }, (_, i) => 1 + i);
+    expect(() => drawMiniSparkline(ascending.ctx, 76, 24, up)).not.toThrow();
+    expect(ascending.calls.strokes).toHaveLength(1);
+    const upPath = ascending.calls.strokes[0]!.path;
+    expect(upPath.length).toBeGreaterThanOrEqual(40);
+    expect(upPath.length).toBeLessThanOrEqual(48);
+    expect(upPath.length).toBeLessThan(168);
+    const upFirst = upPath[0]!;
+    const upLast = upPath[upPath.length - 1]!;
+    expect(Number.isFinite(Number(upFirst.y))).toBe(true);
+    expect(Number.isFinite(Number(upLast.y))).toBe(true);
+    // Rising series: first (minimum) sits below the last (maximum) on canvas.
+    expect(Number(upLast.y)).toBeLessThan(Number(upFirst.y));
+
+    const descending = createRecordingChartContext();
+    const down = Array.from({ length: 168 }, (_, i) => 168 - i);
+    expect(() => drawMiniSparkline(descending.ctx, 76, 24, down, false)).not.toThrow();
+    const downPath = descending.calls.strokes[0]!.path;
+    expect(downPath.length).toBeLessThanOrEqual(48);
+    expect(Number(downPath[downPath.length - 1]!.y)).toBeGreaterThan(
+      Number(downPath[0]!.y)
+    );
+  });
+
+  it('marketsView: drawMarketSparklines scales backing store by DPR 3 and sets transform', () => {
+    const recording = createRecordingChartContext();
+    const transforms: number[][] = [];
+    (recording.ctx as unknown as { setTransform: (...args: number[]) => void }).setTransform =
+      (...args: number[]) => {
+        transforms.push(args);
+      };
+    const canvas = new FakeCanvas();
+    canvas.chartContext = recording;
+    canvas.dataset.sparkMarket = '0';
+    const rect = { x: 0, y: 0, left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 };
+    canvas.getBoundingClientRect = () => rect;
+    const g = globalThis as any;
+    const prevDoc = g.document;
+    const prevWin = g.window;
+    try {
+      g.document = { querySelectorAll: () => [canvas] };
+      g.window = { ...(prevWin && typeof prevWin === 'object' ? prevWin : {}), devicePixelRatio: 3 };
+      const history = makeLiveHistory('7d', [
+        [1_766_260_000, 5],
+        [1_766_260_600, 5.2],
+      ]);
+      const ctx = {
+        state: { mode: 'mainnet', livePriceHistory: { '0:7d': history } },
+        sortedMarkets: () => [DEMO_MARKETS[0]!],
+        ensureSparklineHistory: jest.fn(),
+      } as unknown as MarketsViewContext;
+      drawMarketSparklines(ctx);
+      expect(canvas.width).toBe(360);
+      expect(canvas.height).toBe(96);
+      expect(transforms).toContainEqual([3, 0, 0, 3, 0, 0]);
+      expect(canvas.dataset.sparkState).toBe('ready');
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+      if (prevWin === undefined) delete g.window;
+      else g.window = prevWin;
+    }
+  });
+
+  it('swapView: receipt renders a Tonviewer link and no raw BOC payload', () => {
+    const dom = installFakeDom();
+    try {
+      const state = createSwapViewState();
+      state.receipt = {
+        kind: 'ok',
+        title: 'Swap sent',
+        detail: '1 GRAM → 5 USDT',
+        explorerUrl: 'https://tonviewer.com/EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c',
+        explorerLabel: 'View on Tonviewer ↗',
+        balanceUpdating: true,
+        timeSec: 1_766_260_000,
+      };
+      const ctx = makeSwapCtx(state, 'mainnet', jest.fn(async () => null));
+      const [page] = buildSwapPage(ctx);
+      const receipt = findById(page, 'swapReceipt');
+      expect(receipt).not.toBeNull();
+      const receiptText = collectText(receipt);
+      expect(receiptText).toContain('View on Tonviewer');
+      expect(receiptText).not.toMatch(/BOC|boc/i);
+      const findLink = (node: unknown): FakeNode | null => {
+        if (!node || typeof node === 'string') return null;
+        const n = node as FakeNode;
+        if (n.tagName === 'A' && n.className.includes('swap-receipt-link')) return n;
+        for (const child of n.children ?? []) {
+          const found = findLink(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      const link = findLink(receipt);
+      expect(link).not.toBeNull();
+      expect(link!.href).toBe(state.receipt.explorerUrl);
+      expect(link!.target).toBe('_blank');
+      expect(link!.rel).toBe('noopener noreferrer');
+    } finally {
+      dom.restore();
+    }
+    const swapSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/swapView.ts'),
+      'utf8'
+    );
+    expect(swapSrc).toContain('tonviewerAddressUrl');
+    expect(swapSrc).not.toContain('hashLabel');
+    expect(swapSrc).not.toContain("'BOC'");
+  });
+
+  it('tradeView: mobile touch drag scrubs #poolExchangeCanvas horizontally and preserves vertical scroll', () => {
+    const dom = installFakeDom();
+    try {
+      const market = DEMO_MARKETS[0]!;
+      const ctx = makeTradeTouchCtx();
+      const card = buildExchangeChartCard(ctx, market);
+      const canvas = findById(card, 'poolExchangeCanvas') as FakeCanvas | null;
+      expect(canvas).not.toBeNull();
+      dom.elements.set('poolExchangeCanvas', canvas!);
+      const wrap = findById(card, 'poolChartWrap');
+      if (wrap) dom.elements.set('poolChartWrap', wrap);
+      redrawExchangeChart(ctx);
+
+      // Horizontal drag when unzoomed updates chartHoverNormX.
+      canvas!.dispatch('pointerdown', touchEvent('pointerdown', 100, 100));
+      expect(ctx.state.chartHoverNormX).not.toBeNull();
+      const initialHover = ctx.state.chartHoverNormX;
+      const horizontal = touchEvent('pointermove', 180, 100);
+      canvas!.dispatch('pointermove', horizontal);
+      expect(horizontal.preventDefault).toHaveBeenCalled();
+      expect(ctx.state.chartHoverNormX).not.toBeNull();
+      expect(ctx.state.chartHoverNormX).not.toBe(initialHover);
+
+      // pointerup clears the hover crosshair.
+      canvas!.dispatch('pointerup', touchEvent('pointerup', 180, 100));
+      expect(ctx.state.chartHoverNormX).toBeNull();
+
+      // Vertical swipe is left to page scrolling and clears hover.
+      canvas!.dispatch('pointerdown', touchEvent('pointerdown', 100, 100));
+      expect(ctx.state.chartHoverNormX).not.toBeNull();
+      const vertical = touchEvent('pointermove', 102, 150);
+      canvas!.dispatch('pointermove', vertical);
+      expect(vertical.preventDefault).not.toHaveBeenCalled();
+      expect(ctx.state.chartHoverNormX).toBeNull();
+    } finally {
+      dom.restore();
+    }
+  });
+
+  it('swapView: mobile touch drag scrubs #swapChartCanvas horizontally and preserves vertical scroll', () => {
+    const dom = installSwapChartDom();
+    try {
+      const state = createSwapViewState();
+      const ctx = makeSwapCtx(state, 'demo', jest.fn(async () => null));
+      const [page] = buildSwapPage(ctx);
+      const canvas = findById(page, 'swapChartCanvas') as FakeCanvas | null;
+      expect(canvas).not.toBeNull();
+      dom.elements.set('swapChartCanvas', canvas!);
+
+      canvas!.dispatch('pointerdown', touchEvent('pointerdown', 100, 100));
+      expect(state.chartHoverNormX).not.toBeNull();
+      const initialHover = state.chartHoverNormX;
+      const horizontal = touchEvent('pointermove', 180, 100);
+      canvas!.dispatch('pointermove', horizontal);
+      expect(horizontal.preventDefault).toHaveBeenCalled();
+      expect(state.chartHoverNormX).not.toBeNull();
+      expect(state.chartHoverNormX).not.toBe(initialHover);
+
+      canvas!.dispatch('pointerup', touchEvent('pointerup', 180, 100));
+      expect(state.chartHoverNormX).toBeNull();
+
+      canvas!.dispatch('pointerdown', touchEvent('pointerdown', 100, 100));
+      expect(state.chartHoverNormX).not.toBeNull();
+      const vertical = touchEvent('pointermove', 102, 150);
+      canvas!.dispatch('pointermove', vertical);
+      expect(vertical.preventDefault).not.toHaveBeenCalled();
+      expect(state.chartHoverNormX).toBeNull();
+    } finally {
+      dom.restore();
+    }
   });
 });

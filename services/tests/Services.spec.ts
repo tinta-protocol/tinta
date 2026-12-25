@@ -292,6 +292,7 @@ import {
   activatePqKeyOnChain,
   buildPosInitPrompt,
   buildTerminalBuilderCard,
+  checkAmountAgainstAvailableBalance,
   createTradeActions,
   ensureLivePriceHistory,
   evaluatePosInitRequirement,
@@ -343,6 +344,7 @@ import {
   type StonFiSwapSimulation,
 } from '../src/tma/src/stonfiClient';
 import { I18N, localizeActionLabel } from '../src/tma/src/app/i18n';
+import { buildChevronSvg } from '../src/tma/src/app/dom';
 import {
   applyLocalTestAction,
   computeLiquidationMetrics,
@@ -16176,5 +16178,525 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
     expect(appMain).toContain('verifyPosInitOnChain');
     expect(appMain).toContain('fetchOnchainPqState');
     expect(appMain).toContain('Quantum Key activated');
+  });
+});
+
+describe('Wave 8 consumer UX, wallet pending state & production network switcher', () => {
+  const tmaRoot = path.resolve(__dirname, '../src/tma');
+  class FakeTextNode {
+    constructor(readonly text: string) {}
+  }
+  class FakeElement {
+    id = '';
+    className = '';
+    textContent = '';
+    disabled = false;
+    type = '';
+    title = '';
+    href = '';
+    target = '';
+    rel = '';
+    value = '';
+    hidden = false;
+    dataset: Record<string, string> = {};
+    children: Array<FakeElement | FakeTextNode | string> = [];
+    private attributes = new Map<string, string>();
+    private listeners = new Map<string, Array<(event: any) => void>>();
+    tagName: string;
+    classList = {
+      add: (cls: string): void => {
+        if (!this.className.split(/\s+/).includes(cls)) {
+          this.className = `${this.className} ${cls}`.trim();
+        }
+      },
+      remove: (cls: string): void => {
+        this.className = this.className
+          .split(/\s+/)
+          .filter((c) => c && c !== cls)
+          .join(' ');
+      },
+      contains: (cls: string): boolean => this.className.split(/\s+/).includes(cls),
+    };
+    constructor(tag: string, className = '', text = '') {
+      this.tagName = tag.toUpperCase();
+      this.className = className;
+      this.textContent = text;
+    }
+    get firstChild(): FakeElement | FakeTextNode | string | null {
+      return this.children.length > 0 ? this.children[0]! : null;
+    }
+    append(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+      for (const node of nodes) {
+        if (node === null || node === undefined || node === false) continue;
+        this.children.push(node);
+      }
+    }
+    appendChild(node: FakeElement | FakeTextNode | string): unknown {
+      this.children.push(node);
+      return node;
+    }
+    removeChild(node: FakeElement | FakeTextNode | string): unknown {
+      const index = this.children.indexOf(node);
+      if (index >= 0) this.children.splice(index, 1);
+      return node;
+    }
+    replaceChildren(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null;
+    }
+    addEventListener(type: string, fn: (event: any) => void): void {
+      const current = this.listeners.get(type) ?? [];
+      current.push(fn);
+      this.listeners.set(type, current);
+    }
+    dispatch(type: string, event: any): void {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
+    }
+    click(): void {
+      if (this.disabled) return;
+      this.dispatch('click', {
+        type: 'click',
+        target: this,
+        currentTarget: this,
+        preventDefault(): void {},
+        stopPropagation(): void {},
+      });
+    }
+  }
+
+  const withFakeDom = <T>(fn: () => T): T => {
+    const previousDocument = (globalThis as { document?: unknown }).document;
+    const previousHtml = {
+      HTMLElement: (globalThis as any).HTMLElement,
+      HTMLInputElement: (globalThis as any).HTMLInputElement,
+      HTMLButtonElement: (globalThis as any).HTMLButtonElement,
+      HTMLAnchorElement: (globalThis as any).HTMLAnchorElement,
+    };
+    const body = new FakeElement('body');
+    const createElement = (tag: string): FakeElement => new FakeElement(tag);
+    (globalThis as any).document = {
+      body,
+      createElement,
+      createElementNS: (_ns: string, tag: string) => createElement(tag),
+      createTextNode: (text: string) => new FakeTextNode(text),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    (globalThis as any).HTMLElement = FakeElement;
+    (globalThis as any).HTMLInputElement = FakeElement;
+    (globalThis as any).HTMLButtonElement = FakeElement;
+    (globalThis as any).HTMLAnchorElement = FakeElement;
+    try {
+      return fn();
+    } finally {
+      if (previousDocument === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = previousDocument;
+      for (const [key, value] of Object.entries(previousHtml)) {
+        if (value === undefined) delete (globalThis as any)[key];
+        else (globalThis as any)[key] = value;
+      }
+    }
+  };
+
+  const walk = (node: unknown, out: unknown[] = []): unknown[] => {
+    out.push(node);
+    if (node instanceof FakeElement) {
+      for (const child of node.children) walk(child, out);
+    }
+    return out;
+  };
+  const collectText = (node: unknown): string => {
+    if (node instanceof FakeTextNode) return node.text;
+    if (typeof node === 'string') return node;
+    if (node instanceof FakeElement) {
+      let out = node.textContent ?? '';
+      for (const child of node.children) out += collectText(child);
+      return out;
+    }
+    return '';
+  };
+  const byId = (root: unknown, id: string): FakeElement | null => {
+    for (const node of walk(root)) {
+      if (node instanceof FakeElement && node.id === id) return node;
+    }
+    return null;
+  };
+
+  it('dom: buildChevronSvg uses gl.svg calligraphic path with single ink-chevron class', () => {
+    withFakeDom(() => {
+      const svg = buildChevronSvg() as unknown as FakeElement;
+      expect(svg.getAttribute('viewBox')).toBe('200 220 680 640');
+      expect(svg.getAttribute('fill')).toBe('currentColor');
+      expect(svg.getAttribute('class')).toBe('ink-chevron');
+      const nodes = walk(svg).filter((node): node is FakeElement => node instanceof FakeElement);
+      expect(nodes.some((node) => node.tagName === 'STYLE')).toBe(false);
+      expect(svg.children.filter((child) => child instanceof FakeElement)).toHaveLength(1);
+      const chevronPath = svg.children[0] as FakeElement;
+      expect(chevronPath.tagName).toBe('PATH');
+      const d = chevronPath.getAttribute('d') ?? '';
+      expect(d).toMatch(/^M353\.593 322\.322 C559\.477 553\.272/);
+      expect(d).toContain('C971.816 14.963 817.422 816.501 557.565 827.702');
+      expect(d.endsWith('Z')).toBe(true);
+      expect(d.length).toBeGreaterThan(150);
+
+      expect((buildChevronSvg('ink-chevron') as unknown as FakeElement).getAttribute('class')).toBe(
+        'ink-chevron'
+      );
+      expect(
+        (buildChevronSvg('foo ink-chevron bar') as unknown as FakeElement).getAttribute('class')
+      ).toBe('foo ink-chevron bar');
+      expect((buildChevronSvg('pair-chevron') as unknown as FakeElement).getAttribute('class')).toBe(
+        'ink-chevron pair-chevron'
+      );
+      const domSrc = fs.readFileSync(path.join(tmaRoot, 'src/app/dom.ts'), 'utf8');
+      expect(domSrc).not.toContain('<style');
+      expect(domSrc).not.toContain('200 220 680 640" fill="none');
+    });
+  });
+
+  function makeBalanceCtx(overrides: Record<string, unknown> = {}) {
+    const market = DEMO_MARKETS[0]!;
+    const state: any = {
+      lang: 'en',
+      mode: 'mainnet',
+      route: 'trade',
+      selectedMarketId: market.marketId,
+      action: 'supply',
+      amountInput: '150',
+      exitIsCol: true,
+      claimIsCol: true,
+      oneClickDepositCol: false,
+      livePrices: {
+        TON: { priceUsd: 5 },
+        tsTON: { priceUsd: 5.5 },
+        USDT: { priceUsd: 1 },
+      },
+      livePriceHistory: {},
+      realPoolHistory: {},
+      walletBalances: {
+        address: '0:abc',
+        ton: 10,
+        usdt: 100,
+        tston: 0,
+        source: 'tonapi',
+        fetchedAtSec: 1,
+      },
+      account: null,
+      pendingTradeTx: null,
+      ...overrides,
+    };
+    const ctx: any = {
+      state,
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      currentMarket: () => market,
+      currentMetrics: (m: any) => computeMarketMetrics(m),
+      resolveActivePositionRecord: () => null,
+      walletAddressRaw: () => '0:abc',
+      sortedMarkets: () => [market],
+    };
+    return ctx as TradeViewContext;
+  }
+
+  it('tradeView: checkAmountAgainstAvailableBalance blocks over-balance, allows valid, skips claim/loading', () => {
+    const market = DEMO_MARKETS[0]!;
+    const over = checkAmountAgainstAvailableBalance(makeBalanceCtx(), market);
+    expect(over.insufficient).toBe(true);
+    expect(over.availableText).toContain('USDT');
+    expect(over.message).toContain('Insufficient USDT balance');
+
+    const atLimit = checkAmountAgainstAvailableBalance(
+      makeBalanceCtx({ amountInput: '100' }),
+      market
+    );
+    expect(atLimit.insufficient).toBe(false);
+    expect(atLimit.message).toBeNull();
+
+    const valid = checkAmountAgainstAvailableBalance(
+      makeBalanceCtx({ amountInput: '42.5' }),
+      market
+    );
+    expect(valid.insufficient).toBe(false);
+
+    const claim = checkAmountAgainstAvailableBalance(
+      makeBalanceCtx({ action: 'claim_refund', amountInput: '999999', walletBalances: null }),
+      market
+    );
+    expect(claim.insufficient).toBe(false);
+
+    const loading = checkAmountAgainstAvailableBalance(
+      makeBalanceCtx({ walletBalances: null }),
+      market
+    );
+    expect(loading.insufficient).toBe(false);
+
+    const missing = checkAmountAgainstAvailableBalance(
+      makeBalanceCtx({ walletBalances: undefined }),
+      market
+    );
+    expect(missing.insufficient).toBe(false);
+  });
+
+  function makeBuilderCtx(
+    overrides: Record<string, unknown> = {},
+    extraCtx: Record<string, unknown> = {}
+  ): TradeViewContext {
+    const market = DEMO_MARKETS[0]!;
+    const state: any = {
+      lang: 'en',
+      mode: 'demo',
+      route: 'trade',
+      selectedMarketId: market.marketId,
+      action: 'supply',
+      amountInput: '100',
+      exitIsCol: true,
+      claimIsCol: true,
+      oneClickDepositCol: false,
+      built: null,
+      buildError: null,
+      signError: null,
+      busy: null,
+      inlinePqPrompt: false,
+      unlockedKeystore: null,
+      openPanels: new Set<string>(),
+      terminalMoreOpen: false,
+      kytScreening: null,
+      livePrices: null,
+      livePriceHistory: {},
+      realPoolHistory: {},
+      walletBalances: null,
+      guardInput: '',
+      recipientInput: '',
+      poolAddressInput: '',
+      userPositionAddressInput: '',
+      userJettonWalletAddressInput: '',
+      wtonMasterInput: '',
+      priceDropPct: 0,
+      wasmStatus: 'WASM ready (real aegis_pq_wasm.wasm)',
+      localTestApplied: false,
+      lastTxSent: false,
+      account: null,
+      pendingTradeTx: null,
+      ...overrides,
+    };
+    return {
+      state,
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      currentMarket: () => market,
+      currentMetrics: (m: any) => computeMarketMetrics(m),
+      sortedMarkets: () => [market],
+      resolveActivePositionRecord: () => null,
+      resolveSelectedPoolAddress: () => null,
+      walletAddressRaw: () => null,
+      walletMode: null,
+      walletSendTransaction: null,
+      walletConnectedChain: () => null,
+      currentNetworkId: () => -239,
+      showToast: () => undefined,
+      rerender: jest.fn(),
+      onOpenSettings: () => undefined,
+      cancelPendingWalletTx: () => undefined,
+      devModeAvailable: () => false,
+      nextOpId: () => 1n,
+      keystoreVault: null,
+      actionDisplayLabel: (action: string) => localizeActionLabel('en', action),
+      invalidateDraft: jest.fn(),
+      presetAmountFor: () => '',
+      modalMaxAmount: () => '',
+      primaryActionLabel: () => 'Supply',
+      onPrimaryAction: () => undefined,
+      onTxHistoryLink: () => undefined,
+      onResetDraft: () => undefined,
+      onPanelToggle: () => undefined,
+      onMoreToggle: () => undefined,
+      onActionSelect: () => undefined,
+      onDismissPendingTradeTx: () => undefined,
+      ...extraCtx,
+    } as unknown as TradeViewContext;
+  }
+
+  it('tradeView: PendingTradeTx anti-double-submit blocks within 15s, expires, and clears on edit/dismiss', () => {
+    withFakeDom(() => {
+      const pending: {
+        marketId: number;
+        action: 'supply';
+        amountInput: string;
+        amountLabel: string;
+        sentAtMs: number;
+        explorerUrl: string;
+      } = {
+        marketId: 0,
+        action: 'supply',
+        amountInput: '100',
+        amountLabel: '100 USDT',
+        sentAtMs: Date.now(),
+        explorerUrl: 'https://tonviewer.com/abc',
+      };
+      const onDismiss = jest.fn();
+      const ctx = makeBuilderCtx({ pendingTradeTx: { ...pending } });
+      (ctx as any).onDismissPendingTradeTx = () => {
+        ctx.state.pendingTradeTx = null;
+        onDismiss();
+      };
+      const card = buildTerminalBuilderCard(ctx);
+      expect(byId(card, 'pendingTradeTxBanner')).not.toBeNull();
+      expect(byId(card, 'orderPrimaryCta')!.disabled).toBe(true);
+
+      byId(card, 'btnDismissPendingTradeTx')!.click();
+      expect(ctx.state.pendingTradeTx).toBeNull();
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+
+      // Editing the amount clears the pending marker (allows a new attempt).
+      ctx.state.pendingTradeTx = { ...pending };
+      const editableCard = buildTerminalBuilderCard(ctx);
+      const amountInput = byId(editableCard, 'amount-input')!;
+      amountInput.value = '101';
+      amountInput.dispatch('input', { target: amountInput });
+      expect(ctx.state.pendingTradeTx).toBeNull();
+      expect(ctx.state.amountInput).toBe('101');
+
+      // Older than 15s no longer blocks resubmission.
+      const expiredCtx = makeBuilderCtx({
+        pendingTradeTx: { ...pending, sentAtMs: Date.now() - 16_000 },
+      });
+      const expiredCard = buildTerminalBuilderCard(expiredCtx);
+      expect(byId(expiredCard, 'orderPrimaryCta')!.disabled).toBe(false);
+
+      // Different amount/action does not match the pending fingerprint.
+      const changedCtx = makeBuilderCtx({
+        pendingTradeTx: { ...pending, amountInput: '99' },
+      });
+      const changedCard = buildTerminalBuilderCard(changedCtx);
+      expect(byId(changedCard, 'orderPrimaryCta')!.disabled).toBe(false);
+    });
+  });
+
+  it('walletAdapter: hasPendingTransaction returns false while idle', () => {
+    const adapter = createWalletAdapter({ win: {} });
+    expect(adapter.hasPendingTransaction()).toBe(false);
+  });
+
+  it('appMain prod bottomNetworkBtn toggles networkPopover (Testnet/Mainnet) without settingsDrawer', () => {
+    const appMain = fs.readFileSync(path.join(tmaRoot, 'src/appMain.ts'), 'utf8');
+    const canStart = appMain.indexOf('function canUseDevMode');
+    const canEnd = appMain.indexOf('\nfunction tr', canStart);
+    const popStart = appMain.indexOf('function buildNetworkPopover');
+    const popEnd = appMain.indexOf('\nfunction buildBottomBar', popStart);
+    const barStart = popEnd;
+    const barEnd = appMain.indexOf('\nfunction buildSettingsDrawer', barStart);
+    expect(Math.min(canStart, popStart, barStart)).toBeGreaterThan(-1);
+    const snippet = [
+      appMain.slice(canStart, canEnd),
+      appMain.slice(popStart, popEnd),
+      appMain.slice(barStart, barEnd),
+    ]
+      .join('\n')
+      .replace(/import\.meta\.env\?\.DEV/g, 'undefined')
+      .replace('function canUseDevMode(): boolean', 'function canUseDevMode()')
+      .replace('function buildNetworkPopover(): HTMLElement', 'function buildNetworkPopover()')
+      .replace('function buildBottomBar(): HTMLElement', 'function buildBottomBar()')
+      .replace('const options: Array<[UiMode, string]> = [', 'const options = [');
+
+    const state: Record<string, any> = {
+      mode: 'mainnet',
+      networkMenuOpen: false,
+      walletMenuOpen: true,
+      pairDropdownOpen: true,
+      chartOpenPopover: 'tf',
+      settingsOpen: false,
+      registryConfigured: false,
+      health: { epochId: '1' },
+      marketsResp: null,
+      livePrices: null,
+      healthState: 'ready',
+      demoSimulateUpgrade: false,
+      settingsTab: 'network',
+    };
+    const openSettings = jest.fn(() => {
+      state.settingsOpen = true;
+    });
+    const render = jest.fn();
+    const sandbox = {
+      state,
+      render,
+      openSettings,
+      __VITE_ENABLE_DEV_MODE__: 'false',
+      el: (tag: string, className?: string, text?: string) =>
+        new FakeElement(tag, className ?? '', text ?? ''),
+      button: (text: string, className?: string, id?: string) => {
+        const node = new FakeElement('button', className ?? '', text);
+        if (id) node.id = id;
+        return node;
+      },
+      buildChevronSvg: () => new FakeElement('svg'),
+      buildTokenIcon: () => new FakeElement('span'),
+      displayTokenSymbol: (symbol: string) => symbol,
+      tonPriceUsd: () => 5,
+      fmtPriceUsd: () => '$5.00',
+      totalTvlUsd: () => 100,
+      formatUsd: () => '$100',
+      PREVIEW_BADGE_LABEL: 'PREVIEW',
+      PREVIEW_CAPTION: 'Preview mode',
+      t: (key: string) => key,
+      bottomNetworkLabel: () => 'Network online',
+      resolveCanonicalSiteHref: () => 'https://tinta.inf-dev.org/',
+    };
+    const harness = vm.runInNewContext(
+      `(function () {
+        let pendingFocusId = null;
+        ${snippet}
+        return { canUseDevMode, buildBottomBar, buildNetworkPopover };
+      })()`,
+      sandbox
+    ) as {
+      canUseDevMode: () => boolean;
+      buildBottomBar: () => FakeElement;
+      buildNetworkPopover: () => FakeElement;
+    };
+
+    expect(harness.canUseDevMode()).toBe(false);
+    const bar = harness.buildBottomBar();
+    const networkBtn = byId(bar, 'bottomNetworkBtn');
+    expect(networkBtn).not.toBeNull();
+    expect(networkBtn!.getAttribute('aria-controls')).toBe('networkPopover');
+    expect(byId(bar, 'settingsDrawer')).toBeNull();
+
+    networkBtn!.click();
+    expect(state.networkMenuOpen).toBe(true);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.pairDropdownOpen).toBe(false);
+    expect(state.chartOpenPopover).toBeNull();
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(openSettings).not.toHaveBeenCalled();
+    expect(state.settingsOpen).toBe(false);
+
+    const openBar = harness.buildBottomBar();
+    const popover = byId(openBar, 'networkPopover');
+    expect(popover).not.toBeNull();
+    expect(collectText(popover)).toContain('Testnet');
+    expect(collectText(popover)).toContain('Mainnet');
+    expect(byId(openBar, 'settingsDrawer')).toBeNull();
+
+    networkBtn!.click();
+    expect(state.networkMenuOpen).toBe(false);
+    expect(state.settingsOpen).toBe(false);
+  });
+
+  it('appMain: accountNotice banner is hidden when state.route is swap', () => {
+    const appMain = fs.readFileSync(path.join(tmaRoot, 'src/appMain.ts'), 'utf8');
+    const renderStart = appMain.indexOf('function render(): void');
+    const renderEnd = appMain.indexOf('\nfunction ', renderStart + 1);
+    expect(renderStart).toBeGreaterThan(-1);
+    const renderSrc = appMain.slice(renderStart, renderEnd);
+    expect(renderSrc).toContain("if (state.accountNotice && state.route !== 'swap')");
+    expect(renderSrc).not.toContain('if (state.accountNotice) {');
   });
 });

@@ -29,7 +29,7 @@ import {
 import {
   canonicalizeTonAddress, createWalletAdapter, DEFAULT_TEST_WALLET_ADDRESS, WalletAdapterError,
 } from './walletAdapter';
-import { getKytDisplayStatus, type KytActorScreening } from './kytClient';
+import { type KytActorScreening } from './kytClient';
 import {
   hasUpgradeAvailable,
   type MigrationDepositAsset, type MigrationExitAsset, type MigrationTxResult,
@@ -39,7 +39,7 @@ import {
   type BuiltTransaction,
 } from './txBuilder';
 import {
-  el, button,
+  el, button, buildChevronSvg,
 } from './app/dom';
 import { displayPairLabel, displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
 import { MIN_KEYSTORE_PASSWORD_LENGTH } from './passwordPolicy';
@@ -66,12 +66,12 @@ import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
 } from './app/marketsView';
 import {
-  buildSwapPage, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart, resetSwapHistoryCache,
-  type SwapViewContext,
+  buildSwapPage, clearSwapPostSendTimers, createSwapViewState, maybeScheduleSwapQuote, redrawSwapChart,
+  resetSwapHistoryCache, type SwapViewContext,
 } from './app/swapView';
 import {
-  activatePqKeyOnChain, badge, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
-  ensureLivePriceHistory, errorMessage, fetchOracleProofIfNeeded, formatUsd, getVisibleSecondaryActions,
+  activatePqKeyOnChain, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
+  ensureLivePriceHistory, errorMessage, fetchOracleProofIfNeeded, formatUsd, friendlyWalletError, getVisibleSecondaryActions,
   modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
   realPoolHistoryKey,
   redrawExchangeChart, redrawInlineIrmChart, refreshOrderTicketLiveState, refreshOutputPanel,
@@ -194,7 +194,7 @@ interface AppState {
   realPoolHistory: Record<string, MarketHistoryPoint[] | null>;
   lastTxSent: boolean; vaultLeftTab: VaultLeftTab;
   vaultRightTab: VaultRightTab; securityOracleTab: SecurityOracleTab; settingsOpen: boolean;
-  settingsTab: SettingsTab; inlinePqPrompt: boolean; walletMenuOpen: boolean; terminalMoreOpen: boolean;
+  settingsTab: SettingsTab; inlinePqPrompt: boolean; walletMenuOpen: boolean; networkMenuOpen: boolean; terminalMoreOpen: boolean;
   chartMetric: TradeChartMode; tradeChartMode: TradeChartMode; chartTimeframe: LineChartTimeframe;
   chartLineStyle: PoolChartLineStyle; chartLogScale: boolean; chartShowVolume: boolean;
   chartShowGrid: boolean; chartShowLastLine: boolean; chartShowMa7: boolean; chartShowEma20: boolean;
@@ -212,6 +212,10 @@ interface AppState {
   recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
   pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
   accountNotice: string | null;
+  pendingTradeTx: {
+    marketId: number; action: TxAction; amountInput: string; amountLabel: string;
+    sentAtMs: number; explorerUrl: string | null;
+  } | null;
   migrationStep1Sent: boolean; migrationStep2Sent: boolean;
 }
 
@@ -475,7 +479,7 @@ const state: AppState = {
   livePriceHistory: {}, realPoolHistory: {},
   lastTxSent: false, vaultLeftTab: 'key',
   vaultRightTab: 'devices', securityOracleTab: 'feed', settingsOpen: false, settingsTab: 'network',
-  inlinePqPrompt: false, walletMenuOpen: false, terminalMoreOpen: false, chartMetric: 'price',
+  inlinePqPrompt: false, walletMenuOpen: false, networkMenuOpen: false, terminalMoreOpen: false, chartMetric: 'price',
   tradeChartMode: 'price', chartTimeframe: '7d', chartLineStyle: 'area', chartLogScale: false,
   chartShowVolume: true, chartShowGrid: true, chartShowLastLine: true, chartShowMa7: false,
   chartShowEma20: false, chartViewStart: null, chartViewEnd: null, chartOpenPopover: null,
@@ -492,7 +496,7 @@ const state: AppState = {
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
   recoveryRestoreError: null, recoveryKeystoreJson: null,
   pqModalOpen: false, pqModalError: null, pqModalNotice: null,
-  accountNotice: null, migrationStep1Sent: false, migrationStep2Sent: false,
+  accountNotice: null, pendingTradeTx: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
 const marketData = createMarketDataHelpers(state);
@@ -578,6 +582,101 @@ applyLegacyHashRoute(initialHash);
 let pendingFocusId: string | null = null;
 let walletRequestGen = 0;
 let inlinePromptWasOpen = false;
+
+// Delayed post-send refreshes (tracked so disconnect / mode switch cancels them).
+let tradeFollowUpTimers: Array<ReturnType<typeof setTimeout>> = [];
+let deferredWalletRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearTradeFollowUpTimers(): void {
+  for (const timer of tradeFollowUpTimers) clearTimeout(timer);
+  tradeFollowUpTimers = [];
+}
+
+function clearDeferredWalletRefreshTimer(): void {
+  if (deferredWalletRefreshTimer !== null) {
+    clearTimeout(deferredWalletRefreshTimer);
+    deferredWalletRefreshTimer = null;
+  }
+}
+
+function clearPostSendRefreshTimers(): void {
+  clearTradeFollowUpTimers();
+  clearDeferredWalletRefreshTimer();
+  clearSwapPostSendTimers();
+}
+
+function scheduleDeferredWalletRefresh(gen: number, raw: string | null): void {
+  clearDeferredWalletRefreshTimer();
+  deferredWalletRefreshTimer = setTimeout(() => {
+    deferredWalletRefreshTimer = null;
+    if (gen !== walletRequestGen) return;
+    if (state.busy !== null) {
+      scheduleDeferredWalletRefresh(gen, raw);
+      return;
+    }
+    void (async () => {
+      await refreshData();
+      if (gen !== walletRequestGen) return;
+      if (!raw || walletAdapter.address?.raw !== raw) return;
+      const balances = await fetchWalletBalancesForAddress(raw, true);
+      if (gen === walletRequestGen && walletAdapter.address?.raw === raw) {
+        state.walletBalances = balances;
+        render();
+      }
+    })().catch(() => undefined);
+  }, 600);
+}
+
+function scheduleTradeFollowUpRefresh(): void {
+  clearTradeFollowUpTimers();
+  const gen = walletRequestGen;
+  for (const delayMs of [4000, 10000]) {
+    const raw = walletAdapter.address?.raw ?? null;
+    const timer = setTimeout(() => {
+      tradeFollowUpTimers = tradeFollowUpTimers.filter((candidate) => candidate !== timer);
+      if (gen !== walletRequestGen) return;
+      void (async () => {
+        await refreshData();
+        if (gen !== walletRequestGen) return;
+        await fetchAccount();
+        if (gen !== walletRequestGen || !raw) return;
+        const balances = await fetchWalletBalancesForAddress(raw, true);
+        if (gen === walletRequestGen && walletAdapter.address?.raw === raw) {
+          state.walletBalances = balances;
+          render();
+        }
+      })().catch(() => undefined);
+    }, delayMs);
+    tradeFollowUpTimers.push(timer);
+  }
+}
+
+function walletErrorLabel(): string {
+  return friendlyWalletError(state.walletError, tr);
+}
+
+function showWalletErrorToast(err: unknown): void {
+  showToast(friendlyWalletError(err, tr));
+}
+
+function isRawIndexerErrorMessage(message: string): boolean {
+  return /HTTP\s+\d{3}|from\s+\/api\/v1\/|Request timed out|timed out|Malformed JSON|Failed to fetch|NetworkError|ECONNREFUSED|Load failed|Unexpected token/i.test(
+    message
+  );
+}
+
+function buildProdErrorBanner(id: string, message: string, retry: () => void): HTMLElement {
+  const banner = el('div', 'banner error app-error-banner');
+  banner.id = id;
+  banner.setAttribute('role', 'alert');
+  banner.append(el('span', 'banner-copy app-error-copy', message));
+  const retryBtn = button(tr('Повторить', 'Retry'), 'btn-glass sm', `${id}RetryBtn`);
+  retryBtn.addEventListener('click', () => {
+    retry();
+  });
+  banner.append(retryBtn);
+  return banner;
+}
 
 const DEFAULT_TEST_WALLET_CANONICAL_RAW = (() => {
   try {
@@ -1792,7 +1891,7 @@ function openWalletModal(): void {
       err,
       tr('Ошибка подключения кошелька', 'Wallet connection failed')
     );
-    showToast(t('toast_error'));
+    showWalletErrorToast(state.walletError);
     render();
   });
 }
@@ -1810,12 +1909,14 @@ function clearWalletAsyncState(): void {
   state.signError = null;
   state.localTestApplied = false;
   state.lastTxSent = false;
+  state.pendingTradeTx = null;
 }
 
 function resetWalletSessionState(): void {
   walletRequestGen++;
   clearWalletAsyncState();
   clearPendingPosInitConfirmation();
+  clearPostSendRefreshTimers();
   state.walletMenuOpen = false;
   state.walletConnecting = false;
 }
@@ -1839,7 +1940,7 @@ async function refreshWalletAccountAndKyt(): Promise<void> {
       err,
       tr('Ошибка проверки адреса', 'Address check failed')
     );
-    showToast(t('toast_error'));
+    showWalletErrorToast(state.walletError);
     render();
   }
 }
@@ -1850,7 +1951,7 @@ function connectDemoTestWallet(): void {
       'Тестовый кошелёк доступен только в демо-режиме разработчика.',
       'Test wallet is available only in developer demo mode.'
     );
-    showToast(t('toast_error'));
+    showWalletErrorToast(state.walletError);
     render();
     return;
   }
@@ -1894,7 +1995,7 @@ function connectDemoTestWallet(): void {
       err instanceof WalletAdapterError
         ? err.message
         : errorMessage(err, tr('Некорректный адрес TON Basechain', 'Invalid TON Basechain address'));
-    showToast(t('toast_error'));
+    showWalletErrorToast(state.walletError);
     render();
   }
 }
@@ -2049,6 +2150,7 @@ function handleDisconnectWallet(): void {
   walletRequestGen++;
   clearWalletAsyncState();
   clearPendingPosInitConfirmation();
+  clearPostSendRefreshTimers();
   const wasConnected = walletAdapter.address !== null;
   walletAdapter.disconnect();
   if (!wasConnected) {
@@ -2097,6 +2199,7 @@ function setDevModeUnlocked(unlocked: boolean): void {
 }
 
 function selectMode(mode: UiMode): void {
+  state.networkMenuOpen = false;
   if (state.busy !== null) {
     showToast(
       tr('Занято — дождитесь завершения текущей операции', 'Busy — wait for current action to finish')
@@ -2109,6 +2212,7 @@ function selectMode(mode: UiMode): void {
   }
   const previousMode = state.mode;
   clearPendingPosInitConfirmation();
+  clearPostSendRefreshTimers();
   persistNetworkMode(mode);
   walletRequestGen++;
   state.mode = mode;
@@ -2150,6 +2254,7 @@ function selectMode(mode: UiMode): void {
   state.lastSign = null;
   state.localTestApplied = false;
   state.lastTxSent = false;
+  state.pendingTradeTx = null;
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
   state.userJettonWalletAddressInput = '';
@@ -2209,27 +2314,32 @@ function buildWalletPopover(): HTMLElement {
   pop.setAttribute('aria-label', t('nav_wallet_title'));
   if (!watched) return pop;
 
-  const kyt = getKytDisplayStatus(state.kytScreening, 'en');
   const walletName =
     walletAdapter.connectedWalletName ??
     (state.mode === 'demo' ? tr('Тестовый кошелёк', 'Test wallet') : tr('Кошелёк', 'Wallet'));
   const head = el('div', 'popover-head');
   head.append(el('span', 'micro-label', walletName));
-  const kytStatusText = kyt.label.replace(/^KYT:\s*/, '');
-  const kytChipText =
-    kyt.code === 'clear'
-      ? tr('Проверка адреса · Чисто', 'KYT · Clean')
-      : `KYT · ${kytStatusText}`;
-  const kytBadge = badge(kytChipText, kyt.kind);
-  kytBadge.title = `${kyt.label} — ${kyt.detail}`;
-  head.append(kytBadge);
   pop.append(head);
 
   const addrLine = el('div', 'small muted popover-detail mono', watched.friendly);
   addrLine.title = watched.raw;
   pop.append(addrLine);
 
-  const copyBtn = button(t('wallet_copy'), 'btn ghost sm', 'walletCopyAddressBtn');
+  if (state.walletError) {
+    const errRow = el('div', 'wallet-popover-error');
+    errRow.setAttribute('role', 'alert');
+    errRow.append(el('span', 'wallet-popover-error-text', walletErrorLabel()));
+    const dismissErr = button('×', 'wallet-popover-error-dismiss', 'walletErrorDismissBtn');
+    dismissErr.setAttribute('aria-label', tr('Скрыть', 'Dismiss'));
+    dismissErr.addEventListener('click', () => {
+      state.walletError = null;
+      render();
+    });
+    errRow.append(dismissErr);
+    pop.append(errRow);
+  }
+
+  const copyBtn = button(t('wallet_copy'), 'btn sm wallet-action-btn', 'walletCopyAddressBtn');
   copyBtn.addEventListener('click', () => {
     void copyText(watched.friendly).then((ok) => {
       copyBtn.textContent = ok ? t('wallet_copied') : t('copy_failed');
@@ -2239,7 +2349,7 @@ function buildWalletPopover(): HTMLElement {
       }, 1200);
     });
   });
-  const switchBtn = button(t('wallet_switch'), 'btn ghost sm', 'walletSwitchBtn');
+  const switchBtn = button(t('wallet_switch'), 'btn sm wallet-action-btn', 'walletSwitchBtn');
   switchBtn.addEventListener('click', () => {
     state.walletMenuOpen = false;
     if (state.mode === 'demo') {
@@ -2258,18 +2368,18 @@ function buildWalletPopover(): HTMLElement {
         err,
         tr('Ошибка подключения кошелька', 'Wallet connection failed')
       );
-      showToast(t('toast_error'));
+      showWalletErrorToast(state.walletError);
       render();
     });
   });
-  const disconnectBtn = button(t('wallet_disconnect'), 'btn ghost sm', 'walletDisconnectBtn');
+  const disconnectBtn = button(t('wallet_disconnect'), 'btn sm wallet-action-btn', 'walletDisconnectBtn');
   disconnectBtn.addEventListener('click', () => handleDisconnectWallet());
   const actions = el('div', 'popover-actions');
   actions.append(copyBtn, switchBtn);
   if (state.mode === 'demo' && isDefaultTestWalletAddress(watched.raw)) {
     const resetLedgerBtn = button(
       tr('Сбросить тестовый баланс', 'Reset test balance'),
-      'btn ghost sm',
+      'btn sm wallet-action-btn',
       'walletResetLedgerBtn'
     );
     resetLedgerBtn.addEventListener('click', () => resetTestBalances());
@@ -2283,7 +2393,7 @@ function buildWalletPopover(): HTMLElement {
     hasKeystore
       ? tr('Резервная копия ключа', 'Key recovery kit')
       : tr('Восстановить ключ', 'Restore signing key'),
-    'btn ghost sm wallet-recovery-btn',
+    'btn sm wallet-recovery-btn wallet-action-btn',
     'walletRecoveryBtn'
   );
   recoveryBtn.addEventListener('click', () => {
@@ -2388,13 +2498,23 @@ function buildNetworkMismatchBanner(): HTMLElement | null {
   if (!walletAdapter.address) return null;
   const connectedChain = walletConnectedChain();
   if (!isWalletChainMismatch(state.mode, connectedChain)) return null;
-  const expectedLabel =
-    state.mode === 'testnet' ? 'Testnet (-3)' : 'Mainnet (-239)';
-  const actualLabel =
-    connectedChain === '-239'
+  const expectedLabel = canUseDevMode()
+    ? state.mode === 'testnet'
+      ? 'Testnet (-3)'
+      : 'Mainnet (-239)'
+    : state.mode === 'testnet'
+      ? 'Testnet'
+      : 'Mainnet';
+  const actualLabel = canUseDevMode()
+    ? connectedChain === '-239'
       ? 'Mainnet (-239)'
       : connectedChain === '-3'
         ? 'Testnet (-3)'
+        : tr('неизвестна', 'unknown')
+    : connectedChain === '-239'
+      ? 'Mainnet'
+      : connectedChain === '-3'
+        ? 'Testnet'
         : tr('неизвестна', 'unknown');
   const targetMode = networkMismatchTargetMode(state.mode, connectedChain);
   const banner = el('div', 'banner error network-mismatch-banner');
@@ -2440,6 +2560,7 @@ function buildNetworkMismatchBanner(): HTMLElement | null {
 function openSettings(tab?: SettingsTab): void {
   if (tab) state.settingsTab = tab;
   state.walletMenuOpen = false;
+  state.networkMenuOpen = false;
   state.inlinePqPrompt = false;
   if (!canUseDevMode()) {
     if (tab === undefined || tab === 'pq') {
@@ -2788,6 +2909,7 @@ function buildTopBar(): HTMLElement {
   const walletText = watched ? shortFriendly(watched.friendly) : t('nav_connect_wallet');
   const walletCta = button(walletText, 'btn-ceramic nav-wallet-cta', 'navWalletCta');
   walletCta.title = watched ? watched.raw : t('nav_connect_wallet');
+  if (watched) walletCta.append(buildChevronSvg('ink-chevron'));
   const expanded = watched ? state.walletMenuOpen : false;
   walletCta.setAttribute('aria-expanded', expanded ? 'true' : 'false');
   walletCta.setAttribute('aria-haspopup', 'dialog');
@@ -2798,6 +2920,7 @@ function buildTopBar(): HTMLElement {
       openWalletModal();
       return;
     }
+    state.networkMenuOpen = false;
     state.walletMenuOpen = !state.walletMenuOpen;
     state.pairDropdownOpen = false;
     state.chartOpenPopover = null;
@@ -2809,6 +2932,31 @@ function buildTopBar(): HTMLElement {
   header.append(inner);
   if (state.walletMenuOpen && watched) header.append(buildWalletPopover());
   return header;
+}
+
+function buildNetworkPopover(): HTMLElement {
+  const pop = el('div', 'network-popover');
+  pop.id = 'networkPopover';
+  pop.setAttribute('role', 'menu');
+  pop.setAttribute('aria-label', t('settings_tab_network'));
+  const options: Array<[UiMode, string]> = [
+    ['testnet', 'Testnet'],
+    ['mainnet', 'Mainnet'],
+  ];
+  for (const [mode, label] of options) {
+    const active = state.mode === mode;
+    const item = button(label, `network-option${active ? ' active' : ''}`, `networkOption${mode}`);
+    item.setAttribute('role', 'menuitemradio');
+    item.setAttribute('aria-checked', active ? 'true' : 'false');
+    item.addEventListener('click', (event) => {
+      event.stopPropagation();
+      state.networkMenuOpen = false;
+      if (state.mode !== mode) selectMode(mode);
+      else render();
+    });
+    pop.append(item);
+  }
+  return pop;
 }
 
 function buildBottomBar(): HTMLElement {
@@ -2834,10 +2982,30 @@ function buildBottomBar(): HTMLElement {
   const epoch = state.health?.epochId ?? state.marketsResp?.epochId ?? '—';
   left.append(el('span', 'bottom-bar-item bottom-epoch', `${t('era_epoch')} #${epoch}`));
 
+  const networkWrap = el('div', 'bottom-network-wrap');
   const networkBtn = button(`● ${bottomNetworkLabel()}`, 'bottom-bar-btn bottom-network-btn', 'bottomNetworkBtn');
   networkBtn.title = t('settings_tab_network');
-  networkBtn.addEventListener('click', () => openSettings('network'));
-  left.append(networkBtn);
+  if (canUseDevMode()) {
+    networkBtn.addEventListener('click', () => openSettings('network'));
+  } else {
+    networkBtn.setAttribute('aria-haspopup', 'menu');
+    networkBtn.setAttribute('aria-controls', 'networkPopover');
+    networkBtn.setAttribute('aria-expanded', state.networkMenuOpen ? 'true' : 'false');
+    networkBtn.append(buildChevronSvg('ink-chevron'));
+    networkBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      state.networkMenuOpen = !state.networkMenuOpen;
+      state.walletMenuOpen = false;
+      state.pairDropdownOpen = false;
+      state.chartOpenPopover = null;
+      render();
+    });
+  }
+  networkWrap.append(networkBtn);
+  if (!canUseDevMode() && state.networkMenuOpen) {
+    networkWrap.append(buildNetworkPopover());
+  }
+  left.append(networkWrap);
 
   const right = el('div', 'bottom-bar-group');
   if (canUseDevMode()) {
@@ -3006,8 +3174,16 @@ function tradeCtx(): TradeViewContext {
     refreshWalletAfterSend: async () => {
       const gen = walletRequestGen;
       const raw = walletAdapter.address?.raw ?? null;
+      if (state.busy !== null) {
+        scheduleDeferredWalletRefresh(gen, raw);
+        return;
+      }
       await refreshData();
       if (gen !== walletRequestGen || !raw) return;
+      if (state.busy !== null) {
+        scheduleDeferredWalletRefresh(gen, raw);
+        return;
+      }
       const balances = await fetchWalletBalancesForAddress(raw, true);
       if (gen === walletRequestGen && walletAdapter.address?.raw === raw) {
         state.walletBalances = balances;
@@ -3130,6 +3306,39 @@ function tradeCtx(): TradeViewContext {
     createEncryptedKeystore: (password) => actionCreateEncryptedKeystore(settingsCtx(), password),
     unlockKeystore: (password) => actionUnlockKeystore(settingsCtx(), password),
     cancelPendingWalletTx: () => walletAdapter.cancelPendingTransaction(),
+    hasPendingWalletTx: () =>
+      typeof walletAdapter.hasPendingTransaction === 'function'
+        ? walletAdapter.hasPendingTransaction()
+        : false,
+    onTradeTxSent: (info) => {
+      const existing = state.pendingTradeTx;
+      if (
+        existing &&
+        existing.marketId === info.marketId &&
+        existing.action === info.action &&
+        existing.amountInput === info.amountInput &&
+        existing.amountLabel === info.amountLabel
+      ) {
+        state.pendingTradeTx = existing;
+      } else {
+        state.pendingTradeTx = {
+          marketId: info.marketId,
+          action: info.action,
+          amountInput: info.amountInput,
+          amountLabel: info.amountLabel,
+          sentAtMs: Date.now(),
+          explorerUrl: existing?.explorerUrl ?? null,
+        };
+      }
+      state.walletMenuOpen = false;
+      state.networkMenuOpen = false;
+      scheduleTradeFollowUpRefresh();
+      render();
+    },
+    onDismissPendingTradeTx: () => {
+      state.pendingTradeTx = null;
+      render();
+    },
     isPosInitConfirming: (positionAddress) => isPosInitConfirming(positionAddress),
     onPosInitSubmitted: (positionAddress) => {
       startPosInitConfirmationPoll(positionAddress);
@@ -3489,13 +3698,51 @@ function render(): void {
   main.id = 'top';
   const networkMismatchBanner = buildNetworkMismatchBanner();
   if (networkMismatchBanner) main.append(networkMismatchBanner);
+  if (state.walletError && !state.walletMenuOpen) {
+    const walletErrorBanner = el('div', 'banner error wallet-error-banner');
+    walletErrorBanner.id = 'walletErrorBanner';
+    walletErrorBanner.setAttribute('role', 'alert');
+    walletErrorBanner.append(
+      el('span', 'banner-copy wallet-error-copy', walletErrorLabel())
+    );
+    const dismissWalletError = button('×', 'wallet-error-dismiss', 'walletErrorDismissBtn');
+    dismissWalletError.setAttribute('aria-label', tr('Скрыть', 'Dismiss'));
+    dismissWalletError.addEventListener('click', () => {
+      state.walletError = null;
+      render();
+    });
+    walletErrorBanner.append(dismissWalletError);
+    main.append(walletErrorBanner);
+  }
   if (state.dataError) {
-    main.append(el('div', 'banner', `${tr('Индексер:', 'Indexer:')} ${state.dataError}`));
+    if (canUseDevMode()) {
+      main.append(el('div', 'banner', `${tr('Индексер:', 'Indexer:')} ${state.dataError}`));
+    } else {
+      const message = isRawIndexerErrorMessage(state.dataError)
+        ? tr('Индексатор временно недоступен', 'Live indexer temporarily unavailable')
+        : state.dataError;
+      main.append(
+        buildProdErrorBanner('dataErrorBanner', message, () => {
+          void reloadData();
+        })
+      );
+    }
   }
   if (state.accountError) {
-    main.append(el('div', 'banner compact', state.accountError));
+    if (canUseDevMode()) {
+      main.append(el('div', 'banner compact', state.accountError));
+    } else {
+      const message = isRawIndexerErrorMessage(state.accountError)
+        ? tr('Индексатор временно недоступен', 'Live indexer temporarily unavailable')
+        : state.accountError;
+      main.append(
+        buildProdErrorBanner('accountErrorBanner', message, () => {
+          void fetchAccount();
+        })
+      );
+    }
   }
-  if (state.accountNotice) {
+  if (state.accountNotice && state.route !== 'swap') {
     main.append(el('div', 'banner compact', state.accountNotice));
   }
   if (state.loading) {
@@ -3611,6 +3858,10 @@ window.addEventListener('keydown', (event) => {
     state.pairDropdownOpen = false;
     pendingFocusId = 'pairDropdownBtn';
     render();
+  } else if (state.networkMenuOpen) {
+    state.networkMenuOpen = false;
+    pendingFocusId = 'bottomNetworkBtn';
+    render();
   } else if (state.walletMenuOpen) {
     closeWalletMenu(true);
   }
@@ -3634,6 +3885,14 @@ document.addEventListener('click', (event) => {
   if (state.walletMenuOpen && !pathIncludes('#walletPopover') && !pathIncludes('#navWalletCta')) {
     state.walletMenuOpen = false;
     pendingFocusId = 'navWalletCta';
+    needsRender = true;
+  }
+  if (
+    state.networkMenuOpen &&
+    !pathIncludes('#networkPopover') &&
+    !pathIncludes('#bottomNetworkBtn')
+  ) {
+    state.networkMenuOpen = false;
     needsRender = true;
   }
   if (needsRender) render();
@@ -3673,6 +3932,7 @@ const livePricesTimer = window.setInterval(() => {
 window.addEventListener('pagehide', () => {
   clearInterval(dataRefreshTimer);
   clearInterval(livePricesTimer);
+  clearPostSendRefreshTimers();
   if (toastTimer !== null) {
     clearTimeout(toastTimer);
     toastTimer = null;

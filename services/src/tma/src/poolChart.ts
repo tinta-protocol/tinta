@@ -2214,6 +2214,23 @@ export function drawMiniSparkline(
   }
   if (vals.length === 0) return;
 
+  // Downsample dense series for tiny sparkline widths (~76px) while keeping
+  // exact first/last samples so direction and endpoints stay faithful.
+  const maxSparkPoints = 48;
+  const targetSparkPoints = 44;
+  let plotted: number[] = vals;
+  if (vals.length > maxSparkPoints) {
+    const reduced: number[] = [];
+    const lastIndex = vals.length - 1;
+    for (let i = 0; i < targetSparkPoints; i++) {
+      const idx = Math.min(lastIndex, Math.round((i * lastIndex) / (targetSparkPoints - 1)));
+      reduced.push(vals[idx]!);
+    }
+    reduced[0] = vals[0]!;
+    reduced[reduced.length - 1] = vals[lastIndex]!;
+    plotted = reduced;
+  }
+
   const isPositive = positive !== false;
   const stroke = isPositive ? COLOR_POSITIVE : COLOR_NEGATIVE;
   const rgb = isPositive ? RGB_POSITIVE : RGB_NEGATIVE;
@@ -2223,24 +2240,24 @@ export function drawMiniSparkline(
   const innerW = Math.max(0, w - padX * 2);
   const innerH = Math.max(0, h - padY * 2);
 
-  let min = vals[0];
-  let max = vals[0];
+  let min = vals[0]!;
+  let max = vals[0]!;
   for (let i = 1; i < vals.length; i++) {
-    if (vals[i] < min) min = vals[i];
-    if (vals[i] > max) max = vals[i];
+    if (vals[i]! < min) min = vals[i]!;
+    if (vals[i]! > max) max = vals[i]!;
   }
 
   const pts: Array<{ x: number; y: number }> = [];
-  if (vals.length === 1 || max - min <= 1e-12) {
+  if (plotted.length === 1 || max - min <= 1e-12) {
     const y = h * 0.5;
     pts.push({ x: padX, y });
     pts.push({ x: Math.max(padX + 0.5, w - padX), y });
   } else {
     const span = max - min;
-    const last = vals.length - 1;
-    for (let i = 0; i < vals.length; i++) {
+    const last = plotted.length - 1;
+    for (let i = 0; i < plotted.length; i++) {
       const x = padX + (i / last) * innerW;
-      const norm = (vals[i] - min) / span;
+      const norm = (plotted[i]! - min) / span;
       const y = padY + (1 - norm) * innerH;
       pts.push({ x, y });
     }

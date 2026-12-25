@@ -627,6 +627,7 @@ export interface WalletAdapter {
   disconnect(): void;
   sendTransaction?(tx: TonConnectRequest): Promise<{ boc?: string } | void>;
   cancelPendingTransaction?(): void;
+  hasPendingTransaction?(): boolean;
   onChange(listener: () => void): () => void;
 }
 
@@ -1511,6 +1512,11 @@ export class AegisWalletAdapter implements WalletAdapter {
       }
     }
     this.emit();
+  }
+
+  /** Returns true while an in-flight transaction request is pending. */
+  hasPendingTransaction(): boolean {
+    return this.pendingTxAbort !== null;
   }
 
   /** Cancels an in-flight transaction request and dismisses its wallet prompt. */
