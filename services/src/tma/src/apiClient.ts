@@ -2321,6 +2321,84 @@ export const createApiClient = createIndexerClient;
 // ---------------------------------------------------------------------------
 
 export type MarketFreshness = 'fresh' | 'aging' | 'stale';
+export type OracleFreshnessMode = 'mainnet' | 'testnet' | 'demo';
+
+export interface MarketMetricsOptions {
+  mode?: OracleFreshnessMode | string | null;
+  network?: OracleFreshnessMode | string | null;
+  networkId?: number | null;
+  testnet?: boolean;
+}
+
+export interface OracleFreshnessThresholds {
+  freshMaxSec: number;
+  agingMaxSec: number;
+}
+
+// Mainnet keeps the strict contract thresholds. Testnet's free-tier indexer
+// polls roughly every 90s and oracle epochs are pushed manually, so use calm
+// cadence-aware thresholds instead of flagging a 2-minute-old epoch as stale.
+export const MAINNET_ORACLE_FRESH_MAX_AGE_SEC = 60;
+export const MAINNET_ORACLE_AGING_MAX_AGE_SEC = 120;
+export const TESTNET_ORACLE_FRESH_MAX_AGE_SEC = 300;
+export const TESTNET_ORACLE_AGING_MAX_AGE_SEC = 900;
+
+function normalizeOracleModeValue(raw: unknown): OracleFreshnessMode | null {
+  if (raw === 'mainnet' || raw === 'testnet' || raw === 'demo') return raw;
+  return null;
+}
+
+export function resolveOracleFreshnessMode(
+  market?: Pick<MarketTelemetry, 'networkId'> | null,
+  options?: MarketMetricsOptions | OracleFreshnessMode | string | null
+): 'mainnet' | 'testnet' {
+  if (typeof options === 'string') {
+    const direct = normalizeOracleModeValue(options);
+    if (direct === 'testnet') return 'testnet';
+    if (direct === 'mainnet' || direct === 'demo') return 'mainnet';
+  } else if (options && typeof options === 'object') {
+    const fromMode =
+      normalizeOracleModeValue(options.mode) ?? normalizeOracleModeValue(options.network);
+    if (fromMode === 'testnet') return 'testnet';
+    if (fromMode === 'mainnet' || fromMode === 'demo') return 'mainnet';
+    if (options.testnet === true) return 'testnet';
+    if (typeof options.networkId === 'number' && options.networkId === -3) return 'testnet';
+  }
+  if (market && typeof market.networkId === 'number' && market.networkId === -3) {
+    return 'testnet';
+  }
+  return 'mainnet';
+}
+
+export function oracleFreshnessThresholds(
+  mode?: OracleFreshnessMode | string | null
+): OracleFreshnessThresholds {
+  if (normalizeOracleModeValue(mode) === 'testnet') {
+    return {
+      freshMaxSec: TESTNET_ORACLE_FRESH_MAX_AGE_SEC,
+      agingMaxSec: TESTNET_ORACLE_AGING_MAX_AGE_SEC,
+    };
+  }
+  return {
+    freshMaxSec: MAINNET_ORACLE_FRESH_MAX_AGE_SEC,
+    agingMaxSec: MAINNET_ORACLE_AGING_MAX_AGE_SEC,
+  };
+}
+
+export function resolveOracleFreshness(
+  oracleAgeSec: number,
+  options?: MarketMetricsOptions | OracleFreshnessMode | string | null
+): MarketFreshness {
+  const mode = resolveOracleFreshnessMode(null, options);
+  const thresholds = oracleFreshnessThresholds(mode);
+  const age =
+    typeof oracleAgeSec === 'number' && Number.isFinite(oracleAgeSec) && oracleAgeSec >= 0
+      ? oracleAgeSec
+      : Number.POSITIVE_INFINITY;
+  if (age <= thresholds.freshMaxSec) return 'fresh';
+  if (age <= thresholds.agingMaxSec) return 'aging';
+  return 'stale';
+}
 
 export interface MarketMetrics {
   marketId: number;
@@ -2377,7 +2455,10 @@ function unitsToFiniteNumber(units: bigint, decimals: number): number {
   return Number.isFinite(value) ? value : 0;
 }
 
-export function computeMarketMetrics(market: MarketTelemetry): MarketMetrics {
+export function computeMarketMetrics(
+  market: MarketTelemetry,
+  options?: MarketMetricsOptions | OracleFreshnessMode | string | null
+): MarketMetrics {
   const loanDecimals = market.marketId === 2 ? 9 : 6;
   const prices = DEFAULT_ORACLE_PRICES[market.marketId] ?? DEFAULT_ORACLE_PRICES[0];
   const colPriceUsd = market.oraclePriceUsd ?? prices.col;
@@ -2425,8 +2506,8 @@ export function computeMarketMetrics(market: MarketTelemetry): MarketMetrics {
       : fallbackRates.supplyAprPct);
 
   const oracleAgeSec = market.oracleAgeSec;
-  const freshness: MarketFreshness =
-    oracleAgeSec <= 60 ? 'fresh' : oracleAgeSec <= 120 ? 'aging' : 'stale';
+  const freshnessMode = resolveOracleFreshnessMode(market, options);
+  const freshness: MarketFreshness = resolveOracleFreshness(oracleAgeSec, freshnessMode);
   const cap = market.guardedTvlCapUsd ?? null;
   const capProgress =
     cap !== null && cap > 0 ? Math.max(0, Math.min(100, (tvlUsd / cap) * 100)) : null;

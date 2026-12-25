@@ -23,7 +23,6 @@ import {
   isIndexerUnavailable,
 } from '../registryStatus';
 import {
-  buildRegistryExplorerLinksRow,
   buildRegistryPreviewNotice,
 } from './registryNotice';
 import {
@@ -542,12 +541,6 @@ export function buildMarketsPage(ctx: MarketsViewContext): HTMLElement[] {
     mode: ctx.state.mode,
   });
   if (previewNotice) content.push(previewNotice);
-  const explorerLinks = buildRegistryExplorerLinksRow({
-    registryConfigured: ctx.state.registryConfigured,
-    registry: ctx.state.registry,
-    mode: ctx.state.mode,
-  });
-  if (explorerLinks) content.push(explorerLinks);
   const banner = buildUpgradeBanner(ctx);
   if (banner) content.push(banner);
   content.push(buildPortfolioStrip(ctx), buildMarketsTableCard(ctx));

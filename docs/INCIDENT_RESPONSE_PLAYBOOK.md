@@ -8,7 +8,7 @@
 
 ## 0. Source & ABI Status (read this before an incident)
 
-- **Verified release (2026-12-22):** Clean-room 7/7 subsystems PASS — **199/199 Lean 4 theorems (100% kernel-audited, 0 `sorry`)** and **529 executable tests** (contracts 13 suites / 71 tests incl. deterministic 170-step fuzzer, crypto-rs 19, cli-rs 26, wasm-rs 9, services-rs 224, services 180). `aegis-cli` cosigning subcommands **`sign-incident`**, **`combine-pause-sigs`**, and **`sign-oracle-epoch`** are implemented and tested (26/26 CLI tests). Sources verified:
+- **Verified release (2026-12-25):** Clean-room 7/7 subsystems PASS — **199/199 Lean 4 theorems (100% kernel-audited, 0 `sorry`)** and **596 executable tests** (contracts 13 suites / 73 tests incl. deterministic 170-step fuzzer, crypto-rs 19, cli-rs 26, wasm-rs 9, services-rs 225, services 244 across 3 Jest suites). `aegis-cli` cosigning subcommands **`sign-incident`**, **`combine-pause-sigs`**, and **`sign-oracle-epoch`** are implemented and tested (26/26 CLI tests). Sources verified:
   - Opcodes: [`contracts/contracts/common/opcodes.tolk`](../contracts/contracts/common/opcodes.tolk), mirrored in `contracts/wrappers/MarketConfigs.ts` and `services-rs/crates/aegis-core/src/ton/registry.rs`.
   - Governance contract: [`contracts/contracts/guardian_timelock.tolk`](../contracts/contracts/guardian_timelock.tolk).
   - Pool/Registry contracts: [`contracts/contracts/isolated_pool.tolk`](../contracts/contracts/isolated_pool.tolk), [`contracts/contracts/protocol_registry.tolk`](../contracts/contracts/protocol_registry.tolk), [`contracts/contracts/wton_master.tolk`](../contracts/contracts/wton_master.tolk).

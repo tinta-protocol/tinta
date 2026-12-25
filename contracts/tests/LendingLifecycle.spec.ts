@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_TIMELOCK_DELAY,
   GuardianTimelock,
+  PENDING_EXEC_TIMEOUT_SEC,
   hashGovPausePayload,
   hashGovQueuePayload,
   hashGovUnpausePayload,
@@ -970,6 +971,9 @@ describe('Aegis TON-PQ End-to-End Lifecycle Across All 3 Markets (TVM v12)', () 
 
     bc.now! += DEFAULT_TIMELOCK_DELAY + 1;
     await guardian.sendExecute(deployer.getSender(), 200_000_000n, 43n, 1n); // unpause txId=1
+    // Let the bounded external RichBounce correlation window expire before the
+    // next external governance execution (txId=2 updateParams).
+    bc.now! += PENDING_EXEC_TIMEOUT_SEC + 1;
     await guardian.sendExecute(deployer.getSender(), 200_000_000n, 44n, 2n); // updateParams txId=2
     expect((await m0.pool.getPoolState()).paused).toBe(false);
     expect((await m0.pool.getRiskParams()).lltvWad).toBe(760_000_000_000_000_000n);

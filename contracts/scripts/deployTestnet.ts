@@ -18,7 +18,7 @@ import {
   deriveJettonWalletAddress,
   packJettonDerivation,
 } from '../wrappers/IsolatedPool';
-import { WtonMaster } from '../wrappers/WtonMaster';
+import { WtonMaster, buildWtonMasterContentCell } from '../wrappers/WtonMaster';
 import {
   DEFAULT_MIN_CLIENT_VERSION,
   InitialRegistryMarket,
@@ -654,6 +654,39 @@ export async function runDryRun(env: NodeJS.ProcessEnv = process.env): Promise<D
   return plan;
 }
 
+const POOL_LOCK_READBACK_MAX_ATTEMPTS = 30;
+const POOL_LOCK_READBACK_DELAY_MS = 2_000;
+
+// deployTestnet does not configure initialSecurityGuards, so the on-chain
+// getSecurityGuards() must return the disabled all-zero default.
+const EXPECTED_POST_DEPLOY_SECURITY_GUARDS = {
+  maxPriceJumpBps: 0,
+  anchorColPriceWad: 0n,
+  anchorLoanPriceWad: 0n,
+  maxSingleBorrow: 0n,
+  maxSingleWithdraw: 0n,
+  badDebtAutoPauseBps: 0,
+} as const;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatSecurityGuards(g: {
+  maxPriceJumpBps: number;
+  anchorColPriceWad: bigint;
+  anchorLoanPriceWad: bigint;
+  maxSingleBorrow: bigint;
+  maxSingleWithdraw: bigint;
+  badDebtAutoPauseBps: number;
+}): string {
+  return (
+    `(maxPriceJumpBps=${g.maxPriceJumpBps},anchorColPriceWad=${g.anchorColPriceWad},` +
+    `anchorLoanPriceWad=${g.anchorLoanPriceWad},maxSingleBorrow=${g.maxSingleBorrow},` +
+    `maxSingleWithdraw=${g.maxSingleWithdraw},badDebtAutoPauseBps=${g.badDebtAutoPauseBps})`
+  );
+}
+
 export async function run(provider: NetworkProvider) {
   const env = process.env;
   if (env.AEGIS_DRY_RUN === '1') {
@@ -740,10 +773,10 @@ export async function run(provider: NetworkProvider) {
   await provider.waitForDeploy(oracle.address);
   console.log(`OracleEpochVerifier deployed: ${oracle.address.toString()}`);
 
-  // 3. Deploy wTON 1:1 TEP-74 Wrapper master
+  // 3. Deploy wTON 1:1 TEP-74 Wrapper master with standard TEP-64 on-chain metadata
   const wton = provider.open(
     WtonMaster.createFromConfig(
-      { content: beginCell().storeStringTail('wTON').endCell(), walletCode: wtonWalletCode },
+      { content: buildWtonMasterContentCell(), walletCode: wtonWalletCode },
       wtonMasterCode
     )
   );
@@ -946,6 +979,91 @@ export async function run(provider: NetworkProvider) {
       `IsolatedPool [${market.marketId}: ${market.name}] deployed: ${pool.address.toString()} ` +
         `caps(supply=${caps.maxSupplyCap}, col=${caps.maxColCap}, sunset=${caps.sunsetMode})`
     );
+  }
+
+  // 4d. Bounded on-chain readback of the one-time wallet lock, layouts,
+  //     guarded caps, and disabled security-guard defaults for every pool
+  //     before deploying dependents or writing the manifest.
+  for (const dep of poolDeployments) {
+    const { market, caps, pool, t, loanJettonWallet, colJettonWallet } = dep;
+    const expectedGuards = EXPECTED_POST_DEPLOY_SECURITY_GUARDS;
+    let verified = false;
+    let lastError = 'no readback attempt executed';
+    for (let attempt = 1; attempt <= POOL_LOCK_READBACK_MAX_ATTEMPTS && !verified; attempt++) {
+      try {
+        const [wallets, layouts, capState, guards] = await Promise.all([
+          pool.getJettonWallets(),
+          pool.getJettonLayouts(),
+          pool.getCapState(),
+          pool.getSecurityGuards(),
+        ]);
+        if (!wallets.walletsLocked) {
+          throw new Error(`walletsLocked=${wallets.walletsLocked}, expected true`);
+        }
+        if (!wallets.loanJettonWallet.equals(loanJettonWallet)) {
+          throw new Error(
+            `loanJettonWallet=${wallets.loanJettonWallet.toString()} ` +
+              `expected=${loanJettonWallet.toString()} (loanJettonMaster=${t.loanMaster.toString()})`
+          );
+        }
+        if (!wallets.colJettonWallet.equals(colJettonWallet)) {
+          throw new Error(
+            `colJettonWallet=${wallets.colJettonWallet.toString()} ` +
+              `expected=${colJettonWallet.toString()} (colJettonMaster=${t.colMaster.toString()})`
+          );
+        }
+        if (layouts.loanLayout !== t.loanLayout || layouts.colLayout !== t.colLayout) {
+          throw new Error(
+            `layouts=(loan=${layouts.loanLayout},col=${layouts.colLayout}) ` +
+              `expected=(loan=${t.loanLayout},col=${t.colLayout})`
+          );
+        }
+        if (
+          capState.maxSupplyCap !== caps.maxSupplyCap ||
+          capState.maxColCap !== caps.maxColCap ||
+          capState.sunsetMode !== caps.sunsetMode
+        ) {
+          throw new Error(
+            `capState=(maxSupplyCap=${capState.maxSupplyCap},maxColCap=${capState.maxColCap},` +
+              `sunsetMode=${capState.sunsetMode}) expected=(maxSupplyCap=${caps.maxSupplyCap},` +
+              `maxColCap=${caps.maxColCap},sunsetMode=${caps.sunsetMode})`
+          );
+        }
+        if (
+          guards.maxPriceJumpBps !== expectedGuards.maxPriceJumpBps ||
+          guards.anchorColPriceWad !== expectedGuards.anchorColPriceWad ||
+          guards.anchorLoanPriceWad !== expectedGuards.anchorLoanPriceWad ||
+          guards.maxSingleBorrow !== expectedGuards.maxSingleBorrow ||
+          guards.maxSingleWithdraw !== expectedGuards.maxSingleWithdraw ||
+          guards.badDebtAutoPauseBps !== expectedGuards.badDebtAutoPauseBps
+        ) {
+          throw new Error(
+            `securityGuards=${formatSecurityGuards(guards)} ` +
+              `expected=${formatSecurityGuards(expectedGuards)}`
+          );
+        }
+        verified = true;
+        console.log(
+          `IsolatedPool [${market.marketId}: ${market.name}] lock readback verified: ` +
+            `walletsLocked=true loanWallet=${wallets.loanJettonWallet.toString()} ` +
+            `colWallet=${wallets.colJettonWallet.toString()} ` +
+            `layouts=(${layouts.loanLayout},${layouts.colLayout}) ` +
+            `caps=(supply=${capState.maxSupplyCap},col=${capState.maxColCap},sunset=${capState.sunsetMode})`
+        );
+      } catch (e) {
+        lastError = (e as Error).message;
+        if (attempt < POOL_LOCK_READBACK_MAX_ATTEMPTS) {
+          await sleepMs(POOL_LOCK_READBACK_DELAY_MS);
+        }
+      }
+    }
+    if (!verified) {
+      throw new Error(
+        `IsolatedPool [${market.marketId}: ${market.name}] ${pool.address.toString()} ` +
+          `post-lock on-chain readback failed after ${POOL_LOCK_READBACK_MAX_ATTEMPTS} attempts ` +
+          `(${POOL_LOCK_READBACK_DELAY_MS}ms interval): ${lastError}`
+      );
+    }
   }
 
   // 5. Deploy immutable ProtocolRegistry (Basechain-only) and register V1 markets 0, 1, 2

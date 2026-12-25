@@ -1422,8 +1422,10 @@ export function drawPoolChart(
         ? visibleSupply
         : visiblePrice;
 
+  // `flow[viewStart]` belongs to the transition from the off-screen point
+  // `viewStart - 1`; the visible-period net flow starts at `viewStart + 1`.
   let periodNetFlowUsd = 0;
-  for (let i = 0; i < vn; i++) periodNetFlowUsd += visibleFlow[i];
+  for (let i = 1; i < vn; i++) periodNetFlowUsd += visibleFlow[i];
   if (!Number.isFinite(periodNetFlowUsd)) periodNetFlowUsd = 0;
 
   // Result stats (active metric over the visible window; APY = Supply) -----

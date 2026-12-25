@@ -89,7 +89,7 @@ img, svg, canvas { max-width: 100%; }
 
 .app-shell { position: relative; z-index: 2; min-height: 100vh; display: flex; flex-direction: column; padding-bottom: 56px; }
 .app-main {
-  width: 100%; max-width: var(--page-max); margin: 0 auto; padding: 22px 20px 28px;
+  flex: 1 0 auto; width: 100%; max-width: var(--page-max); margin: 0 auto; padding: 22px 20px 28px;
   display: flex; flex-direction: column; gap: 22px; min-width: 0;
 }
 .app-main > * { min-width: 0; }
@@ -257,15 +257,21 @@ img, svg, canvas { max-width: 100%; }
 }
 .registry-preview-caption { line-height: 1.45; overflow-wrap: anywhere; color: #c3c8d4; }
 .registry-explorer-links {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 2px;
-  max-width: 100%; min-width: 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  padding: 10px 14px; border-radius: 12px; max-width: 100%; min-width: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(10, 12, 16, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
-.registry-explorer-title { color: rgba(255, 255, 255, 0.5); }
+.app-contracts-footer { margin-top: auto; }
+.registry-explorer-title { color: rgba(255, 255, 255, 0.62); }
 .registry-explorer-link {
-  font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em; color: var(--fg-soft);
-  text-decoration: none; border-bottom: 1px solid rgba(255, 255, 255, 0.18); overflow-wrap: anywhere;
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.02em; color: #d6dbe6;
+  text-decoration: none; border-bottom: 1px solid rgba(255, 255, 255, 0.24); overflow-wrap: anywhere;
+  transition: color 0.2s ease, border-color 0.2s ease;
 }
-.registry-explorer-link:hover { color: #ffffff; border-color: rgba(255, 255, 255, 0.5); }
+.registry-explorer-link:hover { color: #ffffff; border-color: rgba(255, 255, 255, 0.55); }
 .ticker-preview-badge { flex-shrink: 0; }
 .ticker-contract-link {
   flex-shrink: 0; font-family: var(--mono); font-size: 10px; color: var(--fg-soft);
@@ -750,7 +756,7 @@ progress.bar.danger::-moz-progress-bar { background: var(--danger); }
   background: rgba(255, 255, 255, 0.03); white-space: nowrap;
 }
 .pool-chart-wrap { position: relative; width: 100%; min-width: 0; }
-.pool-chart-canvas { display: block; width: 100%; height: 360px; cursor: crosshair; }
+.pool-chart-canvas { display: block; width: 100%; height: 360px; cursor: crosshair; touch-action: pan-y; }
 .chart-state-overlay {
   position: absolute; inset: 0; display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 8px;
@@ -1667,6 +1673,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
   .bottom-network-btn { font-size: 10.5px; }
   .bottom-settings-btn { padding: 3px 7px; font-size: 10.5px; }
   .bottom-bar-link { font-size: 10.5px; }
+  .registry-explorer-links { padding: 9px 11px; gap: 6px 10px; }
   .settings-tabs .seg-tab { flex: 1 1 42%; }
 }
 
@@ -1677,6 +1684,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
   }
   .settings-body .glass-card { background: rgba(12, 13, 17, 0.94); }
   .inline-pq-prompt { background: rgba(12, 13, 17, 0.96); }
+  .registry-preview-notice, .registry-explorer-links { background: rgba(10, 12, 16, 0.96); }
   .app-topbar, .bottom-bar, .settings-drawer, .wallet-popover, .glass-card.wallet-popover, .popover-wallet, .toast-pill {
     background: rgba(10, 11, 15, 0.98);
   }

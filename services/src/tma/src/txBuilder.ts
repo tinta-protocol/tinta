@@ -223,6 +223,19 @@ export function actionRequiresPqSignature(action: TxAction): boolean {
   );
 }
 
+/**
+ * Pure TON Connect chain guard for the legacy landing send paths: returns
+ * true when the wallet reports no chain or a chain that differs from the
+ * expected app network id (e.g. a Testnet -3 wallet on Mainnet -239).
+ */
+export function isTonConnectChainMismatch(opts: {
+  connectedChain: string | null | undefined;
+  expectedNetworkId: number;
+}): boolean {
+  if (!opts.connectedChain) return true;
+  return opts.connectedChain !== String(opts.expectedNetworkId);
+}
+
 /** Expected off-chain PQ network id for the active UI/API network mode. */
 export function expectedNetworkIdForMode(
   mode?: 'demo' | 'local' | 'mainnet' | 'testnet' | 'custom'
@@ -236,20 +249,30 @@ export function expectedNetworkIdForMode(
  * mainnet -239); a stale or wrong-chain indexer value is ignored so the
  * transaction is built for the network selected in the app. Configured
  * values are likewise only accepted when consistent with the mode, or when
- * no mode is supplied (legacy callers).
+ * no mode is supplied (legacy callers). Legacy `custom`/`local` callers that
+ * know an explicit `expectedMode` get the same strict chain guard instead of
+ * silently falling back to Mainnet -239.
  */
 export function resolveNetworkId(opts: {
   mode?: 'demo' | 'local' | 'mainnet' | 'testnet' | 'custom';
+  expectedMode?: 'mainnet' | 'testnet' | null;
   onChainNetworkId?: number | null;
   configuredNetworkId?: number | null;
 } = {}): number {
   const valid = (v: unknown): v is number =>
     typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
-  const expected = expectedNetworkIdForMode(opts.mode);
-  // Strict chain guard only for explicit mainnet/testnet modes. Legacy
-  // local/custom/demo modes keep accepting valid on-chain/configured ids
-  // (e.g. testnet -3) so root index.html works against a testnet indexer.
-  const strictMode = opts.mode === 'mainnet' || opts.mode === 'testnet';
+  const effectiveMode =
+    opts.expectedMode === 'mainnet' || opts.expectedMode === 'testnet'
+      ? opts.expectedMode
+      : opts.mode;
+  const expected = expectedNetworkIdForMode(effectiveMode);
+  // Strict chain guard whenever an explicit mainnet/testnet network mode is
+  // known, including custom/local callers that supply expectedMode. Legacy
+  // local/custom/demo modes without expectedMode keep accepting valid
+  // on-chain/configured ids (e.g. testnet -3) so root index.html works
+  // against a testnet indexer.
+  const strictMode =
+    effectiveMode === 'mainnet' || effectiveMode === 'testnet';
   if (valid(opts.onChainNetworkId)) {
     if (!strictMode || opts.onChainNetworkId === expected) {
       return opts.onChainNetworkId;

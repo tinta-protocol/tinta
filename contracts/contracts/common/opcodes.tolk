@@ -119,6 +119,7 @@ const ERR_ORACLE_EPOCH_OLD: int     = 303;
 
 const ERR_TIMELOCK_NOT_READY: int = 400;
 const ERR_INVALID_PARAM: int      = 401;
+const ERR_EXECUTION_PENDING: int  = 402;
 
 const ERR_ZERO_AMOUNT: int    = 500;
 const ERR_OVERFLOW_GUARD: int = 501;

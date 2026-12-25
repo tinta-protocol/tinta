@@ -396,6 +396,7 @@ import {
   getTxMarketConfig,
   HF_INFINITY_WAD,
   isDeterministicUserPositionPlaceholder,
+  isTonConnectChainMismatch,
   packWotsSignatureCell as packPqWotsSignatureCell,
   resolveMarketShareTotals,
   resolveNetworkId,
@@ -6109,7 +6110,7 @@ describe('TMA Test Web App Static XSS / CSP / Seed Guard', () => {
     expect(directives.get('base-uri')).toEqual(["'self'"]);
     const connect = directives.get('connect-src') ?? [];
     expect(connect).toContain("'self'");
-    const allowedConnect = new Set(["'self'", 'https:', 'http://localhost:*', 'http://127.0.0.1:*']);
+    const allowedConnect = new Set(["'self'", 'https:']);
     for (const token of connect) expect(allowedConnect.has(token)).toBe(true);
     expect(html).not.toMatch(/connect-src[^;]*\s\*\s*(;|$)/);
   });
@@ -7112,8 +7113,10 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
       'utf8'
     );
 
-    // Caddy routes the production Rust indexer API (/api/v1/*) plus /health, /metrics.
+    // Caddy routes the production Rust indexer API (/api/v1/*) plus /health and /livez;
+    // /metrics is explicitly blocked from the public listener.
     expect(caddy).toMatch(/@api\s+path[^\n]*\/api\/v1\/\*/);
+    expect(caddy).not.toMatch(/@api\s+path[^\n]*\/metrics/);
     expect(caddy).toMatch(/reverse_proxy\s+\{\$AEGIS_INDEXER_UPSTREAM:/);
     expect(nginx).toContain('location /api/v1/');
     expect(nginx).toContain('location = /metrics');
@@ -7151,6 +7154,68 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
       expect(cfg).toMatch(/capability advertisement/i);
       expect(cfg).toContain('classical X25519 fallback');
     }
+  });
+
+  it('blocks public /metrics and omits localhost allowances from production /app.html CSP in Caddy and Nginx', () => {
+    const caddy = fs.readFileSync(caddyPath, 'utf8');
+    const nginx = fs.readFileSync(nginxPath, 'utf8');
+
+    // Caddy: /metrics is not in the public @api matcher and both the exact
+    // path and subtree are explicitly rejected with 403.
+    const apiMatcher = caddy.split('\n').find((line) => /@api\s+path/.test(line)) ?? '';
+    expect(apiMatcher).toContain('/api/v1/*');
+    expect(apiMatcher).not.toMatch(/\/metrics(?:\s|$|\/\*)/);
+    expect(caddy).toMatch(/handle \/metrics \{\s*respond "Forbidden" 403\s*\}/);
+    expect(caddy).toMatch(/handle \/metrics\/\* \{\s*respond "Forbidden" 403\s*\}/);
+    // Prometheus scraping is local-only (127.0.0.1:8080/metrics).
+    expect(caddy).toContain('127.0.0.1:8080/metrics');
+
+    // Nginx: exact + subtree /metrics return 403 and never proxy upstream.
+    expect(nginx).toMatch(/location = \/metrics \{\s*return 403;\s*\}/);
+    expect(nginx).toMatch(/location \^~ \/metrics\/ \{\s*return 403;\s*\}/);
+    expect(nginx).not.toMatch(/location[^{]*\/metrics[^{]*\{[^}]*proxy_pass/);
+
+    // Production /app.html CSP allowlist (Caddy + Nginx) must not include
+    // loopback/localhost origins, while keeping the required https/wss + API/
+    // SDK origins, and must not add quoted unsafe-inline.
+    const productionAllowlist =
+      "connect-src 'self' https: wss: https://tonapi.io https://api.ston.fi https://coins.llama.fi;";
+    for (const cfg of [caddy, nginx]) {
+      expect(cfg).toContain(productionAllowlist);
+      expect(cfg).not.toContain("'unsafe-inline'");
+      const cspLines = cfg
+        .split('\n')
+        .filter((line) => line.includes('Content-Security-Policy') && line.includes('connect-src'));
+      expect(cspLines.length).toBeGreaterThanOrEqual(2);
+      for (const line of cspLines) {
+        expect(line).not.toContain('localhost');
+        expect(line).not.toContain('127.0.0.1');
+      }
+      const appHtmlLine = cfg
+        .split('\n')
+        .find((line) => line.includes('Content-Security-Policy') && line.includes('https://tonapi.io'));
+      expect(appHtmlLine).toBeDefined();
+      expect(appHtmlLine!).toContain(productionAllowlist);
+      expect(appHtmlLine!).not.toContain('localhost');
+      expect(appHtmlLine!).not.toContain('127.0.0.1');
+    }
+
+    // Source HTML meta CSPs must also ship zero loopback origins.
+    for (const name of ['index.html', 'app.html']) {
+      const html = fs.readFileSync(path.resolve(__dirname, '../src/tma', name), 'utf8');
+      const meta = html.match(
+        /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/
+      );
+      expect(meta).not.toBeNull();
+      expect(meta![1]).not.toContain('localhost');
+      expect(meta![1]).not.toContain('127.0.0.1');
+    }
+    const viteConfig = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/vite.config.ts'),
+      'utf8'
+    );
+    expect(viteConfig).toContain("apply: 'serve'");
+    expect(viteConfig).toContain('transformIndexHtml');
   });
 
   it('AUD2-M2 compose anchors and .env.example whitelist every parsed Rust env key with safe defaults', () => {
@@ -8872,7 +8937,7 @@ describe('TMA Optical Liquid Glass redesign invariants (locked preset / CSP)', (
 
     const html = fs.readFileSync(path.join(tmaRoot, 'index.html'), 'utf8');
     expect(html).toContain(
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' data:; object-src 'none'; base-uri 'self';"
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https:; img-src 'self' data:; object-src 'none'; base-uri 'self';"
     );
     expect(html).not.toMatch(/<script\b(?![^>]*\bsrc=)[^>]*>/i);
     expect(html).not.toMatch(/\son[a-z][a-z0-9_-]*\s*=/i);
@@ -8953,7 +9018,7 @@ describe('Standalone Aegis App invariants (app.html / app.css / appMain.ts)', ()
     expect(cspMatch).not.toBeNull();
     const csp = cspMatch![1];
     expect(csp).toBe(
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self';"
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self';"
     );
     expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(csp).toContain("object-src 'none'");
@@ -10050,15 +10115,19 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
   });
 
   it('livePrices: fetchLivePairPriceHistory prefers DeFiLlama for both market 2 ratio legs', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const t0 = nowSec - 3_200;
+    const t1 = nowSec - 1_600;
+    const t2 = nowSec - 60;
     const tstonPrices = [
-      { timestamp: 1_000, price: 5.4 },
-      { timestamp: 2_000, price: 5.5 },
-      { timestamp: 3_000, price: 5.6 },
+      { timestamp: t0, price: 5.4 },
+      { timestamp: t1, price: 5.5 },
+      { timestamp: t2, price: 5.6 },
     ];
     const tonPrices = [
-      { timestamp: 1_001, price: 5.0 },
-      { timestamp: 2_000, price: 5.0 },
-      { timestamp: 2_999, price: 5.0 },
+      { timestamp: t0 + 1, price: 5.0 },
+      { timestamp: t1, price: 5.0 },
+      { timestamp: t2 - 1, price: 5.0 },
     ];
     const calls: string[] = [];
     const fetchImpl = (async (input: unknown) => {
@@ -10083,7 +10152,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(result).not.toBeNull();
     expect(result!.source).toBe('defillama');
     expect(result!.timeframe).toBe('1h');
-    expect(result!.points.map((p) => p.timestampSec)).toEqual([1_000, 2_000, 3_000]);
+    expect(result!.points.map((p) => p.timestampSec)).toEqual([t0, t1, t2]);
     expect(result!.points[0]!.price).toBeCloseTo(1.08, 9);
     expect(result!.points[1]!.price).toBeCloseTo(1.1, 9);
     expect(result!.points[2]!.price).toBeCloseTo(1.12, 9);
@@ -10187,6 +10256,11 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(deduped!.points.map((p) => p.price)).toEqual([5.2, 5.1]);
 
     const gapCalls: string[] = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const g0 = nowSec - 3_200;
+    const g1 = nowSec - 1_600;
+    const g2 = nowSec - 60;
+    const gOutlier = nowSec + 10_000;
     const gapFetch = (async (input: unknown) => {
       const url = String(input);
       gapCalls.push(url);
@@ -10196,9 +10270,10 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
             coins: {
               [`ton:${TSTON_MASTER}`]: {
                 prices: [
-                  { timestamp: 1_000, price: 5.4 },
-                  { timestamp: 2_000, price: 5.5 },
-                  { timestamp: 10_000, price: 5.6 },
+                  { timestamp: g0, price: 5.4 },
+                  { timestamp: g1, price: 5.5 },
+                  { timestamp: g2, price: 5.55 },
+                  { timestamp: gOutlier, price: 5.6 },
                 ],
               },
             },
@@ -10209,8 +10284,9 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
             coins: {
               'coingecko:the-open-network': {
                 prices: [
-                  { timestamp: 1_000, price: 5.0 },
-                  { timestamp: 2_000, price: 5.0 },
+                  { timestamp: g0, price: 5.0 },
+                  { timestamp: g1, price: 5.0 },
+                  { timestamp: g2, price: 5.0 },
                 ],
               },
             },
@@ -10224,10 +10300,11 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       forceRefresh: true,
     });
     expect(covered!.source).toBe('defillama');
-    // The 10_000 point has no denominator within the cadence tolerance.
-    expect(covered!.points.map((p) => p.timestampSec)).toEqual([1_000, 2_000]);
+    // The outlier point has no denominator within the cadence tolerance.
+    expect(covered!.points.map((p) => p.timestampSec)).toEqual([g0, g1, g2]);
     expect(covered!.points[0]!.price).toBeCloseTo(1.08, 9);
     expect(covered!.points[1]!.price).toBeCloseTo(1.1, 9);
+    expect(covered!.points[2]!.price).toBeCloseTo(1.11, 9);
     expect(gapCalls.every((u) => u.startsWith(LLAMA_CHART_PREFIX))).toBe(true);
 
     // No overlapping coverage at all -> DeFiLlama ratio yields no points and
@@ -11241,7 +11318,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
     expect(result.hovered!.index).toBe(5);
     expect(result.hovered!.point).toBe(series[5]);
     expect(result.latest).toBe(series[9]);
-    expect(result.periodNetFlowUsd).toBe(25);
+    expect(result.periodNetFlowUsd).toBe(22);
     expect(result.changePct).toBeCloseTo(30.76923076923077, 8);
     expect(result.minVal).toBe(130);
     expect(result.maxVal).toBe(170);
@@ -11943,7 +12020,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
       expect(dom.elements.get('swapChartOverlayTitle')!.textContent).not.toBe(
-        'No price history'
+        'Price history unavailable'
       );
       redrawSwapChart(ctx);
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -11966,7 +12043,7 @@ describe('Exchange live APIs, calibrated yields, charts & STON.fi SDK', () => {
       expect(fetchMock2).toHaveBeenCalledTimes(1);
       expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(false);
       expect(dom.elements.get('swapChartOverlayTitle')!.textContent).toBe(
-        'No price history'
+        'Price history unavailable'
       );
       nowMs += 61_000;
       let resolveSecond!: (value: LivePriceHistoryResult | null) => void;
@@ -12875,6 +12952,94 @@ describe('Network mismatch guards, pending collateral conversion & production de
     expect(isSwapNetworkAllowed('mainnet', null)).toBe(false);
   });
 
+  it('resolveNetworkId keeps strict explicit expectedMode chains for legacy custom/local modes', () => {
+    expect(
+      resolveNetworkId({ mode: 'custom', expectedMode: 'testnet', onChainNetworkId: -239 })
+    ).toBe(-3);
+    expect(
+      resolveNetworkId({ mode: 'custom', expectedMode: 'testnet', configuredNetworkId: -239 })
+    ).toBe(-3);
+    expect(
+      resolveNetworkId({ mode: 'local', expectedMode: 'testnet', onChainNetworkId: -239 })
+    ).toBe(-3);
+    expect(
+      resolveNetworkId({ mode: 'local', expectedMode: 'mainnet', onChainNetworkId: -3 })
+    ).toBe(-239);
+    expect(
+      resolveNetworkId({ mode: 'custom', expectedMode: 'mainnet', configuredNetworkId: -3 })
+    ).toBe(-239);
+    expect(
+      resolveNetworkId({ mode: 'custom', expectedMode: 'testnet', onChainNetworkId: -3 })
+    ).toBe(-3);
+    // Legacy callers without expectedMode keep accepting configured/on-chain ids.
+    expect(resolveNetworkId({ mode: 'custom', onChainNetworkId: -3 })).toBe(-3);
+    expect(resolveNetworkId({ mode: 'local', configuredNetworkId: -3 })).toBe(-3);
+  });
+
+  it('tonConnect chain helper blocks -3/-239 mismatches and missing wallet chains', () => {
+    expect(isTonConnectChainMismatch({ connectedChain: '-3', expectedNetworkId: -239 })).toBe(true);
+    expect(isTonConnectChainMismatch({ connectedChain: '-239', expectedNetworkId: -3 })).toBe(true);
+    expect(isTonConnectChainMismatch({ connectedChain: null, expectedNetworkId: -239 })).toBe(true);
+    expect(isTonConnectChainMismatch({ connectedChain: undefined, expectedNetworkId: -3 })).toBe(true);
+    expect(isTonConnectChainMismatch({ connectedChain: '-239', expectedNetworkId: -239 })).toBe(false);
+    expect(isTonConnectChainMismatch({ connectedChain: '-3', expectedNetworkId: -3 })).toBe(false);
+  });
+
+  it('legacy main.ts preserves network mode on custom URL and guards both TON Connect sends', () => {
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const applyStart = main.indexOf('function applyCustomUrl');
+    const applyEnd = main.indexOf('async function handleWatchAddress');
+    expect(applyStart).toBeGreaterThan(-1);
+    expect(applyEnd).toBeGreaterThan(applyStart);
+    const applyFn = main.slice(applyStart, applyEnd);
+    expect(applyFn).toContain("state.mode === 'mainnet' || state.mode === 'testnet'");
+    expect(applyFn).toContain('resolveDefaultNetworkMode()');
+    expect(applyFn).not.toContain("state.mode = 'custom'");
+
+    const selectStart = main.indexOf('function selectMode');
+    const selectFn = main.slice(selectStart, applyStart);
+    expect(selectStart).toBeGreaterThan(-1);
+    expect(selectFn).toContain('previousExplicitNetwork');
+    expect(selectFn).not.toContain("state.mode = 'custom'");
+
+    const sendStart = main.indexOf('async function handleTonConnectSend');
+    const sendEnd = main.indexOf('function bytesToHexLowerLocal');
+    const sendFn = main.slice(sendStart, sendEnd);
+    expect(sendStart).toBeGreaterThan(-1);
+    expect(sendFn).toContain('walletAdapter.connectedChain');
+    expect(sendFn).toContain('isTonConnectChainMismatch');
+    expect(sendFn).toContain('expectedNetworkId: currentNetworkId()');
+
+    const migStart = main.indexOf('async function handleMigrationTonConnectSend');
+    const migEnd = main.indexOf('function buildMigrationSectionElement');
+    const migFn = main.slice(migStart, migEnd);
+    expect(migStart).toBeGreaterThan(-1);
+    expect(migFn).toContain('walletAdapter.connectedChain');
+    expect(migFn).toContain('isTonConnectChainMismatch');
+    expect(migFn).toContain('expectedNetworkId: currentNetworkId()');
+  });
+
+  it('legacy swapCtx demo history fails closed and landing notice uses frosted scrim', () => {
+    const appMain = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/appMain.ts'), 'utf8');
+    const swapStart = appMain.indexOf('function swapCtx');
+    const swapEnd = appMain.indexOf('function settingsCtx');
+    const swapFn = appMain.slice(swapStart, swapEnd);
+    expect(swapStart).toBeGreaterThan(-1);
+    expect(swapFn).toContain("state.mode === 'demo'");
+    expect(swapFn).toContain('Promise.resolve(null)');
+
+    const styles = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/styles.css'), 'utf8');
+    const noticeStart = styles.indexOf('.registry-preview-notice {');
+    const noticeEnd = styles.indexOf('.hero-registry-notice');
+    const notice = styles.slice(noticeStart, noticeEnd);
+    expect(noticeStart).toBeGreaterThan(-1);
+    expect(notice).toContain('border: 1px solid rgba(255, 255, 255, 0.14);');
+    expect(notice).toContain('background: rgba(10, 12, 16, 0.84);');
+    expect(notice).toContain('backdrop-filter: blur(12px);');
+    expect(notice).toContain('-webkit-backdrop-filter: blur(12px);');
+    expect(notice).toContain('color: #c3c8d4');
+  });
+
   it('executeSwap refuses Testnet and mismatched/null chains before sending any transaction', async () => {
     const makeCtx = (
       mode: 'mainnet' | 'testnet' | 'demo',
@@ -12970,10 +13135,18 @@ describe('Network mismatch guards, pending collateral conversion & production de
     ).toBe(150_000_000_000n);
   });
 
-  it('settingsPanels actionApplyCustomUrl preserves selected network and never forces Mainnet', () => {
+  it('settingsPanels actionApplyCustomUrl preserves selected network and never forces Mainnet', async () => {
     const holder = globalThis as { __VITE_DEFAULT_NETWORK__?: unknown };
     const had = Object.prototype.hasOwnProperty.call(holder, '__VITE_DEFAULT_NETWORK__');
     const previous = holder.__VITE_DEFAULT_NETWORK__;
+    const globalHolder = globalThis as { fetch?: unknown };
+    const hadFetch = Object.prototype.hasOwnProperty.call(globalHolder, 'fetch');
+    const previousFetch = globalHolder.fetch;
+    const fetchCalls: string[] = [];
+    globalHolder.fetch = jest.fn(async (url: string) => {
+      fetchCalls.push(String(url));
+      return { ok: false, status: 503, text: async () => '{"error":"offline"}' };
+    });
     const makeCtx = (mode: 'mainnet' | 'testnet' | 'demo', customUrl: string) =>
       ({
         state: {
@@ -13042,18 +13215,27 @@ describe('Network mismatch guards, pending collateral conversion & production de
       }) as unknown as Parameters<typeof actionApplyCustomUrl>[0];
     try {
       delete holder.__VITE_DEFAULT_NETWORK__;
-      const testnetCtx = makeCtx('testnet', '');
+      const customUrl = 'https://custom-testnet.example';
+      const testnetCtx = makeCtx('testnet', customUrl);
       actionApplyCustomUrl(testnetCtx);
       expect(testnetCtx.state.mode).toBe('testnet');
+      expect(testnetCtx.state.client.baseUrl).toBe(customUrl);
 
-      const mainnetCtx = makeCtx('mainnet', '');
+      const mainnetCtx = makeCtx('mainnet', customUrl);
       actionApplyCustomUrl(mainnetCtx);
       expect(mainnetCtx.state.mode).toBe('mainnet');
+      expect(mainnetCtx.state.client.baseUrl).toBe(customUrl);
 
-      const demoCtx = makeCtx('demo', '');
+      const demoCtx = makeCtx('demo', customUrl);
       actionApplyCustomUrl(demoCtx);
       expect(demoCtx.state.mode).toBe('testnet');
+      expect(demoCtx.state.client.baseUrl).toBe(customUrl);
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchCalls.some((url) => url.startsWith(customUrl))).toBe(true);
     } finally {
+      if (hadFetch) globalHolder.fetch = previousFetch;
+      else delete globalHolder.fetch;
       if (had) holder.__VITE_DEFAULT_NETWORK__ = previous;
       else delete holder.__VITE_DEFAULT_NETWORK__;
     }
@@ -13391,6 +13573,27 @@ describe('Blind review #25c fixes: origins, legal pages, preview status, dilutio
     );
     expect(large.suppliedTokens).toBeCloseTo(2_450_000, 3);
     expect(large.borrowedTokens).toBeCloseTo(1_820_000, 3);
+
+    // Initial Quick Yield card render must display post-deposit diluted
+    // utilization (not the live pre-deposit utilization) for large amounts.
+    const displayedLargeUtil =
+      123_456_789 > 0 ? large.postDepositUtilizationPct : metrics.utilizationPct;
+    expect(displayedLargeUtil).toBe(large.postDepositUtilizationPct);
+    expect(displayedLargeUtil).toBeLessThan(2);
+    expect(displayedLargeUtil).not.toBeCloseTo(metrics.utilizationPct, 1);
+
+    const main = fs.readFileSync(path.join(tmaRoot, 'src/main.ts'), 'utf8');
+    const cardStart = main.indexOf('function buildQuickYieldCard');
+    const cardEnd = main.indexOf('function heroApiStatus');
+    const cardFn = main.slice(cardStart, cardEnd);
+    expect(cardStart).toBeGreaterThan(-1);
+    expect(cardEnd).toBeGreaterThan(cardStart);
+    expect(cardFn).toContain('const displayedUtilPct =');
+    expect(cardFn).toContain(
+      'amt > 0 ? projection.postDepositUtilizationPct : metrics.utilizationPct'
+    );
+    expect(cardFn).toContain('`${displayedUtilPct.toFixed(1)}%`');
+    expect(cardFn).toContain('progressBar(displayedUtilPct, 100');
   });
 
   it('enforces the 8-character minimum on UI keystore creation only', () => {

@@ -1030,15 +1030,33 @@ function hasMinimumChartPoints(
   return chart !== null && chart.points.length >= minPoints;
 }
 
+function maxChartTailLagSec(spec: TimeframeSpec): number {
+  // DeFiLlama chart sampling cadence and tail lag scale with the window:
+  // long windows may trail by hours (1y 36h, 90d 18h, 30d/1M 12h, 7d/1w 6h);
+  // intraday/24h windows must stay within two buckets or one hour.
+  if (spec.durationSec >= 365 * 86_400) return 36 * 3_600;
+  if (spec.durationSec >= 90 * 86_400) return 18 * 3_600;
+  if (spec.durationSec >= 30 * 86_400) return 12 * 3_600;
+  if (spec.durationSec >= 7 * 86_400) return 6 * 3_600;
+  const cadenceSec = spec.durationSec / Math.max(1, spec.llamaSpan);
+  return Math.min(3_600, Math.max(2 * cadenceSec, 300));
+}
+
 function hasSufficientChartCoverage(
   chart: TokenChartResult | null,
-  spec: TimeframeSpec
+  spec: TimeframeSpec,
+  endSec: number
 ): chart is TokenChartResult {
   if (!chart || chart.points.length < 2) return false;
   const first = chart.points[0].timestampSec;
   const last = chart.points[chart.points.length - 1].timestampSec;
   if (!Number.isFinite(first) || !Number.isFinite(last)) return false;
-  return last - first >= spec.durationSec * PREFERRED_CHART_MIN_COVERAGE_RATIO;
+  if (last - first < spec.durationSec * PREFERRED_CHART_MIN_COVERAGE_RATIO) return false;
+  if (Number.isFinite(endSec)) {
+    const maxLagSec = maxChartTailLagSec(spec);
+    if (endSec - last > maxLagSec) return false;
+  }
+  return true;
 }
 
 async function fetchTokenUsdChartForMarket(
@@ -1051,7 +1069,9 @@ async function fetchTokenUsdChartForMarket(
 ): Promise<TokenChartResult | null> {
   // Multi-day windows (markets 0/1): DeFiLlama has stable full-window coverage
   // for both TON and tsTON, so prefer it deterministically to avoid shape
-  // flips when TonAPI rate-limits. Fall back to TonAPI when coverage is short.
+  // flips when TonAPI rate-limits. Fall back to TonAPI when coverage or tail
+  // recency is short; if TonAPI also 429s keep the best >=2-point DeFiLlama
+  // series so charts never go blank.
   if (DEFILLAMA_FIRST_USD_TIMEFRAMES.has(timeframe)) {
     const defiLlama = await fetchTokenChartWithRetry(
       'defillama',
@@ -1062,8 +1082,8 @@ async function fetchTokenUsdChartForMarket(
       endSec,
       options
     );
-    if (hasSufficientChartCoverage(defiLlama, spec)) return defiLlama;
-    return fetchTokenChartWithRetry(
+    if (hasSufficientChartCoverage(defiLlama, spec, endSec)) return defiLlama;
+    const tonApi = await fetchTokenChartWithRetry(
       'tonapi',
       token,
       timeframe,
@@ -1072,11 +1092,15 @@ async function fetchTokenUsdChartForMarket(
       endSec,
       options
     );
+    if (hasMinimumChartPoints(tonApi, 2)) return tonApi;
+    if (hasMinimumChartPoints(defiLlama, 2)) return defiLlama;
+    return null;
   }
 
   // Intraday / 24h single-token charts: TonAPI has the densest coverage
   // (DeFiLlama tsTON is empty/sparse on short spans), so TonAPI stays primary
-  // with one retry before DeFiLlama fallback.
+  // with one retry before DeFiLlama fallback. A degenerate 1-point fallback is
+  // rejected instead of rendering a zero-span chart.
   const primary = await fetchTokenChartWithRetry(
     'tonapi',
     token,
@@ -1086,8 +1110,8 @@ async function fetchTokenUsdChartForMarket(
     endSec,
     options
   );
-  if (primary) return primary;
-  return fetchTokenChartForProvider(
+  if (hasMinimumChartPoints(primary, 2)) return primary;
+  const fallback = await fetchTokenChartForProvider(
     'defillama',
     token,
     timeframe,
@@ -1096,6 +1120,9 @@ async function fetchTokenUsdChartForMarket(
     endSec,
     options
   );
+  if (hasMinimumChartPoints(fallback, 2)) return fallback;
+  if (hasMinimumChartPoints(primary, 2)) return primary;
+  return null;
 }
 
 async function fetchPairRatioChart(
@@ -1107,40 +1134,61 @@ async function fetchPairRatioChart(
 ): Promise<TokenChartResult | null> {
   // Market 2 (tsTON/TON): prefer DeFiLlama's real market ratio over TonAPI's
   // staking-index staircase, always taking BOTH legs from the same provider.
+  // Both legs must cover the window and end near `endSec`; otherwise try
+  // TonAPI (with one retry), then keep the best >=2-point DeFiLlama ratio
+  // series as a non-blank last resort.
+  const periodSec = spec.durationSec / spec.llamaSpan;
   const [defiTston, defiTon] = await Promise.all([
     fetchTokenChartWithRetry('defillama', 'tsTON', timeframe, spec, startSec, endSec, options),
     fetchTokenChartWithRetry('defillama', 'TON', timeframe, spec, startSec, endSec, options),
   ]);
-  if (hasMinimumChartPoints(defiTston, 2) && hasMinimumChartPoints(defiTon, 2)) {
-    const points = buildRatioSeries(defiTston.points, defiTon.points, {
-      periodSec: spec.durationSec / spec.llamaSpan,
-    });
-    if (points.length > 0) {
+  const defiLlamaLegsFresh =
+    hasSufficientChartCoverage(defiTston, spec, endSec) &&
+    hasSufficientChartCoverage(defiTon, spec, endSec);
+  if (defiLlamaLegsFresh) {
+    const points = buildRatioSeries(defiTston.points, defiTon.points, { periodSec });
+    if (points.length >= 2) {
       return { points, source: SOURCE_DEFILLAMA };
     }
   }
 
   const [tonApiTston, tonApiTon] = await Promise.all([
-    fetchTokenChartForProvider('tonapi', 'tsTON', timeframe, spec, startSec, endSec, options),
-    fetchTokenChartForProvider('tonapi', 'TON', timeframe, spec, startSec, endSec, options),
+    fetchTokenChartWithRetry('tonapi', 'tsTON', timeframe, spec, startSec, endSec, options),
+    fetchTokenChartWithRetry('tonapi', 'TON', timeframe, spec, startSec, endSec, options),
   ]);
-  if (!hasMinimumChartPoints(tonApiTston, 1) || !hasMinimumChartPoints(tonApiTon, 1)) {
-    return null;
+  if (hasMinimumChartPoints(tonApiTston, 1) && hasMinimumChartPoints(tonApiTon, 1)) {
+    const points = buildRatioSeries(tonApiTston.points, tonApiTon.points, { periodSec });
+    if (points.length >= 2) return { points, source: SOURCE_TONAPI };
   }
-  const points = buildRatioSeries(tonApiTston.points, tonApiTon.points, {
-    periodSec: spec.durationSec / spec.llamaSpan,
-  });
-  if (points.length === 0) return null;
-  return { points, source: SOURCE_TONAPI };
+
+  if (hasMinimumChartPoints(defiTston, 1) && hasMinimumChartPoints(defiTon, 1)) {
+    const points = buildRatioSeries(defiTston.points, defiTon.points, { periodSec });
+    if (points.length >= 2) return { points, source: SOURCE_DEFILLAMA };
+  }
+  return null;
 }
 
-function findNearestPoint(
+function interpolateDenominatorPrice(
   sortedPoints: readonly HistoricalPricePoint[],
-  targetSec: number
-): HistoricalPricePoint | null {
-  if (sortedPoints.length === 0) return null;
+  targetSec: number,
+  maxGapSec: number
+): number | null {
+  const count = sortedPoints.length;
+  if (count === 0) return null;
+  const first = sortedPoints[0];
+  const last = sortedPoints[count - 1];
+  if (targetSec <= first.timestampSec) {
+    const distance = first.timestampSec - targetSec;
+    if (maxGapSec > 0 && distance >= maxGapSec) return null;
+    return first.price;
+  }
+  if (targetSec >= last.timestampSec) {
+    const distance = targetSec - last.timestampSec;
+    if (maxGapSec > 0 && distance >= maxGapSec) return null;
+    return last.price;
+  }
   let low = 0;
-  let high = sortedPoints.length - 1;
+  let high = count - 1;
   while (low < high) {
     const mid = (low + high) >> 1;
     if (sortedPoints[mid].timestampSec < targetSec) {
@@ -1150,12 +1198,15 @@ function findNearestPoint(
     }
   }
   const after = sortedPoints[low];
-  const before = low > 0 ? sortedPoints[low - 1] : null;
-  if (!before) return after;
-  if (!after) return before;
-  const beforeDelta = Math.abs(targetSec - before.timestampSec);
-  const afterDelta = Math.abs(after.timestampSec - targetSec);
-  return afterDelta < beforeDelta ? after : before;
+  const before = sortedPoints[low - 1];
+  if (after.timestampSec === targetSec) return after.price;
+  const bracketSpan = after.timestampSec - before.timestampSec;
+  if (!(bracketSpan > 0) || !Number.isFinite(bracketSpan)) return null;
+  if (maxGapSec > 0 && bracketSpan > maxGapSec) return null;
+  const ratio = (targetSec - before.timestampSec) / bracketSpan;
+  if (!Number.isFinite(ratio)) return null;
+  const price = before.price + (after.price - before.price) * ratio;
+  return Number.isFinite(price) && price > 0 ? price : null;
 }
 
 function estimateMedianChartSpacing(
@@ -1198,16 +1249,15 @@ function buildRatioSeries(
   );
   const points: HistoricalPricePoint[] = [];
   for (const numeratorPoint of numerator) {
-    const denominatorPoint = findNearestPoint(
+    const denominatorPrice = interpolateDenominatorPrice(
       denominator,
-      numeratorPoint.timestampSec
+      numeratorPoint.timestampSec,
+      maxGapSec
     );
-    if (!denominatorPoint || !Number.isFinite(denominatorPoint.price) || denominatorPoint.price <= 0) {
+    if (denominatorPrice === null || !Number.isFinite(denominatorPrice) || denominatorPrice <= 0) {
       continue;
     }
-    const gapSec = Math.abs(numeratorPoint.timestampSec - denominatorPoint.timestampSec);
-    if (maxGapSec > 0 && gapSec >= maxGapSec) continue;
-    const ratio = numeratorPoint.price / denominatorPoint.price;
+    const ratio = numeratorPoint.price / denominatorPrice;
     if (!Number.isFinite(ratio) || ratio <= 0) continue;
     points.push({ timestampSec: numeratorPoint.timestampSec, price: ratio });
   }

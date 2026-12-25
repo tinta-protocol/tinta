@@ -31,6 +31,7 @@ import {
 } from './walletAdapter';
 import { getKytDisplayStatus, type KytActorScreening } from './kytClient';
 import {
+  hasUpgradeAvailable,
   type MigrationDepositAsset, type MigrationExitAsset, type MigrationTxResult,
 } from './migrationPanel';
 import {
@@ -56,6 +57,7 @@ import {
 import {
   buildRecoveryModal, decodeRecoveryCode, encodeRecoveryCode, type RecoveryModalMode,
 } from './app/recoveryModal';
+import { buildRegistryExplorerLinksRow } from './app/registryNotice';
 import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
 } from './app/marketsView';
@@ -425,8 +427,8 @@ function applyLegacyHashRoute(hash: string): boolean {
     .replace(/\/+$/, '');
   if (raw === '#/keys' || raw === '#keys' || raw === '#/app/keys' || raw === '#/vault') {
     state.route = 'markets';
-    state.settingsOpen = true;
-    state.settingsTab = 'pq';
+    state.settingsOpen = canUseDevMode();
+    if (canUseDevMode()) state.settingsTab = 'pq';
     state.inlinePqPrompt = false;
     return true;
   }
@@ -437,8 +439,8 @@ function applyLegacyHashRoute(hash: string): boolean {
     raw === '#/safety'
   ) {
     state.route = 'markets';
-    state.settingsOpen = true;
-    state.settingsTab = 'oracle';
+    state.settingsOpen = canUseDevMode();
+    if (canUseDevMode()) state.settingsTab = 'oracle';
     state.inlinePqPrompt = false;
     return true;
   }
@@ -458,8 +460,8 @@ function applyLegacyHashRoute(hash: string): boolean {
     raw === '#/migration-v2'
   ) {
     state.route = 'markets';
-    state.settingsOpen = true;
-    state.settingsTab = 'migration';
+    state.settingsOpen = canUseDevMode();
+    if (canUseDevMode()) state.settingsTab = 'migration';
     state.inlinePqPrompt = false;
     return true;
   }
@@ -2127,23 +2129,30 @@ function buildSettingsDrawer(): HTMLElement {
   const tabs = el('div', 'seg-tabs settings-tabs');
   tabs.setAttribute('role', 'tablist');
   tabs.setAttribute('aria-label', t('settings_title'));
+  const showMigrationTab =
+    canUseDevMode() ||
+    hasUpgradeAvailable(state.registry, state.mode === 'demo' && state.demoSimulateUpgrade);
+  const activeTab: SettingsTab =
+    !showMigrationTab && state.settingsTab === 'migration' ? 'network' : state.settingsTab;
   const tabDefs: Array<[SettingsTab, string]> = [
     ['network', t('settings_tab_network')],
     ['pq', t('settings_tab_pq')],
     ['oracle', t('settings_tab_oracle')],
-    ['migration', t('settings_tab_migration')],
   ];
+  if (showMigrationTab) {
+    tabDefs.push(['migration', t('settings_tab_migration')]);
+  }
   for (const [tab, label] of tabDefs) {
     const btn = button(
       label,
-      `seg-tab${state.settingsTab === tab ? ' active' : ''}`,
+      `seg-tab${activeTab === tab ? ' active' : ''}`,
       `settings-tab-${tab}`
     );
     btn.setAttribute('role', 'tab');
-    btn.setAttribute('aria-selected', String(state.settingsTab === tab));
+    btn.setAttribute('aria-selected', String(activeTab === tab));
     btn.setAttribute('aria-controls', 'settingsBody');
     btn.addEventListener('click', () => {
-      if (state.settingsTab === tab) return;
+      if (activeTab === tab) return;
       state.settingsTab = tab;
       render();
     });
@@ -2154,11 +2163,11 @@ function buildSettingsDrawer(): HTMLElement {
   const body = el('div', 'settings-body');
   body.id = 'settingsBody';
   body.setAttribute('role', 'tabpanel');
-  body.setAttribute('aria-labelledby', `settings-tab-${state.settingsTab}`);
+  body.setAttribute('aria-labelledby', `settings-tab-${activeTab}`);
   const ctx = settingsCtx();
-  if (state.settingsTab === 'network') body.append(...buildNetworkSettingsPanel(ctx));
-  else if (state.settingsTab === 'pq') body.append(...buildPqSettingsPanel(ctx));
-  else if (state.settingsTab === 'oracle') body.append(...buildOracleSettingsPanel(ctx));
+  if (activeTab === 'network') body.append(...buildNetworkSettingsPanel(ctx));
+  else if (activeTab === 'pq') body.append(...buildPqSettingsPanel(ctx));
+  else if (activeTab === 'oracle') body.append(...buildOracleSettingsPanel(ctx));
   else body.append(...buildMigrationSettingsPanel(ctx));
   drawer.append(body);
 
@@ -2458,7 +2467,9 @@ function swapCtx(): SwapViewContext {
     showToast,
     rerender: render,
     fetchPriceHistory: (marketId, timeframe) =>
-      fetchLivePairPriceHistory(marketId, timeframe),
+      state.mode === 'demo'
+        ? Promise.resolve(null)
+        : fetchLivePairPriceHistory(marketId, timeframe),
   };
 }
 
@@ -2696,6 +2707,15 @@ function render(): void {
     main.append(el('div', 'status-line', t('loading_indexer')));
   }
   main.append(...buildRouteContent());
+  const explorerLinks = buildRegistryExplorerLinksRow({
+    registryConfigured: state.registryConfigured,
+    registry: state.registry,
+    mode: state.mode,
+  });
+  if (explorerLinks) {
+    explorerLinks.classList.add('app-contracts-footer');
+    main.append(explorerLinks);
+  }
   shell.append(main);
   shell.append(buildBottomBar());
   if (state.settingsOpen) shell.append(buildSettingsDrawer());

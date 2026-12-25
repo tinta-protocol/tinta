@@ -38,6 +38,7 @@ import {
 } from '../txBuilder';
 import {
   computeMarketMetrics,
+  resolveOracleFreshness,
   type MarketHistoryPoint,
   type MarketMetrics,
   type MarketTelemetry,
@@ -151,6 +152,10 @@ export function progressBar(value: number, max: number, kind = '', tall = false)
   p.max = safeMax;
   p.value = Number.isFinite(value) ? Math.max(0, Math.min(safeMax, value)) : 0;
   return p;
+}
+
+function formatFinitePercent(value: number, digits = 2): string {
+  return Number.isFinite(value) ? `${value.toFixed(digits)}%` : '—';
 }
 
 export function textInput(
@@ -741,6 +746,7 @@ export interface TradeState {
   chartHoverNormX: number | null;
   tradeBottomTab: 'position' | 'liquidity' | 'history';
   kytScreening: KytActorScreening | null;
+  health?: { epochId?: string | null; epochTs?: number | null } | null;
   livePrices: LiveMarketPricesSnapshot | null;
   livePriceHistory: Record<string, LivePriceHistoryResult>;
   realPoolHistory: Record<string, MarketHistoryPoint[] | null>;
@@ -1921,12 +1927,12 @@ function previewRateInfo(
     case 'supply':
       return {
         label: ctx.tr('Ставка вклада (APR)', 'Supply APR'),
-        value: `${metrics.supplyAprPct.toFixed(2)}%`,
+        value: formatFinitePercent(metrics.supplyAprPct),
       };
     case 'borrow':
       return {
         label: ctx.tr('Ставка займа (APR)', 'Borrow APR'),
-        value: `${metrics.borrowAprPct.toFixed(2)}%`,
+        value: formatFinitePercent(metrics.borrowAprPct),
       };
     case 'deposit_col':
     case 'wton_wrap':
@@ -2745,22 +2751,81 @@ export function poolChartPointsFromRealHistory(
   return out;
 }
 
-function describePriceHistorySource(source: string): string {
-  const normalized = typeof source === 'string' ? source.trim().toLowerCase() : '';
-  if (!normalized) return 'TonAPI · DeFiLlama';
-  const parts = normalized
-    .split('+')
-    .map((part) => {
-      if (part === 'tonapi') return 'TonAPI';
-      if (part === 'defillama') return 'DeFiLlama';
-      if (part === 'stonfi') return 'STON.fi';
-      return part;
-    })
-    .filter((part) => part.length > 0);
-  return parts.length > 0 ? parts.join(' · ') : 'TonAPI · DeFiLlama';
+const PRICE_HISTORY_LIVE_BRIDGE_WARN_SEC = 12 * 3_600;
+const MONTH_LABELS_SHORT_EN = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+function formatShortMonthDayEn(timestampSec: number): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '';
+  const date = new Date(timestampSec * 1000);
+  if (!Number.isFinite(date.getTime())) return '';
+  const month = MONTH_LABELS_SHORT_EN[date.getMonth()] ?? '';
+  return month ? `${month} ${date.getDate()}` : '';
 }
 
-function poolChartSourceText(ctx: TradeViewContext, market: MarketTelemetry | null): string {
+function priceHistoryLiveBridge(
+  ctx: TradeViewContext,
+  market: MarketTelemetry | null,
+  history: LivePriceHistoryResult
+): { lastProviderTimestampSec: number; liveTimestampSec: number } | null {
+  if (!market || ctx.state.mode === 'demo') return null;
+  const livePrice = liveChartPrice(ctx, market);
+  if (livePrice === null) return null;
+  const snapshot = ctx.state.livePrices;
+  const fetchedAtRaw = snapshot?.fetchedAtSec;
+  const fetchedAtSec =
+    typeof fetchedAtRaw === 'number' && Number.isFinite(fetchedAtRaw) && fetchedAtRaw > 0
+      ? fetchedAtRaw
+      : null;
+  if (fetchedAtSec === null) return null;
+  const providerPoints = priceSeriesFromHistory(history, fetchedAtSec);
+  const lastProvider = providerPoints[providerPoints.length - 1];
+  if (!lastProvider) return null;
+  const gapSec = fetchedAtSec - lastProvider.timestampSec;
+  if (!(gapSec > PRICE_HISTORY_LIVE_BRIDGE_WARN_SEC)) return null;
+  return {
+    lastProviderTimestampSec: lastProvider.timestampSec,
+    liveTimestampSec: fetchedAtSec,
+  };
+}
+
+function describePriceHistorySource(
+  source: string,
+  bridge?: { lastProviderTimestampSec: number; liveTimestampSec: number } | null
+): string {
+  const normalized = typeof source === 'string' ? source.trim().toLowerCase() : '';
+  const parts = normalized
+    ? normalized
+        .split('+')
+        .map((part) => {
+          if (part === 'tonapi') return 'TonAPI';
+          if (part === 'defillama') return 'DeFiLlama';
+          if (part === 'stonfi') return 'STON.fi';
+          return part;
+        })
+        .filter((part) => part.length > 0)
+    : [];
+  const base = parts.length > 0 ? parts.join(' · ') : 'TonAPI · DeFiLlama';
+  if (bridge) {
+    const endLabel = formatShortMonthDayEn(bridge.lastProviderTimestampSec);
+    return endLabel ? `${base} (ends ${endLabel}) + live` : `${base} + live`;
+  }
+  return base;
+}
+
+export function poolChartSourceText(ctx: TradeViewContext, market: MarketTelemetry | null): string {
   if (ctx.state.chartMetric === 'price') {
     if (ctx.state.mode === 'demo') return ctx.tr('Демо-модель', 'Demo model');
     if (market) {
@@ -2768,7 +2833,10 @@ function poolChartSourceText(ctx: TradeViewContext, market: MarketTelemetry | nu
         livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe)
       ];
       if (history && priceSeriesFromHistory(history).length > 0) {
-        return describePriceHistorySource(history.source);
+        return describePriceHistorySource(
+          history.source,
+          priceHistoryLiveBridge(ctx, market, history)
+        );
       }
       if (priceHistoryFailed.has(livePriceHistoryKey(market.marketId, ctx.state.chartTimeframe))) {
         return ctx.tr('Недоступно', 'Unavailable');
@@ -3104,7 +3172,9 @@ function formatExchangeReadoutValue(
   liveReady = true,
   market: MarketTelemetry | null = null
 ): string {
-  if (metric === 'apy') return `${point.supplyAprPct.toFixed(2)}%`;
+  if (metric === 'apy') {
+    return Number.isFinite(point.supplyAprPct) ? `${point.supplyAprPct.toFixed(2)}%` : '—';
+  }
   if (metric === 'price') {
     return Number.isFinite(point.priceUsd) && point.priceUsd > 0
       ? formatQuotePriceValue(market, point.priceUsd)
@@ -3543,7 +3613,18 @@ export function redrawExchangeChart(ctx: TradeViewContext, skipPulse = false): v
     const lastVal = latest ? metricValue(latest) : 0;
     const changePct =
       first && latest && Math.abs(baseVal) > 1e-12 ? ((lastVal - baseVal) / Math.abs(baseVal)) * 100 : 0;
-    const periodNetFlowUsd = series.reduce((sum, p) => sum + p.netFlowUsd, 0);
+    let periodNetFlowUsd = 0;
+    for (
+      let i = visibleViewStart + 1;
+      i <= visibleViewEnd && i < series.length;
+      i += 1
+    ) {
+      const flowValue = series[i]?.netFlowUsd;
+      if (typeof flowValue === 'number' && Number.isFinite(flowValue)) {
+        periodNetFlowUsd += flowValue;
+      }
+    }
+    if (!Number.isFinite(periodNetFlowUsd)) periodNetFlowUsd = 0;
     poolChartLastGeometry = null;
     updateExchangeChartReadout(ctx, {
       hovered: null,
@@ -3691,8 +3772,8 @@ export function redrawInlineIrmChart(ctx: TradeViewContext): void {
       ? `${utilPct}%`
       : `${utilPct.toFixed(1)}%`;
   setText('irmInlineUtilVal', utilLabel);
-  setText('irmInlineBorrowVal', `${displayBorrow.toFixed(2)}%`);
-  setText('irmInlineSupplyVal', `${displaySupply.toFixed(2)}%`);
+  setText('irmInlineBorrowVal', formatFinitePercent(displayBorrow));
+  setText('irmInlineSupplyVal', formatFinitePercent(displaySupply));
   const slider = document.getElementById('irmInlineSlider');
   if (slider instanceof HTMLInputElement) {
     const targetVal = String(Math.round(atLive ? liveUtilPct : utilPct));
@@ -4489,7 +4570,7 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
       const info = el('span', 'row mono small');
       info.append(
         el('span', undefined, formatTickerPrice(m, metrics, ctx)),
-        el('span', 'muted', `${metrics.supplyAprPct.toFixed(2)}%`),
+        el('span', 'muted', formatFinitePercent(metrics.supplyAprPct)),
         el('span', 'muted', ctx.state.livePrices || ctx.state.mode === 'demo' ? formatUsd(metrics.tvlUsd) : '—')
       );
       item.append(ident, info);
@@ -4532,8 +4613,8 @@ export function buildExchangeTickerBar(ctx: TradeViewContext, market: MarketTele
       cell.append(el('span', 'ticker-stat-label', label), el('strong', 'ticker-stat-value', value));
       stats.append(cell);
     };
-    addStat(ctx.tr('Доходность (APR)', 'Supply APR'), `${metrics.supplyAprPct.toFixed(2)}%`);
-    addStat(ctx.tr('Ставка займа (APR)', 'Borrow APR'), `${metrics.borrowAprPct.toFixed(2)}%`);
+    addStat(ctx.tr('Доходность (APR)', 'Supply APR'), formatFinitePercent(metrics.supplyAprPct));
+    addStat(ctx.tr('Ставка займа (APR)', 'Borrow APR'), formatFinitePercent(metrics.borrowAprPct));
     addStat(ctx.tr('TVL пула', 'Pool TVL'), liveReady ? formatUsd(metrics.tvlUsd) : '—');
     addStat(
       ctx.tr('Доступно', 'Available'),
@@ -5005,86 +5086,126 @@ export function buildExchangeChartCard(ctx: TradeViewContext, market: MarketTele
   card.append(wrap);
   if (!market) card.append(el('div', 'empty-state', ctx.t('hero_market_loading')));
 
+  const TOUCH_PAN_INTENT_PX = 8;
   let dragState: {
     pointerId: number;
+    pointerType: string;
     startX: number;
+    startY: number;
     start: number;
     end: number;
+    active: boolean;
+    captured: boolean;
   } | null = null;
+  const captureDragPointer = (pointerId: number): void => {
+    if (typeof canvas.setPointerCapture === 'function') {
+      try {
+        canvas.setPointerCapture(pointerId);
+      } catch {
+        // Pointer capture can be unavailable in synthetic events.
+      }
+    }
+  };
   canvas.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     const length = poolChartLastSeriesLength;
     if (length < 3) return;
     const bounds = chartViewBounds(ctx, length);
+    const touchLike = event.pointerType === 'touch' || event.pointerType === 'pen';
     dragState = {
       pointerId: event.pointerId,
+      pointerType: event.pointerType || 'mouse',
       startX: event.clientX,
+      startY: typeof event.clientY === 'number' ? event.clientY : 0,
       start: bounds.start,
       end: bounds.end,
+      active: !touchLike,
+      captured: false,
     };
-    if (typeof canvas.setPointerCapture === 'function') {
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch {
-        // Pointer capture can be unavailable in synthetic events.
-      }
+    if (!touchLike) {
+      dragState.captured = true;
+      captureDragPointer(event.pointerId);
     }
   });
-  canvas.addEventListener('pointermove', (event) => {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    if (dragState && event.pointerId === dragState.pointerId) {
-      const length = poolChartLastSeriesLength;
-      const span = dragState.end - dragState.start;
-      if (span > 0 && span < length - 1) {
-        const dx = event.clientX - dragState.startX;
-        const dxFraction = poolChartLastGeometry
-          ? poolChartClientDxToPlotFraction(poolChartLastGeometry, dx, rect.width)
-          : dx / rect.width;
-        let nextStart: number | null = null;
-        const timeBounds = chartSeriesTimeBounds(
-          poolChartLastSeries,
-          dragState.start,
-          dragState.end
-        );
-        if (timeBounds) {
-          const desiredStartSec =
-            timeBounds.startSec -
-            dxFraction * (timeBounds.endSec - timeBounds.startSec);
-          const maxStart = Math.max(0, length - 1 - span);
-          let bestStart: number | null = null;
-          let bestDist = Infinity;
-          for (let s = 0; s <= maxStart; s++) {
-            const t = poolChartLastSeries[s]?.timestampSec;
-            if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) continue;
-            const dist = Math.abs(t - desiredStartSec);
-            if (dist < bestDist) {
-              bestDist = dist;
-              bestStart = s;
-            }
+  canvas.addEventListener(
+    'pointermove',
+    (event) => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      if (dragState && event.pointerId === dragState.pointerId) {
+        if (!dragState.active) {
+          const dx = event.clientX - dragState.startX;
+          const dy =
+            (typeof event.clientY === 'number' ? event.clientY : 0) - dragState.startY;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          if (absDx < TOUCH_PAN_INTENT_PX && absDy < TOUCH_PAN_INTENT_PX) return;
+          if (absDy >= absDx) {
+            // Vertical motion belongs to page scrolling; abandon chart panning.
+            dragState = null;
+            return;
           }
-          if (bestStart !== null) nextStart = bestStart;
+          dragState.active = true;
+          if (!dragState.captured) {
+            dragState.captured = true;
+            captureDragPointer(event.pointerId);
+          }
         }
-        if (nextStart === null) {
-          const shift = -dxFraction * span;
-          nextStart = Math.round(dragState.start + shift);
-          nextStart = Math.max(0, Math.min(length - 1 - span, nextStart));
+        if (event.cancelable) event.preventDefault();
+        const length = poolChartLastSeriesLength;
+        const span = dragState.end - dragState.start;
+        if (span > 0 && span < length - 1) {
+          const dx = event.clientX - dragState.startX;
+          const dxFraction = poolChartLastGeometry
+            ? poolChartClientDxToPlotFraction(poolChartLastGeometry, dx, rect.width)
+            : dx / rect.width;
+          let nextStart: number | null = null;
+          const timeBounds = chartSeriesTimeBounds(
+            poolChartLastSeries,
+            dragState.start,
+            dragState.end
+          );
+          if (timeBounds) {
+            const desiredStartSec =
+              timeBounds.startSec -
+              dxFraction * (timeBounds.endSec - timeBounds.startSec);
+            const maxStart = Math.max(0, length - 1 - span);
+            let bestStart: number | null = null;
+            let bestDist = Infinity;
+            for (let s = 0; s <= maxStart; s++) {
+              const t = poolChartLastSeries[s]?.timestampSec;
+              if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) continue;
+              const dist = Math.abs(t - desiredStartSec);
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestStart = s;
+              }
+            }
+            if (bestStart !== null) nextStart = bestStart;
+          }
+          if (nextStart === null) {
+            const shift = -dxFraction * span;
+            nextStart = Math.round(dragState.start + shift);
+            nextStart = Math.max(0, Math.min(length - 1 - span, nextStart));
+          }
+          setChartView(ctx, nextStart, nextStart + span, length);
+          ctx.state.chartHoverNormX = null;
+          redrawExchangeChart(ctx);
         }
-        setChartView(ctx, nextStart, nextStart + span, length);
-        ctx.state.chartHoverNormX = null;
-        redrawExchangeChart(ctx);
+        return;
       }
-      return;
-    }
-    const normX = chartPointerNormX(canvas, event.clientX);
-    if (normX === null) return;
-    ctx.state.chartHoverNormX = normX;
-    redrawExchangeChart(ctx);
-  });
+      const normX = chartPointerNormX(canvas, event.clientX);
+      if (normX === null) return;
+      ctx.state.chartHoverNormX = normX;
+      redrawExchangeChart(ctx);
+    },
+    { passive: false }
+  );
   const endDrag = (event: PointerEvent): void => {
     if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const captured = dragState.captured;
     dragState = null;
-    if (typeof canvas.releasePointerCapture === 'function') {
+    if (captured && typeof canvas.releasePointerCapture === 'function') {
       try {
         canvas.releasePointerCapture(event.pointerId);
       } catch {
@@ -5248,6 +5369,17 @@ function buildPositionTabContent(ctx: TradeViewContext, market: MarketTelemetry 
   return wrap;
 }
 
+function resolveOracleEpochId(ctx: TradeViewContext): string | null {
+  const state = ctx.state as unknown as {
+    health?: { epochId?: string | null } | null;
+    marketsResp?: { epochId?: string | null } | null;
+  };
+  const raw = state.health?.epochId ?? state.marketsResp?.epochId ?? null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== '0' ? trimmed : null;
+}
+
 function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry | null): HTMLElement {
   const wrap = el('div', 'stack');
   if (!market) {
@@ -5313,27 +5445,60 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   if (capParts.length > 0) {
     addDepth(ctx.tr('Капы за 1 транзакцию', 'Per-tx caps'), capParts.join(' · '));
   }
+  const mode = ctx.state.mode;
+  const freshnessMode = mode === 'testnet' ? 'testnet' : 'mainnet';
+  const freshness = resolveOracleFreshness(metrics.oracleAgeSec, { mode: freshnessMode });
   const freshLabel =
-    metrics.freshness === 'fresh'
-      ? ctx.tr('СВЕЖИЕ', 'FRESH')
-      : metrics.freshness === 'aging'
-        ? ctx.tr('УСТАРЕВАЮТ', 'AGING')
-        : ctx.tr('ПРОСРОЧЕНЫ', 'STALE');
+    mode === 'testnet'
+      ? freshness === 'stale'
+        ? ctx.tr('ПРОСРОЧЕНО', 'STALE')
+        : ctx.tr('СИНХРОНИЗИРОВАНО', 'SYNCED')
+      : freshness === 'fresh'
+        ? ctx.tr('СВЕЖИЕ', 'FRESH')
+        : freshness === 'aging'
+          ? ctx.tr('УСТАРЕВАЮТ', 'AGING')
+          : ctx.tr('ПРОСРОЧЕНЫ', 'STALE');
+  const ageRaw = metrics.oracleAgeSec;
+  let ageText: string;
+  if (mode === 'testnet') {
+    if (!Number.isFinite(ageRaw) || ageRaw < 0) ageText = '—';
+    else if (ageRaw < 60) ageText = `${Math.floor(ageRaw)}${ctx.tr('с', 's')} ago`;
+    else if (ageRaw < 3_600) ageText = `${Math.max(1, Math.floor(ageRaw / 60))}m ago`;
+    else if (ageRaw < 86_400) ageText = `${Math.floor(ageRaw / 3_600)}h ago`;
+    else ageText = `${Math.floor(ageRaw / 86_400)}d ago`;
+  } else {
+    ageText = `${ageRaw}${ctx.tr('с', 's')}`;
+  }
+  const epochId = resolveOracleEpochId(ctx);
+  const epochPrefix = epochId ? `Epoch #${epochId} · ` : '';
+
+  // On-chain oracle epoch price (strictly the contract-reported price) is kept
+  // separate from the live off-chain spot price feed.
+  const epochMetrics = computeMarketMetrics(market);
+  const epochPrice = epochMetrics.oraclePairPrice;
+  const oracleEpochPriceText =
+    Number.isFinite(epochPrice) && epochPrice > 0
+      ? market.marketId === 2
+        ? `${epochPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
+        : fmtPriceUsd(epochPrice)
+      : '—';
+  addDepth(
+    ctx.tr('Цена эпохи оракула', 'Oracle epoch price'),
+    `${oracleEpochPriceText} · ${freshLabel} · ${epochPrefix}${ageText}`
+  );
+
   const livePrices = resolveLiveMarketPricesUsd(ctx, market);
   const livePairPrice =
     livePrices && livePrices.loanPriceUsd > 0
       ? livePrices.colPriceUsd / livePrices.loanPriceUsd
       : null;
-  const oraclePriceText =
-    livePairPrice === null
+  const liveSpotPriceText =
+    livePairPrice === null || !Number.isFinite(livePairPrice) || livePairPrice <= 0
       ? '—'
       : market.marketId === 2
         ? `${livePairPrice.toFixed(4)} ${displayTokenSymbol(market.loanSymbol)}`
         : fmtPriceUsd(livePairPrice);
-  addDepth(
-    ctx.tr('Цена и свежесть оракула', 'Oracle price & freshness'),
-    `${oraclePriceText} · ${freshLabel} · ${metrics.oracleAgeSec}${ctx.tr('с', 's')}`
-  );
+  addDepth(ctx.tr('Живая спот-цена (вне сети)', 'Live spot price (off-chain)'), liveSpotPriceText);
   wrap.append(grid);
   return wrap;
 }
@@ -6740,7 +6905,7 @@ export function createMarketDataHelpers(state: MarketDataState): MarketDataHelpe
     return { priceUsd: entry.priceUsd, diff24hPct: diff };
   };
   const currentMetrics = (market: MarketTelemetry): MarketMetrics => {
-    const base = computeMarketMetrics(market);
+    const base = computeMarketMetrics(market, { mode: state.mode });
     const liveColPriceUsd = liveTokenEntry(market.colSymbol)?.priceUsd ?? null;
     const liveLoanPriceUsd = liveTokenEntry(market.loanSymbol)?.priceUsd ?? null;
     if (liveColPriceUsd === null && liveLoanPriceUsd === null) return base;

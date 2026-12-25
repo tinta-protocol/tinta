@@ -1,7 +1,23 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import * as path from 'path';
 
-export default defineConfig(({ mode }) => {
+// Production HTML ships zero loopback CSP origins. Local `vite serve` needs
+// http://127.0.0.1:* / http://localhost:* for the local indexer, so re-inject
+// them only for the dev server. `vite build` never runs this transform.
+function devLoopbackCspPlugin(): Plugin {
+  return {
+    name: 'aegis-dev-loopback-csp',
+    apply: 'serve',
+    transformIndexHtml(html) {
+      return html.replace(
+        /(connect-src[^;"]*)(;)/,
+        '$1 http://127.0.0.1:* http://localhost:*$2'
+      );
+    },
+  };
+}
+
+export default defineConfig(({ mode, command }) => {
   const servicesRoot = path.resolve(__dirname, '../..');
   const env = {
     ...loadEnv(mode, servicesRoot, 'VITE_'),
@@ -44,5 +60,6 @@ export default defineConfig(({ mode }) => {
       port: 5173,
       strictPort: false,
     },
+    plugins: command === 'serve' ? [devLoopbackCspPlugin()] : [],
   };
 });

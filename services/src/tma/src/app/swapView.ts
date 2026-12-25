@@ -266,6 +266,7 @@ function sourceDisplay(source: string | undefined): string {
       const normalized = part.trim().toLowerCase();
       if (normalized === 'tonapi') return 'TonAPI';
       if (normalized === 'defillama') return 'DeFiLlama';
+      if (normalized === 'demo') return 'Demo model';
       return part.trim();
     })
     .filter((part) => part.length > 0)
@@ -279,15 +280,21 @@ function sourceDisplay(source: string | undefined): string {
 interface SwapHistoryCacheEntry {
   result: LivePriceHistoryResult | null;
   fetchedAtMs: number;
+  failedAtMs?: number;
 }
 
 const SWAP_HISTORY_TTL_MS = 60_000;
+const SWAP_HISTORY_RETRY_MS = 10_000;
 const swapHistoryCache = new Map<string, SwapHistoryCacheEntry>();
+const swapHistoryInFlight = new Map<string, number>();
+let swapHistoryGeneration = 0;
+let swapHistoryRequestSeq = 0;
 
 export function resetSwapHistoryCache(): void {
+  swapHistoryGeneration += 1;
   swapHistoryCache.clear();
+  swapHistoryInFlight.clear();
 }
-const swapHistoryInFlight = new Set<string>();
 
 function historySeries(result: LivePriceHistoryResult | null): PoolChartPoint[] {
   if (!result || !Array.isArray(result.points)) return [];
@@ -356,43 +363,97 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (!(canvas instanceof HTMLCanvasElement)) return;
   const pair = swapPairForTokens(ctx.state.offerToken, ctx.state.askToken);
   const timeframe = ctx.state.chartTimeframe;
-  const key = `${pair.id}:${timeframe}`;
-  const cached = swapHistoryCache.get(key);
-  const fresh = Boolean(cached && Date.now() - cached.fetchedAtMs < SWAP_HISTORY_TTL_MS);
-  const result = cached ? cached.result : null;
+  const mode = ctx.mode();
+
+  // Demo mode is synthetic-only: never call the live price-history API.
+  if (mode === 'demo') {
+    updateSwapChartHeader(ctx, 'demo');
+    clearSwapCanvas(canvas);
+    setChartOverlay(
+      ctx.tr('Демо-режим', 'Demo mode'),
+      ctx.tr(
+        'Синтетическая модель · рыночная история отключена',
+        'Synthetic model · live market history disabled'
+      ),
+      true
+    );
+    return;
+  }
+
+  const key = `${mode}:${pair.id}:${timeframe}`;
+  const now = Date.now();
+  const entry = swapHistoryCache.get(key);
+  const result = entry?.result ?? null;
+  const hasValidCache = historySeries(result).length >= 2;
+  const successFresh =
+    entry !== undefined &&
+    entry.failedAtMs === undefined &&
+    Number.isFinite(entry.fetchedAtMs) &&
+    now - entry.fetchedAtMs < SWAP_HISTORY_TTL_MS;
+  const failureCooldown =
+    entry !== undefined &&
+    entry.failedAtMs !== undefined &&
+    Number.isFinite(entry.failedAtMs) &&
+    now - entry.failedAtMs < SWAP_HISTORY_RETRY_MS;
+  const isInFlight = swapHistoryInFlight.has(key);
+  const shouldFetch = !isInFlight && !successFresh && !failureCooldown;
+  const fetching = isInFlight || shouldFetch;
 
   updateSwapChartHeader(ctx, result?.source);
 
-  if (!fresh && !swapHistoryInFlight.has(key)) {
-    swapHistoryInFlight.add(key);
+  if (shouldFetch) {
+    const requestGeneration = swapHistoryGeneration;
+    const requestMode = mode;
+    const requestId = ++swapHistoryRequestSeq;
+    swapHistoryInFlight.set(key, requestId);
+    const previousValidResult = (): LivePriceHistoryResult | null => {
+      const previous = swapHistoryCache.get(key);
+      return previous && historySeries(previous.result).length >= 2
+        ? previous.result
+        : null;
+    };
     void ctx
       .fetchPriceHistory(pair.marketId, timeframe)
       .then((res) => {
-        const previous = swapHistoryCache.get(key);
-        const previousResult =
-          previous && historySeries(previous.result).length >= 2
-            ? previous.result
-            : null;
-        const nextResult =
-          res && historySeries(res).length >= 2 ? res : previousResult;
-        swapHistoryCache.set(key, {
-          result: nextResult,
-          fetchedAtMs: Date.now(),
-        });
+        if (requestGeneration !== swapHistoryGeneration || ctx.mode() !== requestMode) {
+          return;
+        }
+        const previousResult = previousValidResult();
+        if (res && historySeries(res).length >= 2) {
+          swapHistoryCache.set(key, { result: res, fetchedAtMs: Date.now() });
+        } else if (previousResult) {
+          swapHistoryCache.set(key, {
+            result: previousResult,
+            fetchedAtMs: Date.now(),
+          });
+        } else {
+          swapHistoryCache.set(key, { result: null, fetchedAtMs: Date.now() });
+        }
       })
       .catch(() => {
+        if (requestGeneration !== swapHistoryGeneration || ctx.mode() !== requestMode) {
+          return;
+        }
         const previous = swapHistoryCache.get(key);
-        const previousResult =
-          previous && historySeries(previous.result).length >= 2
-            ? previous.result
-            : null;
-        swapHistoryCache.set(key, {
-          result: previousResult,
-          fetchedAtMs: Date.now(),
-        });
+        const previousResult = previousValidResult();
+        swapHistoryCache.set(
+          key,
+          previousResult
+            ? {
+                result: previousResult,
+                fetchedAtMs: previous?.fetchedAtMs ?? 0,
+                failedAtMs: Date.now(),
+              }
+            : { result: null, fetchedAtMs: 0, failedAtMs: Date.now() }
+        );
       })
       .finally(() => {
-        swapHistoryInFlight.delete(key);
+        if (swapHistoryInFlight.get(key) === requestId) {
+          swapHistoryInFlight.delete(key);
+        }
+        if (requestGeneration !== swapHistoryGeneration || ctx.mode() !== requestMode) {
+          return;
+        }
         redrawSwapChart(ctx);
       });
   }
@@ -401,10 +462,20 @@ export function redrawSwapChart(ctx: SwapViewContext): void {
   if (series.length < 2) {
     updateSwapChartHeader(ctx, result?.source ?? '—');
     clearSwapCanvas(canvas);
-    if (!fresh || swapHistoryInFlight.has(key)) {
+    const failed = entry !== undefined && entry.failedAtMs !== undefined;
+    if (fetching) {
       setChartOverlay(
         ctx.tr('Загрузка истории…', 'Loading history…'),
         ctx.tr('Реальные цены · TonAPI / DeFiLlama', 'Real prices · TonAPI / DeFiLlama'),
+        true
+      );
+    } else if (failed && !hasValidCache) {
+      setChartOverlay(
+        ctx.tr('История цен недоступна', 'Price history unavailable'),
+        ctx.tr(
+          'Не удалось загрузить историю цен для этой пары — повторим попытку автоматически',
+          'Could not load price history for this pair — retrying automatically'
+        ),
         true
       );
     } else {
@@ -505,6 +576,16 @@ async function runSwapSimulation(
   slippagePct: number
 ): Promise<void> {
   const state = ctx.state;
+  if (ctx.mode() === 'testnet') {
+    if (state.quoteGeneration === generation) {
+      state.simulation = null;
+      state.simulationError = null;
+      state.simulationLoading = false;
+    }
+    refreshSwapDom(ctx);
+    return;
+  }
+  const requestMode = ctx.mode();
   try {
     const simulation = await simulateStonFiSwap({
       offerToken,
@@ -512,7 +593,16 @@ async function runSwapSimulation(
       offerAmount: amount,
       slippagePct,
     });
-    if (state.quoteGeneration !== generation) return;
+    if (ctx.mode() === 'testnet') {
+      if (state.quoteGeneration === generation) {
+        state.simulation = null;
+        state.simulationError = null;
+        state.simulationLoading = false;
+      }
+      refreshSwapDom(ctx);
+      return;
+    }
+    if (state.quoteGeneration !== generation || ctx.mode() !== requestMode) return;
     if (state.offerToken !== offerToken || state.askToken !== askToken) return;
     if (state.slippagePct !== slippagePct) return;
     if (parseOfferAmount(state.offerInput) !== amount) return;
@@ -520,7 +610,16 @@ async function runSwapSimulation(
     state.simulationError = null;
     state.simulationLoading = false;
   } catch (err) {
-    if (state.quoteGeneration !== generation) return;
+    if (ctx.mode() === 'testnet') {
+      if (state.quoteGeneration === generation) {
+        state.simulation = null;
+        state.simulationError = null;
+        state.simulationLoading = false;
+      }
+      refreshSwapDom(ctx);
+      return;
+    }
+    if (state.quoteGeneration !== generation || ctx.mode() !== requestMode) return;
     state.simulation = null;
     state.simulationError = quoteErrorText(ctx, err);
     state.simulationLoading = false;
@@ -534,11 +633,14 @@ export function scheduleSwapSimulation(ctx: SwapViewContext, delayMs = SWAP_QUOT
   const generation = ++state.quoteGeneration;
   const amount = parseOfferAmount(state.offerInput);
   const validTokens = state.offerToken !== state.askToken;
+  // STON.fi Router is Mainnet-only: never call the live Mainnet simulate API
+  // from Testnet; suppress the quote and keep the disabled CTA/banner.
+  const suppressed = ctx.mode() === 'testnet';
   state.simulation = null;
   state.simulationError = null;
-  state.simulationLoading = Boolean(amount && validTokens);
+  state.simulationLoading = Boolean(!suppressed && amount && validTokens);
   refreshSwapDom(ctx);
-  if (!amount || !validTokens) return;
+  if (suppressed || !amount || !validTokens) return;
 
   const offerToken = state.offerToken;
   const askToken = state.askToken;
@@ -554,6 +656,7 @@ export function scheduleSwapSimulation(ctx: SwapViewContext, delayMs = SWAP_QUOT
 /** Schedule a quote only when an amount exists and no quote/error is already present. */
 export function maybeScheduleSwapQuote(ctx: SwapViewContext): void {
   const state = ctx.state;
+  if (ctx.mode() === 'testnet') return;
   if (state.simulation || state.simulationLoading || state.simulationError) return;
   if (swapQuoteTimers.has(state)) return;
   if (!parseOfferAmount(state.offerInput)) return;
@@ -600,8 +703,12 @@ function quoteDisplay(simulation: StonFiSwapSimulation | null): QuoteDisplay {
   };
 }
 
+function activeSimulation(ctx: SwapViewContext): StonFiSwapSimulation | null {
+  return ctx.mode() === 'testnet' ? null : ctx.state.simulation;
+}
+
 function askUsdText(ctx: SwapViewContext): string {
-  const simulation = ctx.state.simulation;
+  const simulation = activeSimulation(ctx);
   if (!simulation) return '≈ —';
   const price = tokenUsdPrice(ctx.livePrices(), simulation.askToken);
   if (price === null) return '≈ —';
@@ -612,7 +719,7 @@ function primaryCtaLabel(ctx: SwapViewContext): string {
   const state = ctx.state;
   if (state.busy) return ctx.tr('Отправка…', 'Submitting…');
   if (!ctx.walletConnected()) return ctx.tr('Подключить кошелёк', 'Connect wallet');
-  const simulation = state.simulation;
+  const simulation = activeSimulation(ctx);
   if (!simulation) return ctx.tr('Обменять', 'Swap');
   const offerText = `${formatPlainAmount(simulation.offerAmount)} ${displayTokenSymbol(simulation.offerToken)}`;
   const askText = `${formatPlainAmount(simulation.askAmount)} ${displayTokenSymbol(simulation.askToken)}`;
@@ -654,7 +761,7 @@ function receiptDetail(simulation: StonFiSwapSimulation): string {
 
 function updateQuoteDom(ctx: SwapViewContext): void {
   const state = ctx.state;
-  const simulation = state.simulation;
+  const simulation = activeSimulation(ctx);
   const values = quoteDisplay(simulation);
   const setText = (id: string, text: string): void => {
     const node = document.getElementById(id);
@@ -680,11 +787,13 @@ function updateQuoteDom(ctx: SwapViewContext): void {
 
   const status = document.getElementById('swapQuoteStatus');
   if (status instanceof HTMLElement) {
-    if (state.simulationError) {
-      status.textContent = state.simulationError;
+    const errorText = ctx.mode() === 'testnet' ? null : state.simulationError;
+    const loading = ctx.mode() === 'testnet' ? false : state.simulationLoading;
+    if (errorText) {
+      status.textContent = errorText;
       status.className = 'status-line error swap-status';
       status.hidden = false;
-    } else if (state.simulationLoading) {
+    } else if (loading) {
       status.textContent = ctx.tr('Расчёт курса…', 'Calculating quote…');
       status.className = 'status-line swap-status';
       status.hidden = false;
@@ -761,7 +870,7 @@ function selectSwapPair(ctx: SwapViewContext, pair: SwapPairMeta): void {
 
 function flipSwapTokens(ctx: SwapViewContext): void {
   const state = ctx.state;
-  const previousAskAmount = state.simulation?.askAmount ?? null;
+  const previousAskAmount = activeSimulation(ctx)?.askAmount ?? null;
   const previousOffer = state.offerToken;
   state.offerToken = state.askToken;
   state.askToken = previousOffer;
@@ -1170,7 +1279,7 @@ function buildOfferRow(ctx: SwapViewContext): HTMLElement {
 
 function buildAskRow(ctx: SwapViewContext): HTMLElement {
   const state = ctx.state;
-  const simulation = state.simulation;
+  const simulation = activeSimulation(ctx);
   const row = el('div', 'swap-token-row swap-ask-row');
   const head = el('div', 'swap-token-head');
   head.append(el('span', 'micro-label', ctx.tr('Получаете', 'You receive')));
@@ -1201,7 +1310,7 @@ function buildAskRow(ctx: SwapViewContext): HTMLElement {
 }
 
 function buildQuoteDetails(ctx: SwapViewContext): HTMLElement {
-  const simulation = ctx.state.simulation;
+  const simulation = activeSimulation(ctx);
   const values = quoteDisplay(simulation);
   const section = el('div', 'swap-quote');
   section.id = 'swapQuoteDetails';
@@ -1315,18 +1424,21 @@ function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
   ticket.append(buildSlippageRow(ctx));
   ticket.append(buildQuoteDetails(ctx));
 
+  const suppressedStatus = ctx.mode() === 'testnet';
+  const statusError = suppressedStatus ? null : state.simulationError;
+  const statusLoading = suppressedStatus ? false : state.simulationLoading;
   const status = el(
     'div',
     'status-line swap-status',
-    state.simulationError
-      ? state.simulationError
-      : state.simulationLoading
+    statusError
+      ? statusError
+      : statusLoading
         ? ctx.tr('Расчёт курса…', 'Calculating quote…')
         : ''
   );
   status.id = 'swapQuoteStatus';
-  status.hidden = !state.simulationError && !state.simulationLoading;
-  if (state.simulationError) status.className = 'status-line error swap-status';
+  status.hidden = !statusError && !statusLoading;
+  if (statusError) status.className = 'status-line error swap-status';
   ticket.append(status);
 
   const receiptHost = el('div', 'swap-receipt-host');

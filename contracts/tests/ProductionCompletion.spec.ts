@@ -4,7 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { runTolkCompiler } from '@ton/tolk-js';
 import { Blockchain, SandboxContract, TreasuryContract } from '@ton/sandbox';
-import { Address, beginCell, Cell, contractAddress } from '@ton/core';
+import { Address, beginCell, Cell, Dictionary, contractAddress } from '@ton/core';
 import {
   DEFAULT_TIMELOCK_DELAY,
   GuardianTimelock,
@@ -36,7 +36,7 @@ import {
   packRepayForwardPayload,
   packSupplyForwardPayload,
 } from '../wrappers/IsolatedPool';
-import { WtonMaster, buildWtonBurnNotificationBody } from '../wrappers/WtonMaster';
+import { WtonMaster, buildWtonBurnNotificationBody, buildWtonMasterContentCell } from '../wrappers/WtonMaster';
 import { deriveWtonWalletAddress } from '../wrappers/WtonWallet';
 import {
   UserPosition,
@@ -1171,6 +1171,37 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     expect(failedSet).toBeDefined();
     expect(failedSet!.description.computePhase.exitCode).toBe(ErrorCodes.ERR_INVALID_PARAM);
     expect(await pool.getCapState()).toEqual({ maxSupplyCap, maxColCap, sunsetMode: true });
+  });
+
+  it('publishes TEP-64 on-chain wTON metadata with name, symbol, decimals, and description', async () => {
+    const bc = await Blockchain.create();
+    const deployer = await bc.treasury('deployer');
+    const content = buildWtonMasterContentCell();
+    const wton = bc.openContract(
+      WtonMaster.createFromConfig({ content, walletCode: codes.wtonWallet }, codes.wtonMaster)
+    );
+    await wton.sendDeploy(deployer.getSender(), 100_000_000n);
+
+    const jd = await wton.getJettonData();
+    expect(jd.totalSupply).toBe(0n);
+    expect(jd.adminAddress).toBeNull();
+    expect(jd.content.equals(content)).toBe(true);
+
+    const contentSlice = jd.content.beginParse();
+    expect(contentSlice.loadUint(8)).toBe(0); // TEP-64 on-chain prefix 0x00
+    const dict = contentSlice.loadDict(Dictionary.Keys.Buffer(32), Dictionary.Values.Cell());
+    const decodeField = (field: string): string => {
+      const key = createHash('sha256').update(field).digest();
+      const valueCell = dict.get(key);
+      expect(valueCell).toBeDefined();
+      const s = valueCell!.beginParse();
+      expect(s.loadUint(8)).toBe(0); // snake-format 0x00 + UTF-8 value
+      return s.loadStringTail();
+    };
+    expect(decodeField('name')).toBe('Wrapped GRAM (Tinta)');
+    expect(decodeField('symbol')).toBe('wTON');
+    expect(decodeField('decimals')).toBe('9');
+    expect(decodeField('description')).toBe('1:1 native TON/GRAM wrapper for Tinta Protocol');
   });
 
   it('runs the immutable 1:1 wTON wrapper: wrap, 1-click forward supply/repay, borrow/withdraw, burn unlock, zero unbacked mint & no prefund sweep', async () => {

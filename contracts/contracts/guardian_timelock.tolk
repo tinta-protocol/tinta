@@ -16,6 +16,13 @@ const MAX_TIMELOCK_DELAY: uint32     = 172800;             // 48 hours
 const TIMELOCK_GRACE_PERIOD: uint32  = 604800;             // 7 days execution grace
 const GOV_EXEC_GAS: coins            = 50000000;           // 0.05 TON default outbound gas
 
+// External timelocked executions use RichBounce so a transient target failure
+// rolls back q.executed and allows retry within grace. Only one external
+// execution may be pending bounce-correlation at a time; after this bounded
+// window an un-bounced (silent/successful) pending slot is considered expired,
+// so a non-bouncing target can never wedge governance permanently.
+const PENDING_EXEC_TIMEOUT_SEC: uint32 = 300; // 5 minutes >> TON bounce delivery latency
+
 // Internal self-targeted timelocked payload opcodes
 const SELF_OP_REGISTER_MARKET: uint32 = 0xae5f0001;
 const SELF_OP_ROTATE_GUARDIAN: uint32 = 0xae5f0002;
@@ -40,6 +47,45 @@ struct QueuedTx {
     valueCoins: coins
     executed: bool
     cancelled: bool
+    executedAt: uint32
+}
+
+@inline
+fun loadQueuedTx(cellRef: cell): QueuedTx {
+    var s = cellRef.beginParse();
+    val target = s.loadAddress();
+    val payload = s.loadRef();
+    val eta = s.loadUint(32) as uint32;
+    val valueCoins = s.loadCoins();
+    val executed = s.loadBool();
+    val cancelled = s.loadBool();
+    // Backward-compatible: legacy queue cells omit executedAt (treated as stale).
+    var executedAt: uint32 = 0;
+    if (s.remainingBitsCount() >= 32) {
+        executedAt = s.loadUint(32) as uint32;
+    }
+    return QueuedTx {
+        target,
+        payload,
+        eta,
+        valueCoins,
+        executed,
+        cancelled,
+        executedAt,
+    };
+}
+
+@inline
+fun storeQueuedTx(q: QueuedTx): Cell<QueuedTx> {
+    return beginCell()
+        .storeAddress(q.target)
+        .storeRef(q.payload)
+        .storeUint(q.eta, 32)
+        .storeCoins(q.valueCoins)
+        .storeBool(q.executed)
+        .storeBool(q.cancelled)
+        .storeUint(q.executedAt, 32)
+        .endCell() as Cell<QueuedTx>;
 }
 
 struct GuardianStorage {
@@ -63,6 +109,16 @@ fun GuardianStorage.load(): GuardianStorage {
 
 fun GuardianStorage.save(self) {
     contract.setData(self.toCell());
+}
+
+@inline
+fun isPendingExecActive(st: GuardianStorage, nowTs: int): bool {
+    if (st.pendingExecTxId == 0) { return false; }
+    val found = st.queue.get(st.pendingExecTxId);
+    if (!found.isFound) { return false; }
+    val pq = loadQueuedTx(found.loadValue());
+    if (!pq.executed || pq.cancelled || pq.executedAt == 0) { return false; }
+    return nowTs <= (pq.executedAt as int) + (PENDING_EXEC_TIMEOUT_SEC as int);
 }
 
 fun verifyAndConsumeQuorum(
@@ -132,8 +188,9 @@ fun enqueueTx(
         valueCoins,
         executed: false,
         cancelled: false,
+        executedAt: 0,
     };
-    st.queue.set(txId, q.toCell());
+    st.queue.set(txId, storeQueuedTx(q));
     return txId;
 }
 
@@ -174,10 +231,11 @@ fun onBouncedMessage(in: InMessageBounced) {
     st.pendingExecPayloadHash = 0;
     val found = st.queue.get(txId);
     if (found.isFound) {
-        var q = found.loadValue().load();
+        var q = loadQueuedTx(found.loadValue());
         if (q.executed && !q.cancelled) {
             q.executed = false;
-            st.queue.set(txId, q.toCell());
+            q.executedAt = 0;
+            st.queue.set(txId, storeQueuedTx(q));
         }
     }
     st.save();
@@ -295,15 +353,23 @@ fun onInternalMessage(in: InMessage) {
         val txId = body.loadUint(64) as uint64;
         val found = st.queue.get(txId);
         assert(found.isFound) throw ERR_INVALID_PARAM;
-        var q = found.loadValue().load();
+        var q = loadQueuedTx(found.loadValue());
         assert(!q.executed && !q.cancelled) throw ERR_DUPLICATE_OP;
         val nowTs = blockchain.now();
         assert(nowTs >= (q.eta as int)) throw ERR_TIMELOCK_NOT_READY;
         assert(nowTs <= (q.eta as int) + (TIMELOCK_GRACE_PERIOD as int)) throw ERR_EXPIRED;
 
+        // Serialize external executions while a prior RichBounce correlation is
+        // still fresh; after the bounded timeout a silent/successful target no
+        // longer blocks governance.
+        if (q.target != contract.getAddress() && isPendingExecActive(st, nowTs)) {
+            throw ERR_EXECUTION_PENDING;
+        }
+
         // Mark executed BEFORE any outbound call or self-state mutation
         q.executed = true;
-        st.queue.set(txId, q.toCell());
+        q.executedAt = nowTs as uint32;
+        st.queue.set(txId, storeQueuedTx(q));
 
         if (q.target == contract.getAddress()) {
             var ps = q.payload.beginParse();
@@ -397,7 +463,7 @@ fun onInternalMessage(in: InMessage) {
 
         val found = st.queue.get(txId);
         assert(found.isFound) throw ERR_INVALID_PARAM;
-        var q = found.loadValue().load();
+        var q = loadQueuedTx(found.loadValue());
         assert(!q.executed && !q.cancelled) throw ERR_DUPLICATE_OP;
 
         val payloadHash = sha256_1b_u(
@@ -410,7 +476,7 @@ fun onInternalMessage(in: InMessage) {
         verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
 
         q.cancelled = true;
-        st.queue.set(txId, q.toCell());
+        st.queue.set(txId, storeQueuedTx(q));
         st.save();
         refundExcess(in.senderAddress);
         return;
@@ -501,7 +567,7 @@ get fun getQueuedTx(txId: uint64): (bool, address?, cell?, uint32, coins, bool, 
     if (!res.isFound) {
         return (false, null, null, 0, 0, false, false);
     }
-    val q = res.loadValue().load();
+    val q = loadQueuedTx(res.loadValue());
     return (true, q.target, q.payload, q.eta, q.valueCoins, q.executed, q.cancelled);
 }
 

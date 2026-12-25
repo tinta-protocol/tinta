@@ -24,6 +24,10 @@ export const MIN_TIMELOCK_DELAY = 86_400;
 export const DEFAULT_TIMELOCK_DELAY = 86_400;
 export const MAX_TIMELOCK_DELAY = 172_800;
 export const TIMELOCK_GRACE_PERIOD = 604_800; // 7 days after eta before execution expires
+// External RichBounce correlation window: only one external queued execution
+// may be pending at a time; after this timeout a silent/successful target no
+// longer blocks new external executions.
+export const PENDING_EXEC_TIMEOUT_SEC = 300; // 5 minutes
 
 export const GOV_ROTATE_SUBOP = {
   SET_SIGNER: 0,

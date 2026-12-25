@@ -553,21 +553,24 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
 .registry-preview-notice {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 10px;
   padding: 8px 12px; border-radius: 12px; max-width: 100%; min-width: 0;
-  border: 1px solid rgba(255, 255, 255, 0.10); background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(10, 12, 16, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
-.registry-preview-caption { line-height: 1.45; overflow-wrap: anywhere; }
+.registry-preview-caption { line-height: 1.45; overflow-wrap: anywhere; color: #c3c8d4; }
 .hero-registry-notice { align-self: stretch; margin-top: 4px; }
 .registry-explorer-links {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 2px;
   max-width: 100%; min-width: 0;
 }
-.registry-explorer-title { color: rgba(255, 255, 255, 0.5); }
+.registry-explorer-title { color: rgba(255, 255, 255, 0.62); }
 .registry-explorer-link {
-  font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em; color: var(--fg-soft);
-  text-decoration: none; border-bottom: 1px solid rgba(255, 255, 255, 0.18); overflow-wrap: anywhere;
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em; color: #d6dbe6;
+  text-decoration: none; border-bottom: 1px solid rgba(255, 255, 255, 0.24); overflow-wrap: anywhere;
 }
-.registry-explorer-link:hover { color: #ffffff; border-color: rgba(255, 255, 255, 0.5); }
-.hero-registry-links { justify-content: center; }
+.registry-explorer-link:hover { color: #ffffff; border-color: rgba(255, 255, 255, 0.55); }
+.footer-registry-links { padding: 12px 0 0; border-top: 1px solid rgba(255, 255, 255, 0.06); }
 .security-title-link { color: inherit; text-decoration: underline; text-decoration-color: rgba(255, 255, 255, 0.3); text-underline-offset: 3px; }
 .security-title-link:hover { text-decoration-color: rgba(255, 255, 255, 0.85); }
 .api-cta { align-self: flex-start; margin-top: 4px; }

@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import {
   Address,
   beginCell,
@@ -5,6 +6,7 @@ import {
   Contract,
   contractAddress,
   ContractProvider,
+  Dictionary,
   Sender,
   SendMode,
 } from '@ton/core';
@@ -13,6 +15,34 @@ import { Opcodes } from './MarketConfigs';
 export const OP_WTON_WRAP = Opcodes.WTON_WRAP;
 export const WTON_INTERNAL_TRANSFER_GAS = 30_000_000n;
 export const WTON_WRAP_GAS_RESERVE = 40_000_000n;
+
+export const WTON_MASTER_METADATA = {
+  name: 'Wrapped GRAM (Tinta)',
+  symbol: 'wTON',
+  decimals: '9',
+  description: '1:1 native TON/GRAM wrapper for Tinta Protocol',
+} as const;
+
+/**
+ * Build standard TEP-64 on-chain Jetton metadata content:
+ *   0x00 prefix + HashmapE(256) keyed by sha256(field), values are
+ *   snake-format 0x00 + UTF-8 strings.
+ */
+export function buildWtonMasterContentCell(): Cell {
+  const dict = Dictionary.empty(
+    Dictionary.Keys.Buffer(32),
+    Dictionary.Values.Cell()
+  );
+  for (const [field, value] of Object.entries(WTON_MASTER_METADATA)) {
+    const key = createHash('sha256').update(field).digest();
+    const valueCell = beginCell()
+      .storeUint(0, 8)
+      .storeStringTail(value)
+      .endCell();
+    dict.set(key, valueCell);
+  }
+  return beginCell().storeUint(0, 8).storeDict(dict).endCell();
+}
 
 export interface WtonMasterConfig {
   content?: Cell;

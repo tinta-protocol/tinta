@@ -119,6 +119,7 @@ import {
   isDirectPoolAction,
   isJettonAction,
   isShareAction,
+  isTonConnectChainMismatch,
   resolveMarketShareTotals,
   resolveNetworkId,
   SimPoolState,
@@ -552,6 +553,7 @@ interface SignResultView {
 interface AppState {
   mode: UiMode;
   customUrl: string;
+  customUrlSelected: boolean;
   client: IndexerClient;
   health: HealthResponse | null;
   healthState: HealthState;
@@ -637,6 +639,8 @@ const FORMAL_SPEC_URL = 'https://github.com/tinta-protocol/tinta/tree/main/forma
 const SPEC_DOCS_URL = 'https://github.com/tinta-protocol/tinta/tree/main/spec';
 const PQ_SPEC_URL =
   'https://github.com/tinta-protocol/tinta/blob/main/spec/04-full-pq-wotsc256.md';
+const UPGRADE_RUNBOOK_URL =
+  'https://github.com/tinta-protocol/tinta/blob/main/docs/UPGRADE_AND_MIGRATION_RUNBOOK.md';
 
 function resolveAppHref(subRoute = '/markets'): string {
   const configured =
@@ -737,6 +741,7 @@ const initialNetworkBaseUrl =
 const state: AppState = {
   mode: initialNetworkMode,
   customUrl: getConfiguredApiBaseUrl() || '',
+  customUrlSelected: false,
   client: createIndexerClient({ mode: 'live', baseUrl: initialNetworkBaseUrl }),
   health: null,
   healthState: 'loading',
@@ -852,6 +857,8 @@ function readConfiguredNetworkId(): number | null {
 function currentNetworkId(): number {
   return resolveNetworkId({
     mode: state.mode,
+    expectedMode:
+      state.mode === 'mainnet' || state.mode === 'testnet' ? state.mode : null,
     onChainNetworkId: state.account?.networkId ?? null,
     configuredNetworkId: readConfiguredNetworkId(),
   });
@@ -1437,7 +1444,15 @@ function selectMode(mode: UiMode): void {
   state.migrationStep1 = null;
   state.migrationStep2 = null;
   state.migrationError = null;
-  state.mode = mode;
+  const previousExplicitNetwork =
+    state.mode === 'mainnet' || state.mode === 'testnet' ? state.mode : null;
+  state.customUrlSelected = mode === 'custom';
+  // Custom URL keeps the active explicit network mode (or safe default
+  // resolution) so strict -3/-239 chain enforcement never drops away.
+  state.mode =
+    mode === 'custom'
+      ? previousExplicitNetwork ?? resolveDefaultNetworkMode()
+      : mode;
   if (mode === 'demo') {
     state.client = createIndexerClient({
       mode: 'demo',
@@ -1503,6 +1518,13 @@ function selectMode(mode: UiMode): void {
 
 function applyCustomUrl(): void {
   const raw = state.customUrl.trim();
+  // Keep the selected network/chain so a custom indexer URL never silently
+  // masquerades as Mainnet (-239); when leaving demo/local/custom, use the
+  // default network resolution (safe Testnet fallback).
+  state.mode =
+    state.mode === 'mainnet' || state.mode === 'testnet'
+      ? state.mode
+      : resolveDefaultNetworkMode();
   if (!raw) {
     setClientFailure(
       new Error(
@@ -1515,8 +1537,10 @@ function applyCustomUrl(): void {
     return;
   }
   try {
+    state.built = null;
+    state.buildError = null;
+    state.signError = null;
     state.client = new AegisIndexerClient({ baseUrl: raw });
-    state.mode = 'custom';
     state.walletNotice = null;
     state.dataError = null;
     void reloadData();
@@ -2248,6 +2272,19 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
       );
       return;
     }
+    const connectedChain = walletAdapter.connectedChain;
+    if (
+      isTonConnectChainMismatch({
+        connectedChain,
+        expectedNetworkId: currentNetworkId(),
+      })
+    ) {
+      state.migrationError = ui(
+        'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+        'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+      );
+      return;
+    }
     const recipient = state.recipientInput.trim() || owner;
     const gate = await runKytScreenedAction(
       [owner, recipient],
@@ -2266,6 +2303,19 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
           state.migrationError =
             dest.error ??
             ui('Некорректный получатель миграции для TON Connect.', 'Invalid migration TON Connect destination.');
+          return;
+        }
+        const liveConnectedChain = walletAdapter.connectedChain;
+        if (
+          isTonConnectChainMismatch({
+            connectedChain: liveConnectedChain,
+            expectedNetworkId: currentNetworkId(),
+          })
+        ) {
+          state.migrationError = ui(
+            'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+            'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+          );
           return;
         }
         const networkId = built.pqMessage?.networkId ?? currentNetworkId();
@@ -3408,6 +3458,19 @@ async function handleTonConnectSend(): Promise<void> {
       state.signError = ui('Рынок не выбран.', 'No market selected.');
       return;
     }
+    const connectedChain = walletAdapter.connectedChain;
+    if (
+      isTonConnectChainMismatch({
+        connectedChain,
+        expectedNetworkId: currentNetworkId(),
+      })
+    ) {
+      state.signError = ui(
+        'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+        'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+      );
+      return;
+    }
     const recipientRaw = state.recipientInput.trim() || owner;
     const actors = [owner, recipientRaw];
     // Re-check KYT before TON Connect Send; blocked/unavailable never signs or
@@ -3468,6 +3531,19 @@ async function handleTonConnectSend(): Promise<void> {
           state.signError =
             dest.error ??
             ui('Некорректный получатель для TON Connect Send.', 'Invalid TON Connect Send destination.');
+          return;
+        }
+        const liveConnectedChain = walletAdapter.connectedChain;
+        if (
+          isTonConnectChainMismatch({
+            connectedChain: liveConnectedChain,
+            expectedNetworkId: currentNetworkId(),
+          })
+        ) {
+          state.signError = ui(
+            'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+            'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+          );
           return;
         }
         const networkId = built.pqMessage?.networkId ?? currentNetworkId();
@@ -4950,18 +5026,19 @@ function buildNavPopover(): HTMLElement {
       { value: 'testnet', label: ui('Тестнет', 'Testnet') },
       { value: 'custom', label: ui('Свой URL', 'Custom URL') },
     ],
-    state.mode
+    state.customUrlSelected ? 'custom' : state.mode
   );
   modeSelect.className = 'select nav-select';
   modeSelect.setAttribute('aria-label', ui('Режим индексера', 'Indexer mode'));
   modeSelect.addEventListener('change', () => {
     const next = modeSelect.value as UiMode;
-    if (next === state.mode) return;
+    const currentSelection: UiMode = state.customUrlSelected ? 'custom' : state.mode;
+    if (next === currentSelection) return;
     selectMode(next);
     showToast(`${t('toast_mode')}: ${next.toUpperCase()}`);
   });
   modeSection.append(modeSelect);
-  if (state.mode === 'custom') {
+  if (state.mode === 'custom' || state.customUrlSelected) {
     const customRow = el('div', 'nav-custom-row');
     const input = textInput(
       'nav-custom-url-input',
@@ -5269,15 +5346,15 @@ function buildFooter(): HTMLElement {
   colProduct.append(
     footerAppLink(t('nav_markets'), '/markets'),
     footerAppLink(t('nav_terminal'), '/trade'),
-    footerAppLink(t('nav_vault'), '/keys')
+    footerAppLink('Swap', '/swap')
   );
 
   const colSecurity = el('div', 'footer-col');
   colSecurity.append(el('div', 'micro-label footer-col-title', t('footer_security')));
   colSecurity.append(
-    footerAppLink(t('nav_security'), '/security'),
-    footerAppLink(t('footer_kyt'), '/security'),
-    footerAppLink(t('footer_migration'), '/migration')
+    footerExternalLink('Post-quantum WOTS+C', PQ_SPEC_URL),
+    footerExternalLink('Lean 4 Proofs', FORMAL_SPEC_URL),
+    footerExternalLink('Upgrade Runbook', UPGRADE_RUNBOOK_URL)
   );
 
   const colResources = el('div', 'footer-col');
@@ -5290,6 +5367,16 @@ function buildFooter(): HTMLElement {
 
   grid.append(colProduct, colSecurity, colResources);
   footer.append(grid);
+
+  const registryExplorer = buildRegistryExplorerLinksRow({
+    registryConfigured: state.registryConfigured,
+    registry: state.registry,
+    mode: state.mode,
+  });
+  if (registryExplorer) {
+    registryExplorer.classList.add('footer-registry-links');
+    footer.append(registryExplorer);
+  }
 
   const bottom = el('div', 'footer-bottom');
   const bottomMeta = el('div', 'footer-bottom-meta');
@@ -5484,12 +5571,14 @@ function buildQuickYieldCard(): HTMLElement {
   dilutedNote.hidden = !projection.diluted;
   card.append(dilutedNote);
 
+  const displayedUtilPct =
+    amt > 0 ? projection.postDepositUtilizationPct : metrics.utilizationPct;
   const utilRow = el('div', 'util-row');
   const utilHead = el('div', 'util-head');
-  const utilVal = el('strong', undefined, `${metrics.utilizationPct.toFixed(1)}%`);
+  const utilVal = el('strong', undefined, `${displayedUtilPct.toFixed(1)}%`);
   utilVal.id = 'heroUtilPct';
   utilHead.append(el('span', undefined, t('term_util')), utilVal);
-  const utilBar = progressBar(metrics.utilizationPct, 100, 'white-fill');
+  const utilBar = progressBar(displayedUtilPct, 100, 'white-fill');
   utilBar.id = 'heroUtilBar';
   utilRow.append(utilHead, utilBar);
   card.append(utilRow);
@@ -5673,15 +5762,6 @@ function buildHeroSection(): HTMLElement {
   if (registryPreview) {
     registryPreview.classList.add('hero-registry-notice');
     inner.append(registryPreview);
-  }
-  const registryExplorer = buildRegistryExplorerLinksRow({
-    registryConfigured: state.registryConfigured,
-    registry: state.registry,
-    mode: state.mode,
-  });
-  if (registryExplorer) {
-    registryExplorer.classList.add('hero-registry-links');
-    inner.append(registryExplorer);
   }
 
   section.append(inner, buildRateTicker());
@@ -7879,18 +7959,19 @@ function buildNetworkKytCard(): HTMLElement {
       { value: 'testnet', label: ui('Тестнет', 'Testnet') },
       { value: 'custom', label: ui('Свой URL', 'Custom URL') },
     ],
-    state.mode
+    state.customUrlSelected ? 'custom' : state.mode
   );
   modeSelect.setAttribute('aria-label', ui('Режим индексера', 'Indexer mode'));
   modeSelect.addEventListener('change', () => {
     const next = modeSelect.value as UiMode;
-    if (next === state.mode) return;
+    const currentSelection: UiMode = state.customUrlSelected ? 'custom' : state.mode;
+    if (next === currentSelection) return;
     selectMode(next);
     showToast(`${t('toast_mode')}: ${next.toUpperCase()}`);
   });
   netGrid.append(field(t('sec_network_mode'), modeSelect));
 
-  if (state.mode === 'custom') {
+  if (state.mode === 'custom' || state.customUrlSelected) {
     const customInput = textInput(
       'security-custom-url-input',
       state.customUrl,

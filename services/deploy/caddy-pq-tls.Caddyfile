@@ -30,11 +30,21 @@
 	}
 
 	# Production Rust aegis-indexer API routes used by the TMA (/api/v1/*)
-	# plus readiness/liveness/metrics probes (/health, /livez, /metrics).
+	# plus readiness/liveness probes (/health, /livez).
 	# Legacy /markets, /positions/* and /alerts remain for the opt-in ts-ref profile.
-	@api path /api/v1/* /health /livez /markets /positions/* /alerts /metrics
+	# /metrics is intentionally NOT exposed publicly: Prometheus scrapes
+	# http://127.0.0.1:8080/metrics locally on the VPS.
+	@api path /api/v1/* /health /livez /markets /positions/* /alerts
 	handle @api {
 		reverse_proxy {$AEGIS_INDEXER_UPSTREAM:127.0.0.1:8080}
+	}
+
+	# Explicitly block external Prometheus metrics scrapes (parity with hardened VPS).
+	handle /metrics {
+		respond "Forbidden" 403
+	}
+	handle /metrics/* {
+		respond "Forbidden" 403
 	}
 
 	@wasm path *.wasm
@@ -50,7 +60,7 @@
 	# omits style-src and default-src and lets app.html's meta CSP govern
 	# inline styles while the header enforces script/connect/img/object/base.
 	handle /app.html {
-		header Content-Security-Policy "script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss: https://tonapi.io https://api.ston.fi https://coins.llama.fi; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		header Content-Security-Policy "script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: wss: https://tonapi.io https://api.ston.fi https://coins.llama.fi; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 		root * {$AEGIS_TMA_ROOT:/srv/aegis-ton-pq/dist/tma}
 		try_files {path} =404
 		file_server
