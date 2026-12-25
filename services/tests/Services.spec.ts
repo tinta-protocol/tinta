@@ -296,6 +296,7 @@ import {
   ensureLivePriceHistory,
   evaluatePosInitRequirement,
   formatExchangeChartTime,
+  friendlyWalletError,
   normalizeMarketHistoryPoints,
   poolChartPointsFromRealHistory,
   priceSeriesForChart,
@@ -311,8 +312,11 @@ import {
 } from '../src/tma/src/app/marketsView';
 import { actionApplyCustomUrl, actionRefreshLivePrices } from '../src/tma/src/app/settingsPanels';
 import {
+  fetchOnchainPqState,
   fetchTonApiMarketHistory,
   onchainMarketEventsUrl,
+  onchainPqStateUrl,
+  parseOnchainPqStateResponse,
   parseTonApiHistoryEvents,
   tonviewerTxUrl,
 } from '../src/tma/src/app/onchainHistory';
@@ -15354,7 +15358,10 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
         const setup = buildPqKeyModal(base);
         expect(setup.className).toContain('pq-modal-backdrop');
         expect(collectText(setup)).toContain('Quantum Key');
-        expect(collectText(setup)).toContain('Create Quantum Key');
+        expect(collectText(setup)).toContain('Create key');
+        expect(collectText(setup)).toContain('Restore from backup');
+        expect(byClass(setup, 'pq-modal-icon')).toHaveLength(0);
+        expect(byClass(setup, 'pq-status-tag')).toHaveLength(1);
         const setupInput = byId(setup, 'pqKeyCreatePassword')!;
         expect(setupInput.type).toBe('password');
         setupInput.value = 'password123';
@@ -15371,6 +15378,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
           hasStoredKeystore: true,
         });
         expect(collectText(locked)).toContain('Locked');
+        expect(byClass(locked, 'pq-status-pill')).toHaveLength(0);
         const unlockInput = byId(locked, 'pqKeyUnlockPassword')!;
         expect(unlockInput.type).toBe('password');
         unlockInput.value = 'secret-pass';
@@ -15385,7 +15393,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
         byId(locked, 'pqKeyReplaceConfirmBtn')!.click();
         expect(base.onReplace).toHaveBeenCalledTimes(1);
 
-        // active + market activation rows
+        // active + single solid summary card with inline market activation
         const active = buildPqKeyModal({
           ...base,
           keystore: keystoreFixture as any,
@@ -15397,16 +15405,48 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
           ],
         });
         expect(collectText(active)).toContain('Active');
+        expect(byClass(active, 'pq-modal-icon')).toHaveLength(0);
+        expect(byClass(active, 'pq-summary-card')).toHaveLength(1);
+        const summaryText = collectText(byClass(active, 'pq-summary-card')[0]!);
+        expect(summaryText).toContain('Signatures');
+        expect(summaryText).toContain('4,084 left');
+        expect(summaryText).toContain('Key ID');
+        expect(summaryText).toContain('ababab…ababab');
         const rows = byClass(active, 'pq-market-row');
         expect(rows).toHaveLength(2);
-        expect(collectText(rows[0]!)).toContain('Activated');
-        expect(byClass(rows[0]!, 'pq-market-badge')).toHaveLength(1);
+        expect(collectText(rows[0]!)).toContain('Active');
+        expect(byClass(rows[0]!, 'pq-market-state').length).toBe(1);
+        expect(byClass(active, 'pq-market-badge')).toHaveLength(0);
         const activateBtn = byId(active, 'pqActivateMarketBtn-1')!;
         expect(activateBtn.textContent).toBe('Activate');
         activateBtn.click();
         expect(base.onActivateMarket).toHaveBeenCalledWith(1);
         expect(byId(active, 'pqKeyLockBtn')).toBeTruthy();
         expect(byId(active, 'pqKeySaveBackupBtn')).toBeTruthy();
+        expect(byId(active, 'pqKeyRestoreBtn')).toBeTruthy();
+        expect(byId(active, 'pqKeyAdvancedToggle')).toBeNull();
+        expect(byId(active, 'pqKeyReplaceConfirmBar')).toBeNull();
+        byId(active, 'pqKeyReplaceBtn')!.click();
+        expect(byId(active, 'pqKeyReplaceConfirmBar')).toBeTruthy();
+        byId(active, 'pqKeyReplaceCancelBtn')!.click();
+        expect(byId(active, 'pqKeyReplaceConfirmBar')).toBeNull();
+
+        // confirming market shows muted Confirming… and no duplicate Activate button
+        const confirming = buildPqKeyModal({
+          ...base,
+          keystore: keystoreFixture as any,
+          unlockedKeystore: keystoreFixture as any,
+          hasStoredKeystore: true,
+          markets: [
+            { marketId: 2, label: 'tsTON / USDT', activated: false, confirming: true },
+          ],
+        });
+        const confirmingRow = byId(confirming, 'pqActivateMarketBtn-2');
+        expect(confirmingRow).toBeNull();
+        expect(collectText(confirming)).toContain('Confirming…');
+        const confirmingState = byClass(confirming, 'pq-market-state');
+        expect(confirmingState).toHaveLength(1);
+        expect(confirmingState[0]!.className).toContain('confirming');
 
         // busy activation shows Cancel and disables activation controls
         const cancelSpy = jest.fn();
@@ -15460,6 +15500,9 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       busy?: string | null;
       onOpenSettings?: jest.Mock;
       cancelPendingWalletTx?: jest.Mock;
+      confirming?: boolean;
+      verifyPosInitOnChain?: (address: string) => Promise<boolean>;
+      onPosInitSubmitted?: (address: string) => void;
     } = {}) => {
       const positions = opts.positions ?? [];
       const state: any = {
@@ -15511,6 +15554,9 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
         rerender: () => undefined,
         onOpenSettings: opts.onOpenSettings ?? jest.fn(),
         cancelPendingWalletTx: opts.cancelPendingWalletTx,
+        isPosInitConfirming: () => opts.confirming === true,
+        onPosInitSubmitted: opts.onPosInitSubmitted,
+        verifyPosInitOnChain: opts.verifyPosInitOnChain,
         nextOpId: () => 1n,
         keystoreVault: null,
         actionDisplayLabel: (action: string) => localizeActionLabel('en', action),
@@ -15536,6 +15582,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       const depositText = collectText(depositPrompt);
       expect(depositText).toContain('Deposit required first');
       expect(depositText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+      expect(byClass(depositPrompt, 'pos-init-pill')).toHaveLength(0);
 
       // Activation gate with keystore: consumer copy, activate/cancel states.
       const position = { ...basePosition, pqInitialized: false };
@@ -15545,7 +15592,28 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       expect(activateText).toContain('Activate Quantum Key');
       expect(activateText).toContain('Activate in Wallet');
       expect(activateText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+      expect(byClass(activatePrompt, 'pos-init-pill')).toHaveLength(0);
       expect(byId(activatePrompt, 'btn-pos-init-cancel')).toBeNull();
+
+      // Instant on-chain confirmation state: calm title, single hint, disabled CTA.
+      const confirmingCtx = makeCtx({
+        positions: [position],
+        keystore: keystoreFixture,
+        confirming: true,
+      });
+      const confirmingPrompt = buildPosInitPrompt(confirmingCtx, market)!;
+      const confirmingText = collectText(confirmingPrompt);
+      expect(confirmingText).toContain('Activating Quantum Key');
+      expect(confirmingText).toContain(
+        'Confirming on TON — updates automatically in a few seconds.'
+      );
+      expect(confirmingText).toContain('Confirming on-chain…');
+      expect(confirmingText).not.toMatch(/One-time|ONE-TIME|Step 1|ONE-TIME/i);
+      expect(byClass(confirmingPrompt, 'pos-init-pill')).toHaveLength(0);
+      const confirmBtn = byId(confirmingPrompt, 'btn-pos-init-activate')!;
+      expect(confirmBtn.disabled).toBe(true);
+      expect(confirmBtn.textContent).toBe('Confirming on-chain…');
+      expect(byId(confirmingPrompt, 'btn-pos-init-cancel')).toBeNull();
 
       const cancelSpy = jest.fn();
       const busyCtx = makeCtx({
@@ -15558,6 +15626,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       const busyText = collectText(busyPrompt);
       expect(busyText).toContain('Confirm in wallet…');
       expect(busyText).not.toMatch(/OP_POS_INIT|0xae100001|UserPosition/i);
+      expect(byClass(busyPrompt, 'pos-init-pill')).toHaveLength(0);
       const activateBtn = byId(busyPrompt, 'btn-pos-init-activate')!;
       expect(activateBtn.disabled).toBe(true);
       const cancelBtn = byId(busyPrompt, 'btn-pos-init-cancel')!;
@@ -15571,6 +15640,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       const noKeyPrompt = buildPosInitPrompt(noKeyCtx, market)!;
       expect(collectText(noKeyPrompt)).toContain('Quantum Key required');
       expect(collectText(noKeyPrompt)).toContain('Set up Quantum Key');
+      expect(byClass(noKeyPrompt, 'pos-init-pill')).toHaveLength(0);
       byId(noKeyPrompt, 'btn-pos-init-open-key')!.click();
       expect(openSpy).toHaveBeenCalledWith('pq');
     });
@@ -15712,6 +15782,7 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
       state,
       render,
       hasLiveStoredKeystore: () => false,
+      reconcileAccountPqStateFromChain: () => Promise.resolve(),
       __VITE_ENABLE_DEV_MODE__: 'false',
     };
     const harness = vm.runInNewContext(
@@ -15748,5 +15819,362 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
     expect(renderSrc).toMatch(
       /if \(state\.pqModalOpen\) \{[\s\S]*pqModal\.id = 'pqKeyModalBackdrop';[\s\S]*document\.body\.appendChild\(pqModal\);/
     );
+  });
+
+  it('parseOnchainPqStateResponse and fetchOnchainPqState decode TonAPI getPqState stacks safely', async () => {
+    const root = '9b'.repeat(32);
+    const stackPayload = {
+      success: true,
+      exit_code: 0,
+      stack: [
+        { type: 'num', num: BigInt(`0x${root}`).toString() },
+        { type: 'num', num: '0' },
+        { type: 'num', num: '12' },
+        { type: 'num', num: '-239' },
+      ],
+    };
+    expect(parseOnchainPqStateResponse(stackPayload)).toEqual({
+      initialized: true,
+      xmssRootHex: root,
+      xmssHeight: 12,
+      networkId: -239,
+    });
+    // Leading-zero roots are padded to 64 lowercase hex chars.
+    expect(
+      parseOnchainPqStateResponse({
+        success: true,
+        exit_code: 0,
+        stack: [
+          { type: 'num', num: '0xabcd' },
+          { type: 'num', num: '0' },
+          { type: 'num', num: '3' },
+          { type: 'num', num: '-3' },
+        ],
+      })
+    ).toEqual({
+      initialized: true,
+      xmssRootHex: `${'0'.repeat(60)}abcd`,
+      xmssHeight: 3,
+      networkId: -3,
+    });
+    // Zero root or zero height => not initialized.
+    expect(
+      parseOnchainPqStateResponse({
+        success: true,
+        exit_code: 0,
+        stack: [
+          { type: 'num', num: '0' },
+          { type: 'num', num: '0' },
+          { type: 'num', num: '12' },
+          { type: 'num', num: '-3' },
+        ],
+      })
+    ).toEqual({
+      initialized: false,
+      xmssRootHex: '0'.repeat(64),
+      xmssHeight: 12,
+      networkId: -3,
+    });
+    expect(
+      parseOnchainPqStateResponse({
+        success: true,
+        exit_code: 0,
+        stack: [
+          { type: 'num', num: `0x${root}` },
+          { type: 'num', num: '0' },
+          { type: 'num', num: '0' },
+          { type: 'num', num: '-3' },
+        ],
+      })?.initialized
+    ).toBe(false);
+    // Malformed envelope => null; malformed fields degrade safely.
+    expect(parseOnchainPqStateResponse(null)).toBeNull();
+    expect(
+      parseOnchainPqStateResponse({ success: false, exit_code: 0, stack: stackPayload.stack })
+    ).toBeNull();
+    expect(
+      parseOnchainPqStateResponse({ success: true, exit_code: 1, stack: stackPayload.stack })
+    ).toBeNull();
+    expect(parseOnchainPqStateResponse({ success: true, exit_code: 0, stack: [] })).toBeNull();
+    expect(
+      parseOnchainPqStateResponse({
+        success: true,
+        exit_code: 0,
+        stack: [{}, {}, {}, {}],
+      })
+    ).toEqual({ initialized: false, xmssRootHex: null, xmssHeight: 0, networkId: null });
+
+    const positionAddress = `0:${'63'.repeat(32)}`;
+    expect(onchainPqStateUrl('testnet', positionAddress)).toBe(
+      `https://testnet.tonapi.io/v2/blockchain/accounts/${encodeURIComponent(positionAddress)}/methods/getPqState`
+    );
+    expect(onchainPqStateUrl('mainnet', positionAddress)).toBe(
+      `https://tonapi.io/v2/blockchain/accounts/${encodeURIComponent(positionAddress)}/methods/getPqState`
+    );
+    const calls: string[] = [];
+    const fetchImpl = (async (input: unknown) => {
+      calls.push(String(input));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => stackPayload,
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    await expect(
+      fetchOnchainPqState({ network: 'mainnet', positionAddress, fetchImpl })
+    ).resolves.toEqual({
+      initialized: true,
+      xmssRootHex: root,
+      xmssHeight: 12,
+      networkId: -239,
+    });
+    expect(calls[0]).toBe(
+      `https://tonapi.io/v2/blockchain/accounts/${encodeURIComponent(positionAddress)}/methods/getPqState`
+    );
+    // Never throws on HTTP / parse / network failures.
+    const httpFail = (async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({}),
+    })) as unknown as typeof fetch;
+    await expect(
+      fetchOnchainPqState({ network: 'testnet', positionAddress, fetchImpl: httpFail })
+    ).resolves.toBeNull();
+    const parseFail = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error('bad json');
+      },
+    })) as unknown as typeof fetch;
+    await expect(
+      fetchOnchainPqState({ network: 'testnet', positionAddress, fetchImpl: parseFail })
+    ).resolves.toBeNull();
+    const networkFail = (async () => {
+      throw new Error('network down');
+    }) as unknown as typeof fetch;
+    await expect(
+      fetchOnchainPqState({ network: 'testnet', positionAddress, fetchImpl: networkFail })
+    ).resolves.toBeNull();
+    const blankFetch = jest.fn();
+    await expect(
+      fetchOnchainPqState({
+        network: 'mainnet',
+        positionAddress: '   ',
+        fetchImpl: blankFetch as unknown as typeof fetch,
+      })
+    ).resolves.toBeNull();
+    expect(blankFetch).not.toHaveBeenCalled();
+  });
+
+  it('friendlyWalletError strips SDK noise and maps not-sent errors cleanly', () => {
+    expect(
+      friendlyWalletError(
+        new Error(
+          '[TON_CONNECT_SDK_ERROR] TonConnectUIError: TON Connect transaction failed: Transaction was not sent'
+        )
+      )
+    ).toBe('Transaction was not sent. Check your wallet and try again.');
+    expect(
+      friendlyWalletError(
+        new Error('[TON_CONNECT_SDK_ERROR] Transaction was not sent'),
+        (_ru, en) => `RU:${en}`
+      )
+    ).toBe('RU:Transaction was not sent. Check your wallet and try again.');
+    const generic = friendlyWalletError(
+      new Error(
+        '[TON_CONNECT_SDK_ERROR] TonConnectUIError: TON Connect transaction failed: Wallet declined the request'
+      )
+    );
+    expect(generic).toBe('Wallet declined the request');
+    expect(generic).not.toMatch(
+      /TON_CONNECT_SDK_ERROR|TonConnectUIError|TON Connect transaction failed/
+    );
+    expect(friendlyWalletError('')).toContain('Transaction could not be sent');
+  });
+
+  it('activatePqKeyOnChain: confirming guard, instant poll hook & already-active recovery', async () => {
+    const positionAddress = `0:${'63'.repeat(32)}`;
+    const poolAddress = `0:${'61'.repeat(32)}`;
+    const ownerRaw = `0:${'55'.repeat(32)}`;
+    const market = { ...DEMO_MARKETS[0]!, activePoolAddr: poolAddress };
+    const keystore = {
+      public: {
+        root_hex: 'ab'.repeat(32),
+        pk_seed_hex: 'cd'.repeat(32),
+        height: 12,
+      },
+    };
+    const makeCtx = (
+      opts: {
+        sendFn?: jest.Mock;
+        confirming?: boolean;
+        verify?: (address: string) => Promise<boolean>;
+        onSubmitted?: (address: string) => void;
+      } = {}
+    ) => {
+      const positions = [
+        {
+          marketId: 0,
+          marketName: 'TON / USDT',
+          colAmount: '0',
+          supAmount: '0',
+          debtAmount: '0',
+          healthFactor: 1,
+          pendingWdCol: '0',
+          pendingWdSup: '0',
+          positionAddress,
+          poolAddress,
+          isSunset: false,
+          pqInitialized: false,
+        },
+      ];
+      const state: any = {
+        mode: 'testnet',
+        action: 'borrow',
+        userPositionAddressInput: '',
+        walletMode: 'tonconnect',
+        busy: null,
+        signError: null,
+        buildError: null,
+        walletNotice: null,
+        inlinePqPrompt: false,
+        unlockedKeystore: keystore,
+        account: {
+          address: ownerRaw,
+          xmssHeight: 0,
+          xmssRootHex: '',
+          positions,
+        },
+        selectedMarketId: 0,
+        sessionFlowsUsd: {},
+        sessionTxHistory: [],
+      };
+      const toasts: string[] = [];
+      const ctx: any = {
+        state,
+        tr: (_ru: string, en: string) => en,
+        t: (key: string) => key,
+        walletAddressRaw: () => ownerRaw,
+        resolveSelectedPoolAddress: () => poolAddress,
+        resolveActivePositionRecord: (marketId: number) =>
+          (state.account?.positions ?? []).find((p: any) => p.marketId === marketId) ?? null,
+        keystoreVault: null,
+        currentNetworkId: () => -3,
+        walletMode: 'tonconnect',
+        walletSendTransaction: opts.sendFn ?? jest.fn().mockResolvedValue(undefined),
+        walletConnectedChain: () => '-3',
+        showToast: (message: string) => {
+          toasts.push(message);
+        },
+        rerender: () => undefined,
+        onOpenSettings: () => undefined,
+        nextOpId: () => 1n,
+        fetchAccount: jest.fn().mockResolvedValue(undefined),
+        refreshWalletAfterSend: jest.fn().mockResolvedValue(undefined),
+        isPosInitConfirming: () => opts.confirming === true,
+        onPosInitSubmitted: opts.onSubmitted,
+        verifyPosInitOnChain: opts.verify,
+      };
+      return { ctx: ctx as TradeViewContext, state, toasts };
+    };
+
+    // Clicking again while confirming is a no-op and never sends a duplicate tx.
+    const guardedSend = jest.fn().mockResolvedValue(undefined);
+    const guarded = makeCtx({
+      sendFn: guardedSend,
+      confirming: true,
+      onSubmitted: jest.fn(),
+    });
+    await activatePqKeyOnChain(guarded.ctx, market);
+    expect(guardedSend).not.toHaveBeenCalled();
+    expect(guarded.state.signError).toBeNull();
+
+    // Successful send invokes onPosInitSubmitted right away with the position address.
+    const submitted: string[] = [];
+    const sentOk = makeCtx({ onSubmitted: (address) => submitted.push(address) });
+    await activatePqKeyOnChain(sentOk.ctx, market);
+    expect(submitted).toEqual([positionAddress]);
+    expect(sentOk.state.signError).toBeNull();
+    expect(sentOk.state.busy).toBeNull();
+
+    // Wallet error after broadcast: verify on-chain => already active, no error, clean toast.
+    const alreadyVerify = jest.fn().mockResolvedValue(true);
+    const already = makeCtx({
+      sendFn: jest
+        .fn()
+        .mockRejectedValue(new Error('[TON_CONNECT_SDK_ERROR] Transaction was not sent')),
+      verify: alreadyVerify,
+    });
+    await activatePqKeyOnChain(already.ctx, market);
+    expect(alreadyVerify).toHaveBeenCalledWith(positionAddress);
+    expect(already.state.signError).toBeNull();
+    expect(already.state.busy).toBeNull();
+    expect(already.toasts).toContain('Quantum Key is already active on this market');
+
+    // Not active => friendly error (never raw SDK noise).
+    const failed = makeCtx({
+      sendFn: jest.fn().mockRejectedValue(
+        new Error(
+          '[TON_CONNECT_SDK_ERROR] TonConnectUIError: TON Connect transaction failed: Transaction was not sent'
+        )
+      ),
+      verify: jest.fn().mockResolvedValue(false),
+    });
+    await activatePqKeyOnChain(failed.ctx, market);
+    expect(failed.state.signError).toBe(
+      'Transaction was not sent. Check your wallet and try again.'
+    );
+    expect(failed.state.busy).toBeNull();
+  });
+
+  it('consumer modal sources stay solid-filled: no shield icon, no pills, no nested accordion', () => {
+    const pqSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/pqKeyModal.ts'),
+      'utf8'
+    );
+    const recoverySrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/recoveryModal.ts'),
+      'utf8'
+    );
+    const tradeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/tradeView.ts'),
+      'utf8'
+    );
+    const css = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/app.css'), 'utf8');
+    expect(pqSrc).not.toContain('pq-modal-icon');
+    expect(pqSrc).not.toContain('buildQuantumShieldSvg');
+    expect(pqSrc).not.toContain('pqKeyAdvancedToggle');
+    expect(pqSrc).not.toContain('pq-status-pill');
+    expect(recoverySrc).not.toContain('recovery-modal-icon');
+    expect(recoverySrc).not.toContain('buildRecoveryIconSvg');
+    expect(tradeSrc).not.toContain('pos-init-pill');
+    expect(css).not.toContain('.pq-modal-icon');
+    expect(css).not.toContain('.pos-init-pill');
+    expect(css).not.toContain('.pq-advanced-panel');
+    for (const surface of ['#111318', '#171a23', '#1a1e28', '#f4f4f6', '#1f2430', '#22171b']) {
+      expect(css).toContain(surface);
+    }
+    expect(css).toContain('background: #151822');
+    expect(css).toContain('z-index: 190');
+    expect(css).toContain('z-index: 200');
+  });
+
+  it('appMain wires instant on-chain PQ confirmation helpers and pending state', () => {
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(appMain).toContain('pendingPosInitConfirm');
+    expect(appMain).toContain('function reconcileAccountPqStateFromChain');
+    expect(appMain).toContain('function startPosInitConfirmationPoll');
+    expect(appMain).toContain('POS_INIT_PROBE_COOLDOWN_MS = 8_000');
+    expect(appMain).toContain('POS_INIT_POLL_INTERVAL_MS = 3_000');
+    expect(appMain).toContain('POS_INIT_POLL_MAX_ATTEMPTS = 15');
+    expect(appMain).toContain('isPosInitConfirming');
+    expect(appMain).toContain('onPosInitSubmitted');
+    expect(appMain).toContain('verifyPosInitOnChain');
+    expect(appMain).toContain('fetchOnchainPqState');
+    expect(appMain).toContain('Quantum Key activated');
   });
 });

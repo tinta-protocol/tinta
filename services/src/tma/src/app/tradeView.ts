@@ -419,6 +419,54 @@ export function errorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+/**
+ * Turn raw TON Connect / wallet SDK error noise into one calm, human line.
+ * Strips SDK wrapper prefixes and maps the common "transaction was not sent"
+ * wallet error to a clear retry hint.
+ */
+export function friendlyWalletError(
+  err: unknown,
+  tr?: (ru: string, en: string) => string
+): string {
+  const localize = tr ?? ((_ru: string, en: string) => en);
+  let raw = '';
+  if (err instanceof Error && typeof err.message === 'string') {
+    raw = err.message;
+  } else if (typeof err === 'string') {
+    raw = err;
+  } else if (err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string') {
+    raw = (err as { message: string }).message;
+  } else if (err !== null && err !== undefined) {
+    try {
+      raw = String(err);
+    } catch {
+      raw = '';
+    }
+  }
+  let cleaned = raw
+    .replace(/\[TON_CONNECT_SDK_ERROR\]/gi, ' ')
+    .replace(/\bTonConnectUIError\s*:?/gi, ' ')
+    .replace(/\bTonConnectError\s*:?/gi, ' ')
+    .replace(/TON Connect transaction failed\s*:?/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\s:—-]+/, '')
+    .trim();
+  if (/transaction was not sent/i.test(cleaned) || /transaction was not sent/i.test(raw)) {
+    return localize(
+      'Транзакция не была отправлена. Проверьте кошелёк и попробуйте ещё раз.',
+      'Transaction was not sent. Check your wallet and try again.'
+    );
+  }
+  if (!cleaned) {
+    return localize(
+      'Не удалось отправить транзакцию. Попробуйте ещё раз.',
+      'Transaction could not be sent. Please try again.'
+    );
+  }
+  return cleaned;
+}
+
 function isWalletAbortError(err: unknown): boolean {
   const record = typeof err === 'object' && err !== null ? (err as { name?: unknown; message?: unknown }) : null;
   if (record && record.name === 'AbortError') return true;
@@ -847,6 +895,9 @@ export interface TradeViewContext {
   walletSendTransaction: ((tx: TonConnectRequest) => Promise<{ boc?: string } | void>) | null;
   walletConnectedChain?(): string | null;
   cancelPendingWalletTx?: () => void;
+  isPosInitConfirming?(positionAddress: string): boolean;
+  onPosInitSubmitted?(positionAddress: string): void;
+  verifyPosInitOnChain?(positionAddress: string): Promise<boolean>;
   isTestWallet(): boolean;
   isLocalLoopback(): boolean;
   isLocalTestMode(): boolean;
@@ -4456,6 +4507,7 @@ export async function activatePqKeyOnChain(
     ctx.rerender();
     return;
   }
+  if (ctx.isPosInitConfirming?.(userPositionAddress)) return;
   const keystore = resolveLocalPqKeystore(ctx);
   if (!keystore) {
     ctx.onOpenSettings('pq');
@@ -4524,6 +4576,7 @@ export async function activatePqKeyOnChain(
       return;
     }
     await sendFn(request);
+    ctx.onPosInitSubmitted?.(userPositionAddress);
     ctx.state.walletNotice = ctx.tr(
       'Активация отправлена — подтвердите в кошельке и подождите немного',
       'Activation sent — confirm in your wallet and wait a moment'
@@ -4548,10 +4601,23 @@ export async function activatePqKeyOnChain(
       ctx.state.walletNotice = ctx.tr('Активация отменена', 'Activation cancelled');
       ctx.showToast(ctx.tr('Активация отменена', 'Activation cancelled'));
     } else {
-      ctx.state.signError = ctx.tr(
-        `Не удалось отправить активацию: ${errorMessage(err, 'попробуйте ещё раз')}`,
-        `Activation could not be sent: ${errorMessage(err, 'please try again')}`
-      );
+      let alreadyActive = false;
+      if (typeof ctx.verifyPosInitOnChain === 'function') {
+        try {
+          alreadyActive = (await ctx.verifyPosInitOnChain(userPositionAddress)) === true;
+        } catch {
+          alreadyActive = false;
+        }
+      }
+      if (alreadyActive) {
+        ctx.state.signError = null;
+        ctx.state.walletNotice = null;
+        ctx.showToast(
+          ctx.tr('Quantum Key уже активен на этом рынке', 'Quantum Key is already active on this market')
+        );
+        return;
+      }
+      ctx.state.signError = friendlyWalletError(err, ctx.tr);
       ctx.showToast(ctx.t('toast_error'));
     }
   } finally {
@@ -4571,10 +4637,7 @@ export function buildPosInitPrompt(
 
   if (gate.needsDepositFirst) {
     const head = el('div', 'pos-init-head');
-    head.append(
-      el('div', 'pos-init-title', ctx.tr('Сначала депозит', 'Deposit required first')),
-      el('span', 'pill pos-init-pill', ctx.tr('Шаг 1', 'Step 1'))
-    );
+    head.append(el('div', 'pos-init-title', ctx.tr('Сначала депозит', 'Deposit required first')));
     panel.append(
       head,
       el(
@@ -4590,12 +4653,36 @@ export function buildPosInitPrompt(
   }
 
   const busy = ctx.state.busy !== null;
+  const confirming = ctx.isPosInitConfirming?.(gate.userPositionAddress) === true;
   const actions = el('div', 'pos-init-actions');
   if (gate.keystore) {
+    if (confirming) {
+      const head = el('div', 'pos-init-head');
+      head.append(el('div', 'pos-init-title', ctx.tr('Активация Quantum Key', 'Activating Quantum Key')));
+      panel.append(
+        head,
+        el(
+          'p',
+          'hint pos-init-hint',
+          ctx.tr(
+            'Подтверждение в TON — обновится автоматически через несколько секунд.',
+            'Confirming on TON — updates automatically in a few seconds.'
+          )
+        )
+      );
+      const confirmingBtn = button(
+        ctx.tr('Подтверждение on-chain…', 'Confirming on-chain…'),
+        'btn-ceramic btn-block pos-init-action pos-init-confirming',
+        'btn-pos-init-activate'
+      );
+      confirmingBtn.disabled = true;
+      actions.append(confirmingBtn);
+      panel.append(actions);
+      return panel;
+    }
     const head = el('div', 'pos-init-head');
     head.append(
-      el('div', 'pos-init-title', ctx.tr('Активировать Quantum Key', 'Activate Quantum Key')),
-      el('span', 'pill pos-init-pill', ctx.tr('Один раз', 'One-time'))
+      el('div', 'pos-init-title', ctx.tr('Активировать Quantum Key', 'Activate Quantum Key'))
     );
     panel.append(
       head,

@@ -79,6 +79,113 @@ export function onchainApiBase(network: OnchainNetwork): string {
   return network === 'testnet' ? 'https://testnet.tonapi.io' : 'https://tonapi.io';
 }
 
+export interface OnchainPqStateResult {
+  initialized: boolean;
+  xmssRootHex: string | null;
+  xmssHeight: number;
+  networkId: number | null;
+}
+
+export interface FetchOnchainPqStateOptions {
+  network: OnchainNetwork;
+  positionAddress: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+const UINT256_MASK = (1n << 256n) - 1n;
+
+function readStackNum(item: unknown): bigint | null {
+  if (!isRecord(item)) return null;
+  const raw = item.num;
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const text = typeof raw === 'string' ? raw.trim() : raw;
+  if (text === '') return null;
+  try {
+    return BigInt(text);
+  } catch {
+    return null;
+  }
+}
+
+function bigintToUint256Hex(value: bigint): string {
+  return (value & UINT256_MASK).toString(16).padStart(64, '0');
+}
+
+function bigintToSafeInt(value: bigint | null): number | null {
+  if (value === null) return null;
+  const num = Number(value);
+  return Number.isFinite(num) && Number.isInteger(num) ? num : null;
+}
+
+/**
+ * Parse a TonAPI `getPqState` run-method response into the position PQ state:
+ * stack[0] = xmss root (uint256), stack[1] = pk seed / reserved, stack[2] =
+ * xmss height, stack[3] = network id. Pure and never throws.
+ */
+export function parseOnchainPqStateResponse(payload: unknown): OnchainPqStateResult | null {
+  try {
+    if (!isRecord(payload)) return null;
+    if (payload.success !== true) return null;
+    if (payload.exit_code !== 0) return null;
+    const stack = payload.stack;
+    if (!Array.isArray(stack) || stack.length < 4) return null;
+    const rootValue = readStackNum(stack[0]);
+    const rootHex =
+      rootValue !== null && rootValue >= 0n ? bigintToUint256Hex(rootValue) : null;
+    const heightValue = bigintToSafeInt(readStackNum(stack[2]));
+    const height = heightValue !== null && heightValue >= 0 ? heightValue : 0;
+    const networkId = bigintToSafeInt(readStackNum(stack[3]));
+    const initialized =
+      height > 0 && rootHex !== null && !/^0+$/.test(rootHex);
+    return { initialized, xmssRootHex: rootHex, xmssHeight: height, networkId };
+  } catch {
+    return null;
+  }
+}
+
+export function onchainPqStateUrl(network: OnchainNetwork, positionAddress: string): string {
+  return `${onchainApiBase(network)}/v2/blockchain/accounts/${encodeURIComponent(positionAddress)}/methods/getPqState`;
+}
+
+/**
+ * Read a deployed UserPosition's PQ initialization state straight from TON L1
+ * via TonAPI `getPqState`, bypassing indexer lag. Never throws; returns null
+ * on any HTTP/network/parse failure.
+ */
+export async function fetchOnchainPqState(
+  options: FetchOnchainPqStateOptions
+): Promise<OnchainPqStateResult | null> {
+  const address = asString(options.positionAddress);
+  if (!address) return null;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(30_000, Math.max(100, options.timeoutMs))
+      : 6_000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const fetchFn = options.fetchImpl ?? fetch;
+    const res = await fetchFn(onchainPqStateUrl(options.network, address), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) return null;
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      return null;
+    }
+    return parseOnchainPqStateResponse(json);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export function tonviewerTxUrl(network: OnchainNetwork, hash: string): string {
   const host = network === 'testnet' ? 'https://testnet.tonviewer.com' : 'https://tonviewer.com';
   return `${host}/transaction/${encodeURIComponent(hash)}`;

@@ -15,7 +15,7 @@
  * import time.
  */
 
-import { el, button, svgNode } from './dom';
+import { el, button } from './dom';
 
 export const RECOVERY_CODE_PREFIX = 'tinta-rk1:';
 
@@ -187,42 +187,6 @@ export function decodeRecoveryCode(code: string): string | null {
   return JSON.stringify(parsed);
 }
 
-/* ==========================================================================
-   Monochrome shield-key icon (pure SVG DOM nodes)
-   ========================================================================== */
-
-function buildRecoveryIconSvg(): SVGSVGElement {
-  const svg = svgNode('svg', {
-    width: '20',
-    height: '20',
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    'aria-hidden': 'true',
-  });
-  svg.append(
-    svgNode('path', {
-      d: 'M12 2.75L4.75 5.75V11.5C4.75 16.1 7.8 20.05 12 21.5C16.2 20.05 19.25 16.1 19.25 11.5V5.75L12 2.75Z',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linejoin': 'round',
-    }),
-    svgNode('circle', {
-      cx: '12',
-      cy: '10.6',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-    }),
-    svgNode('path', {
-      d: 'M12 12.3V15.6M12 14.35H13.75',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round',
-    })
-  );
-  return svg;
-}
-
 type Translate = (ru: string, en: string) => string;
 
 /* ==========================================================================
@@ -246,7 +210,7 @@ function buildBackupPanel(
   const actionsRow = el('div', 'recovery-actions-row');
   const downloadBtn = button(
     tr('Скачать .json', 'Download .json'),
-    `btn-glass recovery-method-btn${savedFile ? ' saved' : ''}`,
+    `btn pq-btn-primary recovery-method-btn${savedFile ? ' saved' : ''}`,
     'recoveryDownloadBtn'
   );
   downloadBtn.disabled = props.busy;
@@ -254,7 +218,7 @@ function buildBackupPanel(
 
   const copyBtn = button(
     tr('Копировать код', 'Copy code'),
-    `btn-glass recovery-method-btn${savedCode ? ' saved' : ''}`,
+    `btn pq-btn-secondary recovery-method-btn${savedCode ? ' saved' : ''}`,
     'recoveryCopyBtn'
   );
   copyBtn.disabled = props.busy;
@@ -307,7 +271,7 @@ function buildBackupPanel(
 
     const continueBtn = button(
       tr('Продолжить', 'Continue'),
-      'btn-ceramic btn-block tx-primary-cta recovery-continue-btn',
+      'btn pq-primary-cta tx-primary-cta recovery-continue-btn',
       'recoveryContinueBtn'
     );
     continueBtn.disabled =
@@ -318,7 +282,7 @@ function buildBackupPanel(
   } else {
     const doneBtn = button(
       tr('Готово', 'Done'),
-      'btn-ceramic btn-block tx-primary-cta recovery-continue-btn',
+      'btn pq-primary-cta tx-primary-cta recovery-continue-btn',
       'recoveryDoneBtn'
     );
     doneBtn.disabled = props.busy;
@@ -376,7 +340,7 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
 
   const pickBtn = button(
     tr('Загрузить .json', 'Upload .json'),
-    'btn-glass recovery-file-btn',
+    'btn pq-btn-secondary recovery-file-btn',
     'recoveryRestoreFileBtn'
   );
   pickBtn.disabled = props.busy;
@@ -406,7 +370,7 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
 
   const submitBtn = button(
     tr('Восстановить ключ', 'Restore key'),
-    'btn-ceramic btn-block tx-primary-cta recovery-submit-btn',
+    'btn pq-primary-cta tx-primary-cta recovery-submit-btn',
     'recoverySubmitRestoreBtn'
   );
   submitBtn.disabled = props.busy;
@@ -433,8 +397,6 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
   if (props.busy) card.setAttribute('aria-busy', 'true');
 
   const head = el('header', 'recovery-modal-head');
-  const iconWrap = el('div', 'recovery-modal-icon');
-  iconWrap.append(buildRecoveryIconSvg());
   const title = el(
     'h2',
     'recovery-modal-title',
@@ -443,7 +405,7 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
       : tr('Сохраните ключ', 'Back up your key')
   );
   title.id = 'recoveryModalTitle';
-  head.append(iconWrap, title);
+  head.append(title);
 
   if (!mandatory) {
     const closeBtn = button('×', 'recovery-modal-close', 'recoveryCloseBtn');

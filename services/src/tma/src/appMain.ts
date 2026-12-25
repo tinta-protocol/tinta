@@ -61,6 +61,7 @@ import {
 } from './app/recoveryModal';
 import { buildPqKeyModal, type PqKeyMarketActivation } from './app/pqKeyModal';
 import { buildRegistryExplorerLinksRow } from './app/registryNotice';
+import { fetchOnchainPqState, type OnchainPqStateResult } from './app/onchainHistory';
 import {
   buildMarketsPage, drawMarketSparklines, type MarketSortKey, type MarketsViewContext,
 } from './app/marketsView';
@@ -1055,6 +1056,248 @@ function isAccountPqInitializedLocal(account: UserAccountRecord | null): boolean
   return Number.isFinite(height) && height > 0 && root.length > 0 && !/^0+$/.test(root);
 }
 
+// ---------------------------------------------------------------------------
+// Instant on-chain OP_POS_INIT confirmation (TON L1 getPqState, no indexer lag)
+// ---------------------------------------------------------------------------
+
+const POS_INIT_PROBE_COOLDOWN_MS = 8_000;
+const POS_INIT_POLL_INTERVAL_MS = 3_000;
+const POS_INIT_POLL_MAX_ATTEMPTS = 15;
+const pendingPosInitConfirm = new Set<string>();
+const posInitProbeLastAt = new Map<string, number>();
+let posInitPollTimer: ReturnType<typeof setTimeout> | null = null;
+let posInitPollGeneration = 0;
+let posInitReconcileInFlight: Promise<void> | null = null;
+
+function isDemoMode(): boolean {
+  return state.mode === 'demo';
+}
+
+function canonicalPosInitKey(address: string | null | undefined): string {
+  const trimmed = typeof address === 'string' ? address.trim() : '';
+  if (!trimmed) return '';
+  try {
+    return canonicalizeTonAddress(trimmed).raw.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function isPosInitConfirming(positionAddress: string | null | undefined): boolean {
+  const key = canonicalPosInitKey(positionAddress);
+  return key.length > 0 && pendingPosInitConfirm.has(key);
+}
+
+function stopPosInitConfirmationPoll(): void {
+  posInitPollGeneration += 1;
+  if (posInitPollTimer !== null) {
+    clearTimeout(posInitPollTimer);
+    posInitPollTimer = null;
+  }
+}
+
+function clearPendingPosInitConfirmation(): void {
+  stopPosInitConfirmationPoll();
+  pendingPosInitConfirm.clear();
+  posInitProbeLastAt.clear();
+}
+
+function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResult): boolean {
+  if (!result.initialized) return false;
+  let patched = false;
+  const account = state.account;
+  if (account) {
+    const positions = Array.isArray(account.positions) ? account.positions : [];
+    for (const pos of positions) {
+      if (!pos) continue;
+      if (canonicalPosInitKey(pos.positionAddress) !== key) continue;
+      if (pos.pqInitialized !== true) {
+        pos.pqInitialized = true;
+        patched = true;
+      }
+    }
+    const rawRoot = typeof account.xmssRootHex === 'string' ? account.xmssRootHex.trim() : '';
+    const rootEmpty =
+      rawRoot.length === 0 || /^0+$/.test(rawRoot.replace(/^0x/i, ''));
+    if (result.xmssRootHex && rootEmpty) {
+      account.xmssRootHex = result.xmssRootHex;
+      patched = true;
+    }
+    if (result.xmssHeight > 0 && !(Number(account.xmssHeight) > 0)) {
+      account.xmssHeight = result.xmssHeight;
+      patched = true;
+    }
+  }
+  pendingPosInitConfirm.delete(key);
+  return patched;
+}
+
+function accountPositionPqInitialized(key: string): boolean {
+  const account = state.account;
+  if (!account) return false;
+  const positions = Array.isArray(account.positions) ? account.positions : [];
+  for (const pos of positions) {
+    if (!pos) continue;
+    if (canonicalPosInitKey(pos.positionAddress) === key && pos.pqInitialized === true) return true;
+  }
+  return false;
+}
+
+function reconcileAccountPqStateFromChain(opts?: { force?: boolean }): Promise<void> {
+  if (state.mode === 'demo') return Promise.resolve();
+  if (!state.account) return Promise.resolve();
+  const force = opts?.force === true;
+  if (posInitReconcileInFlight && !force) return posInitReconcileInFlight;
+  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+  const account = state.account;
+  const now = Date.now();
+  const seenKeys = new Set<string>();
+  const targets: Array<{ key: string; address: string }> = [];
+  const positions = Array.isArray(account.positions) ? account.positions : [];
+  for (const pos of positions) {
+    if (!pos || pos.isSunset === true || pos.pqInitialized === true) continue;
+    const address = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
+    if (!address || isPlaceholderAddress(address)) continue;
+    const key = canonicalPosInitKey(address);
+    if (!key || seenKeys.has(key)) continue;
+    if (!force) {
+      const last = posInitProbeLastAt.get(key) ?? 0;
+      if (now - last < POS_INIT_PROBE_COOLDOWN_MS) continue;
+    }
+    seenKeys.add(key);
+    posInitProbeLastAt.set(key, now);
+    targets.push({ key, address });
+  }
+  if (targets.length === 0) return Promise.resolve();
+
+  let run: Promise<void>;
+  run = (async () => {
+    let confirmedAny = false;
+    for (const target of targets) {
+      if (isDemoMode() || state.account !== account) break;
+      const result = await fetchOnchainPqState({ network, positionAddress: target.address });
+      if (isDemoMode() || state.account !== account) break;
+      if (result?.initialized) {
+        confirmedAny = true;
+        applyConfirmedPqStateToAccount(target.key, result);
+      }
+    }
+    if (confirmedAny) render();
+  })()
+    .catch(() => undefined)
+    .finally(() => {
+      if (posInitReconcileInFlight === run) posInitReconcileInFlight = null;
+    });
+  posInitReconcileInFlight = run;
+  return run;
+}
+
+function notifyPosInitConfirmed(): void {
+  state.pqModalError = null;
+  state.signError = null;
+  state.pqModalNotice = null;
+  const message = tr('Quantum Key activated', 'Quantum Key activated');
+  state.walletNotice = message;
+  showToast(message);
+}
+
+function startPosInitConfirmationPoll(positionAddress: string): void {
+  const key = canonicalPosInitKey(positionAddress);
+  if (!key) return;
+  const trimmedAddress = positionAddress.trim();
+  pendingPosInitConfirm.add(key);
+  render();
+  if (state.mode === 'demo') return;
+  stopPosInitConfirmationPoll();
+  const gen = posInitPollGeneration;
+  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+  let attempts = 0;
+
+  const finishConfirmed = (result: OnchainPqStateResult, wasPending: boolean): void => {
+    applyConfirmedPqStateToAccount(key, result);
+    pendingPosInitConfirm.delete(key);
+    if (gen === posInitPollGeneration) stopPosInitConfirmationPoll();
+    if (wasPending) notifyPosInitConfirmed();
+    render();
+  };
+
+  const finishFromAccount = (wasPending: boolean): void => {
+    pendingPosInitConfirm.delete(key);
+    if (gen === posInitPollGeneration) stopPosInitConfirmationPoll();
+    if (wasPending) notifyPosInitConfirmed();
+    render();
+  };
+
+  const schedule = (): void => {
+    if (gen !== posInitPollGeneration) return;
+    if (attempts >= POS_INIT_POLL_MAX_ATTEMPTS) {
+      posInitPollTimer = null;
+      pendingPosInitConfirm.delete(key);
+      render();
+      return;
+    }
+    posInitPollTimer = setTimeout(() => {
+      void tick(gen);
+    }, POS_INIT_POLL_INTERVAL_MS);
+  };
+
+  const tick = async (tickGen: number): Promise<void> => {
+    if (tickGen !== posInitPollGeneration) return;
+    attempts += 1;
+    try {
+      const result = await fetchOnchainPqState({ network, positionAddress: trimmedAddress });
+      if (tickGen !== posInitPollGeneration || isDemoMode()) return;
+      const wasPending = pendingPosInitConfirm.has(key);
+      if (result?.initialized) {
+        finishConfirmed(result, wasPending);
+        return;
+      }
+      if (attempts % 3 === 0) {
+        try {
+          await actionFetchAccount(settingsCtx());
+        } catch {
+          // Account refresh is best-effort; the L1 probe above remains authoritative.
+        }
+        if (tickGen !== posInitPollGeneration || isDemoMode()) return;
+        if (accountPositionPqInitialized(key)) {
+          finishFromAccount(wasPending);
+          return;
+        }
+        if (!pendingPosInitConfirm.has(key)) {
+          if (tickGen === posInitPollGeneration) stopPosInitConfirmationPoll();
+          render();
+          return;
+        }
+        render();
+      }
+    } catch {
+      // Ignore probe transport errors; the next tick retries until the cap.
+    }
+    if (tickGen !== posInitPollGeneration) return;
+    schedule();
+  };
+
+  schedule();
+}
+
+async function verifyPosInitOnChain(positionAddress: string): Promise<boolean> {
+  if (state.mode === 'demo') return false;
+  const address = typeof positionAddress === 'string' ? positionAddress.trim() : '';
+  if (!address || isPlaceholderAddress(address)) return false;
+  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+  const key = canonicalPosInitKey(address);
+  try {
+    const result = await fetchOnchainPqState({ network, positionAddress: address });
+    if (!result?.initialized) return false;
+    applyConfirmedPqStateToAccount(key, result);
+    if (state.pqModalError) state.pqModalError = null;
+    if (state.signError) state.signError = null;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function buildPqMarketActivations(): PqKeyMarketActivation[] {
   if (state.mode === 'demo') return [];
   if (!walletAdapter.address) return [];
@@ -1103,7 +1346,15 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
         : chosen.pqInitialized === false
           ? false
           : positionCount <= 1 && accountInitialized;
-    items.push({ marketId, label, activated });
+    items.push({
+      marketId,
+      label,
+      activated,
+      confirming:
+        typeof chosen.positionAddress === 'string' && chosen.positionAddress.trim().length > 0
+          ? isPosInitConfirming(chosen.positionAddress)
+          : false,
+    });
   }
   return items;
 }
@@ -1122,6 +1373,7 @@ function openPqKeyModal(): void {
   state.walletMenuOpen = false;
   state.inlinePqPrompt = false;
   pendingFocusId = null;
+  void reconcileAccountPqStateFromChain();
   render();
 }
 
@@ -1380,7 +1632,13 @@ async function handleLoadWasmDev(): Promise<void> {
 // Indexer loading + live refresh
 // ---------------------------------------------------------------------------
 
-function fetchAccount(): Promise<void> { return actionFetchAccount(settingsCtx()); }
+async function fetchAccount(): Promise<void> {
+  try {
+    await actionFetchAccount(settingsCtx());
+  } finally {
+    void reconcileAccountPqStateFromChain();
+  }
+}
 function refreshKytScreening(
   extraAddresses: Array<string | null | undefined> = []
 ): Promise<KytActorScreening | null> {
@@ -1557,6 +1815,7 @@ function clearWalletAsyncState(): void {
 function resetWalletSessionState(): void {
   walletRequestGen++;
   clearWalletAsyncState();
+  clearPendingPosInitConfirmation();
   state.walletMenuOpen = false;
   state.walletConnecting = false;
 }
@@ -1789,6 +2048,7 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
 function handleDisconnectWallet(): void {
   walletRequestGen++;
   clearWalletAsyncState();
+  clearPendingPosInitConfirmation();
   const wasConnected = walletAdapter.address !== null;
   walletAdapter.disconnect();
   if (!wasConnected) {
@@ -1848,6 +2108,7 @@ function selectMode(mode: UiMode): void {
     return;
   }
   const previousMode = state.mode;
+  clearPendingPosInitConfirmation();
   persistNetworkMode(mode);
   walletRequestGen++;
   state.mode = mode;
@@ -2869,6 +3130,11 @@ function tradeCtx(): TradeViewContext {
     createEncryptedKeystore: (password) => actionCreateEncryptedKeystore(settingsCtx(), password),
     unlockKeystore: (password) => actionUnlockKeystore(settingsCtx(), password),
     cancelPendingWalletTx: () => walletAdapter.cancelPendingTransaction(),
+    isPosInitConfirming: (positionAddress) => isPosInitConfirming(positionAddress),
+    onPosInitSubmitted: (positionAddress) => {
+      startPosInitConfirmationPoll(positionAddress);
+    },
+    verifyPosInitOnChain: (positionAddress) => verifyPosInitOnChain(positionAddress),
   };
   return cachedTradeCtx;
 }

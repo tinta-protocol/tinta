@@ -1,18 +1,19 @@
 /**
  * Quantum Key modal for the standalone Tinta app.
  *
- * A compact, consumer-grade surface for the post-quantum signing key stored
- * encrypted in the browser. Three calm states share one card:
- *   - setup: no key stored yet, one password field + Create Quantum Key.
+ * A compact, solid-filled consumer surface for the post-quantum signing key
+ * stored encrypted in the browser. Three calm states share one card:
+ *   - setup: no key stored yet, one password field + Create key.
  *   - locked: encrypted key on disk, unlock with password + recovery actions.
- *   - active: unlocked key, remaining signatures + per-market activation.
+ *   - active: unlocked key, one solid summary block with remaining signatures,
+ *     Key ID and inline per-market activation, plus filled actions.
  *
  * Built exclusively through the pure DOM helpers in `./dom`: textContent and
  * explicit attributes only, no inline style access, no markup sinks and no
  * external URLs. Every helper is Node-import-safe.
  */
 
-import { el, button, svgNode } from './dom';
+import { el, button } from './dom';
 import type { AegisPqKeystoreV1 } from '../pqKeystore';
 
 export type PqKeyModalState = 'setup' | 'locked' | 'active';
@@ -21,6 +22,7 @@ export interface PqKeyMarketActivation {
   marketId: number;
   label: string;
   activated: boolean;
+  confirming?: boolean;
 }
 
 export interface PqKeyModalProps {
@@ -55,38 +57,6 @@ export interface PqKeyModalProps {
 }
 
 type Translate = (ru: string, en: string) => string;
-
-function buildQuantumShieldSvg(): SVGSVGElement {
-  const svg = svgNode('svg', {
-    width: '20',
-    height: '20',
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    'aria-hidden': 'true',
-  });
-  svg.append(
-    svgNode('path', {
-      d: 'M12 2.75L4.75 5.75V11.5C4.75 16.1 7.8 20.05 12 21.5C16.2 20.05 19.25 16.1 19.25 11.5V5.75L12 2.75Z',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linejoin': 'round',
-    }),
-    svgNode('circle', {
-      cx: '12',
-      cy: '10.6',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-    }),
-    svgNode('path', {
-      d: 'M12 12.3V15.6M12 14.35H13.75',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round',
-    })
-  );
-  return svg;
-}
 
 function formatSignatureCount(value: number): string {
   const safe = Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
@@ -131,23 +101,17 @@ function buildHeader(
   onClose: () => void
 ): HTMLElement {
   const head = el('header', 'pq-modal-head');
-  const icon = el('span', 'pq-modal-icon');
-  icon.append(buildQuantumShieldSvg());
-
   const title = el('h2', 'pq-modal-title', tr('Quantum Key', 'Quantum Key'));
   title.id = 'pqKeyModalTitle';
-  head.append(icon, title);
+  const locked = state === 'locked';
+  const tag = el(
+    'span',
+    `pq-status-tag ${locked ? 'locked' : 'ready'}`,
+    locked ? tr('Заблокирован', 'Locked') : tr('Готов', 'Ready')
+  );
+  head.append(title, tag);
 
-  if (state === 'active') {
-    const pill = el('span', 'pq-status-pill active');
-    pill.append(el('span', 'tx-status-dot is-ok'));
-    pill.append(document.createTextNode(tr('Активен', 'Active')));
-    head.append(pill);
-  } else if (state === 'locked') {
-    head.append(el('span', 'pq-status-pill locked', tr('Заблокирован', 'Locked')));
-  }
-
-  const closeBtn = button('×', 'btn ghost sm pq-modal-close', 'pqKeyModalClose');
+  const closeBtn = button('×', 'pq-modal-close', 'pqKeyModalClose');
   closeBtn.setAttribute('aria-label', tr('Закрыть', 'Close'));
   closeBtn.title = tr('Закрыть', 'Close');
   closeBtn.disabled = busy;
@@ -156,29 +120,82 @@ function buildHeader(
   return head;
 }
 
-function buildIdentityStrip(ks: AegisPqKeystoreV1 | null, state: PqKeyModalState): HTMLElement {
-  const strip = el('div', 'pq-identity-strip');
+function buildSummaryCard(
+  props: PqKeyModalProps,
+  tr: Translate,
+  state: PqKeyModalState,
+  opts: { includeMarkets: boolean }
+): HTMLElement {
+  const ks = state === 'active' ? props.unlockedKeystore ?? props.keystore : props.keystore;
+  const card = el('div', 'pq-summary-card');
   const meters = resolveSignatureMeters(ks);
   const keyId = shortKeyId(ks?.public?.root_hex);
-  const keyLabel = el('span', 'pq-key-id mono');
-  if (keyId) {
-    keyLabel.textContent = `Key ${keyId}`;
-    const root = ks?.public?.root_hex ? `0x${ks.public.root_hex.replace(/^0x/i, '')}` : keyId;
-    keyLabel.title = root;
-  } else {
-    keyLabel.textContent = state === 'locked' ? 'Key ••••••' : 'Key';
-  }
-  const quota = el(
-    'span',
-    'pq-key-quota mono muted',
-    !ks
-      ? '—'
-      : state === 'active'
-        ? `${formatSignatureCount(meters.remaining)} / ${formatSignatureCount(meters.total)} left`
-        : `${formatSignatureCount(meters.remaining)} left`
+  const keyIdText = keyId ?? (state === 'locked' ? '••••••' : '—');
+  const signaturesText = ks
+    ? `${formatSignatureCount(meters.remaining)} ${tr('осталось', 'left')}`
+    : '—';
+
+  const stats = el('div', 'pq-summary-stats');
+  const sigCell = el('div', 'pq-summary-cell');
+  sigCell.append(
+    el('span', 'pq-summary-label', tr('Подписи', 'Signatures')),
+    el('span', 'pq-summary-value mono', signaturesText)
   );
-  strip.append(keyLabel, quota);
-  return strip;
+  const keyCell = el('div', 'pq-summary-cell');
+  const keyValue = el('span', 'pq-summary-value mono', keyIdText);
+  if (keyId && ks?.public?.root_hex) {
+    keyValue.title = `0x${ks.public.root_hex.replace(/^0x/i, '')}`;
+  }
+  keyCell.append(el('span', 'pq-summary-label', tr('Key ID', 'Key ID')), keyValue);
+  stats.append(sigCell, keyCell);
+  card.append(stats);
+
+  if (!opts.includeMarkets) return card;
+
+  const list = el('div', 'pq-market-list');
+  if (props.markets.length === 0) {
+    list.append(
+      el(
+        'p',
+        'pq-market-empty',
+        tr(
+          'Внесите поставку или залог на рынок, чтобы активировать его здесь.',
+          'Supply or add collateral on a market to activate it here.'
+        )
+      )
+    );
+  } else {
+    for (const item of props.markets) {
+      const row = el(
+        'div',
+        `pq-market-row${item.activated ? ' active' : ''}${item.confirming ? ' confirming' : ''}`
+      );
+      row.dataset.marketId = String(item.marketId);
+      row.append(el('span', 'pq-market-label', item.label));
+      if (item.activated) {
+        row.append(el('span', 'pq-market-state active', tr('Активен', 'Active')));
+      } else if (item.confirming) {
+        row.append(
+          el('span', 'pq-market-state confirming', tr('Подтверждение…', 'Confirming…'))
+        );
+      } else {
+        const activateBtn = button(
+          tr('Активировать', 'Activate'),
+          'btn pq-market-activate',
+          `pqActivateMarketBtn-${item.marketId}`
+        );
+        activateBtn.disabled = props.busy;
+        activateBtn.addEventListener('click', () => {
+          if (props.busy) return;
+          props.onActivateMarket(item.marketId);
+        });
+        row.append(activateBtn);
+      }
+      list.append(row);
+    }
+  }
+  card.append(list);
+  return card;
 }
 
 function buildStatusArea(props: PqKeyModalProps, tr: Translate): HTMLElement | null {
@@ -237,7 +254,7 @@ function buildPasswordInput(
     onSubmit: () => void;
   }
 ): HTMLInputElement {
-  const input = el('input', 'field-input pq-password-input');
+  const input = el('input', 'pq-password-input');
   input.id = opts.id;
   input.type = 'password';
   input.setAttribute('autocomplete', opts.autocomplete);
@@ -263,23 +280,23 @@ function buildConfirmBar(
   bar.id = 'pqKeyReplaceConfirmBar';
   const warning = el(
     'p',
-    'hint pq-confirm-warning',
+    'pq-confirm-warning',
     tr(
       'Заменить ключ? Зашифрованный ключ в этом браузере будет удалён. Сначала сохраните резервную копию.',
       'Replace key? This removes the encrypted key stored in this browser. Make sure you have a backup first.'
     )
   );
-  const actions = el('div', 'pq-confirm-actions form-actions');
+  const actions = el('div', 'pq-confirm-actions');
   const confirmBtn = button(
     tr('Заменить ключ', 'Replace key'),
-    'btn-ceramic sm pq-confirm-submit',
+    'btn sm pq-confirm-submit',
     'pqKeyReplaceConfirmBtn'
   );
   confirmBtn.disabled = busy;
   confirmBtn.addEventListener('click', () => onReplace());
   const cancelBtn = button(
     tr('Отмена', 'Cancel'),
-    'btn ghost sm pq-confirm-cancel',
+    'btn sm pq-confirm-cancel',
     'pqKeyReplaceCancelBtn'
   );
   cancelBtn.disabled = busy;
@@ -289,12 +306,45 @@ function buildConfirmBar(
   return bar;
 }
 
+function attachReplaceConfirmToggle(
+  tr: Translate,
+  busy: boolean,
+  replaceBtn: HTMLButtonElement,
+  host: HTMLElement,
+  onReplace: () => void
+): void {
+  replaceBtn.setAttribute('aria-expanded', 'false');
+  replaceBtn.addEventListener('click', () => {
+    if (busy) return;
+    if (host.childElementCount > 0) {
+      host.replaceChildren();
+      replaceBtn.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const bar = buildConfirmBar(
+      tr,
+      busy,
+      () => {
+        host.replaceChildren();
+        replaceBtn.setAttribute('aria-expanded', 'false');
+        onReplace();
+      },
+      () => {
+        host.replaceChildren();
+        replaceBtn.setAttribute('aria-expanded', 'false');
+      }
+    );
+    host.append(bar);
+    replaceBtn.setAttribute('aria-expanded', 'true');
+  });
+}
+
 function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const body = el('div', 'pq-modal-body stack');
   body.append(
     el(
       'p',
-      'hint pq-modal-sub',
+      'pq-modal-sub',
       tr(
         'Подписывает займы и выводы постквантовой криптографией. Шифруется локально в вашем браузере.',
         'Signs borrows and withdrawals with post-quantum cryptography. Encrypted locally in your browser.'
@@ -314,8 +364,8 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     onSubmit: submit,
   });
   const cta = button(
-    tr('Создать Quantum Key', 'Create Quantum Key'),
-    'btn-ceramic btn-block tx-primary-cta pq-primary-cta',
+    tr('Создать ключ', 'Create key'),
+    'btn pq-primary-cta',
     'pqKeyCreateBtn'
   );
   cta.disabled = props.busy;
@@ -327,8 +377,8 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
 
   const foot = el('div', 'pq-modal-foot');
   const restoreLink = button(
-    tr('Есть резервная копия? Восстановить', 'Have a backup? Restore'),
-    'text-toggle pq-foot-link',
+    tr('Восстановить из копии', 'Restore from backup'),
+    'pq-foot-link',
     'pqKeyRestoreFromSetupBtn'
   );
   restoreLink.disabled = props.busy;
@@ -340,7 +390,7 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
 
 function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const body = el('div', 'pq-modal-body stack');
-  body.append(buildIdentityStrip(props.keystore, 'locked'));
+  body.append(buildSummaryCard(props, tr, 'locked', { includeMarkets: false }));
 
   const submit = (): void => {
     if (props.busy) return;
@@ -355,7 +405,7 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   });
   const cta = button(
     tr('Разблокировать', 'Unlock'),
-    'btn-ceramic btn-block tx-primary-cta pq-primary-cta',
+    'btn pq-primary-cta',
     'pqKeyUnlockBtn'
   );
   cta.disabled = props.busy;
@@ -366,99 +416,42 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   if (status) body.append(status);
 
   const foot = el('div', 'pq-modal-foot');
-  const sep = (): HTMLElement => el('span', 'pq-foot-sep muted', '·');
-
-  const backupBtn = button(tr('Резервная копия', 'Back up'), 'text-toggle pq-foot-link', 'pqKeyBackupBtn');
+  const backupBtn = button(tr('Копия', 'Back up'), 'pq-foot-link', 'pqKeyBackupBtn');
   backupBtn.disabled = props.busy;
   backupBtn.addEventListener('click', () => props.onSaveBackup());
 
-  const restoreBtn = button(tr('Восстановить', 'Restore'), 'text-toggle pq-foot-link', 'pqKeyRestoreBtn');
+  const restoreBtn = button(tr('Восстановить', 'Restore'), 'pq-foot-link', 'pqKeyRestoreBtn');
   restoreBtn.disabled = props.busy;
   restoreBtn.addEventListener('click', () => props.onRestore());
 
-  const replaceBtn = button(tr('Заменить', 'Replace'), 'text-toggle pq-foot-link', 'pqKeyReplaceBtn');
+  const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
   replaceBtn.disabled = props.busy;
-
   const confirmHost = el('div', 'pq-confirm-host');
-  replaceBtn.addEventListener('click', () => {
-    if (props.busy || confirmHost.childElementCount > 0) return;
-    const bar = buildConfirmBar(
-      tr,
-      props.busy,
-      () => {
-        confirmHost.replaceChildren();
-        props.onReplace();
-      },
-      () => {
-        confirmHost.replaceChildren();
-      }
-    );
-    confirmHost.append(bar);
-  });
+  attachReplaceConfirmToggle(tr, props.busy, replaceBtn, confirmHost, () => props.onReplace());
 
-  foot.append(backupBtn, sep(), restoreBtn, sep(), replaceBtn);
+  foot.append(backupBtn, restoreBtn, replaceBtn);
   body.append(foot, confirmHost);
   return body;
 }
 
 function buildActiveBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const body = el('div', 'pq-modal-body stack');
-  body.append(buildIdentityStrip(props.unlockedKeystore, 'active'));
-
-  if (props.markets.length === 0) {
-    body.append(
-      el(
-        'p',
-        'hint pq-market-empty',
-        tr(
-          'Внесите поставку или залог на рынок, чтобы активировать его здесь.',
-          'Supply or add collateral on a market to activate it here.'
-        )
-      )
-    );
-  } else {
-    const list = el('div', 'pq-market-list');
-    for (const item of props.markets) {
-      const row = el('div', `pq-market-row${item.activated ? ' active' : ''}`);
-      row.dataset.marketId = String(item.marketId);
-      const label = el('span', 'pq-market-label mono', item.label);
-      row.append(label);
-      if (item.activated) {
-        row.append(
-          el('span', 'badge ok pq-market-badge', tr('Активирован', 'Activated'))
-        );
-      } else {
-        const activateBtn = button(
-          tr('Активировать', 'Activate'),
-          'btn-glass sm pq-market-activate',
-          `pqActivateMarketBtn-${item.marketId}`
-        );
-        activateBtn.disabled = props.busy;
-        activateBtn.addEventListener('click', () => {
-          if (props.busy) return;
-          props.onActivateMarket(item.marketId);
-        });
-        row.append(activateBtn);
-      }
-      list.append(row);
-    }
-    body.append(list);
-  }
+  body.append(buildSummaryCard(props, tr, 'active', { includeMarkets: true }));
 
   const status = buildStatusArea(props, tr);
   if (status) body.append(status);
 
-  const actions = el('div', 'pq-modal-actions pq-key-actions');
+  const actions = el('div', 'pq-key-actions');
   const saveBackupBtn = button(
     tr('Сохранить копию', 'Save backup'),
-    'btn-glass btn-block pq-action-btn',
+    'btn pq-btn-secondary pq-action-btn',
     'pqKeySaveBackupBtn'
   );
   saveBackupBtn.disabled = props.busy;
   saveBackupBtn.addEventListener('click', () => props.onSaveBackup());
   const lockBtn = button(
     tr('Заблокировать', 'Lock'),
-    'btn ghost btn-block pq-action-btn',
+    'btn pq-btn-primary pq-action-btn',
     'pqKeyLockBtn'
   );
   lockBtn.disabled = props.busy;
@@ -467,61 +460,15 @@ function buildActiveBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   body.append(actions);
 
   const foot = el('div', 'pq-modal-foot');
-  const toggleBtn = button(
-    tr('Восстановить или заменить ключ', 'Restore or replace key'),
-    'text-toggle pq-foot-link',
-    'pqKeyAdvancedToggle'
-  );
-  toggleBtn.setAttribute('aria-expanded', 'false');
-  toggleBtn.disabled = props.busy;
-  const advancedHost = el('div', 'pq-modal-advanced');
-
-  toggleBtn.addEventListener('click', () => {
-    if (props.busy) return;
-    const expanded = advancedHost.childElementCount > 0;
-    if (expanded) {
-      advancedHost.replaceChildren();
-      toggleBtn.setAttribute('aria-expanded', 'false');
-      return;
-    }
-    const panel = el('div', 'pq-advanced-panel');
-    const actionsRow = el('div', 'form-actions');
-    const sep = el('span', 'pq-foot-sep muted', '·');
-    const restoreBtn = button(
-      tr('Восстановить', 'Restore'),
-      'text-toggle pq-foot-link',
-      'pqKeyRestoreBtn'
-    );
-    restoreBtn.addEventListener('click', () => props.onRestore());
-    const replaceBtn = button(
-      tr('Заменить', 'Replace'),
-      'text-toggle pq-foot-link',
-      'pqKeyReplaceBtn'
-    );
-    const confirmHost = el('div', 'pq-confirm-host');
-    replaceBtn.addEventListener('click', () => {
-      if (props.busy || confirmHost.childElementCount > 0) return;
-      const bar = buildConfirmBar(
-        tr,
-        props.busy,
-        () => {
-          confirmHost.replaceChildren();
-          props.onReplace();
-        },
-        () => {
-          confirmHost.replaceChildren();
-        }
-      );
-      confirmHost.append(bar);
-    });
-    actionsRow.append(restoreBtn, sep, replaceBtn);
-    panel.append(actionsRow, confirmHost);
-    advancedHost.append(panel);
-    toggleBtn.setAttribute('aria-expanded', 'true');
-  });
-
-  foot.append(toggleBtn);
-  body.append(foot, advancedHost);
+  const restoreBtn = button(tr('Восстановить', 'Restore'), 'pq-foot-link', 'pqKeyRestoreBtn');
+  restoreBtn.disabled = props.busy;
+  restoreBtn.addEventListener('click', () => props.onRestore());
+  const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
+  replaceBtn.disabled = props.busy;
+  const confirmHost = el('div', 'pq-confirm-host');
+  attachReplaceConfirmToggle(tr, props.busy, replaceBtn, confirmHost, () => props.onReplace());
+  foot.append(restoreBtn, replaceBtn);
+  body.append(foot, confirmHost);
   return body;
 }
 
