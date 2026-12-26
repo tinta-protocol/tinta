@@ -950,6 +950,8 @@ export interface BuildPosRotateRootTxParams extends BuildPosRotateRootPayloadHas
   currentXmssRootHex?: string | null;
   leafIdx: number;
   validUntil: number;
+  nowSec?: number;
+  currentHeight?: number;
   sigCell: Cell;
   attachedTonNano?: bigint;
 }
@@ -998,6 +1000,13 @@ export function buildPosRotateRootTx(
     throw new RangeError('newPkSeedHex must be non-zero');
   }
   const rawCurrent = params.currentXmssRootHex;
+  if (
+    rawCurrent !== undefined &&
+    rawCurrent !== null &&
+    typeof rawCurrent !== 'string'
+  ) {
+    throw new TypeError('currentXmssRootHex must be a hex string when provided');
+  }
   if (typeof rawCurrent === 'string' && rawCurrent.trim().length > 0) {
     const currentRoot = parseStrictHex256(rawCurrent, 'currentXmssRootHex');
     if (newXmssRoot.bigint === currentRoot.bigint) {
@@ -1012,6 +1021,21 @@ export function buildPosRotateRootTx(
   ) {
     throw new RangeError('leafIdx must be a uint32');
   }
+  if (params.currentHeight !== undefined) {
+    if (
+      typeof params.currentHeight !== 'number' ||
+      !Number.isInteger(params.currentHeight) ||
+      params.currentHeight < 2 ||
+      params.currentHeight > 16
+    ) {
+      throw new RangeError('currentHeight must be an integer in [2, 16]');
+    }
+    if (params.leafIdx >= 1 << params.currentHeight) {
+      throw new RangeError(
+        `leafIdx must be less than ${1 << params.currentHeight} for currentHeight ${params.currentHeight}`
+      );
+    }
+  }
   if (
     typeof params.validUntil !== 'number' ||
     !Number.isInteger(params.validUntil) ||
@@ -1019,6 +1043,19 @@ export function buildPosRotateRootTx(
     params.validUntil > 0xffffffff
   ) {
     throw new RangeError('validUntil must be a positive uint32');
+  }
+  if (params.nowSec !== undefined) {
+    if (
+      typeof params.nowSec !== 'number' ||
+      !Number.isInteger(params.nowSec) ||
+      params.nowSec < 0 ||
+      params.nowSec > 0xffffffff
+    ) {
+      throw new RangeError('nowSec must be an integer in [0, 0xffffffff]');
+    }
+    if (params.validUntil <= params.nowSec) {
+      throw new RangeError('validUntil must be greater than nowSec');
+    }
   }
   if (!(params.sigCell instanceof Cell)) {
     throw new TypeError('sigCell must be a @ton/core Cell');

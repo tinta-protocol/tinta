@@ -71,7 +71,10 @@ import {
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
+  resolveAvailableSigningSlot,
+  sameAegisPqKeyIdentity,
   saveAegisPqKeystoreToVaultLocked,
+  saveSelectedPqSlot,
   setAegisPqKeystoreBackupConfirmedLocked,
   signWithAegisPqKeystoreFromVault,
   StaleKeystoreError,
@@ -283,6 +286,7 @@ export interface SettingsPanelState {
   userJettonWalletAddressInput: string;
   unlockedPassphrase: string;
   unlockedPassphraseKey?: CryptoKey | null;
+  vaultPassword?: string;
   marketsResp: MarketsResponse | null;
   walletNotice: string | null;
   inlinePqPrompt: boolean;
@@ -301,6 +305,47 @@ export interface SettingsPanelState {
   recoveryRestoreError?: string | null;
   recoveryKeystoreJson?: string | null;
   pqModalOpen?: boolean;
+}
+
+export interface PqSessionAdoptionState {
+  unlockedKeystore: AegisPqKeystoreV1 | null;
+  unlockedPassphrase: string;
+  unlockedPassphraseKey?: CryptoKey | null;
+  ksStatus: string;
+  ksStatusKind: 'info' | 'ok' | 'error';
+  vaultPassword?: string;
+}
+
+/**
+ * Sticky cross-tab key-identity lock for every vault-adoption path.
+ * A locked session is never re-hydrated from storage; an unlocked session whose
+ * vault copy was replaced by a different key is locked immediately; a matching
+ * unlocked session adopts the latest encrypted counters.
+ */
+export function adoptVaultKeystoreIfSessionMatches(
+  state: PqSessionAdoptionState,
+  latest: AegisPqKeystoreV1,
+  syncLeafTracker: (ks: AegisPqKeystoreV1) => void
+): AegisPqKeystoreV1 | null {
+  if (
+    !state.unlockedKeystore ||
+    (!state.unlockedPassphraseKey && !state.unlockedPassphrase)
+  ) {
+    return null;
+  }
+  if (!sameAegisPqKeyIdentity(state.unlockedKeystore.public, latest.public)) {
+    state.unlockedKeystore = null;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
+    if (typeof state.vaultPassword === 'string') state.vaultPassword = '';
+    state.ksStatus =
+      'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
+    state.ksStatusKind = 'error';
+    return null;
+  }
+  state.unlockedKeystore = latest;
+  syncLeafTracker(latest);
+  return latest;
 }
 
 export interface SettingsPanelsContext {
@@ -1760,6 +1805,7 @@ export async function actionUnlockKeystore(
             expectedKeystore: ks,
             passphrase: passphraseKey,
             mode: state.mode,
+            network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
             positions,
             requireComplete: positions.length > 0,
           });
@@ -1818,16 +1864,39 @@ export async function actionExportKeystore(
   }
   state.busy = 'Re-encrypting keystore with fresh salt/IV…';
   ctx.rerender();
+  let foreignKeyLocked = false;
   try {
     const exported = await exportAegisPqKeystoreFromVaultLocked({
       vault: ctx.keystoreVault,
       passphrase: password,
       fallbackKeystore: state.unlockedKeystore,
       onKeystoreLocked: (latest) => {
-        state.unlockedKeystore = latest;
-        ctx.syncLeafTrackerFromKeystore(latest);
+        const before = state.unlockedKeystore;
+        adoptVaultKeystoreIfSessionMatches(state, latest, (ks) => {
+          ctx.syncLeafTrackerFromKeystore(ks);
+        });
+        if (before !== null && state.unlockedKeystore === null) {
+          foreignKeyLocked = true;
+        }
       },
     });
+    if (foreignKeyLocked || !state.unlockedKeystore) {
+      // A different key replaced the vault; helper already locked the session
+      // and cleared the old credential — never attach the exported key to it.
+      return;
+    }
+    if (
+      !sameAegisPqKeyIdentity(state.unlockedKeystore.public, exported.keystore.public)
+    ) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = null;
+      if (typeof state.vaultPassword === 'string') state.vaultPassword = '';
+      state.ksStatus =
+        'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
+      state.ksStatusKind = 'error';
+      return;
+    }
     // Export is read-only: storage keeps the latest advanced slot counters.
     state.unlockedKeystore = exported.keystore;
     ctx.syncLeafTrackerFromKeystore(exported.keystore);
@@ -1845,8 +1914,10 @@ export async function actionExportKeystore(
     state.ksStatusKind = 'ok';
     ctx.showToast(ctx.t('toast_keystore_exported'));
   } catch {
-    state.ksStatus = 'Export failed: password required and must match the keystore.';
-    state.ksStatusKind = 'error';
+    if (!foreignKeyLocked) {
+      state.ksStatus = 'Export failed: password required and must match the keystore.';
+      state.ksStatusKind = 'error';
+    }
     ctx.showToast(ctx.t('toast_error'));
   } finally {
     state.busy = null;
@@ -1899,6 +1970,7 @@ export async function actionImportKeystore(
     const precheck = await precheckRestoredKeystoreAgainstOnchain({
       keystore: fresh,
       mode: state.mode,
+      network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
     });
     let saved = await saveAegisPqKeystoreToVaultLocked({
@@ -1908,17 +1980,27 @@ export async function actionImportKeystore(
       allowReplace: overwriteConfirmed,
       backupConfirmed: true,
     });
-    const passphraseKey = await importAegisPqPassphraseKey(password);
-    if (precheck.trailsOnchain && state.mode !== 'demo') {
-      const reconciled = await reconcileKeystoreAcrossOnchainPositions({
-        vault: ctx.keystoreVault,
-        expectedKeystore: saved,
-        passphrase: passphraseKey,
-        mode: state.mode,
-        positions: state.account?.positions ?? [],
-        requireComplete: true,
-      });
-      saved = reconciled.keystore;
+    let passphraseKey: CryptoKey;
+    try {
+      passphraseKey = await importAegisPqPassphraseKey(password);
+      if (precheck.trailsOnchain && state.mode !== 'demo') {
+        const reconciled = await reconcileKeystoreAcrossOnchainPositions({
+          vault: ctx.keystoreVault,
+          expectedKeystore: saved,
+          passphrase: passphraseKey,
+          mode: state.mode,
+          network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
+          positions: state.account?.positions ?? [],
+          requireComplete: true,
+        });
+        saved = reconciled.keystore;
+      }
+    } catch (err) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = null;
+      state.hasStoredKeystore = true;
+      throw err;
     }
     state.hasStoredKeystore = true;
     state.unlockedKeystore = saved;
@@ -1967,9 +2049,9 @@ export function actionReconcileKeystoreFromVault(
     const latest = ctx.keystoreVault.loadKeystore();
     if (latest) {
       state.hasStoredKeystore = true;
-      state.unlockedKeystore = latest;
-      ctx.syncLeafTrackerFromKeystore(latest);
-      return latest;
+      return adoptVaultKeystoreIfSessionMatches(state, latest, (ks) => {
+        ctx.syncLeafTrackerFromKeystore(ks);
+      });
     }
     state.hasStoredKeystore = false;
     state.unlockedKeystore = null;
@@ -2029,11 +2111,14 @@ export async function actionReserveDeviceLeaf(
       state.unlockedKeystore = committed;
       ctx.syncLeafTrackerFromKeystore(committed);
     } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-      state.unlockedKeystore = err.currentKeystore;
-      ctx.syncLeafTrackerFromKeystore(err.currentKeystore);
+      adoptVaultKeystoreIfSessionMatches(state, err.currentKeystore, (ks) => {
+        ctx.syncLeafTrackerFromKeystore(ks);
+      });
     }
-    state.ksStatus = `Leaf reservation refused: ${errorMessage(err, 'unknown error')}`;
-    state.ksStatusKind = 'error';
+    if (state.unlockedKeystore !== null) {
+      state.ksStatus = `Leaf reservation refused: ${errorMessage(err, 'unknown error')}`;
+      state.ksStatusKind = 'error';
+    }
     ctx.showToast(ctx.t('toast_error'));
   } finally {
     ctx.reconcileKeystoreFromVault();
@@ -2392,6 +2477,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             'Unlock or create a Tinta PQ Keystore v1 before signing the V1 migration exit.';
           return;
         }
+        const vault = ctx.keystoreVault;
         if (!migrationDraftStillMatches()) {
           state.migrationStep1 = null;
           state.migrationError = ctx.tr(
@@ -2400,13 +2486,13 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           );
           return;
         }
-        const slot = state.selectedSlot;
+        let slot = state.selectedSlot;
         const networkId = ctx.currentNetworkId();
         let workingKeystore = keystore;
         if (liveMode) {
           try {
             const reconciled = await reconcileKeystoreForOnchainPosition({
-              vault: ctx.keystoreVault,
+              vault,
               expectedKeystore: workingKeystore,
               passphrase,
               mode: state.mode,
@@ -2434,6 +2520,19 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             'Migration draft changed during verification — action aborted. Please rebuild.'
           );
           return;
+        }
+        const slotResolution = resolveAvailableSigningSlot(workingKeystore, slot);
+        if (!slotResolution) {
+          state.migrationError = ctx.tr(
+            'Все слоты устройства исчерпаны; замените ключ или выберите другой слот.',
+            'All device slots are exhausted; rotate or choose another slot.'
+          );
+          return;
+        }
+        if (slotResolution.rolledOver) {
+          slot = slotResolution.slot;
+          state.selectedSlot = slotResolution.slot;
+          saveSelectedPqSlot(vault.backingStorage(), slotResolution.slot);
         }
         const height = workingKeystore.public.height;
         const capacity = 1 << (height - 2);
@@ -2513,7 +2612,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             32
           );
           const result = await signWithAegisPqKeystoreFromVault({
-            vault: ctx.keystoreVault,
+            vault,
             expectedKeystore: workingKeystore,
             passphrase,
             slot,
@@ -2526,11 +2625,12 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               payloadHash: preview.tx.pqMessage.payloadHash,
             },
             onKeystoreLocked: (current) => {
-              state.unlockedKeystore = current;
-              ctx.syncLeafTrackerFromKeystore(current);
+              adoptVaultKeystoreIfSessionMatches(state, current, (ks) => {
+                ctx.syncLeafTrackerFromKeystore(ks);
+              });
             },
             commit: async (updated) => {
-              ctx.keystoreVault?.saveKeystore(updated);
+              vault.saveKeystore(updated);
             },
           });
           const verifiedSig = await verifyAegisPqSignature({
@@ -2564,8 +2664,9 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             state.unlockedKeystore = committed;
             ctx.syncLeafTrackerFromKeystore(committed);
           } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-            state.unlockedKeystore = err.currentKeystore;
-            ctx.syncLeafTrackerFromKeystore(err.currentKeystore);
+            adoptVaultKeystoreIfSessionMatches(state, err.currentKeystore, (ks) => {
+              ctx.syncLeafTrackerFromKeystore(ks);
+            });
           }
           state.migrationStep1 = null;
           state.migrationError = errorMessage(err, 'Migration Step 1 signing failed');

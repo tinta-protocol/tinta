@@ -231,19 +231,30 @@ export type PqPassphraseInput = string | CryptoKey;
 
 export function isPqPassphraseKey(value: unknown): value is CryptoKey {
   if (typeof value !== 'object' || value === null) return false;
-  const candidate = value as {
-    type?: unknown;
-    extractable?: unknown;
-    algorithm?: { name?: unknown } | null;
-    usages?: unknown;
-  };
-  return (
-    candidate.type === 'secret' &&
-    candidate.extractable === false &&
-    candidate.algorithm?.name === 'PBKDF2' &&
-    Array.isArray(candidate.usages) &&
-    candidate.usages.includes('deriveKey')
-  );
+  try {
+    let isCryptoKeyBrand = false;
+    if (typeof CryptoKey === 'function') {
+      isCryptoKeyBrand = value instanceof CryptoKey;
+    } else if (!Object.prototype.hasOwnProperty.call(value, Symbol.toStringTag)) {
+      isCryptoKeyBrand = Object.prototype.toString.call(value) === '[object CryptoKey]';
+    }
+    if (!isCryptoKeyBrand) return false;
+    const candidate = value as {
+      type?: unknown;
+      extractable?: unknown;
+      algorithm?: { name?: unknown } | null;
+      usages?: unknown;
+    };
+    return (
+      candidate.type === 'secret' &&
+      candidate.extractable === false &&
+      candidate.algorithm?.name === 'PBKDF2' &&
+      Array.isArray(candidate.usages) &&
+      candidate.usages.includes('deriveKey')
+    );
+  } catch {
+    return false;
+  }
 }
 
 function validatePassphraseInput(passphrase: unknown): PqPassphraseInput {
@@ -882,58 +893,159 @@ export interface AegisPqSignatureMeters {
   slots: AegisPqSignatureSlotMeter[];
 }
 
+function emptyAegisPqSignatureMeters(): AegisPqSignatureMeters {
+  return {
+    remaining: 0,
+    total: 0,
+    slotRemaining: 0,
+    slotCapacity: 0,
+    slotIndex: 0,
+    slotCount: 0,
+    slots: [],
+  };
+}
+
+function isSelectableSigningSlot(entry: AegisPqSignatureSlotMeter): boolean {
+  return (
+    Number.isInteger(entry.capacity) &&
+    entry.capacity > 0 &&
+    Number.isInteger(entry.nextLeaf) &&
+    entry.nextLeaf >= 0 &&
+    entry.nextLeaf < entry.capacity &&
+    Number.isInteger(entry.remaining) &&
+    entry.remaining > 0
+  );
+}
+
+interface ParsedSignatureSlotEntry {
+  slot: number;
+  capacity: number;
+  nextLeaf: number;
+  candidate: boolean;
+  slotIndexValid: boolean;
+}
+
 export function resolveAegisPqSignatureMeters(
-  ks: AegisPqKeystoreV1 | null,
+  ks: AegisPqKeystoreV1 | null | undefined,
   selectedSlot = 0
 ): AegisPqSignatureMeters {
-  if (!ks) {
-    return {
-      remaining: 0,
-      total: 0,
-      slotRemaining: 0,
-      slotCapacity: 0,
-      slotIndex: 0,
-      slotCount: 0,
-      slots: [],
-    };
+  if (ks == null) return emptyAegisPqSignatureMeters();
+  let pub: unknown;
+  try {
+    pub = (ks as { public?: unknown }).public;
+  } catch {
+    return emptyAegisPqSignatureMeters();
+  }
+  if (!isPlainObject(pub)) return emptyAegisPqSignatureMeters();
+  let rawSlots: unknown;
+  try {
+    rawSlots = pub.slots;
+  } catch {
+    return emptyAegisPqSignatureMeters();
+  }
+  if (!Array.isArray(rawSlots)) return emptyAegisPqSignatureMeters();
+  const parsed: ParsedSignatureSlotEntry[] = [];
+  const slotIdCounts = new Map<number, number>();
+  for (let i = 0; i < rawSlots.length; i += 1) {
+    let slotInfo: unknown;
+    try {
+      slotInfo = rawSlots[i];
+    } catch {
+      parsed.push({
+        slot: i,
+        capacity: 0,
+        nextLeaf: 0,
+        candidate: false,
+        slotIndexValid: false,
+      });
+      continue;
+    }
+    if (!isPlainObject(slotInfo)) {
+      parsed.push({
+        slot: i,
+        capacity: 0,
+        nextLeaf: 0,
+        candidate: false,
+        slotIndexValid: false,
+      });
+      continue;
+    }
+    try {
+      const rawSlot = slotInfo.slot;
+      const slotIdx =
+        rawSlot === undefined
+          ? i
+          : typeof rawSlot === 'number' && Number.isInteger(rawSlot)
+            ? rawSlot
+            : -1;
+      const slotIndexValid =
+        Number.isInteger(slotIdx) && slotIdx >= 0 && slotIdx <= 3;
+      if (slotIndexValid) {
+        slotIdCounts.set(slotIdx, (slotIdCounts.get(slotIdx) ?? 0) + 1);
+      }
+      const rawCapacity = slotInfo.capacity;
+      const capacity =
+        typeof rawCapacity === 'number' &&
+        Number.isInteger(rawCapacity) &&
+        rawCapacity > 0
+          ? rawCapacity
+          : 0;
+      const rawNextLeaf = slotInfo.next_leaf;
+      const nextLeafValid =
+        typeof rawNextLeaf === 'number' &&
+        Number.isInteger(rawNextLeaf) &&
+        rawNextLeaf >= 0;
+      const nextLeaf = nextLeafValid ? rawNextLeaf : 0;
+      parsed.push({
+        slot: slotIndexValid ? slotIdx : i,
+        capacity,
+        nextLeaf,
+        candidate: slotIndexValid && capacity > 0 && nextLeafValid,
+        slotIndexValid,
+      });
+    } catch {
+      parsed.push({
+        slot: i,
+        capacity: 0,
+        nextLeaf: 0,
+        candidate: false,
+        slotIndexValid: false,
+      });
+    }
   }
   let remaining = 0;
   let total = 0;
-  const fallbackCapacity = Number(ks.public.slot_capacity) || 0;
   const slots: AegisPqSignatureSlotMeter[] = [];
-  for (let i = 0; i < ks.public.slots.length; i += 1) {
-    const slotInfo = ks.public.slots[i]!;
-    const slotIdx = Number.isInteger(slotInfo.slot) ? Number(slotInfo.slot) : i;
-    const capacity = Number.isFinite(slotInfo.capacity)
-      ? Math.max(0, Math.trunc(Number(slotInfo.capacity)))
-      : Math.max(0, Math.trunc(fallbackCapacity));
-    const nextLeaf = Number.isFinite(slotInfo.next_leaf)
-      ? Math.max(0, Math.trunc(Number(slotInfo.next_leaf)))
-      : 0;
-    const slotRemaining = capacity > 0 ? Math.max(0, capacity - nextLeaf) : 0;
-    if (capacity > 0) {
-      total += capacity;
-      remaining += slotRemaining;
+  for (const entry of parsed) {
+    const duplicate =
+      entry.slotIndexValid && (slotIdCounts.get(entry.slot) ?? 0) !== 1;
+    if (!entry.candidate || duplicate) {
+      slots.push({
+        slot: entry.slot,
+        remaining: 0,
+        capacity: 0,
+        nextLeaf: entry.capacity > 0 ? entry.nextLeaf : 0,
+      });
+      continue;
     }
+    const slotRemaining =
+      entry.nextLeaf < entry.capacity ? entry.capacity - entry.nextLeaf : 0;
+    total += entry.capacity;
+    remaining += slotRemaining;
     slots.push({
-      slot: slotIdx,
+      slot: entry.slot,
       remaining: slotRemaining,
-      capacity,
-      nextLeaf,
+      capacity: entry.capacity,
+      nextLeaf: entry.nextLeaf,
     });
-  }
-  if (total <= 0) {
-    const leafCount = Number(ks.public.leaf_count) || 0;
-    total = Math.max(0, Math.trunc(leafCount));
-    remaining = total;
   }
   const activeEntry =
     slots.find((entry) => entry.slot === selectedSlot) ?? slots[0] ?? null;
   return {
     remaining,
     total,
-    slotRemaining: activeEntry ? activeEntry.remaining : remaining,
-    slotCapacity: activeEntry ? activeEntry.capacity : total,
+    slotRemaining: activeEntry ? activeEntry.remaining : 0,
+    slotCapacity: activeEntry ? activeEntry.capacity : 0,
     slotIndex: activeEntry ? activeEntry.slot : 0,
     slotCount: slots.length,
     slots,
@@ -941,16 +1053,16 @@ export function resolveAegisPqSignatureMeters(
 }
 
 export function resolveAvailableSigningSlot(
-  ks: AegisPqKeystoreV1,
+  ks: AegisPqKeystoreV1 | null | undefined,
   preferredSlot: number
 ): { slot: number; rolledOver: boolean } | null {
   const meters = resolveAegisPqSignatureMeters(ks, preferredSlot);
   if (meters.slots.length === 0) return null;
   const preferred = meters.slots.find((entry) => entry.slot === preferredSlot);
-  if (preferred && preferred.remaining > 0) {
+  if (preferred && isSelectableSigningSlot(preferred)) {
     return { slot: preferred.slot, rolledOver: false };
   }
-  const fallback = meters.slots.find((entry) => entry.remaining > 0);
+  const fallback = meters.slots.find((entry) => isSelectableSigningSlot(entry));
   if (!fallback) return null;
   return { slot: fallback.slot, rolledOver: fallback.slot !== preferredSlot };
 }
@@ -1772,7 +1884,9 @@ export async function decryptAegisPqKeystore(
     return {
       keystore: ks,
       masterSeed,
-      masterSeedHex: bytesToHexLower(masterSeed),
+      get masterSeedHex(): string {
+        return bytesToHexLower(masterSeed);
+      },
       rootHex: ks.public.root_hex,
       pkSeedHex: ks.public.pk_seed_hex,
       height: ks.public.height,
@@ -2540,7 +2654,7 @@ export async function withAegisKeystoreLock<T>(
   );
 }
 
-function sameAegisPqKeyIdentity(
+export function sameAegisPqKeyIdentity(
   a: AegisPqPublicMetadata,
   b: AegisPqPublicMetadata
 ): boolean {

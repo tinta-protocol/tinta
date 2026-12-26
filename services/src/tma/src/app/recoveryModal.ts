@@ -32,6 +32,7 @@ export interface RecoveryModalProps {
   codeRevealed: boolean;
   restoreInput: string;
   restoreError: string | null;
+  backupError?: string | null;
   busy: boolean;
   onDownloadFile: () => void;
   onCopyCode: () => void;
@@ -225,6 +226,13 @@ function buildBackupPanel(
   copyBtn.addEventListener('click', () => props.onCopyCode());
   actionsRow.append(downloadBtn, copyBtn);
   panel.append(actionsRow);
+
+  if (typeof props.backupError === 'string' && props.backupError.trim().length > 0) {
+    const errorLine = el('p', 'recovery-error', props.backupError);
+    errorLine.id = 'recoveryBackupError';
+    errorLine.setAttribute('role', 'alert');
+    panel.append(errorLine);
+  }
 
   // Subtle inline reveal toggle; the full encrypted string renders only while revealed.
   const revealRow = el('div', 'recovery-reveal-row form-actions');

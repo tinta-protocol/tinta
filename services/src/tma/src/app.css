@@ -2811,7 +2811,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
 }
 .pq-status-tag.ready { background: #1b2a24; color: #8ee5be; }
 .pq-status-tag.locked { background: #2a261c; color: #e6d7ae; }
-.pq-status-tag.setup { background: #1f2430; color: var(--fg-soft); }
+.pq-status-tag.setup { background: #1a1e28; color: var(--muted); }
 
 .pq-modal-close,
 .btn.pq-modal-close {
@@ -2974,7 +2974,13 @@ input[type="range"].aegis-range::-moz-range-thumb {
 }
 .pq-market-state.active { color: #8ee5be; }
 .pq-market-state.confirming { color: var(--muted); }
-.pq-market-state.mismatch { color: #fca5a5; }
+.pq-market-state.mismatch {
+  flex: 0 1 auto;
+  color: #fca5a5;
+  white-space: normal;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
 .pq-mismatch-banner {
   margin: 0;
   padding: 10px 12px;

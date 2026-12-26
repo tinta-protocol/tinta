@@ -39,10 +39,14 @@ import {
   importAegisPqKeystoreJson,
   importAegisPqPassphraseKey,
   KEYSTORE_STORAGE_KEY,
+  loadSelectedPqSlot,
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
+  resolveAvailableSigningSlot,
+  sameAegisPqKeyIdentity,
   saveAegisPqKeystoreToVaultLocked,
+  saveSelectedPqSlot,
   setAegisPqKeystoreBackupConfirmedLocked,
   setDefaultAegisWasmLoader,
   signWithAegisPqKeystoreFromVault,
@@ -832,7 +836,7 @@ const state: AppState = {
   amountInput: '100',
   guardInput: '0',
   exitIsCol: true,
-  selectedSlot: 0,
+  selectedSlot: loadSelectedPqSlot(persistentStorage),
   poolAddressInput: '',
   userPositionAddressInput: '',
   userJettonWalletAddressInput: '',
@@ -1037,6 +1041,7 @@ async function unlockKeystore(password: string): Promise<void> {
             expectedKeystore: ks,
             passphrase: passphraseKey,
             mode: state.mode,
+            network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
             positions,
             requireComplete: positions.length > 0,
           });
@@ -1075,6 +1080,39 @@ async function unlockKeystore(password: string): Promise<void> {
   }
 }
 
+function adoptVaultKeystoreIfSessionMatches(
+  session: {
+    unlockedKeystore: AegisPqKeystoreV1 | null;
+    unlockedPassphrase: string;
+    unlockedPassphraseKey: CryptoKey | null;
+    vaultPassword: string;
+    ksStatus: string;
+    ksStatusKind: StatusKind;
+  },
+  latest: AegisPqKeystoreV1,
+  syncLeafTracker: (ks: AegisPqKeystoreV1) => void
+): AegisPqKeystoreV1 | null {
+  if (
+    !session.unlockedKeystore ||
+    (!session.unlockedPassphraseKey && !session.unlockedPassphrase)
+  ) {
+    return null;
+  }
+  if (!sameAegisPqKeyIdentity(session.unlockedKeystore.public, latest.public)) {
+    session.unlockedKeystore = null;
+    session.unlockedPassphrase = '';
+    session.unlockedPassphraseKey = null;
+    session.vaultPassword = '';
+    session.ksStatus =
+      'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
+    session.ksStatusKind = 'error';
+    return null;
+  }
+  session.unlockedKeystore = latest;
+  syncLeafTracker(latest);
+  return latest;
+}
+
 async function exportKeystore(password: string): Promise<void> {
   if (!keystoreVault) {
     state.ksStatus = 'Persistent local storage is unavailable.';
@@ -1090,16 +1128,37 @@ async function exportKeystore(password: string): Promise<void> {
   }
   state.busy = 'Re-encrypting keystore with fresh salt/IV…';
   render();
+  let foreignKeyLocked = false;
   try {
     const exported = await exportAegisPqKeystoreFromVaultLocked({
       vault: keystoreVault,
       passphrase: password,
       fallbackKeystore: state.unlockedKeystore,
       onKeystoreLocked: (latest) => {
-        state.unlockedKeystore = latest;
-        syncLeafTrackerFromKeystore(latest);
+        const before = state.unlockedKeystore;
+        adoptVaultKeystoreIfSessionMatches(state, latest, syncLeafTrackerFromKeystore);
+        if (before !== null && state.unlockedKeystore === null) {
+          foreignKeyLocked = true;
+        }
       },
     });
+    if (foreignKeyLocked || !state.unlockedKeystore) {
+      // A different key replaced the vault; helper already locked the session
+      // and cleared the old credential — never attach the exported key to it.
+      return;
+    }
+    if (
+      !sameAegisPqKeyIdentity(state.unlockedKeystore.public, exported.keystore.public)
+    ) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = null;
+      state.vaultPassword = '';
+      state.ksStatus =
+        'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
+      state.ksStatusKind = 'error';
+      return;
+    }
     // Export is read-only: storage keeps the advanced slot counters.
     state.unlockedKeystore = exported.keystore;
     syncLeafTrackerFromKeystore(exported.keystore);
@@ -1117,8 +1176,10 @@ async function exportKeystore(password: string): Promise<void> {
     state.ksStatusKind = 'ok';
     showToast(t('toast_keystore_exported'));
   } catch {
-    state.ksStatus = 'Export failed: password required and must match the keystore.';
-    state.ksStatusKind = 'error';
+    if (!foreignKeyLocked) {
+      state.ksStatus = 'Export failed: password required and must match the keystore.';
+      state.ksStatusKind = 'error';
+    }
     showToast(t('toast_error'));
   } finally {
     state.busy = null;
@@ -1152,24 +1213,43 @@ async function importKeystore(password: string): Promise<void> {
     const precheck = await precheckRestoredKeystoreAgainstOnchain({
       keystore: fresh,
       mode: state.mode,
+      network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
     });
-    const passphraseKey = await importAegisPqPassphraseKey(password);
-    const saved = await saveAegisPqKeystoreToVaultLocked({
+    let saved = await saveAegisPqKeystoreToVaultLocked({
       vault: keystoreVault,
       keystore: fresh,
       expectedKeystore: existing,
       allowReplace: existing !== null,
       backupConfirmed: true,
     });
+    let passphraseKey: CryptoKey;
+    try {
+      passphraseKey = await importAegisPqPassphraseKey(password);
+      if (precheck.trailsOnchain && state.mode !== 'demo') {
+        const reconciled = await reconcileKeystoreAcrossOnchainPositions({
+          vault: keystoreVault,
+          expectedKeystore: saved,
+          passphrase: passphraseKey,
+          mode: state.mode,
+          network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
+          positions: state.account?.positions ?? [],
+          requireComplete: true,
+        });
+        saved = reconciled.keystore;
+      }
+    } catch (err) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphraseKey = null;
+      state.unlockedPassphrase = '';
+      throw err;
+    }
     state.unlockedKeystore = saved;
     state.unlockedPassphrase = '';
     state.unlockedPassphraseKey = passphraseKey;
     syncLeafTrackerFromKeystore(saved);
     state.keystoreImportText = '';
-    state.ksStatus = precheck.trailsOnchain
-      ? 'Imported Tinta PQ Keystore v1 JSON (on-chain slots are ahead; unlock will fast-forward counters under lock).'
-      : 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
+    state.ksStatus = 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
     state.ksStatusKind = 'ok';
     showToast(t('toast_keystore_imported'));
   } catch {
@@ -1199,19 +1279,24 @@ function lockKeystore(): void {
 function reconcileKeystoreFromVault(): AegisPqKeystoreV1 | null {
   if (!keystoreVault) {
     state.unlockedKeystore = null;
+    state.unlockedPassphraseKey = null;
+    state.unlockedPassphrase = '';
+    state.vaultPassword = '';
     return null;
   }
   try {
     const latest = keystoreVault.loadKeystore();
     if (latest) {
-      state.unlockedKeystore = latest;
-      syncLeafTrackerFromKeystore(latest);
-      return latest;
+      return adoptVaultKeystoreIfSessionMatches(state, latest, syncLeafTrackerFromKeystore);
     }
     state.unlockedKeystore = null;
+    state.unlockedPassphraseKey = null;
+    state.unlockedPassphrase = '';
     return null;
   } catch (err) {
     state.unlockedKeystore = null;
+    state.unlockedPassphraseKey = null;
+    state.unlockedPassphrase = '';
     leafTrackerBroken = errorMessage(err, 'stored encrypted keystore is invalid');
     state.ksStatus = `Stored encrypted keystore is invalid: ${leafTrackerBroken}`;
     state.ksStatusKind = 'error';
@@ -1257,11 +1342,16 @@ async function reserveDeviceLeaf(slot: number): Promise<void> {
       state.unlockedKeystore = committed;
       syncLeafTrackerFromKeystore(committed);
     } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-      state.unlockedKeystore = err.currentKeystore;
-      syncLeafTrackerFromKeystore(err.currentKeystore);
+      adoptVaultKeystoreIfSessionMatches(
+        state,
+        err.currentKeystore,
+        syncLeafTrackerFromKeystore
+      );
     }
-    state.ksStatus = `Leaf reservation refused: ${errorMessage(err, 'unknown error')}`;
-    state.ksStatusKind = 'error';
+    if (state.unlockedKeystore !== null) {
+      state.ksStatus = `Leaf reservation refused: ${errorMessage(err, 'unknown error')}`;
+      state.ksStatusKind = 'error';
+    }
     showToast(t('toast_error'));
   } finally {
     reconcileKeystoreFromVault();
@@ -2289,7 +2379,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
           );
           return;
         }
-        const slot = state.selectedSlot;
+        let slot = state.selectedSlot;
         const networkId = currentNetworkId();
         let workingKeystore = keystore;
         if (liveMode && keystoreVault) {
@@ -2323,6 +2413,20 @@ async function handleBuildMigrationStep1(): Promise<void> {
             'Migration draft changed during verification — action aborted. Please rebuild.'
           );
           return;
+        }
+        const slotResolution = resolveAvailableSigningSlot(workingKeystore, slot);
+        if (!slotResolution) {
+          state.migrationStep1 = null;
+          state.migrationError = ui(
+            'Все слоты устройства исчерпаны; замените ключ или выберите другой слот.',
+            'All device slots are exhausted; rotate or choose another slot.'
+          );
+          return;
+        }
+        if (slotResolution.rolledOver) {
+          slot = slotResolution.slot;
+          state.selectedSlot = slot;
+          saveSelectedPqSlot(persistentStorage, slot);
         }
         const height = workingKeystore.public.height;
         const capacity = 1 << (height - 2);
@@ -2424,8 +2528,11 @@ async function handleBuildMigrationStep1(): Promise<void> {
               payloadHash: preview.tx.pqMessage.payloadHash,
             },
             onKeystoreLocked: (current) => {
-              state.unlockedKeystore = current;
-              syncLeafTrackerFromKeystore(current);
+              adoptVaultKeystoreIfSessionMatches(
+                state,
+                current,
+                syncLeafTrackerFromKeystore
+              );
             },
             commit: async (updated) => {
               keystoreVault.saveKeystore(updated);
@@ -2462,8 +2569,11 @@ async function handleBuildMigrationStep1(): Promise<void> {
             state.unlockedKeystore = committed;
             syncLeafTrackerFromKeystore(committed);
           } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-            state.unlockedKeystore = err.currentKeystore;
-            syncLeafTrackerFromKeystore(err.currentKeystore);
+            adoptVaultKeystoreIfSessionMatches(
+              state,
+              err.currentKeystore,
+              syncLeafTrackerFromKeystore
+            );
           }
           state.migrationStep1 = null;
           state.migrationError = ui(
@@ -3734,7 +3844,7 @@ async function handleSignAndBuild(): Promise<void> {
       state.signError = ui('Рынок не выбран.', 'No market selected.');
       return;
     }
-    const slot = state.selectedSlot;
+    let slot = state.selectedSlot;
     const owner = draftSnapshot.ownerRaw;
     const recipientRaw = draftSnapshot.recipientInput.trim();
     const actors: string[] = [];
@@ -3818,6 +3928,22 @@ async function handleSignAndBuild(): Promise<void> {
         }
       }
       if (!landingDraftMatches(draftSnapshot)) return;
+      const slotResolution = resolveAvailableSigningSlot(workingKeystore, slot);
+      if (!slotResolution) {
+        const slotErr = ui(
+          'Все слоты устройства исчерпаны; замените ключ или выберите другой слот.',
+          'All device slots are exhausted; rotate or choose another slot.'
+        );
+        state.built = null;
+        state.buildError = slotErr;
+        state.signError = slotErr;
+        return;
+      }
+      if (slotResolution.rolledOver) {
+        slot = slotResolution.slot;
+        state.selectedSlot = slot;
+        saveSelectedPqSlot(persistentStorage, slot);
+      }
       const height = workingKeystore.public.height;
       const capacity = 1 << (height - 2);
       const slotInfo = workingKeystore.public.slots[slot];
@@ -3963,8 +4089,11 @@ async function handleSignAndBuild(): Promise<void> {
             payloadHash,
           },
           onKeystoreLocked: (current) => {
-            state.unlockedKeystore = current;
-            syncLeafTrackerFromKeystore(current);
+            adoptVaultKeystoreIfSessionMatches(
+              state,
+              current,
+              syncLeafTrackerFromKeystore
+            );
           },
           commit: async (updated) => {
             keyVault.saveKeystore(updated);
@@ -4039,8 +4168,11 @@ async function handleSignAndBuild(): Promise<void> {
           state.unlockedKeystore = committed;
           syncLeafTrackerFromKeystore(committed);
         } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-          state.unlockedKeystore = err.currentKeystore;
-          syncLeafTrackerFromKeystore(err.currentKeystore);
+          adoptVaultKeystoreIfSessionMatches(
+            state,
+            err.currentKeystore,
+            syncLeafTrackerFromKeystore
+          );
         }
         if (!landingDraftMatches(draftSnapshot)) {
           abortLandingStaleDraft();
@@ -7780,7 +7912,7 @@ function buildTerminalBuilderCard(): HTMLElement {
   slotSelect.addEventListener('change', () => {
     const next = Number(slotSelect.value);
     if (Number.isInteger(next) && next >= 0 && next <= 3) {
-      state.selectedSlot = next;
+      state.selectedSlot = saveSelectedPqSlot(persistentStorage, next);
       invalidateDraft();
     }
   });
@@ -8418,7 +8550,7 @@ function buildVaultSlotsCard(): HTMLElement {
       deviceBtn.append(rowHead, progressBar(row.remaining, cap, 'white-fill'));
       deviceBtn.title = ui(`Следующий лист #${row.nextLeaf}`, `Next leaf #${row.nextLeaf}`);
       deviceBtn.addEventListener('click', () => {
-        state.selectedSlot = row.slot;
+        state.selectedSlot = saveSelectedPqSlot(persistentStorage, row.slot);
         render();
       });
       deviceList.append(deviceBtn);

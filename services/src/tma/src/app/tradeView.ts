@@ -61,6 +61,8 @@ import {
   hexToBytesStrict,
   resolveAegisPqSignatureMeters,
   resolveAvailableSigningSlot,
+  sameAegisPqKeyIdentity,
+  saveSelectedPqSlot,
   signWithAegisPqKeystoreFromVault,
   StaleKeystoreError,
   verifyAegisPqSignature,
@@ -759,6 +761,37 @@ export type LineChartTimeframe = PoolChartTimeframe | '1y';
 
 export type { MarketHistoryPoint };
 
+function adoptVaultKeystoreIfSessionMatches(
+  state: {
+    unlockedKeystore: AegisPqKeystoreV1 | null;
+    unlockedPassphrase: string;
+    unlockedPassphraseKey?: CryptoKey | null;
+    ksStatus: string;
+    ksStatusKind: 'info' | 'ok' | 'error';
+  },
+  latest: AegisPqKeystoreV1,
+  syncLeafTracker: (ks: AegisPqKeystoreV1) => void
+): AegisPqKeystoreV1 | null {
+  if (
+    !state.unlockedKeystore ||
+    (!state.unlockedPassphraseKey && !state.unlockedPassphrase)
+  ) {
+    return null;
+  }
+  if (!sameAegisPqKeyIdentity(state.unlockedKeystore.public, latest.public)) {
+    state.unlockedKeystore = null;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
+    state.ksStatus =
+      'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
+    state.ksStatusKind = 'error';
+    return null;
+  }
+  state.unlockedKeystore = latest;
+  syncLeafTracker(latest);
+  return latest;
+}
+
 export interface TradeSessionTx {
   timeSec: number;
   marketLabel: string;
@@ -1022,6 +1055,15 @@ export function humanizePreSignError(ctx: TradeViewContext, message: string): st
   const devMode = tradeDevModeAvailable(ctx) || Boolean(ctx.state?.devModeUnlocked);
   if (devMode) return message;
   const lower = message.toLowerCase();
+  if (
+    lower.includes('on-chain pq root does not match') ||
+    lower.includes('pq root does not match')
+  ) {
+    return ctx.tr(
+      'Этот рынок привязан к другому Quantum Key. Восстановите подходящую резервную копию перед подписью.',
+      'This market is locked to a different Quantum Key. Restore the matching backup before signing.'
+    );
+  }
   if (lower.includes('0xb0') || lower.includes('userposition')) {
     return ctx.tr(
       'Позиция для этого рынка ещё не готова. Обновите данные и повторите.',
@@ -2308,8 +2350,18 @@ export function resolveActiveMarketPqRootMismatch(
   if (!activePos) return null;
   const account = ctx.state.account;
   const posRoot = normalizeRootHex64(activePos.pqXmssRootHex);
+  const deployedPositions = (account?.positions ?? []).filter((candidate) => {
+    if (!candidate) return false;
+    const address =
+      typeof candidate.positionAddress === 'string' ? candidate.positionAddress.trim() : '';
+    return (
+      candidate.isSunset !== true &&
+      address.length > 0 &&
+      !isPlaceholderAddress(address)
+    );
+  });
   const fallbackRoot =
-    (account?.positions?.length ?? 0) <= 1 ? normalizeRootHex64(account?.xmssRootHex) : null;
+    deployedPositions.length <= 1 ? normalizeRootHex64(account?.xmssRootHex) : null;
   const expectedRootHex = posRoot ?? fallbackRoot;
   if (!expectedRootHex || expectedRootHex === localRootHex) return null;
   return { expectedRootHex, localRootHex };
@@ -8355,6 +8407,7 @@ async function handleSignAndBuild(): Promise<void> {
               expectedKeystore: workingKeystore,
               passphrase,
               mode: state.mode,
+              network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
               positionAddress: resolveEffectiveUserPositionAddress(tradeCtx(), market),
             });
             workingKeystore = reconciled.keystore;
@@ -8404,9 +8457,10 @@ async function handleSignAndBuild(): Promise<void> {
           return;
         }
         if (slotResolution.rolledOver) {
+          saveSelectedPqSlot(keyVault?.backingStorage(), slotResolution.slot);
           slot = slotResolution.slot;
           state.selectedSlot = slotResolution.slot;
-          ctx.onSelectSlot(slotResolution.slot);
+          syncLeafTrackerFromKeystore(workingKeystore);
           showToast(
             tr(
               `Переключено на слот устройства ${slotResolution.slot + 1} (в предыдущем закончились подписи).`,
@@ -8547,8 +8601,11 @@ async function handleSignAndBuild(): Promise<void> {
               payloadHash,
             },
             onKeystoreLocked: (current) => {
-              state.unlockedKeystore = current;
-              syncLeafTrackerFromKeystore(current);
+              adoptVaultKeystoreIfSessionMatches(
+                state,
+                current,
+                syncLeafTrackerFromKeystore
+              );
             },
             commit: async (updated) => {
               keyVault.saveKeystore(updated);
@@ -8629,8 +8686,11 @@ async function handleSignAndBuild(): Promise<void> {
             state.unlockedKeystore = committed;
             syncLeafTrackerFromKeystore(committed);
           } else if (err instanceof StaleKeystoreError && err.currentKeystore) {
-            state.unlockedKeystore = err.currentKeystore;
-            syncLeafTrackerFromKeystore(err.currentKeystore);
+            adoptVaultKeystoreIfSessionMatches(
+              state,
+              err.currentKeystore,
+              syncLeafTrackerFromKeystore
+            );
           }
           if (!draftSnapshotMatches(snapshot)) {
             abortStaleDraft('both');

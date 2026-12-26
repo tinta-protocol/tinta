@@ -167,6 +167,24 @@ function buildSummaryCard(
       );
       pill.disabled = props.busy;
       pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const slotStateLabel =
+        active || exhausted
+          ? tr(
+              [active ? 'активен' : '', exhausted ? 'исчерпан' : '']
+                .filter((part) => part.length > 0)
+                .join(', '),
+              [active ? 'active' : '', exhausted ? 'exhausted' : '']
+                .filter((part) => part.length > 0)
+                .join(', ')
+            )
+          : tr('доступен', 'available');
+      pill.setAttribute(
+        'aria-label',
+        tr(
+          `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} подписей осталось, ${slotStateLabel}`,
+          `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} signatures left, ${slotStateLabel}`
+        )
+      );
       pill.title = tr(
         `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`,
         `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`
@@ -180,8 +198,6 @@ function buildSummaryCard(
     slotSection.append(slotHead, slotGrid);
     card.append(slotSection);
   }
-
-  if (!opts.includeMarkets) return card;
 
   const mismatchedMarkets = props.markets.filter((item) => item.mismatchedRoot === true);
   if (mismatchedMarkets.length > 0) {
@@ -209,6 +225,8 @@ function buildSummaryCard(
     banner.setAttribute('role', 'alert');
     card.append(banner);
   }
+
+  if (!opts.includeMarkets) return card;
 
   const list = el('div', 'pq-market-list');
   if (props.markets.length === 0) {
@@ -349,6 +367,11 @@ function buildConfirmBar(
 ): HTMLElement {
   const bar = el('div', 'pq-confirm-bar');
   bar.id = 'pqKeyReplaceConfirmBar';
+  bar.setAttribute('role', 'region');
+  bar.setAttribute(
+    'aria-label',
+    tr('Подтверждение замены ключа', 'Replace key confirmation')
+  );
   const warning = el(
     'p',
     'pq-confirm-warning',
@@ -362,6 +385,7 @@ function buildConfirmBar(
           'Replace key? This removes the encrypted key stored in this browser. Make sure you have a backup first.'
         )
   );
+  warning.setAttribute('role', 'alert');
   bar.append(warning);
 
   const confirmBtn = button(

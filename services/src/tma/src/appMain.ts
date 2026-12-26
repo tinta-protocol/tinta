@@ -216,11 +216,14 @@ interface AppState {
   recoveryModalOpen: boolean; recoveryModalMode: RecoveryModalMode;
   recoverySavedMethod: 'none' | 'file' | 'code'; recoveryConfirmed: boolean;
   recoveryCodeRevealed: boolean; recoveryRestoreInput: string;
-  recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
+  recoveryRestoreError: string | null; recoveryBackupError: string | null;
+  recoveryKeystoreJson: string | null;
   confirmOverwriteRestore: boolean;
   pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
   pendingPqActionResume: boolean;
   pendingPqInitMarketId: number | null;
+  pendingPqReplaceAfterBackup: boolean;
+  recoveryClosing: boolean;
   accountNotice: string | null;
   pendingTradeTx: {
     marketId: number; action: TxAction; amountInput: string; amountLabel: string;
@@ -508,10 +511,13 @@ const state: AppState = {
   swap: createSwapViewState(),
   recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
-  recoveryRestoreError: null, recoveryKeystoreJson: null, confirmOverwriteRestore: false,
+  recoveryRestoreError: null, recoveryBackupError: null, recoveryKeystoreJson: null,
+  confirmOverwriteRestore: false,
   pqModalOpen: false, pqModalError: null, pqModalNotice: null,
   pendingPqActionResume: false,
   pendingPqInitMarketId: null,
+  pendingPqReplaceAfterBackup: false,
+  recoveryClosing: false,
   accountNotice: null, pendingTradeTx: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
@@ -966,6 +972,7 @@ function openRecoveryModal(mode: RecoveryModalMode): void {
   state.recoveryCodeRevealed = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
+  state.recoveryBackupError = null;
   state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = readStoredKeystoreJson();
   state.recoveryModalOpen = true;
@@ -974,15 +981,19 @@ function openRecoveryModal(mode: RecoveryModalMode): void {
   render();
 }
 
-function openMandatoryRecoveryBackup(keystoreJson: string): void {
+function openMandatoryRecoveryBackup(keystoreJson: string, opts?: { preserveProgress?: boolean; error?: string | null }): void {
+  const preserveProgress = opts?.preserveProgress === true;
   state.recoveryModalMode = 'mandatory-backup';
-  state.recoverySavedMethod = 'none';
-  state.recoveryConfirmed = false;
+  if (!preserveProgress) {
+    state.recoverySavedMethod = 'none';
+    state.recoveryConfirmed = false;
+  }
   state.recoveryCodeRevealed = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
   state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = keystoreJson || readStoredKeystoreJson();
+  state.recoveryBackupError = opts?.error ?? null;
   state.recoveryModalOpen = true;
   state.walletMenuOpen = false;
   pendingFocusId = null;
@@ -991,18 +1002,23 @@ function openMandatoryRecoveryBackup(keystoreJson: string): void {
 function closeRecoveryModal(): void {
   if (!state.recoveryModalOpen) return;
   const wasMandatory = state.recoveryModalMode === 'mandatory-backup';
-  if (wasMandatory) {
-    if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
+  if (!wasMandatory) {
+    state.recoveryModalOpen = false;
+    state.recoveryBackupError = null;
+    state.recoveryRestoreError = null;
+    state.recoveryCodeRevealed = false;
+    state.confirmOverwriteRestore = false;
+    render();
+    flushDeferredModalRefresh();
+    return;
   }
-  const shouldResume = wasMandatory && state.pendingPqActionResume;
-  const resumeInitMarketId = wasMandatory ? state.pendingPqInitMarketId : null;
-  state.pendingPqActionResume = false;
-  state.pendingPqInitMarketId = null;
-  state.recoveryModalOpen = false;
-  if (shouldResume) state.pqModalOpen = false;
-  state.recoveryRestoreError = null;
-  state.recoveryCodeRevealed = false;
-  state.confirmOverwriteRestore = false;
+  if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
+  if (state.recoveryClosing) return;
+  state.recoveryClosing = true;
+  render();
+  const shouldResume = state.pendingPqActionResume;
+  const resumeInitMarketId = state.pendingPqInitMarketId;
+  const shouldReplace = state.pendingPqReplaceAfterBackup;
   const resumeIfReady = (): void => {
     if (
       shouldResume &&
@@ -1021,7 +1037,7 @@ function closeRecoveryModal(): void {
       void handlePqActivateMarket(resumeInitMarketId);
     }
   };
-  if (wasMandatory && keystoreVault) {
+  if (keystoreVault) {
     const current = state.unlockedKeystore ?? readStoredKeystoreSafe();
     if (current) {
       // Persist the explicit backup confirmation across reloads via the
@@ -1032,26 +1048,68 @@ function closeRecoveryModal(): void {
         confirmed: true,
       })
         .then(() => {
+          state.recoveryClosing = false;
+          if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) {
+            render();
+            return;
+          }
+          state.pendingPqActionResume = false;
+          state.pendingPqInitMarketId = null;
+          state.recoveryModalOpen = false;
+          state.recoveryBackupError = null;
+          state.pqModalError = null;
+          state.recoveryRestoreError = null;
+          state.recoveryCodeRevealed = false;
+          state.confirmOverwriteRestore = false;
+          if (shouldReplace) {
+            state.pendingPqReplaceAfterBackup = false;
+            state.pqModalOpen = true;
+            state.pqModalNotice = null;
+            pendingFocusId = 'navWalletCta';
+            render();
+            void handlePqReplace();
+            return;
+          }
+          if (shouldResume || resumeInitMarketId !== null) {
+            state.pqModalOpen = false;
+          }
+          pendingFocusId = 'navWalletCta';
+          render();
           resumeIfReady();
+          flushDeferredModalRefresh();
         })
         .catch(() => {
           // Do not swallow confirmation persistence failures or resume signing.
-          openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
-          state.pqModalError = tr(
-            'Не удалось сохранить подтверждение бэкапа. Попробуйте ещё раз.',
-            'Could not save backup confirmation. Please try again.'
-          );
+          state.recoveryClosing = false;
+          openMandatoryRecoveryBackup(state.recoveryKeystoreJson ?? readStoredKeystoreJson() ?? '', {
+            preserveProgress: true,
+            error: tr(
+              'Не удалось сохранить подтверждение бэкапа. Попробуйте ещё раз.',
+              'Could not save backup confirmation. Please try again.'
+            ),
+          });
+          state.pqModalError = state.recoveryBackupError;
           showToast(t('toast_error'));
           render();
         });
-    } else {
-      resumeIfReady();
+      return;
     }
-  } else if (shouldResume || resumeInitMarketId !== null) {
-    resumeIfReady();
+  }
+  state.recoveryClosing = false;
+  state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
+  state.recoveryModalOpen = false;
+  state.recoveryBackupError = null;
+  state.pqModalError = null;
+  state.recoveryRestoreError = null;
+  state.recoveryCodeRevealed = false;
+  state.confirmOverwriteRestore = false;
+  if (shouldResume || resumeInitMarketId !== null) {
+    state.pqModalOpen = false;
   }
   pendingFocusId = 'navWalletCta';
   render();
+  resumeIfReady();
   flushDeferredModalRefresh();
 }
 
@@ -1081,6 +1139,7 @@ function downloadRecoveryKeystoreFile(): void {
     return;
   }
   state.recoverySavedMethod = 'file';
+  state.recoveryBackupError = null;
   render();
 }
 
@@ -1106,6 +1165,7 @@ async function copyRecoveryKeystoreCode(): Promise<void> {
     return;
   }
   state.recoverySavedMethod = 'code';
+  state.recoveryBackupError = null;
   render();
   showToast(tr('Код восстановления скопирован ✓', 'Recovery code copied ✓'));
 }
@@ -1180,6 +1240,7 @@ async function submitRecoveryRestore(): Promise<void> {
     const precheck = await precheckRestoredKeystoreAgainstOnchain({
       keystore: restoredCandidate,
       mode: state.mode,
+      network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
     });
     trailsOnchain = precheck.trailsOnchain;
@@ -1222,6 +1283,7 @@ async function submitRecoveryRestore(): Promise<void> {
   state.recoveryModalOpen = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
+  state.recoveryBackupError = null;
   state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = decoded;
   render();
@@ -1245,7 +1307,8 @@ function buildRecoveryModalNode(): HTMLElement {
     codeRevealed: state.recoveryCodeRevealed,
     restoreInput: state.recoveryRestoreInput,
     restoreError: state.recoveryRestoreError,
-    busy: state.busy !== null,
+    backupError: state.recoveryBackupError,
+    busy: state.busy !== null || state.recoveryClosing,
     onDownloadFile: () => { downloadRecoveryKeystoreFile(); },
     onCopyCode: () => { void copyRecoveryKeystoreCode(); },
     onToggleRevealCode: () => {
@@ -1322,6 +1385,14 @@ const posInitProbeLastAt = new Map<string, number>();
 let posInitPollTimer: ReturnType<typeof setTimeout> | null = null;
 let posInitPollGeneration = 0;
 let posInitReconcileInFlight: Promise<void> | null = null;
+let posInitReconcileInFlightGeneration = -1;
+let posInitReconcileInFlightAccount: UserAccountRecord | null = null;
+const CONFIRMED_POS_PQ_CACHE_TTL_MS = 60_000;
+const confirmedPosPqCache = new Map<
+  string,
+  { pqInitialized: boolean; xmssRootHex: string | null; cachedAtMs: number }
+>();
+let posInitReconcileGeneration = 0;
 
 function isDemoMode(): boolean {
   return state.mode === 'demo';
@@ -1354,10 +1425,52 @@ function clearPendingPosInitConfirmation(): void {
   stopPosInitConfirmationPoll();
   pendingPosInitConfirm.clear();
   posInitProbeLastAt.clear();
+  confirmedPosPqCache.clear();
+  posInitReconcileGeneration += 1;
+  posInitReconcileInFlight = null;
+  posInitReconcileInFlightGeneration = -1;
+  posInitReconcileInFlightAccount = null;
+}
+
+function hydrateAccountWithConfirmedPqCache(account: UserAccountRecord | null): boolean {
+  if (!account) return false;
+  const now = Date.now();
+  const accountRoot = normalizeNonZeroRootHex(account.xmssRootHex) ?? '';
+  let changed = false;
+  const positions = Array.isArray(account.positions) ? account.positions : [];
+  for (const pos of positions) {
+    if (!pos) continue;
+    const key = canonicalPosInitKey(pos.positionAddress);
+    if (!key) continue;
+    const cached = confirmedPosPqCache.get(key);
+    if (!cached) continue;
+    const cachedRoot = normalizeNonZeroRootHex(cached.xmssRootHex) ?? '';
+    const positionRoot = normalizeNonZeroRootHex(pos.pqXmssRootHex) ?? '';
+    const staleByAge =
+      !Number.isFinite(cached.cachedAtMs) ||
+      now - cached.cachedAtMs >= CONFIRMED_POS_PQ_CACHE_TTL_MS;
+    const staleByRotation =
+      (accountRoot.length > 0 && cachedRoot !== accountRoot) ||
+      (positionRoot.length > 0 && cachedRoot.length > 0 && positionRoot !== cachedRoot);
+    if (staleByAge || staleByRotation) {
+      confirmedPosPqCache.delete(key);
+      continue;
+    }
+    if (cached.pqInitialized && pos.pqInitialized !== true) {
+      pos.pqInitialized = true;
+      changed = true;
+    }
+    if (cached.xmssRootHex && !positionRoot) {
+      pos.pqXmssRootHex = cached.xmssRootHex;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResult): boolean {
   if (!result.initialized) return false;
+  const rootHex = normalizeNonZeroRootHex(result.xmssRootHex);
   let patched = false;
   const account = state.account;
   if (account) {
@@ -1369,16 +1482,16 @@ function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResul
         pos.pqInitialized = true;
         patched = true;
       }
-      if (result.xmssRootHex && pos.pqXmssRootHex !== result.xmssRootHex) {
-        pos.pqXmssRootHex = result.xmssRootHex;
+      if (rootHex && pos.pqXmssRootHex !== rootHex) {
+        pos.pqXmssRootHex = rootHex;
         patched = true;
       }
     }
     const rawRoot = typeof account.xmssRootHex === 'string' ? account.xmssRootHex.trim() : '';
     const rootEmpty =
       rawRoot.length === 0 || /^0+$/.test(rawRoot.replace(/^0x/i, ''));
-    if (result.xmssRootHex && rootEmpty) {
-      account.xmssRootHex = result.xmssRootHex;
+    if (rootHex && rootEmpty) {
+      account.xmssRootHex = rootHex;
       patched = true;
     }
     if (result.xmssHeight > 0 && !(Number(account.xmssHeight) > 0)) {
@@ -1386,6 +1499,12 @@ function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResul
       patched = true;
     }
   }
+  confirmedPosPqCache.set(key, {
+    pqInitialized: true,
+    xmssRootHex: rootHex,
+    cachedAtMs: Date.now(),
+  });
+  hydrateAccountWithConfirmedPqCache(state.account);
   pendingPosInitConfirm.delete(key);
   return patched;
 }
@@ -1405,15 +1524,30 @@ function reconcileAccountPqStateFromChain(opts?: { force?: boolean }): Promise<v
   if (state.mode === 'demo') return Promise.resolve();
   if (!state.account) return Promise.resolve();
   const force = opts?.force === true;
-  if (posInitReconcileInFlight && !force) return posInitReconcileInFlight;
-  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+  const generation = posInitReconcileGeneration;
   const account = state.account;
+  if (
+    posInitReconcileInFlight &&
+    !force &&
+    posInitReconcileInFlightGeneration === generation &&
+    posInitReconcileInFlightAccount === account
+  ) {
+    return posInitReconcileInFlight;
+  }
+  const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
   const now = Date.now();
   const seenKeys = new Set<string>();
   const targets: Array<{ key: string; address: string }> = [];
   const positions = Array.isArray(account.positions) ? account.positions : [];
   for (const pos of positions) {
-    if (!pos || pos.isSunset === true || (pos.pqInitialized === true && Boolean(pos.pqXmssRootHex))) continue;
+    if (!pos) continue;
+    if (
+      !force &&
+      pos.pqInitialized === true &&
+      Boolean(normalizeNonZeroRootHex(pos.pqXmssRootHex))
+    ) {
+      continue;
+    }
     const address = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
     if (!address || isPlaceholderAddress(address)) continue;
     const key = canonicalPosInitKey(address);
@@ -1423,30 +1557,36 @@ function reconcileAccountPqStateFromChain(opts?: { force?: boolean }): Promise<v
       if (now - last < POS_INIT_PROBE_COOLDOWN_MS) continue;
     }
     seenKeys.add(key);
-    posInitProbeLastAt.set(key, now);
     targets.push({ key, address });
   }
   if (targets.length === 0) return Promise.resolve();
 
   let run: Promise<void>;
   run = (async () => {
-    let confirmedAny = false;
+    let patchedAny = false;
     for (const target of targets) {
       if (isDemoMode() || state.account !== account) break;
       const result = await fetchOnchainPqState({ network, positionAddress: target.address });
       if (isDemoMode() || state.account !== account) break;
-      if (result?.initialized) {
-        confirmedAny = true;
-        applyConfirmedPqStateToAccount(target.key, result);
+      if (!result) continue;
+      posInitProbeLastAt.set(target.key, Date.now());
+      if (result.initialized) {
+        if (applyConfirmedPqStateToAccount(target.key, result)) patchedAny = true;
       }
     }
-    if (confirmedAny) render();
+    if (patchedAny === true) renderFromBackgroundRefresh();
   })()
     .catch(() => undefined)
     .finally(() => {
-      if (posInitReconcileInFlight === run) posInitReconcileInFlight = null;
+      if (posInitReconcileInFlight === run) {
+        posInitReconcileInFlight = null;
+        posInitReconcileInFlightGeneration = -1;
+        posInitReconcileInFlightAccount = null;
+      }
     });
   posInitReconcileInFlight = run;
+  posInitReconcileInFlightGeneration = generation;
+  posInitReconcileInFlightAccount = account;
   return run;
 }
 
@@ -1513,6 +1653,7 @@ function startPosInitConfirmationPoll(positionAddress: string): void {
       if (attempts % 3 === 0) {
         try {
           await actionFetchAccount(settingsCtx());
+          hydrateAccountWithConfirmedPqCache(state.account);
         } catch {
           // Account refresh is best-effort; the L1 probe above remains authoritative.
         }
@@ -1573,7 +1714,17 @@ function resolvePositionOnchainRootHex(
 ): string | null {
   const posRoot = normalizeNonZeroRootHex(pos?.pqXmssRootHex);
   if (posRoot) return posRoot;
-  if ((account?.positions?.length ?? 0) <= 1) {
+  const deployedPositions = (account?.positions ?? []).filter((candidate) => {
+    if (!candidate) return false;
+    const address =
+      typeof candidate.positionAddress === 'string' ? candidate.positionAddress.trim() : '';
+    return (
+      candidate.isSunset !== true &&
+      address.length > 0 &&
+      !isPlaceholderAddress(address)
+    );
+  });
+  if (deployedPositions.length <= 1) {
     return normalizeNonZeroRootHex(account?.xmssRootHex);
   }
   return null;
@@ -1599,7 +1750,6 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
     (state.unlockedKeystore ?? readStoredKeystoreSafe())?.public?.root_hex
   );
   const accountInitialized = isAccountPqInitializedLocal(account);
-  const positionCount = allPositions.length;
   const allMarkets = sortedMarkets();
   const orderedIds = allMarkets
     .map((market) => market.marketId)
@@ -1629,7 +1779,11 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
         ? true
         : chosen.pqInitialized === false
           ? false
-          : positionCount <= 1 && accountInitialized;
+          : chosen.pqInitialized === undefined &&
+              deployedByMarket.size > 1 &&
+              accountInitialized
+            ? true
+            : deployedByMarket.size <= 1 && accountInitialized;
     const onchainRoot = resolvePositionOnchainRootHex(chosen, account);
     const mismatchedRoot = Boolean(
       activated && onchainRoot && localRoot && onchainRoot !== localRoot
@@ -1673,6 +1827,7 @@ function closePqKeyModal(): void {
   state.pqModalOpen = false;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
   state.pqModalError = null;
   state.pqModalNotice = null;
   pendingFocusId = 'navWalletCta';
@@ -1765,6 +1920,7 @@ function handlePqLock(): void {
   if (state.busy !== null) return;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
   state.pqModalError = null;
   state.pqModalNotice = null;
   actionLockKeystore(settingsCtx());
@@ -1797,8 +1953,23 @@ function hasActiveOnchainPqPositions(): boolean {
   return buildPqMarketActivations().some((item) => item.activated && !item.mismatchedRoot);
 }
 
+function requiresReplaceKeyProtection(): boolean {
+  if (state.mode === 'demo') return false;
+  if (
+    Boolean(walletAdapter.address) &&
+    state.account !== null &&
+    !state.accountError &&
+    !hasActiveOnchainPqPositions()
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function handlePqSelectSlot(slot: number): void {
   const persisted = saveSelectedPqSlot(keystoreVault?.backingStorage(), slot);
+  const loaded = state.unlockedKeystore ?? readStoredKeystoreSafe();
+  if (loaded) syncLeafTrackerFromKeystore(loaded);
   if (state.selectedSlot === persisted) return;
   state.selectedSlot = persisted;
   state.built = null;
@@ -1814,16 +1985,22 @@ async function handlePqReplace(): Promise<void> {
     if (!keystoreVault) throw new Error('Persistent keystore vault is unavailable');
     const expectedKeystore = keystoreVault.loadKeystore();
     if (
+      state.mode !== 'demo' &&
       expectedKeystore &&
-      hasActiveOnchainPqPositions() &&
       !keystoreVault.isBackupConfirmed(expectedKeystore)
     ) {
-      state.pqModalError = tr(
-        'Сначала сохраните резервную копию активного ключа перед удалением.',
-        'Save a backup of your active key before removing it from this browser.'
-      );
+      state.pendingPqReplaceAfterBackup = true;
+      state.pendingPqActionResume = false;
+      state.pendingPqInitMarketId = null;
+      state.pqModalOpen = false;
+      state.pqModalError = null;
       state.pqModalNotice = null;
-      openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
+      openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '', {
+        error: tr(
+          'Сначала сохраните резервную копию активного ключа перед удалением.',
+          'Save a backup of your active key before removing it from this browser.'
+        ),
+      });
       render();
       return;
     }
@@ -1832,6 +2009,7 @@ async function handlePqReplace(): Promise<void> {
       expectedKeystore,
     });
   } catch {
+    state.pendingPqReplaceAfterBackup = false;
     state.pqModalError = tr('Не удалось удалить локальный ключ.', 'Could not remove the local key.');
     state.pqModalNotice = null;
     render();
@@ -1847,8 +2025,12 @@ async function handlePqReplace(): Promise<void> {
   state.signError = null;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
   state.pqModalError = null;
-  state.pqModalNotice = null;
+  state.pqModalNotice = tr(
+    'Предыдущий ключ сохранён в резервной копии и удалён.',
+    'Previous key backed up and removed.'
+  );
   state.ksStatus =
     'No encrypted Tinta PQ Keystore v1 loaded. Enter a password to create or import one.';
   state.ksStatusKind = 'info';
@@ -1920,7 +2102,7 @@ function buildPqKeyModalNode(): HTMLElement {
     hasStoredKeystore: liveHasStored,
     markets,
     selectedSlot: state.selectedSlot,
-    hasActiveOnchainPositions: markets.some((item) => item.activated && !item.mismatchedRoot),
+    hasActiveOnchainPositions: requiresReplaceKeyProtection(),
     busy,
     busyLabel: pqModalBusyLabel(state.busy),
     error: state.pqModalError,
@@ -2013,6 +2195,7 @@ async function handleLoadWasmDev(): Promise<void> {
 async function fetchAccount(): Promise<void> {
   try {
     await actionFetchAccount(settingsCtx());
+    hydrateAccountWithConfirmedPqCache(state.account);
   } finally {
     void reconcileAccountPqStateFromChain();
   }
@@ -2170,8 +2353,15 @@ async function refreshData(): Promise<void> {
   backgroundRefreshDepth += 1;
   try {
     const gen = walletRequestGen;
-    await actionRefreshData(settingsCtx(renderFromBackgroundRefresh));
+    await actionRefreshData(
+      settingsCtx(() => {
+        hydrateAccountWithConfirmedPqCache(state.account);
+        renderFromBackgroundRefresh();
+      })
+    );
     if (gen !== walletRequestGen) return;
+    hydrateAccountWithConfirmedPqCache(state.account);
+    void reconcileAccountPqStateFromChain();
     normalizeActiveTradeAction();
     ensureSelectedMarketRealPoolHistory();
     const balancesChanged = await refreshWalletBalances();
@@ -2260,6 +2450,8 @@ function resetWalletSessionState(): void {
   state.walletConnecting = false;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
+  state.recoveryClosing = false;
 }
 
 async function refreshWalletAccountAndKyt(): Promise<void> {
@@ -2554,6 +2746,8 @@ function selectMode(mode: UiMode): void {
   const previousMode = state.mode;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
+  state.recoveryClosing = false;
   clearPendingPosInitConfirmation();
   clearPostSendRefreshTimers();
   persistNetworkMode(mode);
@@ -3078,6 +3272,7 @@ function navigate(route: AppRoute): void {
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.route = route;
@@ -3109,6 +3304,7 @@ function syncRouteFromHash(): void {
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
+  state.pendingPqReplaceAfterBackup = false;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.settingsOpen = false;
@@ -4176,6 +4372,10 @@ function render(): void {
   if (state.pqModalOpen) {
     const pqModal = buildPqKeyModalNode();
     pqModal.id = 'pqKeyModalBackdrop';
+    if (state.recoveryModalOpen) {
+      pqModal.setAttribute('aria-hidden', 'true');
+      (pqModal as HTMLElement & { inert?: boolean }).inert = true;
+    }
     document.body.appendChild(pqModal);
   }
   if (state.recoveryModalOpen) {

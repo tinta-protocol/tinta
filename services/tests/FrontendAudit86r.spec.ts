@@ -15,6 +15,7 @@ import {
   createAegisPqKeystore,
   decryptAegisPqKeystore,
   exportAegisPqKeystoreFromVaultLocked,
+  exportAegisPqKeystoreJson,
   importAegisPqPassphraseKey,
   isPqPassphraseKey,
   loadSelectedPqSlot,
@@ -36,6 +37,7 @@ import {
 import {
   buildPqKeyModal,
 } from '../src/tma/src/app/pqKeyModal';
+import { buildRecoveryModal } from '../src/tma/src/app/recoveryModal';
 import {
   parseOnchainPqStateResponse,
   type OnchainPqStateResult,
@@ -45,6 +47,7 @@ import {
   reconcileKeystoreAcrossOnchainPositions,
   reconcileKeystoreForOnchainPosition,
 } from '../src/tma/src/app/pqOnchainGate';
+import * as pqOnchainGate from '../src/tma/src/app/pqOnchainGate';
 import {
   buildPosInitPrompt,
   buildTerminalBuilderCard,
@@ -53,6 +56,7 @@ import {
   createTradeActions,
   evaluateUnsafeActionGuard,
   fillTradePreview,
+  humanizePreSignError,
   isLivePricesSnapshotFresh,
   LIVE_PRICES_MAX_AGE_SEC,
   prepareBuildParams,
@@ -79,6 +83,7 @@ import {
 import {
   DEMO_MARKETS,
   computeMarketMetrics,
+  parseUserPositionRecord,
   type MarketTelemetry,
   type UserPositionRecord,
 } from '../src/tma/src/apiClient';
@@ -94,6 +99,8 @@ import { createKeystoreAutoLock } from '../src/tma/src/app/keystoreAutoLock';
 import {
   actionCreateEncryptedKeystore,
   actionExportKeystore,
+  actionImportKeystore,
+  actionReconcileKeystoreFromVault,
   actionRefreshData,
   actionUnlockKeystore,
 } from '../src/tma/src/app/settingsPanels';
@@ -3019,5 +3026,1052 @@ describe('UX fixes: Testnet badges, centered Quantum Key modal flow & receipt po
     } finally {
       restore();
     }
+  });
+
+  describe('Wave 1 hardening regressions', () => {
+    it('isPqPassphraseKey rejects forged plain objects and throwing getters, and accepts a real PBKDF2 CryptoKey', async () => {
+      const forged = {
+        type: 'secret',
+        extractable: false,
+        algorithm: { name: 'PBKDF2' },
+        usages: ['deriveKey'],
+      } as unknown as CryptoKey;
+      expect(() => isPqPassphraseKey(forged)).not.toThrow();
+      expect(isPqPassphraseKey(forged)).toBe(false);
+
+      const spoofedTag = {
+        [Symbol.toStringTag]: 'CryptoKey',
+        type: 'secret',
+        extractable: false,
+        algorithm: { name: 'PBKDF2' },
+        usages: ['deriveKey'],
+      } as unknown as CryptoKey;
+      expect(Object.prototype.toString.call(spoofedTag)).toBe('[object CryptoKey]');
+      expect(() => isPqPassphraseKey(spoofedTag)).not.toThrow();
+      expect(isPqPassphraseKey(spoofedTag)).toBe(false);
+
+      const throwingGetters = {
+        get type(): string {
+          throw new Error('type getter boom');
+        },
+        get extractable(): boolean {
+          throw new Error('extractable getter boom');
+        },
+        get algorithm(): { name: string } {
+          throw new Error('algorithm getter boom');
+        },
+        get usages(): string[] {
+          throw new Error('usages getter boom');
+        },
+      } as unknown as CryptoKey;
+      expect(() => isPqPassphraseKey(throwingGetters)).not.toThrow();
+      expect(isPqPassphraseKey(throwingGetters)).toBe(false);
+
+      const throwingTag = {
+        get [Symbol.toStringTag](): string {
+          throw new Error('toStringTag getter boom');
+        },
+      } as unknown as CryptoKey;
+      expect(() => isPqPassphraseKey(throwingTag)).not.toThrow();
+      expect(isPqPassphraseKey(throwingTag)).toBe(false);
+
+      const realKey = await importAegisPqPassphraseKey(PASS);
+      expect(isPqPassphraseKey(realKey)).toBe(true);
+      expect(realKey.type).toBe('secret');
+      expect(realKey.extractable).toBe(false);
+      expect(realKey.algorithm.name).toBe('PBKDF2');
+      expect(realKey.usages).toContain('deriveKey');
+    });
+
+    it('decryptAegisPqKeystore exposes masterSeedHex as a lazy getter reflecting the zeroized seed', async () => {
+      const ks = await makeKeystore(0x31, 4);
+      const decrypted = await decryptAegisPqKeystore(ks, PASS);
+      expect(decrypted.masterSeedHex).toBe('31'.repeat(32));
+      const descriptor = Object.getOwnPropertyDescriptor(decrypted, 'masterSeedHex');
+      expect(descriptor).toBeDefined();
+      expect(typeof descriptor?.get).toBe('function');
+      decrypted.masterSeed.fill(0);
+      expect(decrypted.masterSeedHex).toBe('00'.repeat(32));
+    });
+
+    it('resolveAegisPqSignatureMeters and resolveAvailableSigningSlot fail closed on malformed, sparse, negative and zero-capacity slots', () => {
+      const empty = {
+        remaining: 0,
+        total: 0,
+        slotRemaining: 0,
+        slotCapacity: 0,
+        slotIndex: 0,
+        slotCount: 0,
+        slots: [],
+      };
+      const emptyShapes: any[] = [
+        null,
+        undefined,
+        {},
+        { public: null },
+        { public: {} },
+        { public: { slots: [] } },
+        { public: { leaf_count: 4096, slot_capacity: 1024, slots: [] } },
+      ];
+      for (const shape of emptyShapes) {
+        expect(() => resolveAegisPqSignatureMeters(shape)).not.toThrow();
+        expect(resolveAegisPqSignatureMeters(shape)).toEqual(empty);
+        expect(() => resolveAvailableSigningSlot(shape, 0)).not.toThrow();
+        expect(resolveAvailableSigningSlot(shape, 0)).toBeNull();
+      }
+      const throwingKs = {
+        get public(): unknown {
+          throw new Error('public getter boom');
+        },
+      };
+      expect(resolveAegisPqSignatureMeters(throwingKs as any)).toEqual(empty);
+      expect(resolveAvailableSigningSlot(throwingKs as any, 0)).toBeNull();
+
+      const malformedSlots: any[] = [];
+      malformedSlots[0] = null;
+      malformedSlots[2] = undefined;
+      malformedSlots[3] = { slot: 3, capacity: 0, next_leaf: 0 };
+      malformedSlots[4] = { capacity: 1024, next_leaf: -5 };
+      malformedSlots[5] = { slot: 5, capacity: 1024, next_leaf: Number.NaN };
+      const malformedKs = {
+        public: { leaf_count: 4096, slot_capacity: 1024, slots: malformedSlots },
+      };
+      const meters = resolveAegisPqSignatureMeters(malformedKs as any, 0);
+      expect(meters.remaining).toBe(0);
+      expect(meters.total).toBe(0);
+      expect(meters.slotRemaining).toBe(0);
+      expect(meters.slotCapacity).toBe(0);
+      expect(meters.slotCount).toBe(malformedSlots.length);
+      expect(meters.slots.every((entry) => entry.remaining === 0 && entry.capacity === 0)).toBe(true);
+      expect(resolveAvailableSigningSlot(malformedKs as any, 0)).toBeNull();
+
+      const sparseUsable: any[] = [];
+      sparseUsable[2] = { slot: 2, capacity: 1024, next_leaf: 0 };
+      const sparseUsableKs = { public: { leaf_count: 4096, slots: sparseUsable } };
+      const sparseMeters = resolveAegisPqSignatureMeters(sparseUsableKs as any, 0);
+      expect(sparseMeters.remaining).toBe(1024);
+      expect(sparseMeters.total).toBe(1024);
+      expect(sparseMeters.slots.map((entry) => entry.slot)).toEqual([0, 1, 2]);
+      expect(resolveAvailableSigningSlot(sparseUsableKs as any, 0)).toEqual({
+        slot: 2,
+        rolledOver: true,
+      });
+      expect(
+        resolveAvailableSigningSlot(
+          { public: { slots: [{ slot: 0, capacity: 0, next_leaf: 0 }] } } as any,
+          0
+        )
+      ).toBeNull();
+    });
+
+    it('parseUserPositionRecord validates and normalizes pqXmssRootHex', () => {
+      const base = {
+        marketId: 0,
+        marketName: 'TON / USDT',
+        colAmount: '0',
+        supAmount: '0',
+        debtAmount: '0',
+        healthFactor: 1,
+        pendingWdCol: '0',
+        pendingWdSup: '0',
+      };
+      const lower = 'ab'.repeat(32);
+      expect(parseUserPositionRecord({ ...base, pqXmssRootHex: lower }).pqXmssRootHex).toBe(lower);
+      expect(
+        parseUserPositionRecord({ ...base, pqXmssRootHex: `0X${'AB'.repeat(32)}` }).pqXmssRootHex
+      ).toBe(lower);
+      expect(
+        parseUserPositionRecord({ ...base, pqXmssRootHex: `0x${'Cd'.repeat(32)}` }).pqXmssRootHex
+      ).toBe('cd'.repeat(32));
+      expect(parseUserPositionRecord({ ...base, pqXmssRootHex: '' }).pqXmssRootHex).toBeNull();
+      expect(parseUserPositionRecord({ ...base, pqXmssRootHex: '   ' }).pqXmssRootHex).toBeNull();
+      expect(parseUserPositionRecord({ ...base, pqXmssRootHex: null }).pqXmssRootHex).toBeNull();
+      const omitted = parseUserPositionRecord(base);
+      expect(omitted.pqXmssRootHex).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(omitted, 'pqXmssRootHex')).toBe(false);
+      for (const bad of [
+        'ab'.repeat(31),
+        'ab'.repeat(32) + '00',
+        `0x${'zz'.repeat(32)}`,
+        '0x',
+        123,
+        {},
+      ]) {
+        expect(() => parseUserPositionRecord({ ...base, pqXmssRootHex: bad })).toThrow(
+          /pqXmssRootHex/
+        );
+      }
+    });
+
+    it('buildPosRotateRootTx rejects expired validUntil and out-of-range leafIdx for currentHeight', () => {
+      const posAddr = Address.parseRaw(`0:${'22'.repeat(32)}`);
+      const sigCell = beginCell().storeUint(0xdeadbeef, 32).endCell();
+      const base = {
+        userPositionAddress: posAddr,
+        currentXmssRootHex: 'aa'.repeat(32),
+        opId: 0x0102030405060708n,
+        newXmssRootHex: 'bb'.repeat(32),
+        newPkSeedHex: 'cc'.repeat(32),
+        newHeight: 12,
+        newTep911BackupHashHex: 'dd'.repeat(32),
+        leafIdx: 15,
+        validUntil: 1_800_000_000,
+        currentHeight: 4,
+        sigCell,
+      };
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: 1_800_000_000 })).toThrow(
+        /validUntil must be greater than nowSec/
+      );
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: 1_800_000_001 })).toThrow(
+        /validUntil must be greater than nowSec/
+      );
+      expect(() => buildPosRotateRootTx({ ...base, leafIdx: 16 })).toThrow(
+        /leafIdx must be less than 16/
+      );
+      expect(() => buildPosRotateRootTx({ ...base, currentHeight: 2, leafIdx: 4 })).toThrow(
+        /leafIdx must be less than 4/
+      );
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: 1_799_999_999 })).not.toThrow();
+      expect(() => buildPosRotateRootTx({ ...base, currentHeight: 4, leafIdx: 15 })).not.toThrow();
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: Number.NaN })).toThrow(RangeError);
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: Number.POSITIVE_INFINITY })).toThrow(
+        RangeError
+      );
+      expect(() => buildPosRotateRootTx({ ...base, nowSec: -1 })).toThrow(RangeError);
+      expect(() =>
+        buildPosRotateRootTx({ ...base, nowSec: '1800000000' as any })
+      ).toThrow(RangeError);
+      expect(() =>
+        buildPosRotateRootTx({ ...base, currentXmssRootHex: 123 as any })
+      ).toThrow(TypeError);
+    });
+
+    it('buildPqKeyModal shows the mismatch banner while locked, alerts on replace confirm, and labels slot buttons', () => {
+      const restore = installMiniDocument();
+      try {
+        const ksFixture: any = {
+          public: {
+            root_hex: 'aa'.repeat(32),
+            pk_seed_hex: 'bb'.repeat(32),
+            fingerprint_sha256: 'cc'.repeat(32),
+            height: 12,
+            leaf_count: 4096,
+            slot_capacity: 1024,
+            slots: [
+              { slot: 0, capacity: 1024, next_leaf: 1024, bitmap: '0xffffffffffffffff' },
+              { slot: 1, capacity: 1024, next_leaf: 12, bitmap: '0x0000000000000fff' },
+              { slot: 2, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+              { slot: 3, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+            ],
+          },
+        };
+        const base = {
+          lang: 'en' as const,
+          keystore: null,
+          unlockedKeystore: null,
+          hasStoredKeystore: false,
+          markets: [],
+          busy: false,
+          onClose: jest.fn(),
+          onCreate: jest.fn(),
+          onUnlock: jest.fn(),
+          onLock: jest.fn(),
+          onSaveBackup: jest.fn(),
+          onRestore: jest.fn(),
+          onReplace: jest.fn(),
+          onActivateMarket: jest.fn(),
+          onSelectSlot: jest.fn(),
+        };
+        const locked = buildPqKeyModal({
+          ...base,
+          keystore: ksFixture,
+          unlockedKeystore: null,
+          hasStoredKeystore: true,
+          markets: [
+            {
+              marketId: 0,
+              label: 'GRAM / USDT',
+              activated: true,
+              mismatchedRoot: true,
+              expectedKeyId: '111111…222222',
+            },
+          ],
+        }) as unknown as MiniEl;
+        expect(textOf(locked)).toContain('Locked');
+        const lockedBanner = findById(locked, 'pqKeyMismatchBanner');
+        expect(lockedBanner).not.toBeNull();
+        expect(lockedBanner!.getAttribute('role')).toBe('alert');
+        expect(textOf(lockedBanner)).toContain('111111…222222');
+
+        findById(locked, 'pqKeyReplaceBtn')!.click();
+        const confirmBar = findById(locked, 'pqKeyReplaceConfirmBar');
+        expect(confirmBar).not.toBeNull();
+        expect(confirmBar!.getAttribute('role')).toBe('region');
+        expect(confirmBar!.getAttribute('aria-label')).toBeTruthy();
+        const findConfirmWarning = (node: MiniEl): MiniEl | null => {
+          if (node.className.split(/\s+/).includes('pq-confirm-warning')) return node;
+          for (const child of node.children) {
+            const hit = findConfirmWarning(child);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const confirmWarning = findConfirmWarning(confirmBar!);
+        expect(confirmWarning).not.toBeNull();
+        expect(confirmWarning!.getAttribute('role')).toBe('alert');
+
+        const onSelectSlot = jest.fn();
+        const active = buildPqKeyModal({
+          ...base,
+          keystore: ksFixture,
+          unlockedKeystore: ksFixture,
+          hasStoredKeystore: true,
+          selectedSlot: 1,
+          markets: [],
+          onSelectSlot,
+        }) as unknown as MiniEl;
+        const slot0 = findById(active, 'pqSlotBtn-0');
+        const slot1 = findById(active, 'pqSlotBtn-1');
+        const slot2 = findById(active, 'pqSlotBtn-2');
+        expect(slot0).not.toBeNull();
+        expect(slot1).not.toBeNull();
+        expect(slot2).not.toBeNull();
+        expect(slot0!.getAttribute('aria-label')).toBe(
+          'Device slot 1: 0 / 1,024 signatures left, exhausted'
+        );
+        expect(slot1!.getAttribute('aria-label')).toBe(
+          'Device slot 2: 1,012 / 1,024 signatures left, active'
+        );
+        expect(slot2!.getAttribute('aria-label')).toBe(
+          'Device slot 3: 1,024 / 1,024 signatures left, available'
+        );
+      } finally {
+        restore();
+      }
+    });
+
+    it('buildRecoveryModal renders recoveryBackupError with role alert when backupError is set', () => {
+      const restore = installMiniDocument();
+      try {
+        const props: any = {
+          lang: 'en',
+          mode: 'mandatory-backup',
+          keystoreJson: '{"version":1,"root_hex":"' + 'aa'.repeat(32) + '"}',
+          rootHex: 'aa'.repeat(32),
+          savedMethod: 'file',
+          confirmed: true,
+          codeRevealed: false,
+          restoreInput: '',
+          restoreError: null,
+          backupError: 'Could not save backup confirmation. Please try again.',
+          busy: false,
+          onDownloadFile: jest.fn(),
+          onCopyCode: jest.fn(),
+          onToggleRevealCode: jest.fn(),
+          onToggleConfirm: jest.fn(),
+          onRestoreInput: jest.fn(),
+          onRestoreFileSelected: jest.fn(),
+          onSubmitRestore: jest.fn(),
+          onSwitchMode: jest.fn(),
+          onCompleteOrClose: jest.fn(),
+        };
+        const modal = buildRecoveryModal(props) as unknown as MiniEl;
+        const error = findById(modal, 'recoveryBackupError');
+        expect(error).not.toBeNull();
+        expect(error!.getAttribute('role')).toBe('alert');
+        expect(textOf(error)).toContain('Could not save backup confirmation');
+        const noError = buildRecoveryModal({ ...props, backupError: null }) as unknown as MiniEl;
+        expect(findById(noError, 'recoveryBackupError')).toBeNull();
+      } finally {
+        restore();
+      }
+    });
+
+    it('createTradeActions rolls over to Slot 1 in Demo mode, persists the slot, and toasts', async () => {
+      installLocks();
+      const loaderModule = await import('../src/tma/src/pqKeystore');
+      loaderModule.setDefaultAegisWasmLoader(async () => fakeWasm());
+      try {
+        const storage = new MemoryStorage();
+        const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+        const ks = await createAegisPqKeystore({
+          masterSeed: new Uint8Array(32).fill(0x41),
+          pkSeed: new Uint8Array(32).fill(0x42),
+          height: 12,
+          passphrase: PASS,
+          wasm: fakeWasm(),
+          slots: [
+            { slot: 0, capacity: 1024, next_leaf: 1024, bitmap: '0xffffffffffffffff' },
+            { slot: 1, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+            { slot: 2, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+            { slot: 3, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+          ],
+        });
+        await saveAegisPqKeystoreToVaultLocked({
+          vault,
+          keystore: ks,
+          expectedKeystore: null,
+          backupConfirmed: true,
+        });
+        const walletRaw = `0:${'11'.repeat(32)}`;
+        const showToast = jest.fn();
+        const syncLeafTrackerFromKeystore = jest.fn();
+        const ctx = makeUiCtx(
+          {
+            walletAddressRaw: () => walletRaw,
+            ownerRaw: () => walletRaw,
+            walletMode: 'watch',
+            resolveActivePositionRecord: () => null,
+            keystoreVault: vault,
+            showToast,
+            syncLeafTrackerFromKeystore,
+            reconcileKeystoreFromVault: () => vault.loadKeystore(),
+            runKytScreenedAction: async (
+              _actors: Array<string | null | undefined>,
+              _label: string,
+              fn: () => Promise<any> | any
+            ) => ({ allowed: true, result: await fn() } as any),
+            fetchAccount: async () => undefined,
+            nextOpId: () => 0x1234n,
+            currentNetworkId: () => -3,
+          } as any,
+          {
+            mode: 'demo',
+            action: 'withdraw_sup',
+            selectedMarketId: 0,
+            amountInput: '10',
+            guardInput: '0',
+            recipientInput: '',
+            poolAddressInput: '',
+            userPositionAddressInput: '',
+            selectedSlot: 0,
+            unlockedKeystore: ks,
+            unlockedPassphrase: PASS,
+            unlockedPassphraseKey: null,
+            account: null,
+            built: null,
+            buildError: null,
+            signError: null,
+            lastTxSent: false,
+            localTestApplied: false,
+            busy: null,
+            inlinePqPrompt: false,
+          }
+        );
+        const actions = createTradeActions(ctx);
+        await actions.handleSignAndBuild();
+
+        expect(ctx.state.signError).toBeNull();
+        expect(ctx.state.buildError).toBeNull();
+        expect(ctx.state.selectedSlot).toBe(1);
+        expect(storage.getItem(AEGIS_SELECTED_SLOT_STORAGE_KEY)).toBe('1');
+        expect(ctx.state.lastSign?.leafIdx).toBe(1024);
+        expect(ctx.state.lastSign?.slot).toBe(1);
+        expect(ctx.state.built?.signed).toBe(true);
+        expect(ctx.state.unlockedKeystore?.public.slots[1]?.next_leaf).toBe(1);
+        expect(vault.loadKeystore()?.public.slots[1]?.next_leaf).toBe(1);
+        expect(showToast).toHaveBeenCalledWith(
+          expect.stringContaining('Switched to Device slot 2')
+        );
+        expect(showToast).toHaveBeenCalledWith(
+          expect.stringContaining('previous slot had 0 signatures left')
+        );
+        expect(showToast).toHaveBeenCalledWith('toast_signed_verified');
+        expect(syncLeafTrackerFromKeystore).toHaveBeenCalled();
+      } finally {
+        loaderModule.setDefaultAegisWasmLoader(async () => {
+          throw new Error('WASM loader reset');
+        });
+        restoreTestNavigator();
+      }
+    });
+
+    it('resolveActiveMarketPqRootMismatch ignores sunset positions for the lone-active-position fallback', () => {
+      const market = DEMO_MARKETS[0]!;
+      const localRoot = 'aa'.repeat(32);
+      const chainRoot = 'ff'.repeat(32);
+      const activePos: any = {
+        marketId: 0,
+        isSunset: false,
+        positionAddress: `0:${'22'.repeat(32)}`,
+        colAmount: '0',
+        supAmount: '0',
+        debtAmount: '0',
+        pendingWdCol: '0',
+        pendingWdSup: '0',
+      };
+      const sunsetPos: any = {
+        marketId: 1,
+        isSunset: true,
+        positionAddress: `0:${'33'.repeat(32)}`,
+        colAmount: '0',
+        supAmount: '0',
+        debtAmount: '0',
+        pendingWdCol: '0',
+        pendingWdSup: '0',
+      };
+      const localKs: any = { public: { root_hex: localRoot } };
+      const baseCtx = makeUiCtx(
+        {
+          currentNetworkId: () => -3,
+          resolveActivePositionRecord: () => activePos,
+          resolveSelectedPoolAddress: () => null,
+        } as any,
+        {
+          mode: 'testnet',
+          unlockedKeystore: localKs,
+          unlockedPassphrase: PASS,
+          account: {
+            address: `0:${'11'.repeat(32)}`,
+            xmssRootHex: chainRoot,
+            positions: [activePos, sunsetPos],
+          },
+        }
+      );
+      expect(resolveActiveMarketPqRootMismatch(baseCtx, market)).toEqual({
+        expectedRootHex: chainRoot,
+        localRootHex: localRoot,
+      });
+
+      const secondActive: any = {
+        ...activePos,
+        marketId: 1,
+        positionAddress: `0:${'44'.repeat(32)}`,
+      };
+      const multiCtx = makeUiCtx(
+        {
+          currentNetworkId: () => -3,
+          resolveActivePositionRecord: () => activePos,
+          resolveSelectedPoolAddress: () => null,
+        } as any,
+        {
+          mode: 'testnet',
+          unlockedKeystore: localKs,
+          unlockedPassphrase: PASS,
+          account: {
+            address: `0:${'11'.repeat(32)}`,
+            xmssRootHex: chainRoot,
+            positions: [activePos, secondActive, sunsetPos],
+          },
+        }
+      );
+      expect(resolveActiveMarketPqRootMismatch(multiCtx, market)).toBeNull();
+    });
+
+    it('humanizePreSignError maps on-chain PQ root mismatch to the friendly locked-market message', () => {
+      const ctx = makeUiCtx(
+        { devModeAvailable: () => false } as any,
+        { devModeUnlocked: false }
+      );
+      expect(humanizePreSignError(ctx, 'On-chain PQ root does not match local keystore')).toBe(
+        'This market is locked to a different Quantum Key. Restore the matching backup before signing.'
+      );
+      const devCtx = makeUiCtx({}, { devModeUnlocked: true });
+      expect(humanizePreSignError(devCtx, 'On-chain PQ root does not match local keystore')).toBe(
+        'On-chain PQ root does not match local keystore'
+      );
+    });
+
+    it('actionImportKeystore clears unlocked credentials when post-save on-chain reconciliation fails', async () => {
+      installLocks();
+      const precheckSpy = jest
+        .spyOn(pqOnchainGate, 'precheckRestoredKeystoreAgainstOnchain')
+        .mockResolvedValue({ trailsOnchain: true, checked: 1, matchingPositions: 1 });
+      const reconcileSpy = jest
+        .spyOn(pqOnchainGate, 'reconcileKeystoreAcrossOnchainPositions')
+        .mockRejectedValue(new Error('on-chain slot reconciliation failed'));
+      try {
+        const storage = new MemoryStorage();
+        const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+        const ks = await makeKeystore(0x53, 12);
+        const staleKey = await importAegisPqPassphraseKey(PASS);
+        const positions = [{ positionAddress: REAL_POSITION_ADDRESS, isSunset: false }];
+        const state: any = {
+          mode: 'testnet',
+          hasStoredKeystore: false,
+          confirmOverwriteImport: false,
+          keystoreImportText: exportAegisPqKeystoreJson(ks),
+          unlockedKeystore: ks,
+          unlockedPassphrase: 'stale-passphrase',
+          unlockedPassphraseKey: staleKey,
+          busy: null,
+          ksStatus: '',
+          ksStatusKind: 'info',
+          account: { positions },
+        };
+        const ctx: any = {
+          state,
+          keystoreVault: vault,
+          t: (key: string) => key,
+          tr: (_ru: string, en: string) => en,
+          rerender: jest.fn(),
+          showToast: jest.fn(),
+          syncLeafTrackerFromKeystore: jest.fn(),
+          setLeafTrackerBroken: jest.fn(),
+          currentNetworkId: () => -3,
+        };
+        await actionImportKeystore(ctx, PASS);
+        expect(precheckSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ mode: 'testnet', network: 'testnet', positions })
+        );
+        expect(reconcileSpy).toHaveBeenCalledTimes(1);
+        expect(reconcileSpy.mock.calls[0]![0]).toEqual(
+          expect.objectContaining({
+            vault,
+            mode: 'testnet',
+            network: 'testnet',
+            requireComplete: true,
+          })
+        );
+        expect(state.unlockedKeystore).toBeNull();
+        expect(state.unlockedPassphrase).toBe('');
+        expect(state.unlockedPassphraseKey).toBeNull();
+        expect(state.hasStoredKeystore).toBe(true);
+        expect(state.ksStatusKind).toBe('error');
+        expect(state.busy).toBeNull();
+        expect(vault.loadKeystore()).not.toBeNull();
+        expect(ctx.syncLeafTrackerFromKeystore).not.toHaveBeenCalled();
+      } finally {
+        precheckSpy.mockRestore();
+        reconcileSpy.mockRestore();
+        restoreTestNavigator();
+      }
+    });
+
+    it('actionUnlockKeystore reconciles custom testnet with a non-extractable PBKDF2 CryptoKey', async () => {
+      installLocks();
+      const reconcileSpy = jest
+        .spyOn(pqOnchainGate, 'reconcileKeystoreAcrossOnchainPositions')
+        .mockImplementation(async (params: any) => ({
+          keystore: params.expectedKeystore,
+          updated: false,
+          checked: 1,
+          fastForwarded: 0,
+          skippedMismatchedRoot: 0,
+        }));
+      try {
+        const storage = new MemoryStorage();
+        const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+        const ks = await makeKeystore(0x54, 12);
+        await saveAegisPqKeystoreToVaultLocked({
+          vault,
+          keystore: ks,
+          expectedKeystore: null,
+          backupConfirmed: true,
+        });
+        const positions = [{ positionAddress: REAL_POSITION_ADDRESS, isSunset: false }];
+        const state: any = {
+          mode: 'custom',
+          hasStoredKeystore: true,
+          unlockedKeystore: null,
+          unlockedPassphrase: 'legacy-should-clear',
+          unlockedPassphraseKey: null,
+          busy: null,
+          ksStatus: '',
+          ksStatusKind: 'info',
+          account: { positions },
+        };
+        const ctx: any = {
+          state,
+          keystoreVault: vault,
+          t: (key: string) => key,
+          tr: (_ru: string, en: string) => en,
+          rerender: jest.fn(),
+          showToast: jest.fn(),
+          syncLeafTrackerFromKeystore: jest.fn(),
+          setLeafTrackerBroken: jest.fn(),
+          currentNetworkId: () => -3,
+        };
+        await actionUnlockKeystore(ctx, PASS);
+        expect(reconcileSpy).toHaveBeenCalledTimes(1);
+        const params = reconcileSpy.mock.calls[0]![0] as any;
+        expect(params.network).toBe('testnet');
+        expect(params.mode).toBe('custom');
+        expect(params.vault).toBe(vault);
+        expect(params.requireComplete).toBe(true);
+        expect(params.positions).toEqual(positions);
+        expect(isPqPassphraseKey(params.passphrase)).toBe(true);
+        const passKey = params.passphrase as CryptoKey;
+        expect(passKey.type).toBe('secret');
+        expect(passKey.extractable).toBe(false);
+        expect(passKey.algorithm.name).toBe('PBKDF2');
+        expect(passKey.usages).toContain('deriveKey');
+        expect(state.unlockedKeystore?.public.root_hex).toBe(ks.public.root_hex);
+        expect(state.unlockedPassphrase).toBe('');
+        expect(state.unlockedPassphraseKey).toBe(passKey);
+        expect(isPqPassphraseKey(state.unlockedPassphraseKey)).toBe(true);
+        expect(state.ksStatusKind).toBe('ok');
+        expect(state.busy).toBeNull();
+      } finally {
+        reconcileSpy.mockRestore();
+        restoreTestNavigator();
+      }
+    });
+
+    it('appMain gates replace-key protection and enforces the unconditional live-mode backup gate', () => {
+      const appMain = fs.readFileSync(
+        path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+        'utf8'
+      );
+      const reqStart = appMain.indexOf('function requiresReplaceKeyProtection(): boolean');
+      const reqEnd = appMain.indexOf('function handlePqSelectSlot', reqStart);
+      expect(reqStart).toBeGreaterThan(-1);
+      const reqSlice = appMain.slice(reqStart, reqEnd);
+      expect(reqSlice).toContain("if (state.mode === 'demo') return false;");
+      expect(reqSlice).toMatch(
+        /Boolean\(walletAdapter\.address\)\s*&&[\s\S]*state\.account !== null[\s\S]*!state\.accountError[\s\S]*!hasActiveOnchainPqPositions\(\)/
+      );
+      expect(reqSlice).toMatch(/return false;[\s\S]*return true;/);
+
+      const modalStart = appMain.indexOf('function buildPqKeyModalNode(): HTMLElement');
+      const modalEnd = appMain.indexOf('const issuedOpIds', modalStart);
+      const modalSlice = appMain.slice(modalStart, modalEnd);
+      expect(modalSlice).toContain('hasActiveOnchainPositions: requiresReplaceKeyProtection(),');
+      expect(modalSlice).not.toContain('hasActiveOnchainPositions: markets.some');
+
+      const replaceStart = appMain.indexOf('async function handlePqReplace(): Promise<void>');
+      const replaceEnd = appMain.indexOf('async function handlePqActivateMarket', replaceStart);
+      expect(replaceStart).toBeGreaterThan(-1);
+      const replaceSlice = appMain.slice(replaceStart, replaceEnd);
+      expect(replaceSlice).toMatch(
+        /state\.mode !== 'demo'\s*&&\s*expectedKeystore\s*&&\s*!keystoreVault\.isBackupConfirmed\(expectedKeystore\)/
+      );
+      expect(replaceSlice).not.toContain('hasActiveOnchainPqPositions');
+      expect(replaceSlice).toContain('openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? \'\', {');
+      expect(replaceSlice).toContain('error: tr(');
+      expect(replaceSlice).toContain('state.pendingPqActionResume = false;');
+      expect(replaceSlice).toContain('state.pendingPqInitMarketId = null;');
+      expect(replaceSlice).toContain('state.pendingPqReplaceAfterBackup = true;');
+      expect(replaceSlice).toContain("'Previous key backed up and removed.'");
+      expect(replaceSlice.indexOf('isBackupConfirmed')).toBeLessThan(
+        replaceSlice.indexOf('clearAegisPqKeystoreVaultLocked')
+      );
+      expect(appMain).toContain('pendingPqReplaceAfterBackup: boolean;');
+      expect(appMain).toContain('recoveryClosing: boolean;');
+      expect(appMain).toContain('busy: state.busy !== null || state.recoveryClosing,');
+
+      const recNodeStart = appMain.indexOf('function buildRecoveryModalNode(): HTMLElement');
+      const recNodeEnd = appMain.indexOf('\nfunction readStoredKeystoreSafe', recNodeStart);
+      expect(recNodeEnd).toBeGreaterThan(recNodeStart);
+      expect(appMain.slice(recNodeStart, recNodeEnd)).toContain(
+        'backupError: state.recoveryBackupError,'
+      );
+    });
+
+    it('closeRecoveryModal preserves pending PQ flags on optional close and mandatory persistence failure', () => {
+      const appMain = fs.readFileSync(
+        path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+        'utf8'
+      );
+      const closeStart = appMain.indexOf('function closeRecoveryModal(): void');
+      const closeEnd = appMain.indexOf('\nfunction downloadRecoveryKeystoreFile', closeStart);
+      expect(closeStart).toBeGreaterThan(-1);
+      const closeSlice = appMain.slice(closeStart, closeEnd);
+      const mandatoryGate = closeSlice.indexOf("if (state.recoverySavedMethod === 'none'");
+      expect(mandatoryGate).toBeGreaterThan(-1);
+      const optionalSlice = closeSlice.slice(0, mandatoryGate);
+      expect(optionalSlice).toContain('if (!wasMandatory) {');
+      expect(optionalSlice).toContain('state.recoveryModalOpen = false;');
+      expect(optionalSlice).toContain('state.recoveryBackupError = null;');
+      expect(optionalSlice).not.toContain('pendingPqActionResume');
+      expect(optionalSlice).not.toContain('pendingPqInitMarketId');
+
+      expect(closeSlice).toContain(
+        "if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;"
+      );
+      expect(closeSlice).toContain('if (state.recoveryClosing) return;');
+      expect(closeSlice).toContain('state.recoveryClosing = true;');
+      expect(closeSlice).toContain('const shouldReplace = state.pendingPqReplaceAfterBackup;');
+      const catchIdx = closeSlice.indexOf('.catch(() => {');
+      expect(catchIdx).toBeGreaterThan(-1);
+      const thenIdx = closeSlice.lastIndexOf('.then(() => {', catchIdx);
+      expect(thenIdx).toBeGreaterThan(-1);
+      const thenSlice = closeSlice.slice(thenIdx, catchIdx);
+      expect(thenSlice).toContain('state.recoveryClosing = false;');
+      expect(thenSlice).toContain(
+        "if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) {"
+      );
+      expect(thenSlice).toContain('state.pendingPqActionResume = false;');
+      expect(thenSlice).toContain('state.pendingPqInitMarketId = null;');
+      expect(thenSlice).toContain('state.pendingPqReplaceAfterBackup = false;');
+      expect(thenSlice).toContain('state.pqModalOpen = true;');
+      expect(thenSlice).toContain('void handlePqReplace();');
+      const thenResumeIdx = thenSlice.indexOf('resumeIfReady();');
+      const thenFlushIdx = thenSlice.indexOf('flushDeferredModalRefresh();', thenResumeIdx);
+      expect(thenResumeIdx).toBeGreaterThan(-1);
+      expect(thenFlushIdx).toBeGreaterThan(thenResumeIdx);
+      const catchEnd = closeSlice.indexOf("showToast(t('toast_error'));", catchIdx);
+      expect(catchEnd).toBeGreaterThan(catchIdx);
+      const catchSlice = closeSlice.slice(catchIdx, catchEnd);
+      expect(catchSlice).toContain('state.recoveryClosing = false;');
+      expect(catchSlice).toContain('openMandatoryRecoveryBackup(');
+      expect(catchSlice).toContain('preserveProgress: true,');
+      expect(catchSlice).toContain('error: tr(');
+      expect(catchSlice).toContain('state.pqModalError = state.recoveryBackupError;');
+      expect(catchSlice).not.toContain('pendingPqActionResume');
+      expect(catchSlice).not.toContain('pendingPqInitMarketId');
+      expect(catchSlice).not.toContain("state.recoverySavedMethod = 'none'");
+      expect(catchSlice).not.toContain('state.recoveryConfirmed = false');
+
+      const openStart = appMain.indexOf('function openMandatoryRecoveryBackup(');
+      const openEnd = appMain.indexOf('\nfunction closeRecoveryModal', openStart);
+      const openSlice = appMain.slice(openStart, openEnd);
+      expect(openSlice).toContain('if (!preserveProgress) {');
+      expect(openSlice).toContain("state.recoverySavedMethod = 'none';");
+      expect(openSlice).toContain('state.recoveryConfirmed = false;');
+      expect(openSlice).toContain('state.recoveryBackupError = opts?.error ?? null;');
+    });
+
+    it('appMain caches confirmed PQ state, uses background renders for reconciliation, and marks stacked modals inert', () => {
+      const appMain = fs.readFileSync(
+        path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+        'utf8'
+      );
+      expect(appMain).toContain('const confirmedPosPqCache = new Map<');
+      expect(appMain).toContain(
+        '{ pqInitialized: boolean; xmssRootHex: string | null; cachedAtMs: number }'
+      );
+      expect(appMain).toContain('const CONFIRMED_POS_PQ_CACHE_TTL_MS = 60_000;');
+      expect(appMain).toContain(
+        'function hydrateAccountWithConfirmedPqCache(account: UserAccountRecord | null): boolean'
+      );
+      const applyStart = appMain.indexOf('function applyConfirmedPqStateToAccount(');
+      const applyEnd = appMain.indexOf('\nfunction accountPositionPqInitialized', applyStart);
+      const applySlice = appMain.slice(applyStart, applyEnd);
+      expect(applySlice).toContain('confirmedPosPqCache.set(key, {');
+      expect(applySlice).toContain('hydrateAccountWithConfirmedPqCache(state.account);');
+
+      const hydrateStart = appMain.indexOf('function hydrateAccountWithConfirmedPqCache');
+      const hydrateEnd = appMain.indexOf('\nfunction applyConfirmedPqStateToAccount', hydrateStart);
+      const hydrateSlice = appMain.slice(hydrateStart, hydrateEnd);
+      expect(hydrateSlice).toContain('const cached = confirmedPosPqCache.get(key);');
+      expect(hydrateSlice).toContain('pos.pqInitialized = true;');
+      expect(hydrateSlice).toContain('pos.pqXmssRootHex = cached.xmssRootHex;');
+      expect(hydrateSlice).toContain('let changed = false;');
+      expect(hydrateSlice).toContain('cached.cachedAtMs');
+      expect(hydrateSlice).toContain('CONFIRMED_POS_PQ_CACHE_TTL_MS');
+      expect(hydrateSlice).toContain('staleByRotation');
+      expect(hydrateSlice).toContain('return changed;');
+
+      const clearStart = appMain.indexOf('function clearPendingPosInitConfirmation(): void');
+      const clearEnd = appMain.indexOf('\nfunction hydrateAccountWithConfirmedPqCache', clearStart);
+      expect(appMain.slice(clearStart, clearEnd)).toContain('confirmedPosPqCache.clear();');
+      expect((appMain.match(/hydrateAccountWithConfirmedPqCache\(state\.account\)/g) ?? []).length).toBeGreaterThanOrEqual(4);
+
+      const fetchStart = appMain.indexOf('async function fetchAccount(): Promise<void>');
+      const fetchEnd = appMain.indexOf('\nfunction refreshKytScreening', fetchStart);
+      expect(appMain.slice(fetchStart, fetchEnd)).toContain(
+        'hydrateAccountWithConfirmedPqCache(state.account);'
+      );
+      const refreshStart = appMain.indexOf('async function refreshData(): Promise<void>');
+      const refreshEnd = appMain.indexOf('\nasync function refreshLivePrices', refreshStart);
+      const refreshSlice = appMain.slice(refreshStart, refreshEnd);
+      expect(refreshSlice).toContain('hydrateAccountWithConfirmedPqCache(state.account);');
+      expect(refreshSlice).toContain('void reconcileAccountPqStateFromChain();');
+      const refreshActionIdx = refreshSlice.indexOf('actionRefreshData(');
+      const wrapperHydrateIdx = refreshSlice.indexOf(
+        'hydrateAccountWithConfirmedPqCache(state.account);',
+        refreshActionIdx
+      );
+      const wrapperRenderIdx = refreshSlice.indexOf(
+        'renderFromBackgroundRefresh();',
+        wrapperHydrateIdx
+      );
+      expect(refreshActionIdx).toBeGreaterThan(-1);
+      expect(wrapperHydrateIdx).toBeGreaterThan(refreshActionIdx);
+      expect(wrapperRenderIdx).toBeGreaterThan(wrapperHydrateIdx);
+
+      const reconcileStart = appMain.indexOf('function reconcileAccountPqStateFromChain(');
+      const reconcileEnd = appMain.indexOf('\nfunction notifyPosInitConfirmed', reconcileStart);
+      const reconcileSlice = appMain.slice(reconcileStart, reconcileEnd);
+      expect(reconcileSlice).toContain('if (patchedAny === true) renderFromBackgroundRefresh();');
+      expect(reconcileSlice).not.toContain('render();');
+
+      const pqModalStart = appMain.indexOf('const pqModal = buildPqKeyModalNode();');
+      expect(pqModalStart).toBeGreaterThan(-1);
+      const pqModalSlice = appMain.slice(pqModalStart, pqModalStart + 500);
+      expect(pqModalSlice).toMatch(
+        /if \(state\.recoveryModalOpen\) \{\s*pqModal\.setAttribute\('aria-hidden', 'true'\);\s*\(pqModal as HTMLElement & \{ inert\?: boolean \}\)\.inert = true;/
+      );
+    });
+  });
+
+  describe('Wave 3 hardening regressions', () => {
+    it('actionReconcileKeystoreFromVault locks the session on foreign key identity and stays sticky', async () => {
+      installLocks();
+      try {
+        const storage = new MemoryStorage();
+        const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+        const keyA = await makeKeystore(0x60, 4);
+        const keyB = await makeKeystore(0x71, 4);
+        await saveAegisPqKeystoreToVaultLocked({
+          vault,
+          keystore: keyB,
+          expectedKeystore: null,
+          backupConfirmed: true,
+        });
+        const passKeyA = await importAegisPqPassphraseKey(PASS);
+        const syncLeafTrackerFromKeystore = jest.fn();
+        const state: any = {
+          unlockedKeystore: keyA,
+          unlockedPassphrase: '',
+          unlockedPassphraseKey: passKeyA,
+          hasStoredKeystore: true,
+          ksStatus: '',
+          ksStatusKind: 'info',
+          vaultPassword: 'stale-session-password',
+        };
+        const ctx: any = {
+          state,
+          keystoreVault: vault,
+          syncLeafTrackerFromKeystore,
+          setLeafTrackerBroken: jest.fn(),
+          showToast: jest.fn(),
+          rerender: jest.fn(),
+          currentNetworkId: () => -3,
+        };
+        expect(actionReconcileKeystoreFromVault(ctx)).toBeNull();
+        expect(state.unlockedKeystore).toBeNull();
+        expect(state.unlockedPassphrase).toBe('');
+        expect(state.unlockedPassphraseKey).toBeNull();
+        expect(state.vaultPassword).toBe('');
+        expect(state.ksStatus).toBe(
+          'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.'
+        );
+        expect(state.ksStatusKind).toBe('error');
+        expect(state.hasStoredKeystore).toBe(true);
+        expect(syncLeafTrackerFromKeystore).not.toHaveBeenCalled();
+
+        // Sticky: a second reconcile while locked must not re-adopt key B.
+        expect(actionReconcileKeystoreFromVault(ctx)).toBeNull();
+        expect(state.unlockedKeystore).toBeNull();
+        expect(state.unlockedPassphrase).toBe('');
+        expect(state.unlockedPassphraseKey).toBeNull();
+        expect(syncLeafTrackerFromKeystore).not.toHaveBeenCalled();
+
+        // Same-key unlocked session adopts latest vault counters via tracker sync.
+        state.unlockedKeystore = keyB;
+        state.unlockedPassphraseKey = passKeyA;
+        state.ksStatusKind = 'ok';
+        const adopted = actionReconcileKeystoreFromVault(ctx);
+        expect(adopted).not.toBeNull();
+        expect(adopted!.public.root_hex).toBe(keyB.public.root_hex);
+        expect(adopted!.public.slots[0]!.next_leaf).toBe(keyB.public.slots[0]!.next_leaf);
+        expect(syncLeafTrackerFromKeystore).toHaveBeenCalledWith(adopted);
+      } finally {
+        restoreTestNavigator();
+      }
+    });
+
+    it('resolveAegisPqSignatureMeters and resolveAvailableSigningSlot fail closed on out-of-range, fractional and duplicate slots', () => {
+      const outOfRange = {
+        public: { slots: [{ slot: 5, capacity: 1024, next_leaf: 0 }] },
+      };
+      const outMeters = resolveAegisPqSignatureMeters(outOfRange as any, 0);
+      expect(outMeters.remaining).toBe(0);
+      expect(outMeters.total).toBe(0);
+      expect(outMeters.slotRemaining).toBe(0);
+      expect(outMeters.slotCapacity).toBe(0);
+      expect(resolveAvailableSigningSlot(outOfRange as any, 0)).toBeNull();
+
+      const fractionalNextLeaf = {
+        public: { slots: [{ slot: 0, capacity: 1024, next_leaf: 0.9 }] },
+      };
+      const fracMeters = resolveAegisPqSignatureMeters(fractionalNextLeaf as any, 0);
+      expect(fracMeters.remaining).toBe(0);
+      expect(fracMeters.total).toBe(0);
+      expect(fracMeters.slotRemaining).toBe(0);
+      expect(fracMeters.slotCapacity).toBe(0);
+      expect(resolveAvailableSigningSlot(fractionalNextLeaf as any, 0)).toBeNull();
+
+      const fractionalCapacity = {
+        public: { slots: [{ slot: 0, capacity: 1024.5, next_leaf: 0 }] },
+      };
+      expect(resolveAegisPqSignatureMeters(fractionalCapacity as any, 0).remaining).toBe(0);
+      expect(resolveAvailableSigningSlot(fractionalCapacity as any, 0)).toBeNull();
+
+      const duplicateSlots = {
+        public: {
+          slots: [
+            { slot: 0, capacity: 1024, next_leaf: 0 },
+            { slot: 0, capacity: 1024, next_leaf: 0 },
+          ],
+        },
+      };
+      const dupMeters = resolveAegisPqSignatureMeters(duplicateSlots as any, 0);
+      expect(dupMeters.remaining).toBe(0);
+      expect(dupMeters.total).toBe(0);
+      expect(dupMeters.slotRemaining).toBe(0);
+      expect(dupMeters.slotCapacity).toBe(0);
+      expect(
+        dupMeters.slots.every((entry) => entry.remaining === 0 && entry.capacity === 0)
+      ).toBe(true);
+      expect(resolveAvailableSigningSlot(duplicateSlots as any, 0)).toBeNull();
+    });
+
+    it('buildPqKeyModal labels a selected-exhausted slot with both states and uses region/alert roles', () => {
+      const restore = installMiniDocument();
+      try {
+        const ksFixture: any = {
+          public: {
+            root_hex: 'aa'.repeat(32),
+            pk_seed_hex: 'bb'.repeat(32),
+            fingerprint_sha256: 'cc'.repeat(32),
+            height: 12,
+            leaf_count: 4096,
+            slot_capacity: 1024,
+            slots: [
+              { slot: 0, capacity: 1024, next_leaf: 1024, bitmap: '0xffffffffffffffff' },
+              { slot: 1, capacity: 1024, next_leaf: 12, bitmap: '0x0000000000000fff' },
+              { slot: 2, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+              { slot: 3, capacity: 1024, next_leaf: 0, bitmap: '0x0000000000000000' },
+            ],
+          },
+        };
+        const base = {
+          lang: 'en' as const,
+          keystore: ksFixture,
+          unlockedKeystore: ksFixture,
+          hasStoredKeystore: true,
+          selectedSlot: 0,
+          markets: [],
+          busy: false,
+          onClose: jest.fn(),
+          onCreate: jest.fn(),
+          onUnlock: jest.fn(),
+          onLock: jest.fn(),
+          onSaveBackup: jest.fn(),
+          onRestore: jest.fn(),
+          onReplace: jest.fn(),
+          onActivateMarket: jest.fn(),
+          onSelectSlot: jest.fn(),
+        };
+        const modal = buildPqKeyModal(base as any) as unknown as MiniEl;
+        expect(findById(modal, 'pqSlotBtn-0')!.getAttribute('aria-label')).toBe(
+          'Device slot 1: 0 / 1,024 signatures left, active, exhausted'
+        );
+        expect(findById(modal, 'pqSlotBtn-1')!.getAttribute('aria-label')).toBe(
+          'Device slot 2: 1,012 / 1,024 signatures left, available'
+        );
+        findById(modal, 'pqKeyReplaceBtn')!.click();
+        const bar = findById(modal, 'pqKeyReplaceConfirmBar');
+        expect(bar).not.toBeNull();
+        expect(bar!.getAttribute('role')).toBe('region');
+        expect(bar!.getAttribute('aria-label')).toBeTruthy();
+        const findWarning = (node: MiniEl): MiniEl | null => {
+          if (node.className.split(/\s+/).includes('pq-confirm-warning')) return node;
+          for (const child of node.children) {
+            const hit = findWarning(child);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const warning = findWarning(bar!);
+        expect(warning).not.toBeNull();
+        expect(warning!.getAttribute('role')).toBe('alert');
+      } finally {
+        restore();
+      }
+    });
   });
 });

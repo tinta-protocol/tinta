@@ -1520,6 +1520,31 @@ export function parseUserPositionRecord(raw: unknown, context = 'position'): Use
   if (isSunset !== undefined) parsed.isSunset = isSunset;
   const pqInitialized = optionalBooleanField(raw, 'pqInitialized', context);
   if (pqInitialized !== undefined) parsed.pqInitialized = pqInitialized;
+  const rawPqXmssRootHex = raw.pqXmssRootHex;
+  if (rawPqXmssRootHex !== undefined) {
+    if (rawPqXmssRootHex === null) {
+      parsed.pqXmssRootHex = null;
+    } else if (typeof rawPqXmssRootHex !== 'string') {
+      schemaFail(context, 'pqXmssRootHex must be a 64-hex string or null');
+    } else {
+      const trimmed = rawPqXmssRootHex.trim();
+      if (trimmed.length === 0) {
+        parsed.pqXmssRootHex = null;
+      } else {
+        const withoutPrefix =
+          trimmed.startsWith('0x') || trimmed.startsWith('0X')
+            ? trimmed.slice(2)
+            : trimmed;
+        if (!/^[0-9a-fA-F]{64}$/.test(withoutPrefix)) {
+          schemaFail(
+            context,
+            'pqXmssRootHex must be 64 hex characters (optional 0x prefix)'
+          );
+        }
+        parsed.pqXmssRootHex = withoutPrefix.toLowerCase();
+      }
+    }
+  }
   const refundL = optionalUintStringField(raw, 'refundL', context, 80);
   if (refundL !== undefined) parsed.refundL = refundL;
   const refundC = optionalUintStringField(raw, 'refundC', context, 80);
