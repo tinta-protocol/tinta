@@ -2811,6 +2811,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
 }
 .pq-status-tag.ready { background: #1b2a24; color: #8ee5be; }
 .pq-status-tag.locked { background: #2a261c; color: #e6d7ae; }
+.pq-status-tag.setup { background: #1f2430; color: var(--fg-soft); }
 
 .pq-modal-close,
 .btn.pq-modal-close {
@@ -2973,6 +2974,70 @@ input[type="range"].aegis-range::-moz-range-thumb {
 }
 .pq-market-state.active { color: #8ee5be; }
 .pq-market-state.confirming { color: var(--muted); }
+.pq-market-state.mismatch { color: #fca5a5; }
+.pq-mismatch-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 10px;
+  background: rgba(248, 113, 113, 0.11);
+  color: #fca5a5;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.pq-slot-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.pq-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.pq-slot-active-note {
+  font-size: 10.5px;
+  color: var(--fg-soft);
+  white-space: nowrap;
+}
+.pq-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+.pq-slot-pill {
+  min-height: 30px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 8px;
+  background: #1f2430;
+  color: var(--fg-soft);
+  font-size: 10.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+.pq-slot-pill:hover:not(:disabled) {
+  background: #2a3140;
+  color: #ffffff;
+}
+.pq-slot-pill.active {
+  background: #f4f4f6;
+  color: #0b0d12;
+  font-weight: 700;
+}
+.pq-slot-pill.exhausted {
+  opacity: 0.55;
+}
+.pq-slot-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .pq-market-activate {
   flex: 0 0 auto;
   min-height: 32px;
@@ -3109,6 +3174,34 @@ input[type="range"].aegis-range::-moz-range-thumb {
 .pq-confirm-warning {
   margin: 0;
   color: var(--fg-soft);
+}
+.pq-confirm-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.pq-confirm-checkbox {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: #f4f4f6;
+  cursor: pointer;
+}
+.pq-confirm-check-label {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-soft);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.recovery-storage-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .pq-confirm-actions {
   display: flex;

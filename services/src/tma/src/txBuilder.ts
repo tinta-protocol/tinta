@@ -38,6 +38,7 @@ export const DEFAULT_SIGNATURE_HEIGHT = 12;
 export const OP_POOL_CLAIM_REFUND = 0xae300001;
 export const OP_WTON_WRAP = 0xae600001;
 export const OP_POS_INIT = 0xae100001;
+export const OP_POS_ROTATE_ROOT = 0xae100013;
 
 export const TX_OPCODES = {
   JETTON_TRANSFER: 0x0f8a7ea5,
@@ -47,6 +48,7 @@ export const TX_OPCODES = {
   POS_WITHDRAW_COL: 0xae100010,
   POS_WITHDRAW_SUP: 0xae100011,
   POS_BORROW: 0xae100012,
+  POS_ROTATE_ROOT: OP_POS_ROTATE_ROOT,
   POS_EMERGENCY_EXIT: 0xae100014,
   POOL_CLAIM_REFUND: OP_POOL_CLAIM_REFUND,
   WTON_WRAP: OP_WTON_WRAP,
@@ -366,7 +368,23 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
 }
 
 function u8BE(value: number): Uint8Array {
+  if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+    throw new RangeError(`uint8 out of range: ${value}`);
+  }
   return new Uint8Array([value & 0xff]);
+}
+
+function u256BE(value: bigint): Uint8Array {
+  if (value < 0n || value > (1n << 256n) - 1n) {
+    throw new RangeError('uint256 out of range');
+  }
+  const out = new Uint8Array(32);
+  let x = value;
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
 }
 
 function i8BE(value: number): Uint8Array {
@@ -866,6 +884,179 @@ export function buildPosInitTx(params: BuildPosInitTxParams): BuiltPosInitTx {
     opId: params.opId,
     xmssRootHex: xmssRoot.hex,
     height: params.height,
+  };
+}
+
+export interface BuildPosRotateRootPayloadHashParams {
+  opId: bigint;
+  newXmssRootHex: string;
+  newPkSeedHex: string;
+  newHeight: number;
+  newTep911BackupHashHex?: string | null;
+}
+
+/**
+ * Canonical WOTS+C-256 payload hash for `OP_POS_ROTATE_ROOT` (0xae100013),
+ * matching `contracts/contracts/user_position.tolk::sha256_1b_u` and
+ * `contracts/wrappers/UserPosition.ts::hashRotateRootPayload` (exact 872-bit
+ * SHA-256, no cell descriptors):
+ *   SHA256(op:u32 || opId:u64 || newXmssRoot:u256 || newPkSeed:u256 ||
+ *          newHeight:u8 || newTep911BackupHash:u256)
+ */
+export function buildPosRotateRootPayloadHash(
+  params: BuildPosRotateRootPayloadHashParams
+): Uint8Array {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('buildPosRotateRootPayloadHash expects a parameters object');
+  }
+  if (typeof params.opId !== 'bigint' || params.opId < 0n || params.opId > 0xffffffffffffffffn) {
+    throw new RangeError('opId must be a uint64 (0 <= opId <= 2^64-1)');
+  }
+  const newXmssRoot = parseStrictHex256(params.newXmssRootHex, 'newXmssRootHex');
+  const newPkSeed = parseStrictHex256(params.newPkSeedHex, 'newPkSeedHex');
+  if (newXmssRoot.bigint === 0n) {
+    throw new RangeError('newXmssRootHex must be non-zero');
+  }
+  if (newPkSeed.bigint === 0n) {
+    throw new RangeError('newPkSeedHex must be non-zero');
+  }
+  if (
+    typeof params.newHeight !== 'number' ||
+    !Number.isInteger(params.newHeight) ||
+    params.newHeight < 2 ||
+    params.newHeight > 16
+  ) {
+    throw new RangeError('newHeight must be an integer in [2, 16]');
+  }
+  let newTep911BackupHash = 0n;
+  const rawBackup = params.newTep911BackupHashHex;
+  if (rawBackup !== undefined && rawBackup !== null && String(rawBackup).trim() !== '') {
+    newTep911BackupHash = parseStrictHex256(rawBackup, 'newTep911BackupHashHex').bigint;
+  }
+  return sha256Bytes(
+    concatBytes([
+      u32BE(OP_POS_ROTATE_ROOT),
+      u64BE(params.opId),
+      u256BE(newXmssRoot.bigint),
+      u256BE(newPkSeed.bigint),
+      u8BE(params.newHeight),
+      u256BE(newTep911BackupHash),
+    ])
+  );
+}
+
+export interface BuildPosRotateRootTxParams extends BuildPosRotateRootPayloadHashParams {
+  userPositionAddress: AddressInput;
+  currentXmssRootHex?: string | null;
+  leafIdx: number;
+  validUntil: number;
+  sigCell: Cell;
+  attachedTonNano?: bigint;
+}
+
+export interface BuiltPosRotateRootTx {
+  destinationAddress: string;
+  attachedTonNano: bigint;
+  payloadCell: Cell;
+  payloadBocBase64: string;
+  payloadHash: Uint8Array;
+  payloadHashHex: string;
+  opId: bigint;
+  newXmssRootHex: string;
+  newPkSeedHex: string;
+  newHeight: number;
+  leafIdx: number;
+  validUntil: number;
+}
+
+/**
+ * Builds the exact `OP_POS_ROTATE_ROOT` (0xae100013) internal message matching
+ * `contracts/wrappers/UserPosition.ts::packPosRotateRoot` and
+ * `contracts/contracts/user_position.tolk`.
+ */
+export function buildPosRotateRootTx(
+  params: BuildPosRotateRootTxParams
+): BuiltPosRotateRootTx {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('buildPosRotateRootTx expects a parameters object');
+  }
+  const userPosition = resolveBasechainAddress(params.userPositionAddress, 'userPositionAddress');
+  if (userPosition.workChain !== 0) {
+    throw new RangeError('userPositionAddress must be a Basechain (workchain 0) address');
+  }
+  if (isPlaceholderAddress(userPosition.toRawString())) {
+    throw new RangeError(
+      'userPositionAddress must be a real deployed Basechain address (placeholder addresses are rejected)'
+    );
+  }
+  const newXmssRoot = parseStrictHex256(params.newXmssRootHex, 'newXmssRootHex');
+  const newPkSeed = parseStrictHex256(params.newPkSeedHex, 'newPkSeedHex');
+  if (newXmssRoot.bigint === 0n) {
+    throw new RangeError('newXmssRootHex must be non-zero');
+  }
+  if (newPkSeed.bigint === 0n) {
+    throw new RangeError('newPkSeedHex must be non-zero');
+  }
+  const rawCurrent = params.currentXmssRootHex;
+  if (typeof rawCurrent === 'string' && rawCurrent.trim().length > 0) {
+    const currentRoot = parseStrictHex256(rawCurrent, 'currentXmssRootHex');
+    if (newXmssRoot.bigint === currentRoot.bigint) {
+      throw new RangeError('newXmssRootHex must differ from currentXmssRootHex');
+    }
+  }
+  if (
+    typeof params.leafIdx !== 'number' ||
+    !Number.isInteger(params.leafIdx) ||
+    params.leafIdx < 0 ||
+    params.leafIdx > 0xffffffff
+  ) {
+    throw new RangeError('leafIdx must be a uint32');
+  }
+  if (
+    typeof params.validUntil !== 'number' ||
+    !Number.isInteger(params.validUntil) ||
+    params.validUntil <= 0 ||
+    params.validUntil > 0xffffffff
+  ) {
+    throw new RangeError('validUntil must be a positive uint32');
+  }
+  if (!(params.sigCell instanceof Cell)) {
+    throw new TypeError('sigCell must be a @ton/core Cell');
+  }
+  const attachedTonNano = params.attachedTonNano ?? TX_GAS.USER_OP_ATTACHED_TON;
+  if (typeof attachedTonNano !== 'bigint' || attachedTonNano < MIN_OP_GAS_USER) {
+    throw new RangeError(`attachedTonNano must be >= MIN_OP_GAS_USER (${MIN_OP_GAS_USER})`);
+  }
+  let newTep911BackupHash = 0n;
+  const rawBackup = params.newTep911BackupHashHex;
+  if (rawBackup !== undefined && rawBackup !== null && String(rawBackup).trim() !== '') {
+    newTep911BackupHash = parseStrictHex256(rawBackup, 'newTep911BackupHashHex').bigint;
+  }
+  const payloadHash = buildPosRotateRootPayloadHash(params);
+  const payloadCell = beginCell()
+    .storeUint(OP_POS_ROTATE_ROOT, 32)
+    .storeUint(params.opId, 64)
+    .storeUint(newXmssRoot.bigint, 256)
+    .storeUint(newPkSeed.bigint, 256)
+    .storeUint(params.newHeight, 8)
+    .storeUint(newTep911BackupHash, 256)
+    .storeUint(params.leafIdx, 32)
+    .storeUint(params.validUntil, 32)
+    .storeRef(params.sigCell)
+    .endCell();
+  return {
+    destinationAddress: userPosition.toString({ bounceable: true, urlSafe: true }),
+    attachedTonNano,
+    payloadCell,
+    payloadBocBase64: payloadCell.toBoc().toString('base64'),
+    payloadHash,
+    payloadHashHex: bytesToHexLower(payloadHash),
+    opId: params.opId,
+    newXmssRootHex: newXmssRoot.hex,
+    newPkSeedHex: newPkSeed.hex,
+    newHeight: params.newHeight,
+    leafIdx: params.leafIdx,
+    validUntil: params.validUntil,
   };
 }
 

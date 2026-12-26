@@ -382,6 +382,8 @@ export interface UserPositionRecord {
   isSunset?: boolean;
   /** Per-market on-chain getPqState initialized flag for this UserPosition. */
   pqInitialized?: boolean;
+  /** Per-market on-chain XMSS root hex from getPqState when initialized. */
+  pqXmssRootHex?: string | null;
   refundL?: string;
   refundC?: string;
 }

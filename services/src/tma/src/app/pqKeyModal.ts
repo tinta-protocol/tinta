@@ -14,7 +14,10 @@
  */
 
 import { el, button } from './dom';
-import type { AegisPqKeystoreV1 } from '../pqKeystore';
+import {
+  resolveAegisPqSignatureMeters,
+  type AegisPqKeystoreV1,
+} from '../pqKeystore';
 
 export type PqKeyModalState = 'setup' | 'locked' | 'active';
 
@@ -23,6 +26,8 @@ export interface PqKeyMarketActivation {
   label: string;
   activated: boolean;
   confirming?: boolean;
+  mismatchedRoot?: boolean;
+  expectedKeyId?: string | null;
 }
 
 export interface PqKeyModalProps {
@@ -36,6 +41,10 @@ export interface PqKeyModalProps {
   hasStoredKeystore: boolean;
   /** Deployed-position markets available for one-time PQ activation. */
   markets: PqKeyMarketActivation[];
+  /** Currently selected device signing slot (0..3). */
+  selectedSlot?: number;
+  /** True when this key protects initialized on-chain positions. */
+  hasActiveOnchainPositions?: boolean;
   /** In-flight operation (create / unlock / activation). */
   busy: boolean;
   /** Clean busy copy shown while an operation is in flight. */
@@ -52,6 +61,7 @@ export interface PqKeyModalProps {
   onRestore: () => void;
   onReplace: () => void;
   onActivateMarket: (marketId: number) => void;
+  onSelectSlot?: (slot: number) => void;
   /** Present while a cancelable wallet transaction is in flight. */
   onCancelPendingTx?: () => void;
 }
@@ -71,29 +81,6 @@ function shortKeyId(rootHex: string | null | undefined): string | null {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-6)}`;
 }
 
-function resolveSignatureMeters(ks: AegisPqKeystoreV1 | null): {
-  remaining: number;
-  total: number;
-} {
-  if (!ks) return { remaining: 0, total: 0 };
-  let remaining = 0;
-  let total = 0;
-  const fallbackCapacity = Number(ks.public.slot_capacity) || 0;
-  for (const slot of ks.public.slots) {
-    const capacity = Number.isFinite(slot.capacity) ? Number(slot.capacity) : fallbackCapacity;
-    const nextLeaf = Number.isFinite(slot.next_leaf) ? Number(slot.next_leaf) : 0;
-    if (capacity <= 0) continue;
-    total += capacity;
-    remaining += Math.max(0, capacity - Math.max(0, nextLeaf));
-  }
-  if (total <= 0) {
-    const leafCount = Number(ks.public.leaf_count) || 0;
-    total = leafCount;
-    remaining = Math.max(0, leafCount);
-  }
-  return { remaining, total };
-}
-
 function buildHeader(
   tr: Translate,
   state: PqKeyModalState,
@@ -103,12 +90,15 @@ function buildHeader(
   const head = el('header', 'pq-modal-head');
   const title = el('h2', 'pq-modal-title', tr('Quantum Key', 'Quantum Key'));
   title.id = 'pqKeyModalTitle';
-  const locked = state === 'locked';
-  const tag = el(
-    'span',
-    `pq-status-tag ${locked ? 'locked' : 'ready'}`,
-    locked ? tr('Заблокирован', 'Locked') : tr('Готов', 'Ready')
-  );
+  const tagClass =
+    state === 'setup' ? 'setup' : state === 'locked' ? 'locked' : 'ready';
+  const tagLabel =
+    state === 'setup'
+      ? tr('Не настроен', 'Not set up')
+      : state === 'locked'
+        ? tr('Заблокирован', 'Locked')
+        : tr('Готов', 'Ready');
+  const tag = el('span', `pq-status-tag ${tagClass}`, tagLabel);
   head.append(title, tag);
 
   const closeBtn = button('×', 'pq-modal-close', 'pqKeyModalClose');
@@ -128,7 +118,7 @@ function buildSummaryCard(
 ): HTMLElement {
   const ks = state === 'active' ? props.unlockedKeystore ?? props.keystore : props.keystore;
   const card = el('div', 'pq-summary-card');
-  const meters = resolveSignatureMeters(ks);
+  const meters = resolveAegisPqSignatureMeters(ks, props.selectedSlot ?? 0);
   const keyId = shortKeyId(ks?.public?.root_hex);
   const keyIdText = keyId ?? (state === 'locked' ? '••••••' : '—');
   const signaturesText = ks
@@ -150,7 +140,75 @@ function buildSummaryCard(
   stats.append(sigCell, keyCell);
   card.append(stats);
 
+  if (
+    state === 'active' &&
+    ks &&
+    meters.slotCount > 1 &&
+    typeof props.onSelectSlot === 'function'
+  ) {
+    const slotSection = el('div', 'pq-slot-section');
+    const slotHead = el('div', 'pq-slot-head');
+    slotHead.append(
+      el('span', 'pq-summary-label', tr('Слот устройства', 'Device slot')),
+      el(
+        'span',
+        'pq-slot-active-note mono',
+        `D${meters.slotIndex + 1} · ${formatSignatureCount(meters.slotRemaining)} ${tr('ост.', 'left')}`
+      )
+    );
+    const slotGrid = el('div', 'pq-slot-grid');
+    for (const slotEntry of meters.slots) {
+      const active = slotEntry.slot === meters.slotIndex;
+      const exhausted = slotEntry.remaining <= 0;
+      const pill = button(
+        `D${slotEntry.slot + 1} · ${formatSignatureCount(slotEntry.remaining)}`,
+        `pq-slot-pill mono${active ? ' active' : ''}${exhausted ? ' exhausted' : ''}`,
+        `pqSlotBtn-${slotEntry.slot}`
+      );
+      pill.disabled = props.busy;
+      pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+      pill.title = tr(
+        `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`,
+        `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`
+      );
+      pill.addEventListener('click', () => {
+        if (props.busy) return;
+        props.onSelectSlot?.(slotEntry.slot);
+      });
+      slotGrid.append(pill);
+    }
+    slotSection.append(slotHead, slotGrid);
+    card.append(slotSection);
+  }
+
   if (!opts.includeMarkets) return card;
+
+  const mismatchedMarkets = props.markets.filter((item) => item.mismatchedRoot === true);
+  if (mismatchedMarkets.length > 0) {
+    const expectedIds = Array.from(
+      new Set(
+        mismatchedMarkets
+          .map((item) => (typeof item.expectedKeyId === 'string' ? item.expectedKeyId.trim() : ''))
+          .filter((value) => value.length > 0)
+      )
+    );
+    const banner = el(
+      'p',
+      'pq-mismatch-banner',
+      expectedIds.length > 0
+        ? tr(
+            `Локальный ключ не совпадает с рынками on-chain (${expectedIds.join(', ')}). Восстановите нужную резервную копию, чтобы подписывать операции.`,
+            `This browser key does not match your active on-chain markets (${expectedIds.join(', ')}). Restore the matching backup before signing.`
+          )
+        : tr(
+            'Локальный ключ не совпадает с одним или несколькими рынками on-chain. Восстановите нужную резервную копию, чтобы подписывать операции.',
+            'This browser key does not match one or more active on-chain markets. Restore the matching backup before signing.'
+          )
+    );
+    banner.id = 'pqKeyMismatchBanner';
+    banner.setAttribute('role', 'alert');
+    card.append(banner);
+  }
 
   const list = el('div', 'pq-market-list');
   if (props.markets.length === 0) {
@@ -168,11 +226,23 @@ function buildSummaryCard(
     for (const item of props.markets) {
       const row = el(
         'div',
-        `pq-market-row${item.activated ? ' active' : ''}${item.confirming ? ' confirming' : ''}`
+        `pq-market-row${item.mismatchedRoot ? ' mismatch' : item.activated ? ' active' : ''}${item.confirming ? ' confirming' : ''}`
       );
       row.dataset.marketId = String(item.marketId);
       row.append(el('span', 'pq-market-label', item.label));
-      if (item.activated) {
+      if (item.mismatchedRoot) {
+        const expected =
+          typeof item.expectedKeyId === 'string' && item.expectedKeyId.trim().length > 0
+            ? ` · ${item.expectedKeyId.trim()}`
+            : '';
+        row.append(
+          el(
+            'span',
+            'pq-market-state mismatch',
+            tr(`Другой ключ${expected}`, `Different key${expected}`)
+          )
+        );
+      } else if (item.activated) {
         row.append(el('span', 'pq-market-state active', tr('Активен', 'Active')));
       } else if (item.confirming) {
         row.append(
@@ -273,6 +343,7 @@ function buildPasswordInput(
 function buildConfirmBar(
   tr: Translate,
   busy: boolean,
+  hasActiveOnchainPositions: boolean,
   onReplace: () => void,
   onDismiss: () => void
 ): HTMLElement {
@@ -281,19 +352,55 @@ function buildConfirmBar(
   const warning = el(
     'p',
     'pq-confirm-warning',
-    tr(
-      'Заменить ключ? Зашифрованный ключ в этом браузере будет удалён. Сначала сохраните резервную копию.',
-      'Replace key? This removes the encrypted key stored in this browser. Make sure you have a backup first.'
-    )
+    hasActiveOnchainPositions
+      ? tr(
+          'Этот ключ защищает активные on-chain позиции. Удаление без резервной копии навсегда заблокирует средства. Сначала сохраните копию или используйте «Восстановить».',
+          'This key protects active on-chain positions. Removing it without a saved backup permanently locks your funds. Save a backup first or use Restore.'
+        )
+      : tr(
+          'Заменить ключ? Зашифрованный ключ в этом браузере будет удалён. Сначала сохраните резервную копию.',
+          'Replace key? This removes the encrypted key stored in this browser. Make sure you have a backup first.'
+        )
   );
-  const actions = el('div', 'pq-confirm-actions');
+  bar.append(warning);
+
   const confirmBtn = button(
     tr('Заменить ключ', 'Replace key'),
     'btn sm pq-confirm-submit',
     'pqKeyReplaceConfirmBtn'
   );
-  confirmBtn.disabled = busy;
-  confirmBtn.addEventListener('click', () => onReplace());
+  let ackCheckbox: HTMLInputElement | null = null;
+  if (hasActiveOnchainPositions) {
+    const checkRow = el('div', 'pq-confirm-check-row');
+    const checkbox = el('input', 'pq-confirm-checkbox');
+    checkbox.type = 'checkbox';
+    checkbox.id = 'pqKeyReplaceDangerCheck';
+    checkbox.checked = false;
+    checkbox.disabled = busy;
+    checkbox.addEventListener('change', () => {
+      confirmBtn.disabled = busy || !checkbox.checked;
+    });
+    const label = el(
+      'label',
+      'pq-confirm-check-label',
+      tr(
+        'У меня есть проверенная копия ключа, я понимаю риск',
+        'I have a verified backup and understand funds will lock without it'
+      )
+    );
+    label.htmlFor = 'pqKeyReplaceDangerCheck';
+    checkRow.append(checkbox, label);
+    bar.append(checkRow);
+    ackCheckbox = checkbox;
+  }
+
+  confirmBtn.disabled = busy || (hasActiveOnchainPositions && ackCheckbox?.checked !== true);
+  confirmBtn.addEventListener('click', () => {
+    if (confirmBtn.disabled) return;
+    onReplace();
+  });
+
+  const actions = el('div', 'pq-confirm-actions');
   const cancelBtn = button(
     tr('Отмена', 'Cancel'),
     'btn sm pq-confirm-cancel',
@@ -302,13 +409,14 @@ function buildConfirmBar(
   cancelBtn.disabled = busy;
   cancelBtn.addEventListener('click', () => onDismiss());
   actions.append(confirmBtn, cancelBtn);
-  bar.append(warning, actions);
+  bar.append(actions);
   return bar;
 }
 
 function attachReplaceConfirmToggle(
   tr: Translate,
   busy: boolean,
+  hasActiveOnchainPositions: boolean,
   replaceBtn: HTMLButtonElement,
   host: HTMLElement,
   onReplace: () => void
@@ -324,6 +432,7 @@ function attachReplaceConfirmToggle(
     const bar = buildConfirmBar(
       tr,
       busy,
+      hasActiveOnchainPositions,
       () => {
         host.replaceChildren();
         replaceBtn.setAttribute('aria-expanded', 'false');
@@ -455,7 +564,14 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
   replaceBtn.disabled = props.busy;
   const confirmHost = el('div', 'pq-confirm-host');
-  attachReplaceConfirmToggle(tr, props.busy, replaceBtn, confirmHost, () => props.onReplace());
+  attachReplaceConfirmToggle(
+    tr,
+    props.busy,
+    props.hasActiveOnchainPositions === true,
+    replaceBtn,
+    confirmHost,
+    () => props.onReplace()
+  );
 
   foot.append(backupBtn, restoreBtn, replaceBtn);
   body.append(foot, confirmHost);
@@ -494,7 +610,14 @@ function buildActiveBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
   replaceBtn.disabled = props.busy;
   const confirmHost = el('div', 'pq-confirm-host');
-  attachReplaceConfirmToggle(tr, props.busy, replaceBtn, confirmHost, () => props.onReplace());
+  attachReplaceConfirmToggle(
+    tr,
+    props.busy,
+    props.hasActiveOnchainPositions === true,
+    replaceBtn,
+    confirmHost,
+    () => props.onReplace()
+  );
   foot.append(restoreBtn, replaceBtn);
   body.append(foot, confirmHost);
   return body;

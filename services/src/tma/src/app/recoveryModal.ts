@@ -217,7 +217,7 @@ function buildBackupPanel(
   downloadBtn.addEventListener('click', () => props.onDownloadFile());
 
   const copyBtn = button(
-    tr('Копировать код', 'Copy code'),
+    tr('Копировать строку', 'Copy backup string'),
     `btn pq-btn-secondary recovery-method-btn${savedCode ? ' saved' : ''}`,
     'recoveryCopyBtn'
   );
@@ -226,10 +226,12 @@ function buildBackupPanel(
   actionsRow.append(downloadBtn, copyBtn);
   panel.append(actionsRow);
 
-  // Subtle inline reveal toggle; the code box renders only while revealed.
+  // Subtle inline reveal toggle; the full encrypted string renders only while revealed.
   const revealRow = el('div', 'recovery-reveal-row form-actions');
   const revealBtn = button(
-    props.codeRevealed ? tr('Скрыть код', 'Hide code') : tr('Показать код', 'Show code'),
+    props.codeRevealed
+      ? tr('Скрыть резервную строку', 'Hide backup string')
+      : tr('Показать резервную строку', 'Show backup string'),
     'text-toggle recovery-reveal-toggle',
     'recoveryRevealBtn'
   );
@@ -241,10 +243,29 @@ function buildBackupPanel(
 
   if (props.codeRevealed && encodedCode.length > 0) {
     const codeBox = el('div', 'recovery-code-box revealed');
+    const codeHint = el(
+      'p',
+      'recovery-storage-note',
+      tr(
+        'Полная зашифрованная строка tinta-rk1:… (не короткая seed-фраза). Для восстановления нужен и пароль.',
+        'Full encrypted tinta-rk1:… backup string (not a short seed phrase). You still need your password to decrypt it.'
+      )
+    );
     const codeValue = el('code', 'recovery-code-value mono', encodedCode);
-    codeBox.append(codeValue);
+    codeBox.append(codeHint, codeValue);
     panel.append(codeBox);
   }
+
+  panel.append(
+    el(
+      'p',
+      'recovery-storage-note',
+      tr(
+        'Браузерное хранилище (особенно Safari/iOS) может очищаться при долгом простое. Держите копию и пароль отдельно от браузера.',
+        'Browser storage (especially Safari/iOS) may clear after inactivity. Keep this backup and your password outside the browser.'
+      )
+    )
+  );
 
   if (mandatory) {
     const footer = el('div', 'recovery-confirm-block');
@@ -422,12 +443,12 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
       'recovery-modal-sub',
       restore
         ? tr(
-            'Вставьте файл копии или код восстановления, чтобы вернуть ключ в этом браузере.',
-            'Paste a backup file or recovery code to restore your key in this browser.'
+            'Вставьте .json копию или полную строку tinta-rk1:… (потребуется пароль от этого ключа).',
+            'Paste a .json backup or full tinta-rk1:… backup string (your original password is required).'
           )
         : tr(
-            'Зашифрован вашим паролем. Нужен для восстановления позиций на другом устройстве.',
-            'Encrypted with your password. Needed to recover your positions on another device.'
+            'Зашифрован вашим паролем — для восстановления понадобятся и копия, и пароль.',
+            'Encrypted with your password — you need both this backup and your password to recover positions.'
           )
     )
   );

@@ -16,6 +16,7 @@ import {
   PqOnchainReconciliationError,
   type AegisPqKeystoreV1,
   type AegisPqKeystoreVault,
+  type PqPassphraseInput,
 } from '../pqKeystore';
 import {
   fetchOnchainPqState,
@@ -53,7 +54,7 @@ export function isUsableLivePositionAddress(raw: unknown): boolean {
 export interface ReconcileKeystoreForPositionParams {
   vault: AegisPqKeystoreVault;
   expectedKeystore: AegisPqKeystoreV1;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   mode: string;
   network?: OnchainNetwork;
   positionAddress: string;
@@ -122,7 +123,7 @@ export async function reconcileKeystoreForOnchainPosition(
 export interface ReconcileAcrossPositionsParams {
   vault: AegisPqKeystoreVault;
   expectedKeystore: AegisPqKeystoreV1;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   mode: string;
   network?: OnchainNetwork;
   positions: ReadonlyArray<DeployedPositionRef>;

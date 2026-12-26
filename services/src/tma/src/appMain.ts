@@ -7,7 +7,8 @@ import { type PoolChartLineStyle } from './poolChart';
 import {
   AEGIS_KEYSTORE_STORAGE_KEY, AegisPqKeystoreV1, AegisWasmLike,
   clearAegisPqKeystoreVaultLocked,
-  exportAegisPqKeystoreJson, saveAegisPqKeystoreToVaultLocked,
+  exportAegisPqKeystoreJson, loadSelectedPqSlot, saveAegisPqKeystoreToVaultLocked,
+  saveSelectedPqSlot,
   setAegisPqKeystoreBackupConfirmedLocked, setDefaultAegisWasmLoader,
   validateAegisPqKeystore,
 } from './pqKeystore';
@@ -189,7 +190,8 @@ interface AppState {
   userJettonWalletAddressInput: string; wtonMasterInput: string; oneClickDepositCol: boolean;
   claimIsCol: boolean; priceDropPct: number; built: BuiltTransaction | null; buildError: string | null;
   signError: string | null; lastSign: SignResultView | null; ksStatus: string; ksStatusKind: StatusKind;
-  unlockedKeystore: AegisPqKeystoreV1 | null; unlockedPassphrase: string; keystoreExportText: string;
+  unlockedKeystore: AegisPqKeystoreV1 | null; unlockedPassphrase: string;
+  unlockedPassphraseKey: CryptoKey | null; keystoreExportText: string;
   keystoreImportText: string; hasStoredKeystore: boolean; busy: string | null; wasmStatus: string;
   wasmReady: boolean; lang: UiLang; route: AppRoute; irmUtilPct: number | null; marketFilter: string;
   marketSearch: string; marketSortKey: MarketSortKey; marketSortDir: 1 | -1; kytCheckInput: string;
@@ -218,6 +220,7 @@ interface AppState {
   confirmOverwriteRestore: boolean;
   pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
   pendingPqActionResume: boolean;
+  pendingPqInitMarketId: number | null;
   accountNotice: string | null;
   pendingTradeTx: {
     marketId: number; action: TxAction; amountInput: string; amountLabel: string;
@@ -473,11 +476,14 @@ const state: AppState = {
   migrationStep2Amount: '100', migrationStep1: null, migrationStep2: null, migrationError: null,
   selectedMarketId: 0, account: null, accountError: null, walletError: null, walletNotice: null,
   recipientInput: '', kytScreening: null, kytWidgetResult: null, kytError: null, action: 'supply',
-  amountInput: '', guardInput: '0', exitIsCol: true, selectedSlot: 0, poolAddressInput: '',
+  amountInput: '', guardInput: '0', exitIsCol: true,
+  selectedSlot: loadSelectedPqSlot(keystoreRuntime.keystoreVault?.backingStorage()),
+  poolAddressInput: '',
   userPositionAddressInput: '', userJettonWalletAddressInput: '', wtonMasterInput: '',
   oneClickDepositCol: false, claimIsCol: true, priceDropPct: 0, built: null, buildError: null,
   signError: null, lastSign: null, ksStatus: keystoreRuntime.initialStatus,
   ksStatusKind: keystoreRuntime.initialStatusKind, unlockedKeystore: null, unlockedPassphrase: '',
+  unlockedPassphraseKey: null,
   keystoreExportText: '', keystoreImportText: '', hasStoredKeystore: keystoreRuntime.initialStoredKeystore,
   busy: null, wasmStatus: 'WASM not loaded yet', wasmReady: false, lang: 'en', route: initialRoute,
   irmUtilPct: null, marketFilter: 'ALL', marketSearch: '', marketSortKey: 'tvl', marketSortDir: -1,
@@ -505,6 +511,7 @@ const state: AppState = {
   recoveryRestoreError: null, recoveryKeystoreJson: null, confirmOverwriteRestore: false,
   pqModalOpen: false, pqModalError: null, pqModalNotice: null,
   pendingPqActionResume: false,
+  pendingPqInitMarketId: null,
   accountNotice: null, pendingTradeTx: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
@@ -988,7 +995,9 @@ function closeRecoveryModal(): void {
     if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
   }
   const shouldResume = wasMandatory && state.pendingPqActionResume;
+  const resumeInitMarketId = wasMandatory ? state.pendingPqInitMarketId : null;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.recoveryModalOpen = false;
   if (shouldResume) state.pqModalOpen = false;
   state.recoveryRestoreError = null;
@@ -998,11 +1007,18 @@ function closeRecoveryModal(): void {
     if (
       shouldResume &&
       state.unlockedKeystore &&
-      state.unlockedPassphrase &&
+      (state.unlockedPassphraseKey || state.unlockedPassphrase) &&
       state.route === 'trade' &&
       !state.busy
     ) {
       void handlePrimaryAction();
+    } else if (
+      resumeInitMarketId !== null &&
+      state.unlockedKeystore &&
+      state.route === 'trade' &&
+      !state.busy
+    ) {
+      void handlePqActivateMarket(resumeInitMarketId);
     }
   };
   if (wasMandatory && keystoreVault) {
@@ -1019,12 +1035,19 @@ function closeRecoveryModal(): void {
           resumeIfReady();
         })
         .catch(() => {
-          // Do not resume signing if backup confirmation failed to persist.
+          // Do not swallow confirmation persistence failures or resume signing.
+          openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
+          state.pqModalError = tr(
+            'Не удалось сохранить подтверждение бэкапа. Попробуйте ещё раз.',
+            'Could not save backup confirmation. Please try again.'
+          );
+          showToast(t('toast_error'));
+          render();
         });
     } else {
       resumeIfReady();
     }
-  } else if (shouldResume) {
+  } else if (shouldResume || resumeInitMarketId !== null) {
     resumeIfReady();
   }
   pendingFocusId = 'navWalletCta';
@@ -1188,6 +1211,7 @@ async function submitRecoveryRestore(): Promise<void> {
   state.hasStoredKeystore = true;
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.lastSign = null;
   state.signError = null;
   state.keystoreImportText = '';
@@ -1345,6 +1369,10 @@ function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResul
         pos.pqInitialized = true;
         patched = true;
       }
+      if (result.xmssRootHex && pos.pqXmssRootHex !== result.xmssRootHex) {
+        pos.pqXmssRootHex = result.xmssRootHex;
+        patched = true;
+      }
     }
     const rawRoot = typeof account.xmssRootHex === 'string' ? account.xmssRootHex.trim() : '';
     const rootEmpty =
@@ -1385,7 +1413,7 @@ function reconcileAccountPqStateFromChain(opts?: { force?: boolean }): Promise<v
   const targets: Array<{ key: string; address: string }> = [];
   const positions = Array.isArray(account.positions) ? account.positions : [];
   for (const pos of positions) {
-    if (!pos || pos.isSunset === true || pos.pqInitialized === true) continue;
+    if (!pos || pos.isSunset === true || (pos.pqInitialized === true && Boolean(pos.pqXmssRootHex))) continue;
     const address = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
     if (!address || isPlaceholderAddress(address)) continue;
     const key = canonicalPosInitKey(address);
@@ -1528,6 +1556,29 @@ async function verifyPosInitOnChain(positionAddress: string): Promise<boolean> {
   }
 }
 
+function normalizeNonZeroRootHex(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleaned) || /^0+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function shortModalKeyId(rootHex: string): string {
+  return `${rootHex.slice(0, 6)}…${rootHex.slice(-6)}`;
+}
+
+function resolvePositionOnchainRootHex(
+  pos: UserPositionRecord | null | undefined,
+  account: UserAccountRecord | null | undefined
+): string | null {
+  const posRoot = normalizeNonZeroRootHex(pos?.pqXmssRootHex);
+  if (posRoot) return posRoot;
+  if ((account?.positions?.length ?? 0) <= 1) {
+    return normalizeNonZeroRootHex(account?.xmssRootHex);
+  }
+  return null;
+}
+
 function buildPqMarketActivations(): PqKeyMarketActivation[] {
   if (state.mode === 'demo') return [];
   if (!walletAdapter.address) return [];
@@ -1544,6 +1595,9 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
   }
   if (deployedByMarket.size === 0) return [];
 
+  const localRoot = normalizeNonZeroRootHex(
+    (state.unlockedKeystore ?? readStoredKeystoreSafe())?.public?.root_hex
+  );
   const accountInitialized = isAccountPqInitializedLocal(account);
   const positionCount = allPositions.length;
   const allMarkets = sortedMarkets();
@@ -1576,6 +1630,10 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
         : chosen.pqInitialized === false
           ? false
           : positionCount <= 1 && accountInitialized;
+    const onchainRoot = resolvePositionOnchainRootHex(chosen, account);
+    const mismatchedRoot = Boolean(
+      activated && onchainRoot && localRoot && onchainRoot !== localRoot
+    );
     items.push({
       marketId,
       label,
@@ -1584,6 +1642,8 @@ function buildPqMarketActivations(): PqKeyMarketActivation[] {
         typeof chosen.positionAddress === 'string' && chosen.positionAddress.trim().length > 0
           ? isPosInitConfirming(chosen.positionAddress)
           : false,
+      mismatchedRoot,
+      expectedKeyId: mismatchedRoot && onchainRoot ? shortModalKeyId(onchainRoot) : null,
     });
   }
   return items;
@@ -1612,6 +1672,7 @@ function closePqKeyModal(): void {
   if (state.busy !== null) return;
   state.pqModalOpen = false;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.pqModalError = null;
   state.pqModalNotice = null;
   pendingFocusId = 'navWalletCta';
@@ -1683,10 +1744,19 @@ async function handlePqUnlock(password: string): Promise<void> {
   }
   if (state.pendingPqActionResume) {
     state.pendingPqActionResume = false;
+    state.pendingPqInitMarketId = null;
     state.pqModalOpen = false;
     render();
     if (state.route === 'trade' && !state.busy) {
       await handlePrimaryAction();
+    }
+  } else if (state.pendingPqInitMarketId !== null) {
+    const initMarketId = state.pendingPqInitMarketId;
+    state.pendingPqInitMarketId = null;
+    state.pqModalOpen = false;
+    render();
+    if (state.route === 'trade' && !state.busy) {
+      await handlePqActivateMarket(initMarketId);
     }
   }
 }
@@ -1694,6 +1764,7 @@ async function handlePqUnlock(password: string): Promise<void> {
 function handlePqLock(): void {
   if (state.busy !== null) return;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.pqModalError = null;
   state.pqModalNotice = null;
   actionLockKeystore(settingsCtx());
@@ -1722,11 +1793,40 @@ function handlePqRestore(): void {
   openRecoveryModal('restore');
 }
 
+function hasActiveOnchainPqPositions(): boolean {
+  return buildPqMarketActivations().some((item) => item.activated && !item.mismatchedRoot);
+}
+
+function handlePqSelectSlot(slot: number): void {
+  const persisted = saveSelectedPqSlot(keystoreVault?.backingStorage(), slot);
+  if (state.selectedSlot === persisted) return;
+  state.selectedSlot = persisted;
+  state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.localTestApplied = false;
+  render();
+}
+
 async function handlePqReplace(): Promise<void> {
   if (state.busy !== null) return;
   try {
     if (!keystoreVault) throw new Error('Persistent keystore vault is unavailable');
     const expectedKeystore = keystoreVault.loadKeystore();
+    if (
+      expectedKeystore &&
+      hasActiveOnchainPqPositions() &&
+      !keystoreVault.isBackupConfirmed(expectedKeystore)
+    ) {
+      state.pqModalError = tr(
+        'Сначала сохраните резервную копию активного ключа перед удалением.',
+        'Save a backup of your active key before removing it from this browser.'
+      );
+      state.pqModalNotice = null;
+      openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
+      render();
+      return;
+    }
     await clearAegisPqKeystoreVaultLocked({
       vault: keystoreVault,
       expectedKeystore,
@@ -1740,11 +1840,13 @@ async function handlePqReplace(): Promise<void> {
   state.hasStoredKeystore = false;
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.keystoreExportText = '';
   state.recoveryKeystoreJson = null;
   state.lastSign = null;
   state.signError = null;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.pqModalError = null;
   state.pqModalNotice = null;
   state.ksStatus =
@@ -1810,12 +1912,15 @@ function buildPqKeyModalNode(): HTMLElement {
   const busy = state.busy !== null;
   const busyIsActivation = busy && /activati|активац/i.test(state.busy ?? '');
   const status = state.pqModalNotice;
+  const markets = buildPqMarketActivations();
   return buildPqKeyModal({
     lang: 'en',
     keystore,
     unlockedKeystore: liveHasStored ? state.unlockedKeystore : null,
     hasStoredKeystore: liveHasStored,
-    markets: buildPqMarketActivations(),
+    markets,
+    selectedSlot: state.selectedSlot,
+    hasActiveOnchainPositions: markets.some((item) => item.activated && !item.mismatchedRoot),
     busy,
     busyLabel: pqModalBusyLabel(state.busy),
     error: state.pqModalError,
@@ -1828,6 +1933,7 @@ function buildPqKeyModalNode(): HTMLElement {
     onRestore: () => handlePqRestore(),
     onReplace: () => { void handlePqReplace(); },
     onActivateMarket: (marketId) => { void handlePqActivateMarket(marketId); },
+    onSelectSlot: (slot) => handlePqSelectSlot(slot),
     onCancelPendingTx: busyIsActivation
       ? () => {
           if (typeof walletAdapter.cancelPendingTransaction === 'function') {
@@ -2153,6 +2259,7 @@ function resetWalletSessionState(): void {
   state.walletMenuOpen = false;
   state.walletConnecting = false;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
 }
 
 async function refreshWalletAccountAndKyt(): Promise<void> {
@@ -2446,6 +2553,7 @@ function selectMode(mode: UiMode): void {
   }
   const previousMode = state.mode;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   clearPendingPosInitConfirmation();
   clearPostSendRefreshTimers();
   persistNetworkMode(mode);
@@ -2969,6 +3077,7 @@ function navigate(route: AppRoute): void {
   state.settingsOpen = false;
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.route = route;
@@ -2999,6 +3108,7 @@ function syncRouteFromHash(): void {
   state.walletMenuOpen = false;
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
+  state.pendingPqInitMarketId = null;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.settingsOpen = false;
@@ -3542,12 +3652,7 @@ function tradeCtx(): TradeViewContext {
       render();
     },
     onBottomTabSelect: (tab) => { state.tradeBottomTab = tab; render(); },
-    onSelectSlot: (slot) => {
-      if (state.selectedSlot === slot) return;
-      state.selectedSlot = slot; state.built = null; state.buildError = null; state.signError = null;
-      state.localTestApplied = false;
-      render();
-    },
+    onSelectSlot: (slot) => handlePqSelectSlot(slot),
     slotLeafNext: (slot) => {
       try { return keystoreRuntime.getLeafTracker().getNextLeafIndex(slot); } catch { return 0; }
     },
@@ -3559,6 +3664,11 @@ function tradeCtx(): TradeViewContext {
     onOpenPqModal: () => openPqKeyModal(),
     onRequestPqAuth: () => {
       state.pendingPqActionResume = true;
+      openPqKeyModal();
+      return true;
+    },
+    onRequestPqInitSetup: (marketId) => {
+      state.pendingPqInitMarketId = marketId;
       openPqKeyModal();
       return true;
     },
@@ -3763,12 +3873,7 @@ function settingsCtx(rerender: () => void = render): SettingsPanelsContext {
     handleBuildMigrationStep2: () => actionBuildMigrationStep2(settingsCtx()),
     handleMigrationTonConnectSend: (step) => actionMigrationTonConnectSend(settingsCtx(), step),
     handleSelectMigrationMarket,
-    onSelectSlot: (slot) => {
-      if (state.selectedSlot === slot) return;
-      state.selectedSlot = slot; state.built = null; state.buildError = null; state.signError = null;
-      state.localTestApplied = false;
-      render();
-    },
+    onSelectSlot: (slot) => handlePqSelectSlot(slot),
     actionDisplayLabel, currentMarket, currentMetrics, sortedMarkets,
     leafTracker: keystoreRuntime.getLeafTracker(),
     leafTrackerBroken: keystoreRuntime.getLeafTrackerBroken(),
@@ -4124,6 +4229,7 @@ const shaderHandle = initAsciiShader({ canvasId: 'asciiBg', preset: 'app' });
 function clearUnlockedKeystoreMemory(): void {
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.keystoreExportText = '';
   state.lastSign = null;
   state.signError = null;
@@ -4133,7 +4239,9 @@ const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
   win: window,
   doc: document,
   hasUnlocked: () =>
-    state.unlockedKeystore !== null || state.unlockedPassphrase.length > 0,
+    state.unlockedKeystore !== null ||
+    state.unlockedPassphraseKey !== null ||
+    state.unlockedPassphrase.length > 0,
   isBusy: () => state.busy !== null,
   lock: () => {
     actionLockKeystore(settingsCtx());

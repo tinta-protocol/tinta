@@ -67,6 +67,7 @@ import {
   generateAegisPqKeystore,
   hexToBytesStrict,
   importAegisPqKeystoreJson,
+  importAegisPqPassphraseKey,
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
@@ -79,6 +80,7 @@ import {
   FourSlotLeafTracker,
   AegisPqKeystoreVault,
   type AegisPqKeystoreV1,
+  type PqPassphraseInput,
 } from '../pqKeystore';
 import { sanitizeAmountInput } from '../sanitize';
 import {
@@ -280,6 +282,7 @@ export interface SettingsPanelState {
   userPositionAddressInput: string;
   userJettonWalletAddressInput: string;
   unlockedPassphrase: string;
+  unlockedPassphraseKey?: CryptoKey | null;
   marketsResp: MarketsResponse | null;
   walletNotice: string | null;
   inlinePqPrompt: boolean;
@@ -1655,7 +1658,8 @@ export async function actionCreateEncryptedKeystore(
   state.ksStatusKind = 'info';
   ctx.rerender();
   try {
-    const generated = await generateAegisPqKeystore({ height: 12, passphrase: password });
+    const passphraseKey = await importAegisPqPassphraseKey(password);
+    const generated = await generateAegisPqKeystore({ height: 12, passphrase: passphraseKey });
     const ks = await saveAegisPqKeystoreToVaultLocked({
       vault: ctx.keystoreVault,
       keystore: generated,
@@ -1667,7 +1671,8 @@ export async function actionCreateEncryptedKeystore(
     });
     state.hasStoredKeystore = true;
     state.unlockedKeystore = ks;
-    state.unlockedPassphrase = password;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = passphraseKey;
     ctx.syncLeafTrackerFromKeystore(ks);
     state.keystoreExportText = '';
     state.ksStatus = `Encrypted Tinta PQ Keystore v1 stored (root 0x${ks.public.root_hex.slice(0, 12)}…, fingerprint 0x${ks.public.fingerprint_sha256.slice(0, 12)}…).`;
@@ -1732,12 +1737,15 @@ export async function actionUnlockKeystore(
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
       state.ksStatusKind = 'error';
     } else {
+      let passphraseKey: CryptoKey;
       try {
-        const decrypted = await decryptAegisPqKeystore(ks, password);
+        passphraseKey = await importAegisPqPassphraseKey(password);
+        const decrypted = await decryptAegisPqKeystore(ks, passphraseKey);
         decrypted.masterSeed.fill(0);
       } catch {
         state.unlockedKeystore = null;
         state.unlockedPassphrase = '';
+        state.unlockedPassphraseKey = null;
         state.ksStatus = 'Invalid password or corrupted keystore.';
         state.ksStatusKind = 'error';
         ctx.showToast(ctx.t('toast_error'));
@@ -1750,7 +1758,7 @@ export async function actionUnlockKeystore(
           const reconciled = await reconcileKeystoreAcrossOnchainPositions({
             vault: ctx.keystoreVault,
             expectedKeystore: ks,
-            passphrase: password,
+            passphrase: passphraseKey,
             mode: state.mode,
             positions,
             requireComplete: positions.length > 0,
@@ -1759,6 +1767,7 @@ export async function actionUnlockKeystore(
         } catch (reconcileErr) {
           state.unlockedKeystore = null;
           state.unlockedPassphrase = '';
+          state.unlockedPassphraseKey = null;
           state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
             reconcileErr,
             'unable to reconcile consumed leaf state'
@@ -1770,7 +1779,8 @@ export async function actionUnlockKeystore(
       }
       state.hasStoredKeystore = true;
       state.unlockedKeystore = active;
-      state.unlockedPassphrase = password;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = passphraseKey;
       ctx.syncLeafTrackerFromKeystore(active);
       state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${active.public.root_hex.slice(0, 12)}…, fingerprint 0x${active.public.fingerprint_sha256.slice(0, 12)}…).`;
       state.ksStatusKind = 'ok';
@@ -1779,6 +1789,7 @@ export async function actionUnlockKeystore(
   } catch {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
     state.ksStatus = 'Invalid password or corrupted keystore.';
     state.ksStatusKind = 'error';
     ctx.showToast(ctx.t('toast_error'));
@@ -1897,11 +1908,12 @@ export async function actionImportKeystore(
       allowReplace: overwriteConfirmed,
       backupConfirmed: true,
     });
+    const passphraseKey = await importAegisPqPassphraseKey(password);
     if (precheck.trailsOnchain && state.mode !== 'demo') {
       const reconciled = await reconcileKeystoreAcrossOnchainPositions({
         vault: ctx.keystoreVault,
         expectedKeystore: saved,
-        passphrase: password,
+        passphrase: passphraseKey,
         mode: state.mode,
         positions: state.account?.positions ?? [],
         requireComplete: true,
@@ -1910,7 +1922,8 @@ export async function actionImportKeystore(
     }
     state.hasStoredKeystore = true;
     state.unlockedKeystore = saved;
-    state.unlockedPassphrase = password;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = passphraseKey;
     ctx.syncLeafTrackerFromKeystore(saved);
     state.keystoreImportText = '';
     state.ksStatus = 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
@@ -1930,6 +1943,7 @@ export function actionLockKeystore(ctx: SettingsPanelsContext): void {
   const { state } = ctx;
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.keystoreExportText = '';
   state.lastSign = null;
   state.signError = null;
@@ -1946,6 +1960,7 @@ export function actionReconcileKeystoreFromVault(
   if (!ctx.keystoreVault) {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
     return null;
   }
   try {
@@ -1959,10 +1974,12 @@ export function actionReconcileKeystoreFromVault(
     state.hasStoredKeystore = false;
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
     return null;
   } catch (err) {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
     const broken = errorMessage(err, 'stored encrypted keystore is invalid');
     ctx.setLeafTrackerBroken(broken);
     state.ksStatus = `Stored encrypted keystore is invalid: ${broken}`;
@@ -1984,7 +2001,8 @@ export async function actionReserveDeviceLeaf(
     return;
   }
   const keystore = state.unlockedKeystore;
-  const passphrase = state.unlockedPassphrase;
+  const passphrase: PqPassphraseInput | null =
+    state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
   if (!keystore || !passphrase) {
     state.ksStatus = 'Unlock the encrypted keystore before reserving a WOTS+C leaf in the vault.';
     state.ksStatusKind = 'error';
@@ -2367,7 +2385,8 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
         }
 
         const keystore = state.unlockedKeystore;
-        const passphrase = state.unlockedPassphrase;
+        const passphrase: PqPassphraseInput | null =
+          state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
         if (!keystore || !passphrase || !ctx.keystoreVault) {
           state.migrationError =
             'Unlock or create a Tinta PQ Keystore v1 before signing the V1 migration exit.';

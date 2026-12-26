@@ -227,23 +227,46 @@ function validatePassword(password: unknown): string {
   return password;
 }
 
+export type PqPassphraseInput = string | CryptoKey;
+
+export function isPqPassphraseKey(value: unknown): value is CryptoKey {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as {
+    type?: unknown;
+    extractable?: unknown;
+    algorithm?: { name?: unknown } | null;
+    usages?: unknown;
+  };
+  return (
+    candidate.type === 'secret' &&
+    candidate.extractable === false &&
+    candidate.algorithm?.name === 'PBKDF2' &&
+    Array.isArray(candidate.usages) &&
+    candidate.usages.includes('deriveKey')
+  );
+}
+
+function validatePassphraseInput(passphrase: unknown): PqPassphraseInput {
+  if (typeof passphrase === 'string') return validatePassword(passphrase);
+  if (isPqPassphraseKey(passphrase)) return passphrase;
+  throw new TypeError(
+    'Keystore passphrase must be a non-empty string or a non-extractable PBKDF2 CryptoKey'
+  );
+}
+
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
 }
 
-async function deriveAesKey(
-  password: string,
-  salt: Uint8Array,
-  usage: KeyUsage
-): Promise<CryptoKey> {
+export async function importAegisPqPassphraseKey(password: string): Promise<CryptoKey> {
+  const pw = validatePassword(password);
   const subtle = getSubtle();
-  const passwordBytes = new TextEncoder().encode(password);
+  const passwordBytes = new TextEncoder().encode(pw);
   const passwordBuffer = toArrayBuffer(passwordBytes);
-  let baseKey: CryptoKey;
   try {
-    baseKey = await subtle.importKey(
+    return await subtle.importKey(
       'raw',
       passwordBuffer,
       'PBKDF2',
@@ -255,6 +278,19 @@ async function deriveAesKey(
     passwordBytes.fill(0);
     new Uint8Array(passwordBuffer).fill(0);
   }
+}
+
+async function deriveAesKey(
+  password: PqPassphraseInput,
+  salt: Uint8Array,
+  usage: KeyUsage
+): Promise<CryptoKey> {
+  const subtle = getSubtle();
+  const validated = validatePassphraseInput(password);
+  const baseKey =
+    typeof validated === 'string'
+      ? await importAegisPqPassphraseKey(validated)
+      : validated;
   const saltBuffer = toArrayBuffer(salt);
   try {
     return await subtle.deriveKey(
@@ -787,6 +823,137 @@ export class FourSlotLeafTracker {
 //
 // Public metadata is stored beside `crypto`, so inspection never decrypts the
 // seed. Every save/commit re-encrypts with a fresh salt/IV and the updated AAD.
+
+export const AEGIS_SELECTED_SLOT_STORAGE_KEY = 'aegis.pq.selected-slot.v1';
+
+export function loadSelectedPqSlot(
+  storage: StorageLike | null | undefined,
+  slotCount: number = AEGIS_KEYSTORE_SLOT_COUNT
+): number {
+  const count = Number.isInteger(slotCount) && slotCount > 0 ? slotCount : AEGIS_KEYSTORE_SLOT_COUNT;
+  if (!storage) return 0;
+  try {
+    const raw = storage.getItem(AEGIS_SELECTED_SLOT_STORAGE_KEY);
+    if (typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    if (!/^[0-9]+$/.test(trimmed)) return 0;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed >= count) return 0;
+    return parsed;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveSelectedPqSlot(
+  storage: StorageLike | null | undefined,
+  slot: number,
+  slotCount: number = AEGIS_KEYSTORE_SLOT_COUNT
+): number {
+  const count = Number.isInteger(slotCount) && slotCount > 0 ? slotCount : AEGIS_KEYSTORE_SLOT_COUNT;
+  const normalized =
+    Number.isInteger(slot) && slot >= 0 && slot < count
+      ? slot
+      : Math.max(0, Math.min(count - 1, Math.trunc(Number.isFinite(slot) ? slot : 0)));
+  if (storage) {
+    try {
+      storage.setItem(AEGIS_SELECTED_SLOT_STORAGE_KEY, String(normalized));
+    } catch {
+      // Best-effort persistence when browser storage is full or restricted.
+    }
+  }
+  return normalized;
+}
+
+export interface AegisPqSignatureSlotMeter {
+  slot: number;
+  remaining: number;
+  capacity: number;
+  nextLeaf: number;
+}
+
+export interface AegisPqSignatureMeters {
+  remaining: number;
+  total: number;
+  slotRemaining: number;
+  slotCapacity: number;
+  slotIndex: number;
+  slotCount: number;
+  slots: AegisPqSignatureSlotMeter[];
+}
+
+export function resolveAegisPqSignatureMeters(
+  ks: AegisPqKeystoreV1 | null,
+  selectedSlot = 0
+): AegisPqSignatureMeters {
+  if (!ks) {
+    return {
+      remaining: 0,
+      total: 0,
+      slotRemaining: 0,
+      slotCapacity: 0,
+      slotIndex: 0,
+      slotCount: 0,
+      slots: [],
+    };
+  }
+  let remaining = 0;
+  let total = 0;
+  const fallbackCapacity = Number(ks.public.slot_capacity) || 0;
+  const slots: AegisPqSignatureSlotMeter[] = [];
+  for (let i = 0; i < ks.public.slots.length; i += 1) {
+    const slotInfo = ks.public.slots[i]!;
+    const slotIdx = Number.isInteger(slotInfo.slot) ? Number(slotInfo.slot) : i;
+    const capacity = Number.isFinite(slotInfo.capacity)
+      ? Math.max(0, Math.trunc(Number(slotInfo.capacity)))
+      : Math.max(0, Math.trunc(fallbackCapacity));
+    const nextLeaf = Number.isFinite(slotInfo.next_leaf)
+      ? Math.max(0, Math.trunc(Number(slotInfo.next_leaf)))
+      : 0;
+    const slotRemaining = capacity > 0 ? Math.max(0, capacity - nextLeaf) : 0;
+    if (capacity > 0) {
+      total += capacity;
+      remaining += slotRemaining;
+    }
+    slots.push({
+      slot: slotIdx,
+      remaining: slotRemaining,
+      capacity,
+      nextLeaf,
+    });
+  }
+  if (total <= 0) {
+    const leafCount = Number(ks.public.leaf_count) || 0;
+    total = Math.max(0, Math.trunc(leafCount));
+    remaining = total;
+  }
+  const activeEntry =
+    slots.find((entry) => entry.slot === selectedSlot) ?? slots[0] ?? null;
+  return {
+    remaining,
+    total,
+    slotRemaining: activeEntry ? activeEntry.remaining : remaining,
+    slotCapacity: activeEntry ? activeEntry.capacity : total,
+    slotIndex: activeEntry ? activeEntry.slot : 0,
+    slotCount: slots.length,
+    slots,
+  };
+}
+
+export function resolveAvailableSigningSlot(
+  ks: AegisPqKeystoreV1,
+  preferredSlot: number
+): { slot: number; rolledOver: boolean } | null {
+  const meters = resolveAegisPqSignatureMeters(ks, preferredSlot);
+  if (meters.slots.length === 0) return null;
+  const preferred = meters.slots.find((entry) => entry.slot === preferredSlot);
+  if (preferred && preferred.remaining > 0) {
+    return { slot: preferred.slot, rolledOver: false };
+  }
+  const fallback = meters.slots.find((entry) => entry.remaining > 0);
+  if (!fallback) return null;
+  return { slot: fallback.slot, rolledOver: fallback.slot !== preferredSlot };
+}
 
 export const AEGIS_KEYSTORE_FORMAT = 'aegis-pq-keystore' as const;
 export const AEGIS_KEYSTORE_VERSION = 1 as const;
@@ -1422,11 +1589,11 @@ export async function verifyAegisPqWots(
 async function encryptAegisPqCryptoSection(
   publicMetadata: AegisPqPublicMetadata,
   masterSeed: Uint8Array,
-  passphrase: string
+  passphrase: PqPassphraseInput
 ): Promise<AegisPqCryptoSection> {
   const meta = validateAegisPqPublicMetadata(publicMetadata);
   assertBytes(masterSeed, 'masterSeed', AEGIS_SEED_BYTES);
-  const pw = validatePassword(passphrase);
+  const pw = validatePassphraseInput(passphrase);
   const subtle = getSubtle();
   const aadText = buildAegisPqKeystoreAad(meta);
   const aadBytes = new TextEncoder().encode(aadText);
@@ -1469,7 +1636,7 @@ async function encryptAegisPqCryptoSection(
 async function encryptKeystoreWithPublic(
   publicMetadata: AegisPqPublicMetadata,
   masterSeed: Uint8Array,
-  passphrase: string
+  passphrase: PqPassphraseInput
 ): Promise<AegisPqKeystoreV1> {
   const meta = validateAegisPqPublicMetadata(publicMetadata);
   const crypto = await encryptAegisPqCryptoSection(meta, masterSeed, passphrase);
@@ -1488,7 +1655,7 @@ export interface CreateAegisPqKeystoreParams extends AegisWasmOption {
   masterSeed: Uint8Array;
   pkSeed: Uint8Array;
   height?: number;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   slots?: AegisPqSlotInfo[];
   activeLeaves?: number[];
 }
@@ -1503,7 +1670,7 @@ export async function createAegisPqKeystore(
   const masterSeed = assertBytes(params.masterSeed, 'masterSeed', AEGIS_SEED_BYTES);
   const pkSeed = assertBytes(params.pkSeed, 'pkSeed', AEGIS_SEED_BYTES);
   const height = validateKeystoreHeight(params.height ?? 12);
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   const wasm = await resolveAegisWasm(params);
   const root = wasm.computeXmssRoot({
     masterSeed,
@@ -1523,7 +1690,7 @@ export async function createAegisPqKeystore(
 
 export interface GenerateAegisPqKeystoreParams extends AegisWasmOption {
   height?: number;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   slots?: AegisPqSlotInfo[];
   activeLeaves?: number[];
 }
@@ -1532,7 +1699,7 @@ export async function generateAegisPqKeystore(
   params: GenerateAegisPqKeystoreParams
 ): Promise<AegisPqKeystoreV1> {
   const height = validateKeystoreHeight(params.height ?? 12);
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   const masterSeed = getRandomBytes(AEGIS_SEED_BYTES);
   const pkSeed = getRandomBytes(AEGIS_SEED_BYTES);
   try {
@@ -1564,10 +1731,10 @@ export interface DecryptedAegisPqKeystore {
 
 export async function decryptAegisPqKeystore(
   keystore: unknown,
-  passphrase: string
+  passphrase: PqPassphraseInput
 ): Promise<DecryptedAegisPqKeystore> {
   const ks = validateAegisPqKeystore(keystore);
-  const pw = validatePassword(passphrase);
+  const pw = validatePassphraseInput(passphrase);
   const subtle = getSubtle();
   const salt = hexToBytesStrict(ks.crypto.salt_hex, 'crypto.salt_hex', SALT_BYTES);
   const iv = hexToBytesStrict(ks.crypto.iv_hex, 'crypto.iv_hex', IV_BYTES);
@@ -1623,7 +1790,7 @@ export async function decryptAegisPqKeystore(
  */
 export async function reencryptAegisPqKeystore(
   keystore: unknown,
-  passphrase: string
+  passphrase: PqPassphraseInput
 ): Promise<AegisPqKeystoreV1> {
   const decrypted = await decryptAegisPqKeystore(keystore, passphrase);
   try {
@@ -2011,7 +2178,7 @@ export interface AegisPqLeafReservation {
 
 export interface SignWithAegisPqKeystoreParams extends AegisWasmOption {
   keystore: AegisPqKeystoreV1;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   slot?: number;
   leafIdx?: number;
   msgHash?: Uint8Array;
@@ -2090,7 +2257,7 @@ export async function signWithAegisPqKeystore(
     throw new TypeError('signWithAegisPqKeystore expects an options object');
   }
   const ks = validateAegisPqKeystore(params.keystore);
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   if (typeof params.commit !== 'function') {
     throw new TypeError('commit callback is required (commit-before-sign)');
   }
@@ -2694,7 +2861,7 @@ export async function clearAegisPqKeystoreVaultLocked(
 
 export interface ExportAegisPqKeystoreFromVaultParams {
   vault: AegisPqKeystoreVault;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   /** In-memory fallback used only when the persistent vault is empty. */
   fallbackKeystore?: AegisPqKeystoreV1 | null;
   lockManager?: KeystoreLockManagerLike | null;
@@ -2713,7 +2880,7 @@ export async function exportAegisPqKeystoreFromVaultLocked(
   if (!params || typeof params !== 'object') {
     throw new TypeError('exportAegisPqKeystoreFromVaultLocked expects an options object');
   }
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   return withAegisKeystoreLock(
     async () => {
       const stored = params.vault.loadKeystore();
@@ -2737,7 +2904,7 @@ export async function exportAegisPqKeystoreFromVaultLocked(
 
 export interface ReconcileAegisPqKeystoreWithOnchainParams {
   vault: AegisPqKeystoreVault;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   onchainState: AegisOnchainPqStateLike | null | undefined;
   /** CAS snapshot for pre-sign; omit to reload latest inside the lock. */
   expectedKeystore?: AegisPqKeystoreV1 | null;
@@ -2761,7 +2928,7 @@ export async function reconcileAegisPqKeystoreWithOnchainStateFromVault(
   if (!params || typeof params !== 'object') {
     throw new TypeError('reconcileAegisPqKeystoreWithOnchainStateFromVault expects an options object');
   }
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   return withAegisKeystoreLock(
     async () => {
       const raw = params.vault.loadKeystore();
@@ -2850,7 +3017,7 @@ export async function setAegisPqKeystoreBackupConfirmedLocked(
 export interface ReserveNextAegisPqKeystoreLeafParams {
   vault: AegisPqKeystoreVault;
   expectedKeystore: AegisPqKeystoreV1;
-  passphrase: string;
+  passphrase: PqPassphraseInput;
   slot: number;
   lockManager?: KeystoreLockManagerLike | null;
   lockName?: string;
@@ -2873,7 +3040,7 @@ export async function reserveNextAegisPqKeystoreLeaf(
     throw new TypeError('reserveNextAegisPqKeystoreLeaf expects an options object');
   }
   const expected = validateAegisPqKeystore(params.expectedKeystore);
-  validatePassword(params.passphrase);
+  validatePassphraseInput(params.passphrase);
   if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot > 3) {
     throw new LeafStateError('Slot must be an integer in [0, 3]');
   }

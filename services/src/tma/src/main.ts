@@ -37,6 +37,7 @@ import {
   generateAegisPqKeystore,
   hexToBytesStrict,
   importAegisPqKeystoreJson,
+  importAegisPqPassphraseKey,
   KEYSTORE_STORAGE_KEY,
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
@@ -48,6 +49,7 @@ import {
   StaleKeystoreError,
   verifyAegisPqSignature,
   withAegisKeystoreLock,
+  type PqPassphraseInput,
 } from './pqKeystore';
 import {
   precheckRestoredKeystoreAgainstOnchain,
@@ -641,6 +643,7 @@ interface AppState {
   ksStatusKind: StatusKind;
   unlockedKeystore: AegisPqKeystoreV1 | null;
   unlockedPassphrase: string;
+  unlockedPassphraseKey: CryptoKey | null;
   keystoreExportText: string;
   keystoreImportText: string;
   busy: string | null;
@@ -845,6 +848,7 @@ const state: AppState = {
   ksStatusKind: initialKeystoreStatusKind,
   unlockedKeystore: null,
   unlockedPassphrase: '',
+  unlockedPassphraseKey: null,
   keystoreExportText: '',
   keystoreImportText: '',
   busy: null,
@@ -961,7 +965,8 @@ async function createEncryptedKeystore(password: string): Promise<void> {
   state.ksStatusKind = 'info';
   render();
   try {
-    const generated = await generateAegisPqKeystore({ height: 12, passphrase: password });
+    const passphraseKey = await importAegisPqPassphraseKey(password);
+    const generated = await generateAegisPqKeystore({ height: 12, passphrase: passphraseKey });
     const ks = await saveAegisPqKeystoreToVaultLocked({
       vault: keystoreVault,
       keystore: generated,
@@ -972,7 +977,8 @@ async function createEncryptedKeystore(password: string): Promise<void> {
       backupConfirmed: false,
     });
     state.unlockedKeystore = ks;
-    state.unlockedPassphrase = password;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = passphraseKey;
     syncLeafTrackerFromKeystore(ks);
     state.keystoreExportText = '';
     state.ksStatus = `Encrypted Tinta PQ Keystore v1 stored (root 0x${ks.public.root_hex.slice(0, 12)}…, fingerprint 0x${ks.public.fingerprint_sha256.slice(0, 12)}…).`;
@@ -1008,12 +1014,15 @@ async function unlockKeystore(password: string): Promise<void> {
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
       state.ksStatusKind = 'error';
     } else {
+      let passphraseKey: CryptoKey;
       try {
-        const decrypted = await decryptAegisPqKeystore(ks, password);
+        passphraseKey = await importAegisPqPassphraseKey(password);
+        const decrypted = await decryptAegisPqKeystore(ks, passphraseKey);
         decrypted.masterSeed.fill(0);
       } catch {
         state.unlockedKeystore = null;
         state.unlockedPassphrase = '';
+        state.unlockedPassphraseKey = null;
         state.ksStatus = 'Invalid password or corrupted keystore.';
         state.ksStatusKind = 'error';
         showToast(t('toast_error'));
@@ -1026,7 +1035,7 @@ async function unlockKeystore(password: string): Promise<void> {
           const reconciled = await reconcileKeystoreAcrossOnchainPositions({
             vault: keystoreVault,
             expectedKeystore: ks,
-            passphrase: password,
+            passphrase: passphraseKey,
             mode: state.mode,
             positions,
             requireComplete: positions.length > 0,
@@ -1035,6 +1044,7 @@ async function unlockKeystore(password: string): Promise<void> {
         } catch (reconcileErr) {
           state.unlockedKeystore = null;
           state.unlockedPassphrase = '';
+          state.unlockedPassphraseKey = null;
           state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
             reconcileErr,
             'unable to reconcile consumed leaf state'
@@ -1045,7 +1055,8 @@ async function unlockKeystore(password: string): Promise<void> {
         }
       }
       state.unlockedKeystore = active;
-      state.unlockedPassphrase = password;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = passphraseKey;
       syncLeafTrackerFromKeystore(active);
       state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${active.public.root_hex.slice(0, 12)}…, fingerprint 0x${active.public.fingerprint_sha256.slice(0, 12)}…).`;
       state.ksStatusKind = 'ok';
@@ -1054,6 +1065,7 @@ async function unlockKeystore(password: string): Promise<void> {
   } catch {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
     state.ksStatus = 'Invalid password or corrupted keystore.';
     state.ksStatusKind = 'error';
     showToast(t('toast_error'));
@@ -1142,6 +1154,7 @@ async function importKeystore(password: string): Promise<void> {
       mode: state.mode,
       positions: state.account?.positions ?? [],
     });
+    const passphraseKey = await importAegisPqPassphraseKey(password);
     const saved = await saveAegisPqKeystoreToVaultLocked({
       vault: keystoreVault,
       keystore: fresh,
@@ -1150,7 +1163,8 @@ async function importKeystore(password: string): Promise<void> {
       backupConfirmed: true,
     });
     state.unlockedKeystore = saved;
-    state.unlockedPassphrase = password;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = passphraseKey;
     syncLeafTrackerFromKeystore(saved);
     state.keystoreImportText = '';
     state.ksStatus = precheck.trailsOnchain
@@ -1171,6 +1185,7 @@ async function importKeystore(password: string): Promise<void> {
 function lockKeystore(): void {
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.vaultPassword = '';
   state.keystoreExportText = '';
   state.lastSign = null;
@@ -1213,7 +1228,8 @@ async function reserveDeviceLeaf(slot: number): Promise<void> {
     return;
   }
   const keystore = state.unlockedKeystore;
-  const passphrase = state.unlockedPassphrase;
+  const passphrase: PqPassphraseInput | null =
+    state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
   if (!keystore || !passphrase) {
     state.ksStatus =
       'Unlock the encrypted keystore before reserving a WOTS+C leaf in the vault.';
@@ -2256,7 +2272,8 @@ async function handleBuildMigrationStep1(): Promise<void> {
         }
 
         const keystore = state.unlockedKeystore;
-        const passphrase = state.unlockedPassphrase;
+        const passphrase: PqPassphraseInput | null =
+          state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
         if (!keystore || !passphrase || !keystoreVault) {
           state.migrationError = ui(
             'Разблокируйте или создайте Tinta PQ Keystore v1 перед подписью выхода из V1.',
@@ -3696,7 +3713,8 @@ async function handleSignAndBuild(): Promise<void> {
     state.signError = null;
     state.buildError = null;
     const keystore = state.unlockedKeystore;
-    const passphrase = state.unlockedPassphrase;
+    const passphrase: PqPassphraseInput | null =
+      state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
     if (!keystore || !passphrase) {
       state.signError = ui(
         'Разблокируйте или создайте Tinta PQ Keystore v1 перед подписью PQ.',
@@ -9269,7 +9287,9 @@ const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
   win: window,
   doc: document,
   hasUnlocked: () =>
-    state.unlockedKeystore !== null || state.unlockedPassphrase.length > 0,
+    state.unlockedKeystore !== null ||
+    state.unlockedPassphraseKey !== null ||
+    state.unlockedPassphrase.length > 0,
   isBusy: () => state.busy !== null,
   lock: () => {
     lockKeystore();
@@ -9279,6 +9299,7 @@ window.addEventListener('pagehide', () => {
   keystoreAutoLock.destroy();
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.unlockedPassphraseKey = null;
   state.vaultPassword = '';
   state.keystoreExportText = '';
   state.lastSign = null;
