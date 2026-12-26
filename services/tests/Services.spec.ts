@@ -7639,6 +7639,14 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
 // ============================================================
 
 describe('TMA KYT Screening Gate (OFAC / sanctions / exploit)', () => {
+  beforeEach(() => {
+    installInProcessNavigatorLocks();
+  });
+
+  afterEach(() => {
+    restoreTestNavigator();
+  });
+
   const CLEAN = `0:${'11'.repeat(32)}`;
   const CLEAN_2 = `0:${'22'.repeat(32)}`;
   const CLEAN_3 = `0:${'33'.repeat(32)}`;
