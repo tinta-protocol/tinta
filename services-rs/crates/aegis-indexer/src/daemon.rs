@@ -42,6 +42,7 @@ use aegis_core::u256::mul_div_floor_u128;
 use aegis_core::WAD;
 use async_trait::async_trait;
 use tokio::net::TcpListener;
+use url::Url;
 
 use crate::ohlcv::{
     OhlcvRuntime, OhlcvRuntimeConfig, DEFAULT_ANONYMOUS_MIN_SPACING_MS,
@@ -56,6 +57,12 @@ use crate::state::{
     PositionTelemetry, PqAccountMetadata, RegistryTelemetry, SecurityGuardsTelemetry,
     UserAccountRecord, UserPositionRecord, MAX_MARKET_COUNT,
 };
+
+/// Per-store checkpoint JSON cap for the indexer state (32 MiB). The core
+/// default 4 MiB cap is preserved for small daemons; large indexer states
+/// (accounts + history) exceed 4 MiB and now load/save under this cap with a
+/// previous-good `.bak` fallback.
+pub const INDEXER_CHECKPOINT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // ============================================================================
 // Configuration
@@ -72,6 +79,11 @@ pub struct IndexerConfig {
     pub max_consecutive_errors: u32,
     pub healthcheck_path: Option<PathBuf>,
     pub epoch_max_age_sec: u64,
+    /// When true, `/health` fails readiness (503) while the oracle epoch is
+    /// stale/missing (`INDEXER_HEALTH_REQUIRE_FRESH_ORACLE`). Default false so
+    /// testnet manual-epoch operation keeps serving while degraded fields are
+    /// still surfaced.
+    pub health_require_fresh_oracle: bool,
     pub min_gas_reserve_nano: u128,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
@@ -272,6 +284,11 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         parse_poll_interval(env, "INDEXER_POLL_INTERVAL_MS", "POLL_INTERVAL_MS", 15_000)?;
     let max_consecutive_errors = parse_u64_env(env, "MAX_CONSECUTIVE_ERRORS", 10, 1, 1_000)? as u32;
     let epoch_max_age_sec = parse_u64_env(env, "EPOCH_MAX_AGE_SEC", 120, 1, 86_400)?;
+    let health_require_fresh_oracle = parse_boolean_env(
+        env,
+        "INDEXER_HEALTH_REQUIRE_FRESH_ORACLE",
+        false,
+    )?;
     let min_gas_reserve_nano = parse_ton_to_nano_env(env, "MIN_GAS_RESERVE_TON", "0.5")?;
 
     let rpc_raw = env
@@ -294,6 +311,12 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
             ));
         }
     }
+    // Trusted-operator allowlist. The primary RPC_API_KEY is forwarded only
+    // to same-origin fallbacks (same scheme, ASCII case-insensitive host, and
+    // effective port) via `rpc_fallback_api_key`; never to cross-network or
+    // third-party hosts. Loopback HTTP URLs (localhost / 127.0.0.1 / [::1])
+    // are intentionally accepted only for trusted operator-hosted local RPC
+    // nodes.
     let rpc_fallback_endpoints = {
         let raw = env
             .get("RPC_FALLBACK_ENDPOINTS")
@@ -509,6 +532,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         max_consecutive_errors,
         healthcheck_path,
         epoch_max_age_sec,
+        health_require_fresh_oracle,
         min_gas_reserve_nano,
         rpc_endpoint,
         rpc_api_key,
@@ -2234,7 +2258,8 @@ impl IndexerDaemon {
         fetcher: Option<Arc<dyn TelemetryFetcher>>,
         dispatcher: Option<Arc<AlertDispatcher>>,
     ) -> CoreResult<Self> {
-        let store = CheckpointStore::new(config.checkpoint_path.clone());
+        let store = CheckpointStore::new(config.checkpoint_path.clone())
+            .with_max_bytes(INDEXER_CHECKPOINT_MAX_BYTES);
         let mut state = match store.load()? {
             Some(s) => {
                 validate_indexer_state(&s)?;
@@ -2369,7 +2394,11 @@ impl IndexerDaemon {
         )
         .with_kyt(self.kyt.clone())
         .with_oracle_proofs(self.oracle_proofs.clone())
-        .with_live_health(self.ticks_completed.clone(), self.ready.clone());
+        .with_live_health(self.ticks_completed.clone(), self.ready.clone())
+        .with_health_policy(
+            self.config.epoch_max_age_sec,
+            self.config.health_require_fresh_oracle,
+        );
         if let Some(ohlcv) = &self.ohlcv {
             server_state = server_state.with_ohlcv(ohlcv.clone());
         }
@@ -2674,6 +2703,34 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
     loop_result
 }
 
+/// Returns the primary `RPC_API_KEY` for a fallback endpoint only when both
+/// URLs share the exact same origin: identical scheme, ASCII case-insensitive
+/// host, and effective port. Cross-network, third-party, malformed, or
+/// missing-key cases return `None` so the primary key is never leaked.
+fn rpc_fallback_api_key(
+    primary_endpoint: &str,
+    fallback_endpoint: &str,
+    primary_api_key: Option<&str>,
+) -> Option<String> {
+    let key = primary_api_key?;
+    let primary = Url::parse(primary_endpoint).ok()?;
+    let fallback = Url::parse(fallback_endpoint).ok()?;
+    if primary.scheme() != fallback.scheme() {
+        return None;
+    }
+    let (Some(primary_host), Some(fallback_host)) = (primary.host_str(), fallback.host_str())
+    else {
+        return None;
+    };
+    if !primary_host.eq_ignore_ascii_case(fallback_host) {
+        return None;
+    }
+    if primary.port_or_known_default() != fallback.port_or_known_default() {
+        return None;
+    }
+    Some(key.to_string())
+}
+
 pub fn build_daemon_from_env(
     config: &IndexerConfig,
     env: &EnvMap,
@@ -2712,15 +2769,18 @@ pub fn build_daemon_from_env(
                     } else {
                         ToncenterApiVersion::V2
                     };
+                    let fallback_api_key = rpc_fallback_api_key(
+                        endpoint,
+                        fallback_endpoint,
+                        config.rpc_api_key.as_deref(),
+                    );
                     let fallback_cfg = match fallback_version {
-                        ToncenterApiVersion::V2 => ToncenterConfig::v2(
-                            fallback_endpoint.clone(),
-                            config.rpc_api_key.clone(),
-                        )?,
-                        ToncenterApiVersion::V3 => ToncenterConfig::v3(
-                            fallback_endpoint.clone(),
-                            config.rpc_api_key.clone(),
-                        )?,
+                        ToncenterApiVersion::V2 => {
+                            ToncenterConfig::v2(fallback_endpoint.clone(), fallback_api_key)?
+                        }
+                        ToncenterApiVersion::V3 => {
+                            ToncenterConfig::v3(fallback_endpoint.clone(), fallback_api_key)?
+                        }
                     };
                     fallbacks.push(ToncenterTransport::new(http.clone(), fallback_cfg));
                 }
@@ -2805,6 +2865,7 @@ mod tests {
             max_consecutive_errors: 10,
             healthcheck_path: None,
             epoch_max_age_sec: 120,
+            health_require_fresh_oracle: false,
             min_gas_reserve_nano: 500_000_000,
             rpc_endpoint: None,
             rpc_api_key: None,
@@ -2836,6 +2897,100 @@ mod tests {
             ohlcv_toncenter_api_key: None,
             ohlcv_seed_history: true,
         }
+    }
+
+    #[test]
+    fn rpc_fallback_api_key_is_scoped_to_same_origin() {
+        let key = Some("secret-rpc-key");
+
+        // Same-origin v2 -> v3 failover keeps the key.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "https://toncenter.com/api/v3/jsonRPC",
+                key
+            ),
+            Some("secret-rpc-key".to_string())
+        );
+        // Host comparison is ASCII case-insensitive.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://TONCENTER.COM/api/v2/jsonRPC",
+                "https://toncenter.com/api/v3/jsonRPC",
+                key
+            ),
+            Some("secret-rpc-key".to_string())
+        );
+        // Cross-network host (testnet vs mainnet) must not receive the key.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://testnet.toncenter.com/api/v2/jsonRPC",
+                "https://toncenter.com/api/v3/jsonRPC",
+                key
+            ),
+            None
+        );
+        // Third-party fallback host must not receive the key.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "https://rpc.thirdparty.example/api/v2/jsonRPC",
+                key
+            ),
+            None
+        );
+        // Port mismatch must not receive the key.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "https://toncenter.com:8443/api/v3/jsonRPC",
+                key
+            ),
+            None
+        );
+        // Scheme mismatch must not receive the key.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "http://toncenter.com/api/v3/jsonRPC",
+                key
+            ),
+            None
+        );
+        // Same-origin loopback HTTP (trusted operator local node) keeps it.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "http://127.0.0.1:8080/api/v2/jsonRPC",
+                "http://127.0.0.1:8080/api/v3/jsonRPC",
+                key
+            ),
+            Some("secret-rpc-key".to_string())
+        );
+        // Missing key or unparsable URL yields None.
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "https://toncenter.com/api/v3/jsonRPC",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            rpc_fallback_api_key(
+                "not-a-url",
+                "https://toncenter.com/api/v3/jsonRPC",
+                key
+            ),
+            None
+        );
+        assert_eq!(
+            rpc_fallback_api_key(
+                "https://toncenter.com/api/v2/jsonRPC",
+                "not-a-url",
+                key
+            ),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2947,6 +3102,14 @@ mod tests {
         assert!(cfg.rpc_endpoint.is_none());
         assert_eq!(cfg.cors_origins, vec!["https://aegis-api.example.com"]);
         assert_eq!(cfg.rate_limit_burst, 60.0);
+        assert!(!cfg.health_require_fresh_oracle);
+        // Strict oracle-freshness gate is configurable.
+        let mut strict_json = env.clone();
+        strict_json.insert(
+            "INDEXER_HEALTH_REQUIRE_FRESH_ORACLE".to_string(),
+            "true".to_string(),
+        );
+        assert!(load_indexer_config(&strict_json).unwrap().health_require_fresh_oracle);
     }
 
     #[test]
@@ -4001,6 +4164,13 @@ mod tests {
         assert_eq!(body["kytProvider"], "local_denylist");
         assert_eq!(body["kytDenylistEntries"], 0);
         assert_eq!(body["kytReady"], false);
+        assert_eq!(body["degraded"], true);
+        assert_eq!(body["oracleFresh"], false);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "kyt_not_ready"));
         daemon.run_tick(1_700_000_000).await.unwrap();
         let resp = router
             .oneshot(
@@ -4011,14 +4181,23 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        // KYT is enabled + fail-closed with an empty denylist, so readiness
+        // stays 503 even after the first tick (M5 enforcement).
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["status"], "ok");
-        assert_eq!(body["ready"], true);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["ready"], false);
         assert_eq!(body["ticksCompleted"], 1);
+        assert_eq!(body["kytReady"], false);
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "kyt_not_ready"));
         // Demo seed only when explicitly enabled.
         let mut demo_cfg = base_config(&dir.path().join("demo"));
         demo_cfg.demo_seed = true;

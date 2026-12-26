@@ -61,7 +61,8 @@ pub use ton::payloads::{
     build_claim_refund_body, build_jetton_transfer_body, build_liquidate_forward_payload,
     build_oracle_update_epoch, build_oracle_update_epoch_body,
     compute_oracle_epoch_payload_hash, compute_oracle_epoch_payload_hash_with_inline_pools,
-    BuiltOracleEpochUpdate, OracleEpochUpdateParams, QuorumSigEntry, MIN_OP_GAS_LIQ,
+    min_oracle_update_gas, BuiltOracleEpochUpdate, OracleEpochUpdateParams, QuorumSigEntry,
+    MIN_OP_GAS_CLAIM, MIN_OP_GAS_LIQ, MIN_OP_GAS_ORACLE_BASE, MIN_OP_GAS_WOTS_PER_SIG,
     OP_JETTON_TRANSFER, OP_ORACLE_UPDATE_EPOCH, OP_POOL_CLAIM_REFUND, OP_WTON_WRAP,
     SUBOP_LIQUIDATE,
 };

@@ -61,6 +61,7 @@ import {
   EncryptedKeystoreVault,
   KEYSTORE_STORAGE_KEY,
   decryptAegisPqKeystore,
+  exportAegisPqKeystoreFromVaultLocked,
   exportAegisPqKeystoreJson,
   extractCommittedKeystoreFromError,
   generateAegisPqKeystore,
@@ -69,8 +70,11 @@ import {
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
+  saveAegisPqKeystoreToVaultLocked,
+  setAegisPqKeystoreBackupConfirmedLocked,
   signWithAegisPqKeystoreFromVault,
   StaleKeystoreError,
+  withAegisKeystoreLock,
   verifyAegisPqSignature,
   FourSlotLeafTracker,
   AegisPqKeystoreVault,
@@ -80,6 +84,7 @@ import { sanitizeAmountInput } from '../sanitize';
 import {
   TX_ACTIONS,
   TX_ACTION_LABELS,
+  computeAutoShareWithdrawMinAssetsOut,
   convertAssetsToShares,
   getTxMarketConfig,
   isPlaceholderAddress,
@@ -133,7 +138,14 @@ import {
   safeBigIntString,
   statusLine,
   textInput,
+  validateOracleProofFreshness,
+  type TradeViewContext,
 } from './tradeView';
+import {
+  precheckRestoredKeystoreAgainstOnchain,
+  reconcileKeystoreAcrossOnchainPositions,
+  reconcileKeystoreForOnchainPosition,
+} from './pqOnchainGate';
 
 declare const __VITE_ENABLE_DEV_MODE__: string | undefined;
 
@@ -285,6 +297,7 @@ export interface SettingsPanelState {
   recoveryRestoreInput?: string;
   recoveryRestoreError?: string | null;
   recoveryKeystoreJson?: string | null;
+  pqModalOpen?: boolean;
 }
 
 export interface SettingsPanelsContext {
@@ -1616,12 +1629,14 @@ export async function actionCreateEncryptedKeystore(
     ctx.rerender();
     return;
   }
-  let storedExists = state.hasStoredKeystore;
+  let existingBefore: AegisPqKeystoreV1 | null = null;
   try {
-    if (ctx.keystoreVault.loadKeystore() !== null) storedExists = true;
+    existingBefore = ctx.keystoreVault.loadKeystore();
   } catch {
-    storedExists = true;
+    existingBefore = null;
   }
+  let storedExists = existingBefore !== null || state.hasStoredKeystore;
+  if (existingBefore !== null) storedExists = true;
   if (storedExists && state.confirmOverwriteKeystore !== true) {
     state.hasStoredKeystore = true;
     state.confirmOverwriteKeystore = true;
@@ -1633,14 +1648,23 @@ export async function actionCreateEncryptedKeystore(
     ctx.rerender();
     return;
   }
+  const overwriteConfirmed = state.confirmOverwriteKeystore === true;
   state.confirmOverwriteKeystore = false;
   state.busy = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatus = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatusKind = 'info';
   ctx.rerender();
   try {
-    const ks = await generateAegisPqKeystore({ height: 12, passphrase: password });
-    ctx.keystoreVault.saveKeystore(ks);
+    const generated = await generateAegisPqKeystore({ height: 12, passphrase: password });
+    const ks = await saveAegisPqKeystoreToVaultLocked({
+      vault: ctx.keystoreVault,
+      keystore: generated,
+      expectedKeystore: existingBefore,
+      allowReplace: overwriteConfirmed,
+      // New key creation always requires explicit recovery-backup confirmation,
+      // persisted across reloads until the mandatory backup gate is completed.
+      backupConfirmed: false,
+    });
     state.hasStoredKeystore = true;
     state.unlockedKeystore = ks;
     state.unlockedPassphrase = password;
@@ -1698,18 +1722,57 @@ export async function actionUnlockKeystore(
   state.busy = 'Unlocking encrypted keystore…';
   ctx.rerender();
   try {
-    const ks = ctx.keystoreVault.loadKeystore();
+    let ks: AegisPqKeystoreV1 | null = null;
+    try {
+      ks = await withAegisKeystoreLock(async () => ctx.keystoreVault!.loadKeystore());
+    } catch {
+      ks = null;
+    }
     if (!ks) {
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
       state.ksStatusKind = 'error';
     } else {
-      const decrypted = await decryptAegisPqKeystore(ks, password);
-      decrypted.masterSeed.fill(0);
+      try {
+        const decrypted = await decryptAegisPqKeystore(ks, password);
+        decrypted.masterSeed.fill(0);
+      } catch {
+        state.unlockedKeystore = null;
+        state.unlockedPassphrase = '';
+        state.ksStatus = 'Invalid password or corrupted keystore.';
+        state.ksStatusKind = 'error';
+        ctx.showToast(ctx.t('toast_error'));
+        return;
+      }
+      let active = ks;
+      if (state.mode !== 'demo') {
+        const positions = state.account?.positions ?? [];
+        try {
+          const reconciled = await reconcileKeystoreAcrossOnchainPositions({
+            vault: ctx.keystoreVault,
+            expectedKeystore: ks,
+            passphrase: password,
+            mode: state.mode,
+            positions,
+            requireComplete: positions.length > 0,
+          });
+          active = reconciled.keystore;
+        } catch (reconcileErr) {
+          state.unlockedKeystore = null;
+          state.unlockedPassphrase = '';
+          state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
+            reconcileErr,
+            'unable to reconcile consumed leaf state'
+          )}`;
+          state.ksStatusKind = 'error';
+          ctx.showToast(ctx.t('toast_error'));
+          return;
+        }
+      }
       state.hasStoredKeystore = true;
-      state.unlockedKeystore = ks;
+      state.unlockedKeystore = active;
       state.unlockedPassphrase = password;
-      ctx.syncLeafTrackerFromKeystore(ks);
-      state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${ks.public.root_hex.slice(0, 12)}…, fingerprint 0x${ks.public.fingerprint_sha256.slice(0, 12)}…).`;
+      ctx.syncLeafTrackerFromKeystore(active);
+      state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${active.public.root_hex.slice(0, 12)}…, fingerprint 0x${active.public.fingerprint_sha256.slice(0, 12)}…).`;
       state.ksStatusKind = 'ok';
       ctx.showToast(ctx.t('toast_keystore_unlocked'));
     }
@@ -1730,6 +1793,12 @@ export async function actionExportKeystore(
   password: string
 ): Promise<void> {
   const { state } = ctx;
+  if (!ctx.keystoreVault) {
+    state.ksStatus = 'Persistent local storage is unavailable.';
+    state.ksStatusKind = 'error';
+    ctx.rerender();
+    return;
+  }
   if (!state.unlockedKeystore) {
     state.ksStatus = 'Unlock or create a keystore before exporting.';
     state.ksStatusKind = 'error';
@@ -1739,10 +1808,28 @@ export async function actionExportKeystore(
   state.busy = 'Re-encrypting keystore with fresh salt/IV…';
   ctx.rerender();
   try {
-    const fresh = await reencryptAegisPqKeystore(state.unlockedKeystore, password);
-    ctx.keystoreVault?.saveKeystore(fresh);
-    state.unlockedKeystore = fresh;
-    state.keystoreExportText = exportAegisPqKeystoreJson(fresh);
+    const exported = await exportAegisPqKeystoreFromVaultLocked({
+      vault: ctx.keystoreVault,
+      passphrase: password,
+      fallbackKeystore: state.unlockedKeystore,
+      onKeystoreLocked: (latest) => {
+        state.unlockedKeystore = latest;
+        ctx.syncLeafTrackerFromKeystore(latest);
+      },
+    });
+    // Export is read-only: storage keeps the latest advanced slot counters.
+    state.unlockedKeystore = exported.keystore;
+    ctx.syncLeafTrackerFromKeystore(exported.keystore);
+    state.keystoreExportText = exported.json;
+    try {
+      await setAegisPqKeystoreBackupConfirmedLocked({
+        vault: ctx.keystoreVault,
+        keystore: exported.keystore,
+        confirmed: true,
+      });
+    } catch {
+      // Export succeeded; if confirmation cannot be persisted, signing remains fail-closed.
+    }
     state.ksStatus = 'Exported Tinta PQ Keystore v1 JSON (fresh salt/IV; ciphertext only).';
     state.ksStatusKind = 'ok';
     ctx.showToast(ctx.t('toast_keystore_exported'));
@@ -1767,12 +1854,14 @@ export async function actionImportKeystore(
     ctx.rerender();
     return;
   }
-  let storedExists = state.hasStoredKeystore;
+  let existingBefore: AegisPqKeystoreV1 | null = null;
   try {
-    if (ctx.keystoreVault.loadKeystore() !== null) storedExists = true;
+    existingBefore = ctx.keystoreVault.loadKeystore();
   } catch {
-    storedExists = true;
+    existingBefore = null;
   }
+  let storedExists = existingBefore !== null || state.hasStoredKeystore;
+  if (existingBefore !== null) storedExists = true;
   if (storedExists && state.confirmOverwriteImport !== true) {
     state.hasStoredKeystore = true;
     state.confirmOverwriteImport = true;
@@ -1784,6 +1873,7 @@ export async function actionImportKeystore(
     ctx.rerender();
     return;
   }
+  const overwriteConfirmed = state.confirmOverwriteImport === true;
   state.confirmOverwriteImport = false;
   state.busy = 'Importing and re-encrypting keystore…';
   ctx.rerender();
@@ -1795,11 +1885,33 @@ export async function actionImportKeystore(
     } finally {
       decrypted.masterSeed.fill(0);
     }
-    ctx.keystoreVault.saveKeystore(fresh);
+    const precheck = await precheckRestoredKeystoreAgainstOnchain({
+      keystore: fresh,
+      mode: state.mode,
+      positions: state.account?.positions ?? [],
+    });
+    let saved = await saveAegisPqKeystoreToVaultLocked({
+      vault: ctx.keystoreVault,
+      keystore: fresh,
+      expectedKeystore: existingBefore,
+      allowReplace: overwriteConfirmed,
+      backupConfirmed: true,
+    });
+    if (precheck.trailsOnchain && state.mode !== 'demo') {
+      const reconciled = await reconcileKeystoreAcrossOnchainPositions({
+        vault: ctx.keystoreVault,
+        expectedKeystore: saved,
+        passphrase: password,
+        mode: state.mode,
+        positions: state.account?.positions ?? [],
+        requireComplete: true,
+      });
+      saved = reconciled.keystore;
+    }
     state.hasStoredKeystore = true;
-    state.unlockedKeystore = fresh;
+    state.unlockedKeystore = saved;
     state.unlockedPassphrase = password;
-    ctx.syncLeafTrackerFromKeystore(fresh);
+    ctx.syncLeafTrackerFromKeystore(saved);
     state.keystoreImportText = '';
     state.ksStatus = 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
     state.ksStatusKind = 'ok';
@@ -2107,6 +2219,19 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
   }
   const recipientRaw = state.recipientInput.trim() || owner;
   const actors = [owner, recipientRaw];
+  const migrationDraftSnapshot = {
+    marketId: market.marketId,
+    asset,
+    amount: state.migrationStep1Amount,
+    recipient: state.recipientInput,
+    owner,
+  };
+  const migrationDraftStillMatches = (): boolean =>
+    ctx.walletAddressRaw() === migrationDraftSnapshot.owner &&
+    state.migrationStep1Asset === migrationDraftSnapshot.asset &&
+    state.migrationStep1Amount === migrationDraftSnapshot.amount &&
+    state.recipientInput === migrationDraftSnapshot.recipient &&
+    currentUpgradeMarketRawFor(ctx)?.marketId === migrationDraftSnapshot.marketId;
   state.busy = ctx.tr('Проверка KYT…', 'KYT screening…');
   ctx.rerender();
   try {
@@ -2114,7 +2239,23 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
       actors,
       ctx.tr('миграция V1→V2', 'V1→V2 migration'),
       async () => {
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         if (ctx.walletAddressRaw() && !state.account) await ctx.fetchAccount();
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         const positions = state.account?.positions ?? [];
         const record = selectV1MigrationPosition(positions, market.marketId, verified.v1PoolAddr);
         const v1UserPos = resolveV1UserPositionAddressFor(
@@ -2137,20 +2278,20 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
         }
 
         let shares = parsed;
+        let v1TotalAssets = 0n;
+        let v1TotalShares = 0n;
         if (asset !== 'repay') {
-          let totalAssets = 0n;
-          let totalShares = 0n;
           if (record) {
             if (asset === 'col') {
-              totalAssets = parseIndexedUnits(record.colAmount, colDecimals);
-              totalShares = parseShareString(record.colShares) ?? 0n;
+              v1TotalAssets = parseIndexedUnits(record.colAmount, colDecimals);
+              v1TotalShares = parseShareString(record.colShares) ?? 0n;
             } else {
-              totalAssets = parseIndexedUnits(record.supAmount, loanDecimals);
-              totalShares = parseShareString(record.supplyShares) ?? 0n;
+              v1TotalAssets = parseIndexedUnits(record.supAmount, loanDecimals);
+              v1TotalShares = parseShareString(record.supplyShares) ?? 0n;
             }
           }
-          if (totalAssets > 0n && totalShares > 0n) {
-            shares = convertMigrationAssetsToShares(parsed, totalAssets, totalShares);
+          if (v1TotalAssets > 0n && v1TotalShares > 0n) {
+            shares = convertMigrationAssetsToShares(parsed, v1TotalAssets, v1TotalShares);
           } else if (!liveMode) {
             shares = convertAssetsToShares(parsed, 0n, 0n);
           } else {
@@ -2165,6 +2306,9 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
         }
 
         const hasDebt = asset === 'col' && positionHasDebt(record, loanDecimals);
+        const marketTelemetry = state.marketsResp?.markets.find(
+          (m) => m.marketId === market.marketId
+        );
         let proofCell: OracleDualProof['dualProofCell'] | null = null;
         if (asset === 'col' && hasDebt) {
           const proofResult = await ctx.fetchOracleProofIfNeeded(
@@ -2176,6 +2320,19 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             state.migrationError =
               proofResult.error ??
               'Oracle dual proof is required for V1 collateral exit with debt.';
+            return;
+          }
+          const freshnessError = validateOracleProofFreshness(
+            { state, tr: ctx.tr } as unknown as TradeViewContext,
+            marketTelemetry ?? ({} as MarketTelemetry),
+            proofResult.proof,
+            'withdraw_col',
+            true,
+            Math.floor(Date.now() / 1000)
+          );
+          if (freshnessError) {
+            state.migrationError = freshnessError;
+            state.migrationStep1 = null;
             return;
           }
           proofCell = proofResult.proof.dualProofCell;
@@ -2216,21 +2373,69 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             'Unlock or create a Tinta PQ Keystore v1 before signing the V1 migration exit.';
           return;
         }
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         const slot = state.selectedSlot;
-        const height = keystore.public.height;
+        const networkId = ctx.currentNetworkId();
+        let workingKeystore = keystore;
+        if (liveMode) {
+          try {
+            const reconciled = await reconcileKeystoreForOnchainPosition({
+              vault: ctx.keystoreVault,
+              expectedKeystore: workingKeystore,
+              passphrase,
+              mode: state.mode,
+              network: networkId === -3 ? 'testnet' : 'mainnet',
+              positionAddress: v1UserPos ?? '',
+            });
+            workingKeystore = reconciled.keystore;
+            if (reconciled.updated) {
+              state.unlockedKeystore = reconciled.keystore;
+              ctx.syncLeafTrackerFromKeystore(reconciled.keystore);
+            }
+          } catch (err) {
+            state.migrationStep1 = null;
+            state.migrationError = errorMessage(
+              err,
+              'On-chain PQ slot reconciliation failed before migration signing'
+            );
+            return;
+          }
+        }
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
+        const height = workingKeystore.public.height;
         const capacity = 1 << (height - 2);
-        const slotInfo = keystore.public.slots[slot];
+        const slotInfo = workingKeystore.public.slots[slot];
         if (!slotInfo || slotInfo.next_leaf >= capacity) {
           state.migrationError = `Device slot ${slot} is exhausted; rotate or choose another slot.`;
           return;
         }
         const leafIdx = slot * capacity + slotInfo.next_leaf;
         const validUntil = Math.floor(Date.now() / 1000) + 600;
-        const networkId = ctx.currentNetworkId();
         const action = asset === 'col' ? 'withdraw_col' : 'withdraw_sup';
-        const marketTelemetry = state.marketsResp?.markets.find(
-          (m) => m.marketId === market.marketId
-        );
+        const migrationMinAssetsOut =
+          v1TotalAssets > 0n && v1TotalShares > 0n
+            ? computeAutoShareWithdrawMinAssetsOut(
+                shares,
+                asset === 'col'
+                  ? { cTotal: v1TotalAssets.toString(), cShares: v1TotalShares.toString() }
+                  : { sTotal: v1TotalAssets.toString(), sShares: v1TotalShares.toString() },
+                asset === 'col'
+              )
+            : 0n;
         const preErr = validateActionPreSign({
           marketId: market.marketId,
           action,
@@ -2269,12 +2474,12 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             demoMode: !liveMode,
             liveMode,
             kytAllowed: true,
-            minAssetsOut: 0n,
+            minAssetsOut: migrationMinAssetsOut,
             leafIdx,
             validUntil,
             oracleDualProof: proofCell ?? null,
             networkId,
-            signatureHeight: keystore.public.height,
+            signatureHeight: workingKeystore.public.height,
             ...(v1UserPos ? { v1UserPositionAddress: v1UserPos } : {}),
             preview: true,
           };
@@ -2290,7 +2495,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           );
           const result = await signWithAegisPqKeystoreFromVault({
             vault: ctx.keystoreVault,
-            expectedKeystore: keystore,
+            expectedKeystore: workingKeystore,
             passphrase,
             slot,
             validUntil,
@@ -2426,6 +2631,19 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
   }
   const recipientRaw = state.recipientInput.trim() || owner;
   const actors = [owner, recipientRaw];
+  const migrationDraftSnapshot = {
+    marketId: market.marketId,
+    asset,
+    amount: state.migrationStep2Amount,
+    recipient: state.recipientInput,
+    owner,
+  };
+  const migrationDraftStillMatches = (): boolean =>
+    ctx.walletAddressRaw() === migrationDraftSnapshot.owner &&
+    state.migrationStep2Asset === migrationDraftSnapshot.asset &&
+    state.migrationStep2Amount === migrationDraftSnapshot.amount &&
+    state.recipientInput === migrationDraftSnapshot.recipient &&
+    currentUpgradeMarketRawFor(ctx)?.marketId === migrationDraftSnapshot.marketId;
   state.busy = ctx.tr('Проверка KYT…', 'KYT screening…');
   ctx.rerender();
   try {
@@ -2433,6 +2651,14 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
       actors,
       ctx.tr('миграция V1→V2', 'V1→V2 migration'),
       () => {
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep2 = null;
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         try {
           const jettonMeta = migrationJettonMetadataFor(ctx, market.marketId, asset === 'col');
           const explicitJetton = state.userJettonWalletAddressInput.trim();
@@ -3507,6 +3733,7 @@ function isTypingInFormControlLocal(): boolean {
 
 function shouldSkipLivePollFor(ctx: SettingsPanelsContext): boolean {
   if (typeof document !== 'undefined' && document.hidden) return true;
+  if (ctx.state.pqModalOpen === true || ctx.state.recoveryModalOpen === true) return true;
   if (ctx.state.busy) return true;
   if (isTypingInFormControlLocal()) return true;
   return false;

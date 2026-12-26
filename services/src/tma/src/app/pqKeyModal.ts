@@ -352,16 +352,44 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     )
   );
 
-  const submit = (): void => {
-    if (props.busy) return;
-    props.onCreate(input.value);
-  };
+  const mismatch = el(
+    'p',
+    'pq-modal-inline-error',
+    tr('Пароли не совпадают', 'Passwords do not match')
+  );
+  mismatch.id = 'pqKeyCreatePasswordMismatch';
+  mismatch.setAttribute('role', 'alert');
+  mismatch.hidden = true;
+  let submit: () => void = () => undefined;
   const input = buildPasswordInput(tr, {
     id: 'pqKeyCreatePassword',
     placeholder: tr('Минимум 8 символов', 'Min. 8 characters'),
     autocomplete: 'new-password',
     busy: props.busy,
-    onSubmit: submit,
+    onSubmit: () => submit(),
+  });
+  const confirmInput = buildPasswordInput(tr, {
+    id: 'pqKeyCreatePasswordConfirm',
+    placeholder: tr('Повторите пароль', 'Confirm password'),
+    autocomplete: 'new-password',
+    busy: props.busy,
+    onSubmit: () => submit(),
+  });
+  submit = (): void => {
+    if (props.busy) return;
+    if (input.value !== confirmInput.value) {
+      mismatch.hidden = false;
+      if (typeof confirmInput.focus === 'function') confirmInput.focus();
+      return;
+    }
+    mismatch.hidden = true;
+    props.onCreate(input.value);
+  };
+  input.addEventListener('input', () => {
+    mismatch.hidden = true;
+  });
+  confirmInput.addEventListener('input', () => {
+    mismatch.hidden = true;
   });
   const cta = button(
     tr('Создать ключ', 'Create key'),
@@ -370,7 +398,7 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   );
   cta.disabled = props.busy;
   cta.addEventListener('click', submit);
-  body.append(input, cta);
+  body.append(input, confirmInput, mismatch, cta);
 
   const status = buildStatusArea(props, tr);
   if (status) body.append(status);

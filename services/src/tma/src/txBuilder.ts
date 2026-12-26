@@ -999,6 +999,10 @@ export interface ActionPreSignContext {
   nowSec?: number;
   /** Emergency exit side: false = supply side (blocked while insolvent/halted). */
   exitIsCol?: boolean;
+  /** Optional freshness verdict from the caller's live/oracle price guard. */
+  pricesFresh?: boolean;
+  /** Optional stale/unavailable price guard error; fails closed before leaf commit. */
+  priceGuardError?: string | null;
   market: {
     paused?: boolean;
     haltedInsolvent?: boolean;
@@ -1057,6 +1061,16 @@ export function validateActionPreSign(ctx: ActionPreSignContext): string | null 
     }
   }
 
+  const priceDependent =
+    ctx.action === 'borrow' ||
+    (ctx.action === 'withdraw_col' && ctx.hasDebt === true);
+  if (priceDependent) {
+    if (ctx.priceGuardError) return ctx.priceGuardError;
+    if (ctx.pricesFresh === false) {
+      return 'Live and indexer oracle prices are unavailable or stale; refusing to sign without a fresh health-factor price check.';
+    }
+  }
+
   if (ctx.market) {
     if (ctx.action === 'borrow') {
       if (ctx.market.paused) return 'Market is paused; borrow would be NACKed.';
@@ -1107,6 +1121,67 @@ export function convertAssetsToShares(
 ): bigint {
   if (assets <= 0n) return 0n;
   return toSharesFloor(assets, totalAssets, totalShares);
+}
+
+/** Default automatic slippage guard buffer when production users leave the
+ *  advanced guard input at 0/empty (2% = 200 bps). */
+export const DEFAULT_SLIPPAGE_GUARD_BPS = 200;
+
+function parseGuardPoolInt(raw: unknown): bigint | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed) || trimmed.length > 80) return null;
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function ceilBpsBuffer(amount: bigint, bps: number = DEFAULT_SLIPPAGE_GUARD_BPS): bigint {
+  if (amount <= 0n) return 0n;
+  const b = BigInt(Math.max(0, Math.trunc(bps)));
+  return (amount * b + 9_999n) / 10_000n;
+}
+
+/**
+ * Safe automatic borrow slippage guard (`maxDebtShares`) computed from live
+ * market borrow ledger totals plus a conservative 2% buffer. Returns 0n only
+ * for non-positive amounts.
+ */
+export function computeAutoBorrowMaxDebtShares(
+  amount: bigint,
+  market: { bTotal?: string; bShares?: string }
+): bigint {
+  if (typeof amount !== 'bigint' || amount <= 0n) return 0n;
+  const bTotal = parseGuardPoolInt(market?.bTotal) ?? 0n;
+  const explicitShares = parseGuardPoolInt(market?.bShares);
+  const bShares =
+    explicitShares !== null && explicitShares > 0n
+      ? explicitShares
+      : bTotal > 0n
+        ? bTotal * VIRTUAL_SHARES
+        : 0n;
+  const expectedShares = toSharesCeil(amount, bTotal, bShares);
+  if (expectedShares <= 0n) return 0n;
+  return expectedShares + ceilBpsBuffer(expectedShares);
+}
+
+/**
+ * Safe automatic share-withdraw slippage guard (`minAssetsOut`) computed from
+ * live pool share totals minus a conservative 2% buffer.
+ */
+export function computeAutoShareWithdrawMinAssetsOut(
+  shares: bigint,
+  market: { cTotal?: string; cShares?: string; sTotal?: string; sShares?: string },
+  isCol: boolean
+): bigint {
+  if (typeof shares !== 'bigint' || shares <= 0n) return 0n;
+  const totals = resolveMarketShareTotals(market, isCol);
+  const expectedAssets = toAssetsFloor(shares, totals.totalAssets, totals.totalShares);
+  if (expectedAssets <= 0n) return 0n;
+  const buffer = ceilBpsBuffer(expectedAssets);
+  return expectedAssets > buffer ? expectedAssets - buffer : 0n;
 }
 
 /** Extracts live pool share totals (fallback 1e6 synthetic scale only when the
@@ -1481,9 +1556,20 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     leafIdxOut = leafIdx;
     validUntilOut = validUntil;
 
+    if (requiresPqSignature && !isPreview && !params.signature) {
+      // Preserve amount/share range validation precedence for malformed calls.
+      if (action === 'borrow') {
+        assertUint(params.amount, 'amount', { min: 1n });
+      } else {
+        assertUint(params.shares ?? params.amount, 'shares', { min: 1n });
+      }
+      throw new RangeError(
+        'signature is required for non-preview PQ actions (pass preview: true for an unsigned preview)'
+      );
+    }
     const signature = isPreview
       ? buildPlaceholderSignature(height)
-      : (params.signature ?? buildPlaceholderSignature(height));
+      : (params.signature as WotsSignatureInput);
     if (
       !isPreview &&
       params.signature &&

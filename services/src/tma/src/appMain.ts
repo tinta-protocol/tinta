@@ -6,8 +6,13 @@ import { buildBrandLogoImg, buildTokenIcon } from './tokenIcons';
 import { type PoolChartLineStyle } from './poolChart';
 import {
   AEGIS_KEYSTORE_STORAGE_KEY, AegisPqKeystoreV1, AegisWasmLike,
-  exportAegisPqKeystoreJson, setDefaultAegisWasmLoader,
+  clearAegisPqKeystoreVaultLocked,
+  exportAegisPqKeystoreJson, saveAegisPqKeystoreToVaultLocked,
+  setAegisPqKeystoreBackupConfirmedLocked, setDefaultAegisWasmLoader,
+  validateAegisPqKeystore,
 } from './pqKeystore';
+import { precheckRestoredKeystoreAgainstOnchain } from './app/pqOnchainGate';
+import { createKeystoreAutoLock, type KeystoreAutoLockController } from './app/keystoreAutoLock';
 import { loadAegisWasm } from './wasm/aegisWasm';
 import {
   createIndexerClient, DEMO_ADDRESS, DemoIndexerClient, IndexerApiError, MAX_MARKET_ID,
@@ -210,6 +215,7 @@ interface AppState {
   recoverySavedMethod: 'none' | 'file' | 'code'; recoveryConfirmed: boolean;
   recoveryCodeRevealed: boolean; recoveryRestoreInput: string;
   recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
+  confirmOverwriteRestore: boolean;
   pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
   accountNotice: string | null;
   pendingTradeTx: {
@@ -495,7 +501,7 @@ const state: AppState = {
   swap: createSwapViewState(),
   recoveryModalOpen: false, recoveryModalMode: 'backup', recoverySavedMethod: 'none',
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
-  recoveryRestoreError: null, recoveryKeystoreJson: null,
+  recoveryRestoreError: null, recoveryKeystoreJson: null, confirmOverwriteRestore: false,
   pqModalOpen: false, pqModalError: null, pqModalNotice: null,
   accountNotice: null, pendingTradeTx: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
@@ -840,7 +846,8 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
       prev.ton !== next.ton ||
       prev.usdt !== next.usdt ||
       prev.tston !== next.tston ||
-      prev.ston !== next.ston;
+      prev.ston !== next.ston ||
+      Boolean(prev.jettonsUnavailable) !== Boolean(next.jettonsUnavailable);
     state.walletBalances = next;
     return changed;
   }
@@ -857,7 +864,8 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
     previous.ton === balances.ton &&
     previous.usdt === balances.usdt &&
     previous.tston === balances.tston &&
-    previous.ston === balances.ston
+    previous.ston === balances.ston &&
+    Boolean(previous.jettonsUnavailable) === Boolean(balances.jettonsUnavailable)
   ) {
     return false;
   }
@@ -949,6 +957,7 @@ function openRecoveryModal(mode: RecoveryModalMode): void {
   state.recoveryCodeRevealed = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
+  state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = readStoredKeystoreJson();
   state.recoveryModalOpen = true;
   state.walletMenuOpen = false;
@@ -963,6 +972,7 @@ function openMandatoryRecoveryBackup(keystoreJson: string): void {
   state.recoveryCodeRevealed = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
+  state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = keystoreJson || readStoredKeystoreJson();
   state.recoveryModalOpen = true;
   state.walletMenuOpen = false;
@@ -971,14 +981,29 @@ function openMandatoryRecoveryBackup(keystoreJson: string): void {
 
 function closeRecoveryModal(): void {
   if (!state.recoveryModalOpen) return;
-  if (state.recoveryModalMode === 'mandatory-backup') {
+  const wasMandatory = state.recoveryModalMode === 'mandatory-backup';
+  if (wasMandatory) {
     if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
   }
   state.recoveryModalOpen = false;
   state.recoveryRestoreError = null;
   state.recoveryCodeRevealed = false;
+  state.confirmOverwriteRestore = false;
+  if (wasMandatory && keystoreVault) {
+    const current = state.unlockedKeystore ?? readStoredKeystoreSafe();
+    if (current) {
+      // Persist the explicit backup confirmation across reloads via the
+      // cross-tab lock (queued before any subsequent sign request).
+      void setAegisPqKeystoreBackupConfirmedLocked({
+        vault: keystoreVault,
+        keystore: current,
+        confirmed: true,
+      }).catch(() => undefined);
+    }
+  }
   pendingFocusId = 'navWalletCta';
   render();
+  flushDeferredModalRefresh();
 }
 
 function downloadRecoveryKeystoreFile(): void {
@@ -1039,11 +1064,19 @@ async function copyRecoveryKeystoreCode(): Promise<void> {
 function importKeystoreJson(keystoreJson: string): AegisPqKeystoreV1 {
   if (!keystoreVault) throw new Error('Persistent keystore vault is unavailable');
   const parsed: unknown = JSON.parse(keystoreJson);
-  return keystoreVault.saveKeystore(parsed);
+  return validateAegisPqKeystore(parsed);
 }
 
-function submitRecoveryRestore(): void {
+async function submitRecoveryRestore(): Promise<void> {
   if (state.busy) return;
+  if (!keystoreVault) {
+    state.recoveryRestoreError = tr(
+      'Локальное хранилище недоступно.',
+      'Persistent local storage is unavailable.'
+    );
+    render();
+    return;
+  }
   const decoded = decodeRecoveryCode(state.recoveryRestoreInput);
   if (decoded === null) {
     state.recoveryRestoreError = tr(
@@ -1053,8 +1086,70 @@ function submitRecoveryRestore(): void {
     render();
     return;
   }
+  let existing: AegisPqKeystoreV1 | null = null;
+  let hasStored = false;
   try {
-    const restored = importKeystoreJson(decoded);
+    existing = keystoreVault.loadKeystore();
+    hasStored = existing !== null;
+  } catch {
+    hasStored = true;
+  }
+  if (!hasStored) {
+    try {
+      const raw = keystoreVault.backingStorage().getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+      hasStored = typeof raw === 'string' && raw.trim().length > 0;
+    } catch {
+      hasStored = false;
+    }
+  }
+  if (hasStored && state.confirmOverwriteRestore !== true) {
+    state.confirmOverwriteRestore = true;
+    state.recoveryRestoreError = tr(
+      'В локальном хранилище уже есть PQ-keystore. Нажмите «Восстановить ключ» ещё раз, чтобы подтвердить его перезапись.',
+      'A stored PQ keystore already exists. Press “Restore key” again to confirm overwriting it.'
+    );
+    render();
+    return;
+  }
+  state.confirmOverwriteRestore = false;
+  let restoredCandidate: AegisPqKeystoreV1;
+  try {
+    restoredCandidate = importKeystoreJson(decoded);
+  } catch (err) {
+    state.recoveryRestoreError = tr(
+      `Не удалось восстановить ключ: ${errorMessage(err, 'некорректный keystore')}`,
+      `Could not restore key: ${errorMessage(err, 'invalid keystore')}`
+    );
+    render();
+    return;
+  }
+  // C2: fail closed when a deployed position's on-chain getPqState cannot be
+  // fetched or shows incompatible/risky slot state; a trailing backup is
+  // fast-forwarded later on unlock/pre-sign under the keystore lock.
+  let trailsOnchain = false;
+  try {
+    const precheck = await precheckRestoredKeystoreAgainstOnchain({
+      keystore: restoredCandidate,
+      mode: state.mode,
+      positions: state.account?.positions ?? [],
+    });
+    trailsOnchain = precheck.trailsOnchain;
+  } catch (err) {
+    state.recoveryRestoreError = tr(
+      `Не удалось сверить восстановленный ключ с ончейн-состоянием слотов: ${errorMessage(err, 'ошибка проверки')}`,
+      `Could not reconcile the restored key with on-chain slot state: ${errorMessage(err, 'verification failed')}`
+    );
+    render();
+    return;
+  }
+  try {
+    const restored = await saveAegisPqKeystoreToVaultLocked({
+      vault: keystoreVault,
+      keystore: restoredCandidate,
+      expectedKeystore: existing,
+      allowReplace: true,
+      backupConfirmed: true,
+    });
     syncLeafTrackerFromKeystore(restored);
   } catch (err) {
     state.recoveryRestoreError = tr(
@@ -1070,14 +1165,17 @@ function submitRecoveryRestore(): void {
   state.lastSign = null;
   state.signError = null;
   state.keystoreImportText = '';
-  state.ksStatus =
-    'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
+  state.ksStatus = trailsOnchain
+    ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slots are ahead; unlock will fast-forward counters under lock). Enter password to unlock.'
+    : 'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
   state.ksStatusKind = 'info';
   state.recoveryModalOpen = false;
   state.recoveryRestoreInput = '';
   state.recoveryRestoreError = null;
+  state.confirmOverwriteRestore = false;
   state.recoveryKeystoreJson = decoded;
   render();
+  flushDeferredModalRefresh();
   showToast(
     tr(
       'Ключ восстановлен ✓ Введите пароль для разблокировки',
@@ -1110,6 +1208,7 @@ function buildRecoveryModalNode(): HTMLElement {
     },
     onRestoreInput: (value) => {
       state.recoveryRestoreInput = value.slice(0, 131_072);
+      state.confirmOverwriteRestore = false;
       if (state.recoveryRestoreError !== null) {
         state.recoveryRestoreError = null;
         render();
@@ -1117,6 +1216,7 @@ function buildRecoveryModalNode(): HTMLElement {
     },
     onRestoreFileSelected: (jsonText) => {
       state.recoveryRestoreInput = jsonText.slice(0, 131_072);
+      state.confirmOverwriteRestore = false;
       state.recoveryRestoreError = null;
       render();
     },
@@ -1124,7 +1224,7 @@ function buildRecoveryModalNode(): HTMLElement {
       state.recoveryRestoreError = message;
       render();
     },
-    onSubmitRestore: () => { submitRecoveryRestore(); },
+    onSubmitRestore: () => { void submitRecoveryRestore(); },
     onSwitchMode: (mode) => {
       if (state.recoveryModalMode === 'mandatory-backup') return;
       state.recoveryModalMode = mode;
@@ -1489,6 +1589,7 @@ function closePqKeyModal(): void {
   state.pqModalNotice = null;
   pendingFocusId = 'navWalletCta';
   render();
+  flushDeferredModalRefresh();
 }
 
 async function handlePqCreate(password: string): Promise<void> {
@@ -1535,8 +1636,15 @@ async function handlePqUnlock(password: string): Promise<void> {
   state.pqModalNotice = null;
   await actionUnlockKeystore(settingsCtx(), password);
   if (!state.unlockedKeystore) {
-    state.pqModalError = tr('Неверный пароль. Попробуйте ещё раз.', 'Wrong password. Try again.');
+    state.pqModalError = /reconciliation/i.test(state.ksStatus)
+      ? state.ksStatus
+      : tr('Неверный пароль. Попробуйте ещё раз.', 'Wrong password. Try again.');
     state.pqModalNotice = null;
+    render();
+    return;
+  }
+  if (keystoreVault && !keystoreVault.isBackupConfirmed(state.unlockedKeystore)) {
+    openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
     render();
   }
 }
@@ -1552,6 +1660,15 @@ function handlePqSaveBackup(): void {
   if (state.busy !== null) return;
   state.pqModalError = null;
   state.pqModalNotice = null;
+  if (
+    keystoreVault &&
+    state.unlockedKeystore &&
+    !keystoreVault.isBackupConfirmed(state.unlockedKeystore)
+  ) {
+    openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
+    render();
+    return;
+  }
   openRecoveryModal('backup');
 }
 
@@ -1562,10 +1679,15 @@ function handlePqRestore(): void {
   openRecoveryModal('restore');
 }
 
-function handlePqReplace(): void {
+async function handlePqReplace(): Promise<void> {
   if (state.busy !== null) return;
   try {
-    keystoreVault?.clear();
+    if (!keystoreVault) throw new Error('Persistent keystore vault is unavailable');
+    const expectedKeystore = keystoreVault.loadKeystore();
+    await clearAegisPqKeystoreVaultLocked({
+      vault: keystoreVault,
+      expectedKeystore,
+    });
   } catch {
     state.pqModalError = tr('Не удалось удалить локальный ключ.', 'Could not remove the local key.');
     state.pqModalNotice = null;
@@ -1658,7 +1780,7 @@ function buildPqKeyModalNode(): HTMLElement {
     onLock: () => handlePqLock(),
     onSaveBackup: () => handlePqSaveBackup(),
     onRestore: () => handlePqRestore(),
-    onReplace: () => handlePqReplace(),
+    onReplace: () => { void handlePqReplace(); },
     onActivateMarket: (marketId) => { void handlePqActivateMarket(marketId); },
     onCancelPendingTx: busyIsActivation
       ? () => {
@@ -1848,26 +1970,86 @@ async function reloadData(): Promise<void> {
   if (gen !== walletRequestGen) return;
   if (balancesChanged) render();
 }
-async function refreshData(): Promise<void> {
-  const gen = walletRequestGen;
-  await actionRefreshData(settingsCtx());
-  if (gen !== walletRequestGen) return;
-  normalizeActiveTradeAction();
-  ensureSelectedMarketRealPoolHistory();
-  const balancesChanged = await refreshWalletBalances();
-  if (gen !== walletRequestGen) return;
-  if (balancesChanged) render();
+let deferredModalRefreshPending = false;
+let deferredBackgroundRenderPending = false;
+let backgroundRefreshDepth = 0;
+let backgroundRenderActive = false;
+
+function hasBlockingKeystoreModal(): boolean {
+  return state.pqModalOpen || state.recoveryModalOpen;
 }
-async function refreshLivePrices(): Promise<void> {
-  if (state.mode === 'demo') {
-    const changed = state.livePrices === null;
-    if (changed) state.livePrices = buildDemoFallbackPrices();
-    syncLocalTestAccountState();
-    if (changed) render();
+
+function flushDeferredModalRefresh(): void {
+  if (!deferredModalRefreshPending || hasBlockingKeystoreModal()) return;
+  deferredModalRefreshPending = false;
+  void refreshData();
+}
+
+function renderFromBackgroundRefresh(): void {
+  const previous = backgroundRenderActive;
+  backgroundRenderActive = true;
+  try {
+    render();
+  } finally {
+    backgroundRenderActive = previous;
+  }
+}
+
+function flushDeferredBackgroundRender(): void {
+  if (
+    backgroundRefreshDepth > 0 ||
+    !deferredBackgroundRenderPending
+  ) {
     return;
   }
-  await actionRefreshLivePrices(settingsCtx());
-  syncLocalTestAccountState();
+  deferredBackgroundRenderPending = false;
+  if (hasBlockingKeystoreModal()) {
+    deferredModalRefreshPending = true;
+    return;
+  }
+  render();
+}
+
+async function refreshData(): Promise<void> {
+  if (state.pqModalOpen || state.recoveryModalOpen) {
+    deferredModalRefreshPending = true;
+    return;
+  }
+  backgroundRefreshDepth += 1;
+  try {
+    const gen = walletRequestGen;
+    await actionRefreshData(settingsCtx(renderFromBackgroundRefresh));
+    if (gen !== walletRequestGen) return;
+    normalizeActiveTradeAction();
+    ensureSelectedMarketRealPoolHistory();
+    const balancesChanged = await refreshWalletBalances();
+    if (gen !== walletRequestGen) return;
+    if (balancesChanged) renderFromBackgroundRefresh();
+  } finally {
+    backgroundRefreshDepth -= 1;
+    if (backgroundRefreshDepth === 0) flushDeferredBackgroundRender();
+  }
+}
+async function refreshLivePrices(): Promise<void> {
+  if (state.pqModalOpen || state.recoveryModalOpen) {
+    deferredModalRefreshPending = true;
+    return;
+  }
+  backgroundRefreshDepth += 1;
+  try {
+    if (state.mode === 'demo') {
+      const changed = state.livePrices === null;
+      if (changed) state.livePrices = buildDemoFallbackPrices();
+      syncLocalTestAccountState();
+      if (changed) renderFromBackgroundRefresh();
+      return;
+    }
+    await actionRefreshLivePrices(settingsCtx(renderFromBackgroundRefresh));
+    syncLocalTestAccountState();
+  } finally {
+    backgroundRefreshDepth -= 1;
+    if (backgroundRefreshDepth === 0) flushDeferredBackgroundRender();
+  }
 }
 function applyCustomUrl(): void {
   actionApplyCustomUrl(settingsCtx());
@@ -2568,6 +2750,16 @@ function openSettings(tab?: SettingsTab): void {
   state.networkMenuOpen = false;
   state.inlinePqPrompt = false;
   if (!canUseDevMode()) {
+    if (
+      tab === 'migration' &&
+      hasUpgradeAvailable(state.registry, state.mode === 'demo' && state.demoSimulateUpgrade)
+    ) {
+      state.settingsOpen = true;
+      state.settingsTab = 'migration';
+      pendingFocusId = 'settingsCloseBtn';
+      render();
+      return;
+    }
     if (tab === undefined || tab === 'pq') {
       openPqKeyModal();
     }
@@ -2581,7 +2773,7 @@ function openSettings(tab?: SettingsTab): void {
 function closeSettings(): void {
   if (!state.settingsOpen) return;
   state.settingsOpen = false;
-  pendingFocusId = 'bottomSettingsBtn';
+  pendingFocusId = canUseDevMode() ? 'bottomSettingsBtn' : 'navWalletCta';
   render();
 }
 
@@ -3074,11 +3266,13 @@ function buildSettingsDrawer(): HTMLElement {
     hasUpgradeAvailable(state.registry, state.mode === 'demo' && state.demoSimulateUpgrade);
   const activeTab: SettingsTab =
     !showMigrationTab && state.settingsTab === 'migration' ? 'network' : state.settingsTab;
-  const tabDefs: Array<[SettingsTab, string]> = [
-    ['network', t('settings_tab_network')],
-    ['pq', t('settings_tab_pq')],
-    ['oracle', t('settings_tab_oracle')],
-  ];
+  const tabDefs: Array<[SettingsTab, string]> = canUseDevMode()
+    ? [
+        ['network', t('settings_tab_network')],
+        ['pq', t('settings_tab_pq')],
+        ['oracle', t('settings_tab_oracle')],
+      ]
+    : [];
   if (showMigrationTab) {
     tabDefs.push(['migration', t('settings_tab_migration')]);
   }
@@ -3478,9 +3672,9 @@ function swapCtx(): SwapViewContext {
   };
 }
 
-function settingsCtx(): SettingsPanelsContext {
+function settingsCtx(rerender: () => void = render): SettingsPanelsContext {
   return {
-    state, t, tr, rerender: render, copyText, showToast, keystoreVault, syncLeafTrackerFromKeystore,
+    state, t, tr, rerender, copyText, showToast, keystoreVault, syncLeafTrackerFromKeystore,
     setLeafTrackerBroken: keystoreRuntime.setLeafTrackerBroken,
     reconcileKeystoreFromVault: () => actionReconcileKeystoreFromVault(settingsCtx()),
     applyCustomUrl,
@@ -3687,6 +3881,17 @@ function focusById(targetId: string, snapshot: FocusSnapshot | null): void {
 }
 
 function render(): void {
+  if (
+    backgroundRenderActive &&
+    (state.pqModalOpen || state.recoveryModalOpen)
+  ) {
+    // Background polling must never destroy/recreate an open PQ key or
+    // recovery modal while the user is typing a password/backup code.
+    // User-triggered modal open/state renders still render immediately.
+    deferredBackgroundRenderPending = true;
+    deferredModalRefreshPending = true;
+    return;
+  }
   document.documentElement.lang = 'en';
   document.title = 'Tinta App — Lending & Swaps on TON';
   normalizeChartMetricForMode();
@@ -3781,6 +3986,13 @@ function render(): void {
   shell.append(main);
   shell.append(buildBottomBar());
   if (state.settingsOpen && canUseDevMode()) shell.append(buildSettingsDrawer());
+  else if (
+    state.settingsOpen &&
+    state.settingsTab === 'migration' &&
+    hasUpgradeAvailable(state.registry, state.mode === 'demo' && state.demoSimulateUpgrade)
+  ) {
+    shell.append(buildSettingsDrawer());
+  }
   const stalePqModal = document.getElementById('pqKeyModalBackdrop');
   if (stalePqModal) stalePqModal.remove();
   const staleRecoveryModal = document.getElementById('recoveryModalBackdrop');
@@ -3835,6 +4047,25 @@ function render(): void {
 // ---------------------------------------------------------------------------
 
 const shaderHandle = initAsciiShader({ canvasId: 'asciiBg', preset: 'app' });
+
+function clearUnlockedKeystoreMemory(): void {
+  state.unlockedKeystore = null;
+  state.unlockedPassphrase = '';
+  state.keystoreExportText = '';
+  state.lastSign = null;
+  state.signError = null;
+}
+
+const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
+  win: window,
+  doc: document,
+  hasUnlocked: () =>
+    state.unlockedKeystore !== null || state.unlockedPassphrase.length > 0,
+  isBusy: () => state.busy !== null,
+  lock: () => {
+    actionLockKeystore(settingsCtx());
+  },
+});
 
 window.addEventListener('keydown', (event) => {
   if (state.recoveryModalOpen) {
@@ -3957,6 +4188,8 @@ window.addEventListener('pagehide', () => {
     clearTimeout(toastTimer);
     toastTimer = null;
   }
+  keystoreAutoLock.destroy();
+  clearUnlockedKeystoreMemory();
   shaderHandle.destroy();
 });
 document.addEventListener('visibilitychange', () => {

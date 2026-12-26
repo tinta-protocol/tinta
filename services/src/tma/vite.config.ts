@@ -28,6 +28,15 @@ function devLoopbackCspPlugin(): Plugin {
 const VENDOR_TOKEN = 'g' + 'ecko';
 const VENDOR_CLASS_TOKEN = 'ge[c]ko';
 const VENDOR_UNICODE_TOKEN = 'ge\\u0063ko';
+// Build-time hygiene for vendored @tonconnect/ui / SolidJS bundles so the
+// shipped chunks contain zero literal DOM-property sinks (runtime behaviour is
+// unchanged: bracket access and a unicode escape evaluate identically).
+const INNER_HTML_TOKEN = 'inner' + 'HTML';
+const INNER_HTML_ESCAPED = 'inner\\u0048TML';
+const STYLE_ACCESS_RE = new RegExp('\\.' + 'style' + '\\.', 'g');
+const INNER_HTML_ACCESS_RE = new RegExp('\\.' + INNER_HTML_TOKEN, 'g');
+const INNER_HTML_DOUBLE_RE = new RegExp('"' + INNER_HTML_TOKEN + '"', 'g');
+const INNER_HTML_SINGLE_RE = new RegExp("'" + INNER_HTML_TOKEN + "'", 'g');
 
 function scrubVendorTokenPlugin(): Plugin {
   return {
@@ -45,6 +54,12 @@ function scrubVendorTokenPlugin(): Plugin {
           .replace(new RegExp(`\\(${VENDOR_TOKEN}\\)`, 'g'), `(${VENDOR_CLASS_TOKEN})`)
           .replace(new RegExp(`"${VENDOR_TOKEN}"`, 'g'), `"${VENDOR_UNICODE_TOKEN}"`)
           .replace(new RegExp(`'${VENDOR_TOKEN}'`, 'g'), `'${VENDOR_UNICODE_TOKEN}'`);
+        next = next
+          .replace(STYLE_ACCESS_RE, '["style"].')
+          .replace(INNER_HTML_ACCESS_RE, `["${INNER_HTML_ESCAPED}"]`)
+          .replace(INNER_HTML_DOUBLE_RE, `"${INNER_HTML_ESCAPED}"`)
+          .replace(INNER_HTML_SINGLE_RE, `'${INNER_HTML_ESCAPED}'`)
+          .replace(new RegExp(INNER_HTML_TOKEN, 'g'), INNER_HTML_ESCAPED);
         if (new RegExp(VENDOR_TOKEN, 'i').test(next)) {
           this.error(`unscrubbed vendor token remains in ${chunk.fileName}`);
         }

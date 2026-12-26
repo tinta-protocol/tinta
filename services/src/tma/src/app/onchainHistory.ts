@@ -79,11 +79,20 @@ export function onchainApiBase(network: OnchainNetwork): string {
   return network === 'testnet' ? 'https://testnet.tonapi.io' : 'https://tonapi.io';
 }
 
+export interface OnchainPqSlotState {
+  slot: number;
+  nextLeaf: number;
+  /** Canonical 0x + 16 lowercase hex digits (uint64 sliding-window bitmap). */
+  bitmap: string;
+}
+
 export interface OnchainPqStateResult {
   initialized: boolean;
   xmssRootHex: string | null;
   xmssHeight: number;
   networkId: number | null;
+  /** Decoded from all 13 getPqState stack items when the full stack is present. */
+  slots?: OnchainPqSlotState[];
 }
 
 export interface FetchOnchainPqStateOptions {
@@ -118,10 +127,17 @@ function bigintToSafeInt(value: bigint | null): number | null {
   return Number.isFinite(num) && Number.isInteger(num) ? num : null;
 }
 
+const UINT64_MAX = 0xffffffffffffffffn;
+
 /**
- * Parse a TonAPI `getPqState` run-method response into the position PQ state:
- * stack[0] = xmss root (uint256), stack[1] = pk seed / reserved, stack[2] =
- * xmss height, stack[3] = network id. Pure and never throws.
+ * Parse a TonAPI `getPqState` run-method response into the full position PQ
+ * state (13 contract stack items):
+ *   [0] xmssRoot uint256, [1] pkSeed uint256, [2] xmssHeight uint8,
+ *   [3] networkId int32, [4] tep911BackupHash uint256,
+ *   [5..12] four (nextLeaf uint16, bitmap uint64) slot pairs.
+ * Pure and never throws. Slot pairs are included only when all four pairs are
+ * present and valid (missing/malformed slot state omits `slots` so signing can
+ * fail closed instead of guessing zero consumed counters).
  */
 export function parseOnchainPqStateResponse(payload: unknown): OnchainPqStateResult | null {
   try {
@@ -138,7 +154,39 @@ export function parseOnchainPqStateResponse(payload: unknown): OnchainPqStateRes
     const networkId = bigintToSafeInt(readStackNum(stack[3]));
     const initialized =
       height > 0 && rootHex !== null && !/^0+$/.test(rootHex);
-    return { initialized, xmssRootHex: rootHex, xmssHeight: height, networkId };
+    let slots: OnchainPqSlotState[] | undefined;
+    if (stack.length >= 13) {
+      const parsedSlots: OnchainPqSlotState[] = [];
+      let slotsValid = true;
+      for (let slotIndex = 0; slotIndex < 4; slotIndex++) {
+        const nextLeaf = bigintToSafeInt(readStackNum(stack[5 + slotIndex * 2]));
+        const bitmap = readStackNum(stack[6 + slotIndex * 2]);
+        if (
+          nextLeaf === null ||
+          nextLeaf < 0 ||
+          nextLeaf > 0xffff ||
+          bitmap === null ||
+          bitmap < 0n ||
+          bitmap > UINT64_MAX
+        ) {
+          slotsValid = false;
+          break;
+        }
+        parsedSlots.push({
+          slot: slotIndex,
+          nextLeaf,
+          bitmap: `0x${bitmap.toString(16).padStart(16, '0')}`,
+        });
+      }
+      if (slotsValid) slots = parsedSlots;
+    }
+    return {
+      initialized,
+      xmssRootHex: rootHex,
+      xmssHeight: height,
+      networkId,
+      ...(slots ? { slots } : {}),
+    };
   } catch {
     return null;
   }

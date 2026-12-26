@@ -188,9 +188,14 @@ fun onInternalMessage(in: InMessage) {
         val inVal = in.valueCoins as int;
         val preBal = origBal > inVal ? (origBal - inVal) : 0;
         val requiredBacking = (newTotal as int) + (MIN_STORAGE_RESERVE as int);
-        val reserveAmt = preBal > requiredBacking ? preBal : requiredBacking;
+        // Preserve BOTH prior prefunded balance AND the exact 1:1 mintAmount backing,
+        // even when preBal > oldTotal + MIN_STORAGE_RESERVE (prefunded surplus).
+        val reserveAmt = max(preBal + (mintAmount as int), requiredBacking);
         val outValue = ((forwardTonAmount as int) + (WTON_INTERNAL_TRANSFER_GAS as int)) as coins;
-        assert(origBal >= reserveAmt + (outValue as int)) throw ERR_INSUFFICIENT_GAS;
+        // Explicit wrap gas reserve above WTON_INTERNAL_TRANSFER_GAS must cover master
+        // compute + action/forward fees without touching reserveAmt.
+        val feeMargin = (WTON_WRAP_GAS_RESERVE as int) - (WTON_INTERNAL_TRANSFER_GAS as int);
+        assert(origBal >= reserveAmt + (outValue as int) + feeMargin) throw ERR_INSUFFICIENT_GAS;
         st.totalSupply = newTotal;
         st.save();
         reserveToncoinsOnBalance(reserveAmt as coins, RESERVE_MODE_EXACT_AMOUNT);
@@ -220,6 +225,20 @@ fun onInternalMessage(in: InMessage) {
             body: intBody.endCell(),
         });
         mintMsg.send(SEND_MODE_PAY_FEES_SEPARATELY);
+
+        // Refund any remaining wrap excess (over preserved prefund/backing and the
+        // native mint transfer) to the wrapper sender via standard TEP-74
+        // OP_JETTON_EXCESSES. RAWRESERVE protects reserveAmt from this mode-128 sweep.
+        val excessMsg = createMessage({
+            bounce: BounceMode.NoBounce,
+            value: 0,
+            dest: in.senderAddress,
+            body: beginCell()
+                .storeUint(OP_JETTON_EXCESSES, 32)
+                .storeUint(queryId, 64)
+                .endCell(),
+        });
+        excessMsg.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 

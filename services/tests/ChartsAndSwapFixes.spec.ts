@@ -2170,6 +2170,7 @@ describe('ChartsAndSwapFixes: Wave 8 regressions', () => {
       expect(menu2.hidden).toBe(true);
       expect(trigger2.getAttribute('aria-expanded')).toBe('false');
       expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
 
       const [page3] = buildSwapPage(ctx);
       const trigger3 = findById(page3, 'swapPairDropdownBtn')!;
@@ -2191,6 +2192,130 @@ describe('ChartsAndSwapFixes: Wave 8 regressions', () => {
       expect(fetchMock).toHaveBeenLastCalledWith('tsTON/STON', '7d', { throwOnError: true });
       expect(dom.elements.get('swapChartOverlay')!.hidden).toBe(true);
       expect(dom.elements.get('swapChartSource')!.textContent).toBe('STON.fi · Cross');
+    } finally {
+      dom.restore();
+    }
+  });
+
+  it('swapView: pair dropdown supports full listbox keyboard navigation and detaches listeners on every close', () => {
+    const dom = installFakeDom();
+    try {
+      resetSwapHistoryCache();
+      const state = createSwapViewState();
+      const fetchMock = jest.fn(async () =>
+        makeLiveHistory('7d', [
+          [1_800_000_000, 5],
+          [1_800_003_600, 5.1],
+        ])
+      );
+      const ctx = makeSwapCtx(state, 'mainnet', fetchMock);
+      const [page] = buildSwapPage(ctx);
+      const trigger = findById(page, 'swapPairDropdownBtn')!;
+      const menu = findById(page, 'swapPairDropdownMenu')!;
+      const options = menu.children as FakeNode[];
+      expect(options).toHaveLength(6);
+      const triggerFocus = jest.fn();
+      (trigger as any).focus = triggerFocus;
+      const optionFocus = options.map((option) => {
+        const focus = jest.fn();
+        (option as any).focus = focus;
+        return focus;
+      });
+
+      // Trigger ArrowDown opens the listbox and focuses the first option.
+      const openDown = {
+        key: 'ArrowDown',
+        preventDefault: jest.fn(),
+        stopPropagation: jest.fn(),
+      };
+      trigger.dispatch('keydown', openDown);
+      expect(openDown.preventDefault).toHaveBeenCalled();
+      expect(openDown.stopPropagation).toHaveBeenCalled();
+      expect(menu.hidden).toBe(false);
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(optionFocus[0]).toHaveBeenCalledTimes(1);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(1);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(1);
+
+      // ArrowDown/ArrowUp cycle focus across options with wrap-around.
+      const down = { key: 'ArrowDown', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', down);
+      expect(down.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[1]).toHaveBeenCalledTimes(1);
+      const up = { key: 'ArrowUp', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', up);
+      expect(up.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[0]).toHaveBeenCalledTimes(2);
+      const wrapUp = { key: 'ArrowUp', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', wrapUp);
+      expect(wrapUp.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[5]).toHaveBeenCalledTimes(1);
+
+      // Home/End jump to the edges and ArrowDown wraps forward.
+      const end = { key: 'End', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', end);
+      expect(end.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[5]).toHaveBeenCalledTimes(2);
+      const home = { key: 'Home', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', home);
+      expect(home.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[0]).toHaveBeenCalledTimes(3);
+      dom.dispatchDocument('keydown', { key: 'End', preventDefault: jest.fn() });
+      expect(optionFocus[5]).toHaveBeenCalledTimes(3);
+      const wrapDown = { key: 'ArrowDown', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', wrapDown);
+      expect(wrapDown.preventDefault).toHaveBeenCalled();
+      expect(optionFocus[0]).toHaveBeenCalledTimes(4);
+
+      // Escape closes, refocuses the trigger, and detaches both listeners.
+      const escape = { key: 'Escape', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', escape);
+      expect(escape.preventDefault).toHaveBeenCalled();
+      expect(menu.hidden).toBe(true);
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(triggerFocus).toHaveBeenCalledTimes(1);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Trigger ArrowUp opens the listbox and focuses the last option.
+      const openUp = {
+        key: 'ArrowUp',
+        preventDefault: jest.fn(),
+        stopPropagation: jest.fn(),
+      };
+      trigger.dispatch('keydown', openUp);
+      expect(openUp.preventDefault).toHaveBeenCalled();
+      expect(openUp.stopPropagation).toHaveBeenCalled();
+      expect(menu.hidden).toBe(false);
+      expect(optionFocus[5]).toHaveBeenCalledTimes(4);
+
+      // Tab closes without blocking default focus movement and detaches.
+      const tab = { key: 'Tab', preventDefault: jest.fn() };
+      dom.dispatchDocument('keydown', tab);
+      expect(tab.preventDefault).not.toHaveBeenCalled();
+      expect(menu.hidden).toBe(true);
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Click opens and focuses the selected option.
+      trigger.dispatch('click', { stopPropagation: jest.fn() });
+      expect(menu.hidden).toBe(false);
+      expect(optionFocus[0]).toHaveBeenCalledTimes(5);
+
+      // Outside click closes and detaches both document listeners.
+      dom.dispatchDocument('click', { target: null });
+      expect(menu.hidden).toBe(true);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
+
+      // Re-render disposal detaches listeners owned by the open dropdown.
+      trigger.dispatch('click', { stopPropagation: jest.fn() });
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(1);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(1);
+      buildSwapPage(ctx);
+      expect(dom.documentListeners.get('click') ?? []).toHaveLength(0);
+      expect(dom.documentListeners.get('keydown') ?? []).toHaveLength(0);
     } finally {
       dom.restore();
     }
@@ -2640,7 +2765,13 @@ describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
     const mobile = braceBlock(css, '@media (max-width: 720px)');
     expect(mobile).toContain('.swap-pair-menu');
     expect(mobile).toMatch(
-      /\.swap-pair-menu\s*\{[^}]*right:\s*0;\s*left:\s*auto;/s
+      /\.swap-pair-menu\s*\{[^}]*left:\s*0;\s*right:\s*auto;/s
+    );
+    expect(mobile).toMatch(
+      /\.swap-pair-menu\s*\{[^}]*min-width:\s*0;/s
+    );
+    expect(mobile).toMatch(
+      /\.swap-pair-menu\s*\{[^}]*width:\s*min\(228px,\s*calc\(100vw - 24px\)\);/s
     );
     expect(mobile).toMatch(
       /\.swap-pair-menu\s*\{[^}]*max-width:\s*calc\(100vw - 24px\);/s
@@ -2648,6 +2779,37 @@ describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
     expect(mobile).toMatch(
       /\.swap-pair-menu\s*\{[^}]*max-height:\s*260px;\s*overflow-y:\s*auto;/s
     );
+  });
+
+  it('app.css: mobile swap pair menu stays inside the viewport at 360/375/390/414px when swap tools wrap', () => {
+    const mobile = braceBlock(css, '@media (max-width: 720px)');
+    const menuRule = mobile.match(/\.swap-pair-menu\s*\{([^}]*)\}/s)?.[1] ?? '';
+    expect(menuRule).toMatch(/left:\s*0;\s*right:\s*auto;/);
+    expect(menuRule).not.toMatch(/right:\s*0;/);
+    const widthMatch = menuRule.match(
+      /width:\s*min\((\d+)px,\s*calc\(100vw - (\d+)px\)\);/
+    );
+    const maxWidthMatch = menuRule.match(/max-width:\s*calc\(100vw - (\d+)px\);/);
+    expect(widthMatch).not.toBeNull();
+    expect(maxWidthMatch).not.toBeNull();
+    const maxMenuWidth = Number(widthMatch![1]);
+    const viewportGutter = Number(widthMatch![2]);
+    expect(Number(maxWidthMatch![1])).toBe(viewportGutter);
+    // Mobile chart card padding is 12px per side; a left-anchored menu whose
+    // width is bounded by 100vw - 24px cannot overflow the viewport at any
+    // of the audited narrow widths even after .swap-chart-tools wraps.
+    expect(css).toMatch(
+      /\.swap-chart-tools\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/s
+    );
+    expect(mobile).toMatch(
+      /\.exchange-chart-card[^{]*\{[^}]*padding:\s*14px 12px;/s
+    );
+    for (const viewport of [360, 375, 390, 414]) {
+      const menuWidth = Math.min(maxMenuWidth, viewport - viewportGutter);
+      expect(menuWidth).toBeLessThanOrEqual(viewport - viewportGutter);
+      // 12px card padding + left-anchored menu stays within the viewport.
+      expect(12 + menuWidth).toBeLessThanOrEqual(viewport);
+    }
   });
 
   it('tradeView: readout updates hover time in place without replacing the readout node', () => {

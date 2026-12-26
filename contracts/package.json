@@ -5,7 +5,7 @@
   "description": "Aegis TON-PQ: Full Post-Quantum Isolated Lending Contracts (Tolk v1.5 + TVM v12)",
   "license": "MIT",
   "scripts": {
-    "build": "blueprint build",
+    "build": "blueprint build --all",
     "test": "jest --runInBand",
     "test:gas": "jest --runInBand tests/WotsC256.spec.ts tests/MathAndIRM.spec.ts"
   },

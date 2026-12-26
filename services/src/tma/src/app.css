@@ -2340,7 +2340,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
   .swap-chart-hover-readout { font-size: 10px; }
   .swap-pair-dropdown-btn { min-height: 34px; height: 34px; padding: 0 10px; }
   .swap-pair-menu {
-    right: 0; left: auto;
+    left: 0; right: auto;
     min-width: 0; width: min(228px, calc(100vw - 24px));
     max-width: calc(100vw - 24px);
     max-height: 260px; overflow-y: auto;

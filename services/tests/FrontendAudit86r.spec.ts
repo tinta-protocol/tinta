@@ -1,0 +1,2013 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { Address, beginCell } from '@ton/core';
+import {
+  AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY,
+  AEGIS_KEYSTORE_LOCK_NAME,
+  AEGIS_KEYSTORE_STORAGE_KEY,
+  AegisPqKeystoreVault,
+  BackupConfirmationRequiredError,
+  PqOnchainReconciliationError,
+  StaleKeystoreError,
+  assertAegisPqPublicStateMonotonic,
+  clearAegisPqKeystoreVaultLocked,
+  createAegisPqKeystore,
+  exportAegisPqKeystoreFromVaultLocked,
+  mergeAegisSlotCounters,
+  reconcileAegisPqKeystoreWithOnchainStateFromVault,
+  reconcileAegisPqPublicWithOnchain,
+  reserveNextAegisPqKeystoreLeaf,
+  saveAegisPqKeystoreToVaultLocked,
+  setAegisPqKeystoreBackupConfirmedLocked,
+  signWithAegisPqKeystoreFromVault,
+  type AegisPqKeystoreV1,
+  type AegisWasmLike,
+  type StorageLike,
+} from '../src/tma/src/pqKeystore';
+import {
+  parseOnchainPqStateResponse,
+  type OnchainPqStateResult,
+} from '../src/tma/src/app/onchainHistory';
+import {
+  precheckRestoredKeystoreAgainstOnchain,
+  reconcileKeystoreAcrossOnchainPositions,
+  reconcileKeystoreForOnchainPosition,
+} from '../src/tma/src/app/pqOnchainGate';
+import {
+  checkAmountAgainstAvailableBalance,
+  createTradeActions,
+  evaluateUnsafeActionGuard,
+  isLivePricesSnapshotFresh,
+  LIVE_PRICES_MAX_AGE_SEC,
+  prepareBuildParams,
+  resolveGuardMarketPricesUsd,
+  type TradeViewContext,
+} from '../src/tma/src/app/tradeView';
+import {
+  buildTransaction,
+  computeAutoBorrowMaxDebtShares,
+  computeAutoShareWithdrawMinAssetsOut,
+  validateActionPreSign,
+} from '../src/tma/src/txBuilder';
+import { getAvailableActionBalance } from '../src/tma/src/app/localLedger';
+import {
+  clearLivePricesCache,
+  fetchWalletTokenBalances,
+  type LiveMarketPricesSnapshot,
+  type WalletTokenBalances,
+} from '../src/tma/src/livePrices';
+import {
+  DEMO_MARKETS,
+  computeMarketMetrics,
+  type MarketTelemetry,
+  type UserPositionRecord,
+} from '../src/tma/src/apiClient';
+import {
+  clearSwapPostSendTimers,
+  createSwapViewState,
+  executeSwap,
+  type SwapViewContext,
+} from '../src/tma/src/app/swapView';
+import * as stonfiClient from '../src/tma/src/stonfiClient';
+import type { StonFiSwapSimulation } from '../src/tma/src/stonfiClient';
+import { createKeystoreAutoLock } from '../src/tma/src/app/keystoreAutoLock';
+import {
+  actionExportKeystore,
+  actionRefreshData,
+} from '../src/tma/src/app/settingsPanels';
+
+class MemoryStorage implements StorageLike {
+  readonly items = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.items.has(key) ? this.items.get(key)! : null;
+  }
+  setItem(key: string, value: string): void {
+    this.items.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.items.delete(key);
+  }
+}
+
+const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+function setTestNavigator(value: unknown): void {
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value,
+  });
+}
+
+function restoreTestNavigator(): void {
+  if (originalNavigatorDescriptor) {
+    Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+  } else {
+    delete (globalThis as { navigator?: unknown }).navigator;
+  }
+}
+
+function installLocks(): { calls: string[] } {
+  const tails = new Map<string, Promise<unknown>>();
+  const calls: string[] = [];
+  const locks = {
+    request<T>(name: string, callback: () => T | Promise<T>): Promise<T> {
+      calls.push(name);
+      const previous = tails.get(name) ?? Promise.resolve();
+      const run = previous.then(
+        () => callback(),
+        () => callback()
+      );
+      tails.set(
+        name,
+        run.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return run;
+    },
+  };
+  setTestNavigator({ locks });
+  return { calls };
+}
+
+const PASS = 'audit-86r-test-passphrase';
+
+function fakeWasm(): AegisWasmLike {
+  return {
+    computeXmssRoot: (params) => {
+      const out = new Uint8Array(32);
+      out.fill((params.masterSeed[0] ?? 0x11) ^ (params.pkSeed[0] ?? 0x22) ^ params.height);
+      out[0] = params.masterSeed[0] ?? 0x11;
+      return out;
+    },
+    msgHash: (params) => {
+      const out = new Uint8Array(32);
+      out.fill(params.leafIdx & 0xff);
+      return out;
+    },
+    signWots: (params) => ({
+      leafIdx: params.leafIdx,
+      validUntil: params.validUntil ?? 0,
+      counter: 1,
+      msgHash: params.msgHash,
+      chains: Array.from({ length: 136 }, () => new Uint8Array(32)),
+      authPath: Array.from({ length: params.height }, () => new Uint8Array(32)),
+      signature: new Uint8Array(64),
+    }),
+    verifyWots: () => true,
+  };
+}
+
+async function makeKeystore(seed = 0x11, height = 4): Promise<AegisPqKeystoreV1> {
+  return createAegisPqKeystore({
+    masterSeed: new Uint8Array(32).fill(seed),
+    pkSeed: new Uint8Array(32).fill(seed + 1),
+    height,
+    passphrase: PASS,
+    wasm: fakeWasm(),
+  });
+}
+
+function makeOnchainSlots(
+  slots: Array<{ nextLeaf: number; bitmap: bigint }>
+): Array<{ slot: number; nextLeaf: number; bitmap: string }> {
+  return slots.map((s, slot) => ({
+    slot,
+    nextLeaf: s.nextLeaf,
+    bitmap: `0x${s.bitmap.toString(16).padStart(16, '0')}`,
+  }));
+}
+
+function makeLiveSnapshot(nowSec: number, ton = 5, usdt = 1): LiveMarketPricesSnapshot {
+  const entry = (symbol: string, priceUsd: number) => ({
+    symbol,
+    priceUsd,
+    diff24hPct: null,
+    diff7dPct: null,
+    diff30dPct: null,
+    sources: ['tonapi'],
+    updatedAtSec: nowSec,
+  });
+  return {
+    TON: entry('TON', ton),
+    tsTON: entry('tsTON', ton),
+    USDT: entry('USDT', usdt),
+    tstonPerTon: 1,
+    sourcesUsed: ['tonapi'],
+    fetchedAtSec: nowSec,
+  } as unknown as LiveMarketPricesSnapshot;
+}
+
+const REAL_POSITION_ADDRESS = `0:${'63'.repeat(32)}`;
+
+describe('Audit 86r — C1 locked vault writes, CAS and export preservation', () => {
+  beforeEach(() => {
+    installLocks();
+  });
+  afterEach(() => {
+    restoreTestNavigator();
+  });
+
+  it('serializes writes under Web Lock and rejects stale/regressed keystores', async () => {
+    const lock = installLocks();
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks = await makeKeystore(0x11);
+    vault.saveKeystore(ks);
+    const advanced = await reserveNextAegisPqKeystoreLeaf({
+      vault,
+      expectedKeystore: ks,
+      passphrase: PASS,
+      slot: 0,
+    });
+    expect(advanced.keystore.public.slots[0].next_leaf).toBe(1);
+    expect(lock.calls.every((name) => name === AEGIS_KEYSTORE_LOCK_NAME)).toBe(true);
+    const rawAdvanced = storage.getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault,
+        keystore: ks,
+        expectedKeystore: ks,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault,
+        keystore: ks,
+        expectedKeystore: advanced.keystore,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    expect(storage.getItem(AEGIS_KEYSTORE_STORAGE_KEY)).toBe(rawAdvanced);
+  });
+
+  it('exports a fresh re-encryption of the latest vault without overwriting advanced counters', async () => {
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const staleSnapshot = await makeKeystore(0x19);
+    vault.saveKeystore(staleSnapshot);
+    const advanced = await reserveNextAegisPqKeystoreLeaf({
+      vault,
+      expectedKeystore: staleSnapshot,
+      passphrase: PASS,
+      slot: 2,
+    });
+    const rawAdvanced = storage.getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+    const exported = await exportAegisPqKeystoreFromVaultLocked({
+      vault,
+      passphrase: PASS,
+      fallbackKeystore: staleSnapshot,
+    });
+    expect(exported.latest.public.slots[2].next_leaf).toBe(1);
+    expect(exported.keystore.public.slots[2].next_leaf).toBe(1);
+    expect(exported.keystore.crypto.salt_hex).not.toBe(advanced.keystore.crypto.salt_hex);
+    expect(exported.json).toContain('"next_leaf": 1');
+    // Storage was not replaced by the stale/in-memory snapshot.
+    expect(storage.getItem(AEGIS_KEYSTORE_STORAGE_KEY)).toBe(rawAdvanced);
+    expect(vault.loadKeystore()!.public.slots[2].next_leaf).toBe(1);
+  });
+
+  it('requires explicit allowReplace + matching CAS to replace a different keystore', async () => {
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks1 = await makeKeystore(0x21);
+    const ks2 = await makeKeystore(0x31);
+    vault.saveKeystore(ks1);
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault,
+        keystore: ks2,
+        expectedKeystore: ks1,
+        allowReplace: false,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault,
+        keystore: ks2,
+        expectedKeystore: null,
+        allowReplace: true,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    const saved = await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks2,
+      expectedKeystore: ks1,
+      allowReplace: true,
+    });
+    expect(saved.public.root_hex).toBe(ks2.public.root_hex);
+    expect(vault.loadKeystore()!.public.root_hex).toBe(ks2.public.root_hex);
+  });
+});
+
+describe('Audit 86r — C2 getPqState 13-slot decode and monotonic reconciliation', () => {
+  beforeEach(() => {
+    installLocks();
+  });
+  afterEach(() => {
+    restoreTestNavigator();
+  });
+
+  function fullStack(ks: AegisPqKeystoreV1, slots: Array<{ nextLeaf: number; bitmap: string }>) {
+    const num = (v: bigint | number | string) => ({
+      type: 'num',
+      num: typeof v === 'bigint' ? v.toString() : String(v),
+    });
+    return {
+      success: true,
+      exit_code: 0,
+      stack: [
+        num(BigInt(`0x${ks.public.root_hex}`)),
+        num(BigInt(`0x${ks.public.pk_seed_hex}`)),
+        num(ks.public.height),
+        num(-239),
+        num(0),
+        ...slots.flatMap((s) => [num(s.nextLeaf), num(BigInt(s.bitmap))]),
+      ],
+    };
+  }
+
+  it('decodes all 13 getPqState stack items including four (nextLeaf, bitmap) pairs', async () => {
+    const ks = await makeKeystore(0x41);
+    const payload = fullStack(ks, [
+      { nextLeaf: 1, bitmap: '0x1' },
+      { nextLeaf: 3, bitmap: '0x5' },
+      { nextLeaf: 0, bitmap: '0x0' },
+      { nextLeaf: 2, bitmap: '0x3' },
+    ]);
+    const parsed = parseOnchainPqStateResponse(payload);
+    expect(parsed).toEqual({
+      initialized: true,
+      xmssRootHex: ks.public.root_hex,
+      xmssHeight: ks.public.height,
+      networkId: -239,
+      slots: [
+        { slot: 0, nextLeaf: 1, bitmap: '0x0000000000000001' },
+        { slot: 1, nextLeaf: 3, bitmap: '0x0000000000000005' },
+        { slot: 2, nextLeaf: 0, bitmap: '0x0000000000000000' },
+        { slot: 3, nextLeaf: 2, bitmap: '0x0000000000000003' },
+      ],
+    });
+    // Malformed slot pair is omitted (fail closed downstream), not guessed as zero.
+    const bad = fullStack(ks, [
+      { nextLeaf: 1, bitmap: '0x1' },
+      { nextLeaf: 99999, bitmap: '0x0' },
+      { nextLeaf: 0, bitmap: '0x0' },
+      { nextLeaf: 0, bitmap: '0x0' },
+    ]);
+    const parsedBad = parseOnchainPqStateResponse(bad);
+    expect(parsedBad).not.toBeNull();
+    expect(parsedBad!.slots).toBeUndefined();
+  });
+
+  it('merges slot counters monotonically and rejects root/height/slot risk', async () => {
+    expect(mergeAegisSlotCounters(0, 0n, 5, 0x1fn)).toEqual({
+      nextLeaf: 5,
+      bitmap: 0x1fn,
+    });
+    // Local ahead of chain keeps local advancement while importing chain bits.
+    expect(mergeAegisSlotCounters(7, 0x7fn, 3, 0x7n)).toEqual({
+      nextLeaf: 7,
+      bitmap: 0x7fn,
+    });
+    const ks = await makeKeystore(0x51);
+    const ahead: OnchainPqStateResult = {
+      initialized: true,
+      xmssRootHex: ks.public.root_hex,
+      xmssHeight: ks.public.height,
+      networkId: -239,
+      slots: makeOnchainSlots([
+        { nextLeaf: 3, bitmap: 0x7n },
+        { nextLeaf: 0, bitmap: 0n },
+        { nextLeaf: 1, bitmap: 0x1n },
+        { nextLeaf: 0, bitmap: 0n },
+      ]),
+    };
+    const reconciled = reconcileAegisPqPublicWithOnchain(ks.public, ahead);
+    expect(reconciled.slots[0].next_leaf).toBe(3);
+    expect(reconciled.slots[0].bitmap).toBe('0x0000000000000007');
+    expect(reconciled.slots[2].next_leaf).toBe(1);
+    expect(() =>
+      reconcileAegisPqPublicWithOnchain(ks.public, {
+        ...ahead,
+        xmssRootHex: 'ff'.repeat(32),
+      })
+    ).toThrow(PqOnchainReconciliationError);
+    expect(() =>
+      reconcileAegisPqPublicWithOnchain(ks.public, {
+        ...ahead,
+        xmssHeight: 12,
+      })
+    ).toThrow(PqOnchainReconciliationError);
+    expect(() =>
+      reconcileAegisPqPublicWithOnchain(ks.public, {
+        ...ahead,
+        slots: undefined,
+      })
+    ).toThrow(PqOnchainReconciliationError);
+  });
+
+  it('fast-forwards the encrypted vault on chain state, rejects stale CAS and fails closed on missing state', async () => {
+    const ks = await makeKeystore(0x61);
+    const vault = new AegisPqKeystoreVault(new MemoryStorage(), AEGIS_KEYSTORE_STORAGE_KEY);
+    vault.saveKeystore(ks);
+    const onchain: OnchainPqStateResult = {
+      initialized: true,
+      xmssRootHex: ks.public.root_hex,
+      xmssHeight: ks.public.height,
+      networkId: -239,
+      slots: makeOnchainSlots([
+        { nextLeaf: 2, bitmap: 0x3n },
+        { nextLeaf: 0, bitmap: 0n },
+        { nextLeaf: 0, bitmap: 0n },
+        { nextLeaf: 0, bitmap: 0n },
+      ]),
+    };
+    await expect(
+      reconcileAegisPqKeystoreWithOnchainStateFromVault({
+        vault,
+        expectedKeystore: ks,
+        passphrase: PASS,
+        onchainState: null,
+      })
+    ).rejects.toBeInstanceOf(PqOnchainReconciliationError);
+    const res = await reconcileAegisPqKeystoreWithOnchainStateFromVault({
+      vault,
+      expectedKeystore: ks,
+      passphrase: PASS,
+      onchainState: onchain,
+    });
+    expect(res.updated).toBe(true);
+    expect(res.keystore.public.slots[0].next_leaf).toBe(2);
+    expect(vault.loadKeystore()!.public.slots[0].next_leaf).toBe(2);
+    // Stale pre-reconcile snapshot can no longer be used (CAS).
+    await expect(
+      reconcileAegisPqKeystoreWithOnchainStateFromVault({
+        vault,
+        expectedKeystore: ks,
+        passphrase: PASS,
+        onchainState: onchain,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+  });
+
+  it('reconciles a target position via fetched getPqState and prechecks restored backups fail-closed', async () => {
+    const ks = await makeKeystore(0x71);
+    const vault = new AegisPqKeystoreVault(new MemoryStorage(), AEGIS_KEYSTORE_STORAGE_KEY);
+    vault.saveKeystore(ks);
+    const payload = fullStack(ks, [
+      { nextLeaf: 4, bitmap: '0xf' },
+      { nextLeaf: 0, bitmap: '0x0' },
+      { nextLeaf: 0, bitmap: '0x0' },
+      { nextLeaf: 0, bitmap: '0x0' },
+    ]);
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    })) as unknown as typeof fetch;
+    const res = await reconcileKeystoreForOnchainPosition({
+      vault,
+      expectedKeystore: ks,
+      passphrase: PASS,
+      mode: 'mainnet',
+      positionAddress: REAL_POSITION_ADDRESS,
+      fetchImpl,
+    });
+    expect(res.updated).toBe(true);
+    expect(res.onchain.slots?.[0]?.nextLeaf).toBe(4);
+    expect(vault.loadKeystore()!.public.slots[0].next_leaf).toBe(4);
+
+    const failFetch = (async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+    })) as unknown as typeof fetch;
+    const ks2 = await makeKeystore(0x72);
+    const vault2 = new AegisPqKeystoreVault(new MemoryStorage(), AEGIS_KEYSTORE_STORAGE_KEY);
+    vault2.saveKeystore(ks2);
+    await expect(
+      reconcileKeystoreForOnchainPosition({
+        vault: vault2,
+        expectedKeystore: ks2,
+        passphrase: PASS,
+        mode: 'mainnet',
+        positionAddress: REAL_POSITION_ADDRESS,
+        fetchImpl: failFetch,
+      })
+    ).rejects.toBeInstanceOf(PqOnchainReconciliationError);
+
+    const precheck = await precheckRestoredKeystoreAgainstOnchain({
+      keystore: ks2,
+      mode: 'mainnet',
+      positions: [{ positionAddress: REAL_POSITION_ADDRESS }],
+      fetchImpl: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => fullStack(ks2, [
+          { nextLeaf: 2, bitmap: '0x3' },
+          { nextLeaf: 0, bitmap: '0x0' },
+          { nextLeaf: 0, bitmap: '0x0' },
+          { nextLeaf: 0, bitmap: '0x0' },
+        ]),
+      })) as unknown as typeof fetch,
+    });
+    expect(precheck.trailsOnchain).toBe(true);
+    await expect(
+      precheckRestoredKeystoreAgainstOnchain({
+        keystore: ks2,
+        mode: 'mainnet',
+        positions: [{ positionAddress: REAL_POSITION_ADDRESS }],
+        fetchImpl: failFetch,
+      })
+    ).rejects.toBeInstanceOf(PqOnchainReconciliationError);
+
+    const rec = await reconcileKeystoreAcrossOnchainPositions({
+      vault: vault2,
+      expectedKeystore: ks2,
+      passphrase: PASS,
+      mode: 'mainnet',
+      positions: [{ positionAddress: REAL_POSITION_ADDRESS }],
+      fetchImpl: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => fullStack(ks2, [
+          { nextLeaf: 2, bitmap: '0x3' },
+          { nextLeaf: 0, bitmap: '0x0' },
+          { nextLeaf: 0, bitmap: '0x0' },
+          { nextLeaf: 0, bitmap: '0x0' },
+        ]),
+      })) as unknown as typeof fetch,
+    });
+    expect(rec.updated).toBe(true);
+    expect(rec.keystore.public.slots[0].next_leaf).toBe(2);
+  });
+});
+
+describe('Audit 86r — C2 pre-sign/unlock/restore wiring', () => {
+  it('wires on-chain reconciliation into trade, migration, unlock and restore flows', () => {
+    const trade = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/tradeView.ts'),
+      'utf8'
+    );
+    const settings = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/settingsPanels.ts'),
+      'utf8'
+    );
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(trade).toContain('reconcileKeystoreForOnchainPosition');
+    expect(settings).toContain('reconcileKeystoreForOnchainPosition');
+    expect(settings).toContain('reconcileKeystoreAcrossOnchainPositions');
+    expect(main).toContain('reconcileKeystoreForOnchainPosition');
+    expect(main).toContain('reconcileKeystoreAcrossOnchainPositions');
+    expect(appMain).toContain('precheckRestoredKeystoreAgainstOnchain');
+  });
+});
+
+function makeGuardContext(overrides: Record<string, unknown> = {}) {
+  const market = (overrides.market as MarketTelemetry | undefined) ?? DEMO_MARKETS[0]!;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const livePrices =
+    overrides.livePrices !== undefined ? overrides.livePrices : makeLiveSnapshot(nowSec);
+  const record = (overrides.record as UserPositionRecord | null | undefined) ?? {
+    marketId: market.marketId,
+    marketName: market.name,
+    colAmount: '100000000000',
+    supAmount: '0',
+    debtAmount: '300000000',
+    healthFactor: 1.2,
+    pendingWdCol: '50000000000000000',
+    pendingWdSup: '0',
+  };
+  const action = (overrides.action as string | undefined) ?? 'borrow';
+  const amountInput = (overrides.amountInput as string | undefined) ?? '70';
+  const state: any = {
+    lang: 'en',
+    mode: 'mainnet',
+    route: 'trade',
+    selectedMarketId: market.marketId,
+    action,
+    amountInput,
+    exitIsCol: true,
+    claimIsCol: true,
+    oneClickDepositCol: false,
+    livePrices,
+    walletBalances: overrides.walletBalances ?? null,
+    account: { address: '0:abc', positions: record ? [record] : [] },
+    built: null,
+    buildError: null,
+    signError: null,
+    busy: null,
+    inlinePqPrompt: false,
+    unlockedKeystore: null,
+    unlockedPassphrase: '',
+    openPanels: new Set<string>(),
+    terminalMoreOpen: false,
+    kytScreening: null,
+    guardInput: '0',
+    recipientInput: '',
+    poolAddressInput: '',
+    userPositionAddressInput: '',
+    userJettonWalletAddressInput: '',
+    wtonMasterInput: '',
+    priceDropPct: 0,
+    wasmStatus: 'WASM ready',
+    localTestApplied: false,
+    lastTxSent: false,
+    pendingTradeTx: null,
+    devModeUnlocked: false,
+  };
+  const ctx: any = {
+    state,
+    t: (key: string) => key,
+    tr: (_ru: string, en: string) => en,
+    sortedMarkets: () => [market],
+    currentMarket: () => market,
+    currentMetrics: (m: MarketTelemetry) => computeMarketMetrics(m),
+    resolveActivePositionRecord: () => record,
+    resolveSelectedPoolAddress: () => null,
+    walletAddressRaw: () => '0:abc',
+    ownerRaw: () => '0:abc',
+    walletMode: 'tonconnect',
+    walletSendTransaction: null,
+    walletConnectedChain: () => '-239',
+    currentNetworkId: () => -239,
+    showToast: () => undefined,
+    rerender: jest.fn(),
+    onOpenSettings: () => undefined,
+    cancelPendingWalletTx: () => undefined,
+    devModeAvailable: () => false,
+    nextOpId: () => 1n,
+    keystoreVault: null,
+    actionDisplayLabel: (action: string) => action,
+    invalidateDraft: jest.fn(),
+    presetAmountFor: () => '',
+    modalMaxAmount: () => '',
+    primaryActionLabel: () => 'Borrow',
+    onPrimaryAction: () => undefined,
+    onTxHistoryLink: () => undefined,
+    onResetDraft: () => undefined,
+    onPanelToggle: () => undefined,
+    onMoreToggle: () => undefined,
+    onActionSelect: () => undefined,
+    onDismissPendingTradeTx: () => undefined,
+    ...((overrides.ctx as Record<string, unknown> | undefined) ?? {}),
+  };
+  return { ctx: ctx as TradeViewContext, market, record, livePrices, state };
+}
+
+describe('Audit 86r — H1 pending collateral excluded from capacity guards', () => {
+  it('getAvailableActionBalance uses strictly free collateral for borrow/withdraw/emergency exit', () => {
+    const market = { marketId: 0, colSymbol: 'TON', loanSymbol: 'USDT', lltvPct: 77 };
+    const balances = { ton: 0, usdt: 0, tston: 0 };
+    const position = {
+      colTokens: 150,
+      freeColTokens: 100,
+      effectiveColTokens: 150,
+      supTokens: 0,
+      debtTokens: 50,
+    };
+    const borrow = getAvailableActionBalance({
+      balances,
+      position,
+      market,
+      action: 'borrow',
+      colPriceUsd: 1,
+      loanPriceUsd: 1,
+    });
+    // free 100 * 77% * 0.95 - debt 50 = 23.15 (effective 150 would give 59.725)
+    expect(borrow.amount).toBeCloseTo(23.15, 6);
+    const withdraw = getAvailableActionBalance({
+      balances,
+      position,
+      market,
+      action: 'withdraw_col',
+      colPriceUsd: 1,
+      loanPriceUsd: 1,
+    });
+    // free 100 - min col required (1.05*50/0.77 = 68.18) = 31.82
+    expect(withdraw.amount).toBeLessThan(32);
+    expect(withdraw.amount).toBeGreaterThan(31.5);
+    const exit = getAvailableActionBalance({
+      balances,
+      position,
+      market,
+      action: 'emergency_exit',
+      exitIsCol: true,
+      colPriceUsd: 1,
+      loanPriceUsd: 1,
+    });
+    expect(exit.amount).toBe(100);
+  });
+
+  it('borrow/withdraw guards and balance checks never count pending withdrawal collateral', () => {
+    const { ctx, market } = makeGuardContext({ action: 'borrow', amountInput: '70' });
+    const guard = evaluateUnsafeActionGuard(ctx, market);
+    expect(guard).not.toBeNull();
+    expect(guard!.message).toMatch(/collateral|залог/i);
+    const balance = checkAmountAgainstAvailableBalance(ctx, market);
+    expect(balance.insufficient).toBe(true);
+    // Available borrow capacity is ~65.75 USDT from free 100 TON, not ~148 from 150 TON.
+    expect(balance.availableText).not.toBeNull();
+    expect(balance.availableText).toContain('65.7');
+  });
+});
+
+describe('Audit 86r — H2 fail-closed HF price guards with live TTL + oracle fallback', () => {
+  it('enforces a TTL on the live price snapshot', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    expect(isLivePricesSnapshotFresh(makeLiveSnapshot(nowSec), nowSec)).toBe(true);
+    expect(isLivePricesSnapshotFresh(makeLiveSnapshot(nowSec), nowSec + LIVE_PRICES_MAX_AGE_SEC)).toBe(true);
+    expect(
+      isLivePricesSnapshotFresh(makeLiveSnapshot(nowSec), nowSec + LIVE_PRICES_MAX_AGE_SEC + 1)
+    ).toBe(false);
+    expect(isLivePricesSnapshotFresh({ ...makeLiveSnapshot(nowSec), fetchedAtSec: 0 }, nowSec)).toBe(false);
+    expect(isLivePricesSnapshotFresh(null, nowSec)).toBe(false);
+  });
+
+  it('fails closed for borrow and debt-bearing withdraw when both live and oracle prices are stale/missing', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const staleMarket = {
+      ...DEMO_MARKETS[0]!,
+      oracleAgeSec: 9999,
+    };
+    const staleLive = makeLiveSnapshot(nowSec - LIVE_PRICES_MAX_AGE_SEC - 60);
+    const borrowCtx = makeGuardContext({
+      market: staleMarket,
+      livePrices: staleLive,
+      action: 'borrow',
+      amountInput: '10',
+    });
+    const borrowGuard = evaluateUnsafeActionGuard(borrowCtx.ctx, borrowCtx.market);
+    expect(borrowGuard).not.toBeNull();
+    expect(borrowGuard!.message).toMatch(/price|stale|unavailable|цен/i);
+    const borrowBalance = checkAmountAgainstAvailableBalance(borrowCtx.ctx, borrowCtx.market);
+    expect(borrowBalance.insufficient).toBe(true);
+    expect(borrowBalance.message).toMatch(/price|stale|unavailable|цен/i);
+
+    const withdrawCtx = makeGuardContext({
+      market: staleMarket,
+      livePrices: staleLive,
+      action: 'withdraw_col',
+      amountInput: '1',
+    });
+    const withdrawGuard = evaluateUnsafeActionGuard(withdrawCtx.ctx, withdrawCtx.market);
+    expect(withdrawGuard).not.toBeNull();
+    expect(withdrawGuard!.message).toMatch(/price|stale|unavailable|цен/i);
+    const withdrawBalance = checkAmountAgainstAvailableBalance(withdrawCtx.ctx, withdrawCtx.market);
+    expect(withdrawBalance.insufficient).toBe(true);
+    expect(withdrawBalance.message).toMatch(/price|stale|unavailable|цен/i);
+
+    // Missing explicit indexer oracle prices with stale live snapshot also fail closed.
+    const noOracleMarket = {
+      ...DEMO_MARKETS[0]!,
+      oracleAgeSec: 12,
+      oraclePriceUsd: undefined,
+      pairPrice: undefined,
+    };
+    const missingCtx = makeGuardContext({
+      market: noOracleMarket,
+      livePrices: staleLive,
+      action: 'borrow',
+      amountInput: '10',
+    });
+    expect(resolveGuardMarketPricesUsd(missingCtx.ctx, missingCtx.market).prices).toBeNull();
+    expect(evaluateUnsafeActionGuard(missingCtx.ctx, missingCtx.market)).not.toBeNull();
+  });
+
+  it('falls back to fresh indexer oracle prices when live snapshot is missing/stale', () => {
+    const freshMarket = { ...DEMO_MARKETS[0]!, oracleAgeSec: 10 };
+    const ctx = makeGuardContext({
+      market: freshMarket,
+      livePrices: null,
+      action: 'borrow',
+      amountInput: '1',
+      record: {
+        marketId: 0,
+        marketName: freshMarket.name,
+        colAmount: '100000000000',
+        supAmount: '0',
+        debtAmount: '0',
+        healthFactor: 2,
+        pendingWdCol: '0',
+        pendingWdSup: '0',
+      },
+    });
+    const resolved = resolveGuardMarketPricesUsd(ctx.ctx, ctx.market);
+    expect(resolved.source).toBe('oracle');
+    expect(resolved.prices).toEqual({ colPriceUsd: 5, loanPriceUsd: 1 });
+    expect(evaluateUnsafeActionGuard(ctx.ctx, ctx.market)).toBeNull();
+    expect(checkAmountAgainstAvailableBalance(ctx.ctx, ctx.market).insufficient).toBe(false);
+  });
+
+  it('validateActionPreSign rejects stale-price context for borrow and debt withdraw only', () => {
+    const now = Math.floor(Date.now() / 1000);
+    const base = {
+      marketId: 0,
+      amount: 10n,
+      owner: `0:${'55'.repeat(32)}`,
+      userPositionAddress: REAL_POSITION_ADDRESS,
+      oracleDualProof: beginCell().endCell(),
+      validUntil: now + 600,
+      leafIdx: 1,
+      nowSec: now,
+      liveMode: true,
+      market: {
+        paused: false,
+        haltedInsolvent: false,
+        sunsetMode: false,
+        securityGuards: null,
+      },
+    };
+    expect(
+      validateActionPreSign({ ...base, action: 'borrow', pricesFresh: false })
+    ).toMatch(/price|stale/i);
+    expect(
+      validateActionPreSign({
+        ...base,
+        action: 'withdraw_col',
+        hasDebt: true,
+        priceGuardError: 'Prices are unavailable or stale',
+      })
+    ).toMatch(/stale|price/i);
+    expect(
+      validateActionPreSign({
+        ...base,
+        action: 'withdraw_col',
+        hasDebt: false,
+        pricesFresh: false,
+      })
+    ).toBeNull();
+  });
+});
+
+describe('Audit 86r — H3 migration/landing proof freshness + guards + draft snapshots', () => {
+  const tmaRoot = path.resolve(__dirname, '../src/tma');
+  it('reuses validateOracleProofFreshness in landing + migration and landing guards/draft snapshots', () => {
+    const main = fs.readFileSync(path.join(tmaRoot, 'src/main.ts'), 'utf8');
+    const settings = fs.readFileSync(path.join(tmaRoot, 'src/app/settingsPanels.ts'), 'utf8');
+    expect(main).toContain('validateOracleProofFreshness');
+    expect(main).toContain('evaluateUnsafeActionGuard');
+    expect(main).toContain('checkAmountAgainstAvailableBalance');
+    expect(main).toContain('captureLandingDraftSnapshot');
+    expect(main).toContain('landingDraftMatches');
+    expect(main).toContain('refreshLandingWalletBalances');
+
+    const mainMakeStart = main.indexOf('async function makeBuildParams');
+    const mainMakeEnd = main.indexOf('function marketColDecimals', mainMakeStart);
+    expect(main.slice(mainMakeStart, mainMakeEnd)).toContain('validateOracleProofFreshness');
+
+    const mainMigStart = main.indexOf('async function handleBuildMigrationStep1');
+    const mainMigEnd = main.indexOf('async function handleBuildMigrationStep2', mainMigStart);
+    expect(main.slice(mainMigStart, mainMigEnd)).toContain('validateOracleProofFreshness');
+
+    const migStart = settings.indexOf('export async function actionBuildMigrationStep1');
+    const migEnd = settings.indexOf('export async function actionBuildMigrationStep2', migStart);
+    expect(settings.slice(migStart, migEnd)).toContain('validateOracleProofFreshness');
+  });
+});
+
+function makePrepareCtx(overrides: Record<string, unknown> = {}) {
+  const market = DEMO_MARKETS[0]!;
+  const now = Math.floor(Date.now() / 1000);
+  const proof = {
+    marketId: 0,
+    epochId: '1',
+    epochRootHex: 'aa'.repeat(32),
+    colFeedId: 0,
+    loanFeedId: 1,
+    colPriceWad: '5000000000000000000',
+    loanPriceWad: '1000000000000000000',
+    sampleTs: now,
+    dualProofBocBase64: '',
+    dualProofCell: beginCell().endCell(),
+  };
+  const state: any = {
+    mode: 'demo',
+    selectedMarketId: 0,
+    action: 'borrow',
+    amountInput: '100',
+    recipientInput: '',
+    guardInput: '0',
+    exitIsCol: true,
+    claimIsCol: true,
+    oneClickDepositCol: false,
+    userPositionAddressInput: '',
+    userJettonWalletAddressInput: '',
+    wtonMasterInput: '',
+    poolAddressInput: '',
+    livePrices: null,
+    account: null,
+    walletBalances: null,
+    ...overrides,
+  };
+  const ctx: any = {
+    state,
+    t: (key: string) => key,
+    tr: (_ru: string, en: string) => en,
+    sortedMarkets: () => [market],
+    currentMarket: () => market,
+    currentMetrics: (m: MarketTelemetry) => computeMarketMetrics(m),
+    resolveActivePositionRecord: () => null,
+    resolveSelectedPoolAddress: () => null,
+    ownerRaw: () => `0:${'55'.repeat(32)}`,
+    walletAddressRaw: () => `0:${'55'.repeat(32)}`,
+    fetchOracleDualProof: async () => proof,
+    nextOpId: () => 1n,
+    currentNetworkId: () => -239,
+    keystoreVault: null,
+  };
+  return { ctx: ctx as TradeViewContext, market, now };
+}
+
+describe('Audit 86r — M1 automatic slippage guards default when guardInput is 0/empty', () => {
+  it('computes conservative automatic borrow/share guards from live pool totals', () => {
+    const market = DEMO_MARKETS[0]!;
+    const borrowGuard = computeAutoBorrowMaxDebtShares(100_000_000n, market);
+    expect(borrowGuard).toBeGreaterThan(0n);
+    // 2% buffer above exact expected debt shares.
+    const exactShares = BigInt(market.bTotal) > 0n
+      ? (100_000_000n * (BigInt(market.bShares!) + 1_000_000n) + (BigInt(market.bTotal) + 1n) - 1n) /
+        (BigInt(market.bTotal) + 1n)
+      : 0n;
+    expect(borrowGuard).toBeGreaterThanOrEqual(exactShares);
+    expect(borrowGuard).toBeLessThanOrEqual((exactShares * 103n) / 100n + 1n);
+    const minOut = computeAutoShareWithdrawMinAssetsOut(50_000_000_000n, market, true);
+    expect(minOut).toBeGreaterThan(0n);
+    expect(minOut).toBeLessThan(50_000_000_000n);
+  });
+
+  it('prepareBuildParams applies auto guards for 0/empty input and preserves explicit overrides', async () => {
+    const borrow = makePrepareCtx({ action: 'borrow', amountInput: '100', guardInput: '0' });
+    const borrowPrepared = await prepareBuildParams(borrow.ctx, {
+      market: borrow.market,
+      opId: 1n,
+      leafIdx: 1,
+      validUntil: borrow.now + 600,
+      preview: true,
+    });
+    expect(borrowPrepared.error).toBeUndefined();
+    expect(borrowPrepared.params!.maxDebtShares).toBeGreaterThan(0n);
+
+    const borrowExplicit = makePrepareCtx({
+      action: 'borrow',
+      amountInput: '100',
+      guardInput: '123456',
+    });
+    const borrowExplicitPrepared = await prepareBuildParams(borrowExplicit.ctx, {
+      market: borrowExplicit.market,
+      opId: 2n,
+      leafIdx: 1,
+      validUntil: borrowExplicit.now + 600,
+      preview: true,
+    });
+    expect(borrowExplicitPrepared.params!.maxDebtShares).toBe(123456n);
+
+    const withdraw = makePrepareCtx({
+      action: 'withdraw_col',
+      amountInput: '10',
+      guardInput: '',
+    });
+    const withdrawPrepared = await prepareBuildParams(withdraw.ctx, {
+      market: withdraw.market,
+      opId: 3n,
+      leafIdx: 1,
+      validUntil: withdraw.now + 600,
+      preview: true,
+    });
+    expect(withdrawPrepared.error).toBeUndefined();
+    expect(withdrawPrepared.params!.minAssetsOut).toBeGreaterThan(0n);
+
+    const withdrawExplicit = makePrepareCtx({
+      action: 'withdraw_col',
+      amountInput: '10',
+      guardInput: '0.5',
+    });
+    const withdrawExplicitPrepared = await prepareBuildParams(withdrawExplicit.ctx, {
+      market: withdrawExplicit.market,
+      opId: 4n,
+      leafIdx: 1,
+      validUntil: withdrawExplicit.now + 600,
+      preview: true,
+    });
+    expect(withdrawExplicitPrepared.params!.minAssetsOut).toBe(500_000_000n);
+  });
+
+  it('migration Step 1 uses the automatic share-withdraw minAssetsOut guard', () => {
+    const settings = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/settingsPanels.ts'),
+      'utf8'
+    );
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const migStart = settings.indexOf('export async function actionBuildMigrationStep1');
+    const migEnd = settings.indexOf('export async function actionBuildMigrationStep2', migStart);
+    expect(settings.slice(migStart, migEnd)).toContain('computeAutoShareWithdrawMinAssetsOut');
+    expect(settings.slice(migStart, migEnd)).not.toContain('minAssetsOut: 0n');
+    const mainMigStart = main.indexOf('async function handleBuildMigrationStep1');
+    const mainMigEnd = main.indexOf('async function handleBuildMigrationStep2', mainMigStart);
+    expect(main.slice(mainMigStart, mainMigEnd)).toContain('computeAutoShareWithdrawMinAssetsOut');
+    expect(main.slice(mainMigStart, mainMigEnd)).not.toContain('minAssetsOut: 0n');
+  });
+});
+
+function makeSimulation(nowSec: number, overrides: Partial<StonFiSwapSimulation> = {}): StonFiSwapSimulation {
+  return {
+    offerToken: 'GRAM',
+    askToken: 'USDT',
+    offerAmount: 1,
+    offerUnits: '1000000000',
+    askAmount: 5,
+    askUnits: '5000000',
+    minAskAmount: 4.95,
+    minAskUnits: '4950000',
+    swapRate: 5,
+    priceImpactPct: 0.1,
+    feePct: 0.3,
+    feeUnits: '1500',
+    forwardGasNano: '100000000',
+    estimatedGasTon: 0.2,
+    routerAddress: 'EQBjM7B2PKa82IPKrUFbMFaKeQDFGTMRnrvY1TmptC7Kxz7B',
+    routerMajorVersion: 2,
+    routerMinorVersion: 1,
+    ptonMasterAddress: 'EQBnGWMCf3-FZZq1W4IWcWiGAc3PHuZ0_H-7sad2oY00o83S',
+    ptonVersion: '2.1',
+    poolAddress: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c',
+    slippagePct: 1,
+    simulatedAtSec: nowSec,
+    ...overrides,
+  };
+}
+
+function makeSwapExecCtx(options: {
+  balances: WalletTokenBalances | null;
+  walletAddress?: string;
+  mode?: 'mainnet' | 'testnet' | 'demo';
+}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const state = createSwapViewState();
+  state.offerInput = '1';
+  state.simulation = makeSimulation(nowSec);
+  const sendTransaction = jest.fn(async () => ({ boc: 'boc' }));
+  let walletAddress = options.walletAddress ?? `0:${'55'.repeat(32)}`;
+  let mode = options.mode ?? 'mainnet';
+  const ctx: any = {
+    state,
+    lang: () => 'en',
+    mode: () => mode,
+    tr: (_ru: string, en: string) => en,
+    livePrices: () => null,
+    walletConnected: () => true,
+    walletAddressRaw: () => walletAddress,
+    walletMode: () => 'tonconnect',
+    walletConnectedChain: () => '-239',
+    walletSendTransaction: () => sendTransaction,
+    walletBalances: () => options.balances,
+    openWalletModal: jest.fn(),
+    refreshWalletBalances: async () => undefined,
+    applyDemoSwap: () => ({ ok: true }),
+    currentNetworkId: () => -239,
+    showToast: jest.fn(),
+    rerender: jest.fn(),
+    fetchPriceHistory: jest.fn(async () => null),
+  };
+  return {
+    ctx: ctx as SwapViewContext,
+    state,
+    sendTransaction,
+    setWalletAddress: (addr: string) => {
+      walletAddress = addr;
+    },
+    setMode: (next: 'mainnet' | 'testnet' | 'demo') => {
+      mode = next;
+    },
+  };
+}
+
+describe('Audit 86r — M2 swap spendable balance + async draft race', () => {
+  afterEach(() => {
+    clearSwapPostSendTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('rejects offers exceeding spendable balance (enforcing GRAM gas reserve) before build/send', async () => {
+    const buildSpy = jest
+      .spyOn(stonfiClient, 'buildStonFiSwapTx')
+      .mockResolvedValue({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { ctx, state, sendTransaction } = makeSwapExecCtx({
+      balances: {
+        address: `0:${'55'.repeat(32)}`,
+        ton: 1,
+        usdt: 0,
+        tston: 0,
+        source: 'tonapi',
+        fetchedAtSec: nowSec,
+      },
+    });
+    // 1 GRAM wallet - 0.5 GRAM gas reserve = 0.5 GRAM spendable; offer 1 GRAM.
+    const res = await executeSwap(ctx);
+    expect(res.ok).toBe(false);
+    expect(res.blocked).toBe('balance');
+    expect(buildSpy).not.toHaveBeenCalled();
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(state.receipt?.kind).toBe('error');
+  });
+
+  it('re-verifies wallet address, mode and input draft after await buildStonFiSwapTx', async () => {
+    let resolveBuild!: (tx: any) => void;
+    const pending = new Promise((resolve) => {
+      resolveBuild = resolve;
+    });
+    const buildSpy = jest.spyOn(stonfiClient, 'buildStonFiSwapTx').mockReturnValue(pending as any);
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Input changed while buildStonFiSwapTx was in flight.
+    {
+      const { ctx, state, sendTransaction } = makeSwapExecCtx({
+        balances: {
+          address: `0:${'55'.repeat(32)}`,
+          ton: 10,
+          usdt: 0,
+          tston: 0,
+          source: 'tonapi',
+          fetchedAtSec: nowSec,
+        },
+      });
+      const task = executeSwap(ctx);
+      await Promise.resolve();
+      expect(buildSpy).toHaveBeenCalledTimes(1);
+      state.offerInput = '2';
+      resolveBuild({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
+      const res = await task;
+      expect(res.ok).toBe(false);
+      expect(res.blocked).toBe('draft');
+      expect(sendTransaction).not.toHaveBeenCalled();
+      expect(state.offerInput).toBe('2');
+    }
+    // Wallet switched while buildStonFiSwapTx was in flight.
+    let resolveBuild2!: (tx: any) => void;
+    const pending2 = new Promise((resolve) => {
+      resolveBuild2 = resolve;
+    });
+    buildSpy.mockReturnValueOnce(pending2 as any);
+    {
+      const { ctx, state, sendTransaction, setWalletAddress } = makeSwapExecCtx({
+        balances: {
+          address: `0:${'55'.repeat(32)}`,
+          ton: 10,
+          usdt: 0,
+          tston: 0,
+          source: 'tonapi',
+          fetchedAtSec: nowSec,
+        },
+      });
+      const task = executeSwap(ctx);
+      await Promise.resolve();
+      setWalletAddress(`0:${'66'.repeat(32)}`);
+      resolveBuild2({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
+      const res = await task;
+      expect(res.ok).toBe(false);
+      expect(res.blocked).toBe('draft');
+      expect(sendTransaction).not.toHaveBeenCalled();
+      expect(state.offerInput).toBe('1');
+    }
+  });
+
+  it('clears offerInput/simulation only when the draft still matches the submitted swap', async () => {
+    jest
+      .spyOn(stonfiClient, 'buildStonFiSwapTx')
+      .mockResolvedValue({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { ctx, state, sendTransaction } = makeSwapExecCtx({
+      balances: {
+        address: `0:${'55'.repeat(32)}`,
+        ton: 10,
+        usdt: 0,
+        tston: 0,
+        source: 'tonapi',
+        fetchedAtSec: nowSec,
+      },
+    });
+    const res = await executeSwap(ctx);
+    expect(res.ok).toBe(true);
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+    expect(state.offerInput).toBe('');
+    expect(state.simulation).toBeNull();
+  });
+});
+
+describe('Audit 86r — M6 fail-closed non-preview PQ builds + M7 jetton fetch failure', () => {
+  it('buildTransaction requires a real signature for non-preview PQ actions and allows preview placeholder', () => {
+    const owner = `0:${'55'.repeat(32)}`;
+    const base = {
+      marketId: 0,
+      action: 'borrow' as const,
+      opId: 5n,
+      amount: 100n,
+      owner,
+      userPositionAddress: REAL_POSITION_ADDRESS,
+    };
+    expect(() => buildTransaction({ ...base, leafIdx: 3, validUntil: Math.floor(Date.now() / 1000) + 600 })).toThrow(
+      /signature is required/i
+    );
+    const preview = buildTransaction({ ...base, preview: true });
+    expect(preview.isPreview).toBe(true);
+    expect(preview.signed).toBe(false);
+    const sig = {
+      counter: 1,
+      chains: Array.from({ length: 136 }, () => new Uint8Array(32)),
+      authPath: Array.from({ length: 12 }, () => new Uint8Array(32)),
+    };
+    const signed = buildTransaction({
+      ...base,
+      leafIdx: 3,
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      signature: sig,
+    });
+    expect(signed.signed).toBe(true);
+    expect(signed.bocHex.length).toBeGreaterThan(20);
+  });
+
+  it('tracks TonAPI jetton lookup failure explicitly and does not treat it as real zero balance', async () => {
+    clearLivePricesCache();
+    const address = `0:${'b'.repeat(64)}`;
+    const fetchImpl = (async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith('/jettons')) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      if (url.includes('/v2/accounts/')) {
+        return { ok: true, status: 200, json: async () => ({ balance: '4000000000' }) };
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+    const balances = await fetchWalletTokenBalances(address, { fetchImpl, forceRefresh: true });
+    expect(balances).not.toBeNull();
+    expect(balances!.ton).toBe(4);
+    expect(balances!.jettonsUnavailable).toBe(true);
+
+    const ctx = makeGuardContext({
+      action: 'supply',
+      amountInput: '100',
+      walletBalances: balances,
+      record: null,
+    });
+    // Unknown jetton balance must not falsely block a valid supply.
+    expect(checkAmountAgainstAvailableBalance(ctx.ctx, ctx.market).insufficient).toBe(false);
+  });
+});
+
+describe('Audit 86r — H4 wallet switch clears drafts and rejects wrong-owner sends', () => {
+  it('handleTonConnectSend refuses a signed draft owned by a different wallet', async () => {
+    const ownerA = new Address(0, Buffer.from('55'.repeat(32), 'hex'));
+    const ownerB = new Address(0, Buffer.from('66'.repeat(32), 'hex'));
+    const guard = makeGuardContext({ action: 'borrow', amountInput: '1' });
+    const sendTransaction = jest.fn(async () => ({ boc: 'boc' }));
+    const ctx: any = guard.ctx as any;
+    ctx.ownerRaw = () => ownerB.toRawString();
+    ctx.walletAddressRaw = () => ownerB.toRawString();
+    ctx.walletMode = 'tonconnect';
+    ctx.walletSendTransaction = sendTransaction;
+    ctx.runKytScreenedAction = async (_actors: any, _label: any, action: any) => ({
+      allowed: true,
+      result: await action(),
+    });
+    ctx.fetchAccount = async () => undefined;
+    const market = guard.market;
+    ctx.state.built = {
+      action: 'borrow',
+      actionLabel: 'Borrow',
+      marketId: market.marketId,
+      marketName: market.name,
+      opcode: 0,
+      opcodeHex: '0x0',
+      subOp: null,
+      subOpHex: null,
+      opId: 1n,
+      payloadCell: beginCell().endCell(),
+      cell: beginCell().endCell(),
+      payloadHash: new Uint8Array(32),
+      payloadHashHex: '00'.repeat(32),
+      bocHex: '00',
+      bocBase64: '',
+      attachedTonNano: 1_000_000n,
+      attachedTon: '0.001',
+      gasFloorNano: 1n,
+      gasFloor: '0',
+      requiresPqSignature: true,
+      signed: true,
+      isPreview: false,
+      breakdown: [],
+      pqMessage: {
+        workchain: 0,
+        contractAddr: new Uint8Array(32),
+        contractAddrHex: '00'.repeat(32),
+        networkId: -239,
+        leafIdx: 1,
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        payloadHash: new Uint8Array(32),
+        payloadHashHex: '00'.repeat(32),
+      },
+      owner: ownerA,
+      recipient: ownerA,
+      poolAddress: null,
+      userPositionAddress: null,
+      userJettonWalletAddress: null,
+      wtonMasterAddress: null,
+      oneClickDepositCol: false,
+      oneClickWtonSubOp: null,
+      destinationAddress: null,
+      amount: 1n,
+      shares: null,
+      leafIdx: 1,
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      isCol: null,
+      oracleProofPlaceholder: true,
+    } as any;
+    const actions = createTradeActions(guard.ctx);
+    await actions.handleTonConnectSend();
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(ctx.state.built).toBeNull();
+    expect(ctx.state.signError).toMatch(/different wallet|другого кошелька/i);
+  });
+
+  it('landing handleTonConnect clears built/pending/errors and TON Connect send asserts built.owner', () => {
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const connectStart = main.indexOf('async function handleTonConnect(): Promise<void>');
+    const connectEnd = main.indexOf('function handleDisconnectWallet', connectStart);
+    const connectFn = main.slice(connectStart, connectEnd);
+    expect(connectFn).toContain('state.built = null;');
+    expect(connectFn).toContain('state.buildError = null;');
+    expect(connectFn).toContain('state.signError = null;');
+    expect(connectFn).toContain('state.walletBalances = null;');
+    const sendStart = main.indexOf('async function handleTonConnectSend');
+    const sendEnd = main.indexOf('function bytesToHexLowerLocal', sendStart);
+    const sendFn = main.slice(sendStart, sendEnd);
+    expect(sendFn).toContain('built.owner.toRawString()');
+    const trade = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/tradeView.ts'),
+      'utf8'
+    );
+    expect(trade).toContain('built.owner.toRawString().toLowerCase() !== owner.toLowerCase()');
+  });
+});
+
+describe('Audit 86r — M3/M4/M5/M8/M9/M10/L1 regression guards', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    restoreTestNavigator();
+  });
+
+  it('M3 gates demo/local/custom landing modes behind dev mode', () => {
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    expect(main).toContain('function canUseDevMode(): boolean');
+    expect(main).toMatch(/\(mode === 'demo' \|\| mode === 'local' \|\| mode === 'custom'\)[\s\S]*!canUseDevMode\(\)/);
+    expect(main).toContain('landingModeOptions');
+    expect(main).toContain('landingSecurityModeOptions');
+    expect(main).toContain('if (canUseDevMode())');
+  });
+
+  it('M4 auto-locks on idle, visibility hidden and network change; wipes passphrase buffers', () => {
+    jest.useFakeTimers();
+    let unlocked = true;
+    const lock = jest.fn(() => {
+      unlocked = false;
+    });
+    const controller = createKeystoreAutoLock({
+      hasUnlocked: () => unlocked,
+      lock,
+      idleMs: 1000,
+    });
+    jest.advanceTimersByTime(999);
+    expect(lock).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(lock).toHaveBeenCalledTimes(1);
+    controller.destroy();
+
+    let unlocked2 = true;
+    const lock2 = jest.fn(() => {
+      unlocked2 = false;
+    });
+    const c2 = createKeystoreAutoLock({ hasUnlocked: () => unlocked2, lock: lock2, idleMs: 1000 });
+    c2.handleVisibilityChange(true);
+    expect(lock2).toHaveBeenCalledTimes(1);
+    c2.destroy();
+
+    let unlocked3 = true;
+    const lock3 = jest.fn(() => {
+      unlocked3 = false;
+    });
+    const c3 = createKeystoreAutoLock({ hasUnlocked: () => unlocked3, lock: lock3, idleMs: 1000 });
+    c3.handleNetworkChange();
+    expect(lock3).toHaveBeenCalledTimes(1);
+    c3.destroy();
+
+    const pq = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/pqKeystore.ts'), 'utf8');
+    const deriveStart = pq.indexOf('async function deriveAesKey');
+    const deriveEnd = pq.indexOf('export async function encryptKeystore', deriveStart);
+    expect(pq.slice(deriveStart, deriveEnd)).toContain('passwordBytes.fill(0)');
+    expect(pq).toContain('aadBytes.fill(0)');
+    expect(pq).toContain('plaintext.fill(0)');
+  });
+
+  it('M5 persists backup confirmation, blocks signing until confirmed, and confirms overwrite on restore', async () => {
+    installLocks();
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks = await makeKeystore(0x81);
+    await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks,
+      expectedKeystore: null,
+      backupConfirmed: false,
+    });
+    expect(vault.isBackupConfirmed(ks)).toBe(false);
+    const message = {
+      workchain: 0,
+      contractAddr: new Uint8Array(32).fill(0x33),
+      networkId: -239,
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      payloadHash: new Uint8Array(32).fill(0x44),
+    };
+    await expect(
+      signWithAegisPqKeystoreFromVault({
+        vault,
+        expectedKeystore: ks,
+        passphrase: PASS,
+        slot: 0,
+        message,
+        wasm: fakeWasm(),
+      })
+    ).rejects.toBeInstanceOf(BackupConfirmationRequiredError);
+    await setAegisPqKeystoreBackupConfirmedLocked({
+      vault,
+      keystore: ks,
+      confirmed: true,
+    });
+    expect(vault.isBackupConfirmed(ks)).toBe(true);
+    const signed = await signWithAegisPqKeystoreFromVault({
+      vault,
+      expectedKeystore: ks,
+      passphrase: PASS,
+      slot: 0,
+      message,
+      wasm: fakeWasm(),
+    });
+    expect(signed.reservation.leafIdx).toBe(0);
+
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(appMain).toContain('confirmOverwriteRestore');
+    expect(appMain).toContain('Press “Restore key” again to confirm overwriting it.');
+    const modal = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/pqKeyModal.ts'),
+      'utf8'
+    );
+    expect(modal).toContain('pqKeyCreatePasswordConfirm');
+    expect(modal).toContain('pqKeyCreatePasswordMismatch');
+  });
+
+  it('M8 opens and renders the migration drawer in production when an upgrade is available', () => {
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    const openStart = appMain.indexOf('function openSettings(tab?: SettingsTab): void');
+    const openEnd = appMain.indexOf('\nfunction closeSettings', openStart);
+    const openFn = appMain.slice(openStart, openEnd);
+    expect(openFn).toContain("tab === 'migration'");
+    expect(openFn).toContain('hasUpgradeAvailable');
+    const renderStart = appMain.indexOf('function render(): void');
+    const renderEnd = appMain.indexOf('\nfunction ', renderStart + 1);
+    const renderSrc = appMain.slice(renderStart, renderEnd);
+    expect(renderSrc).toContain(
+      'if (state.settingsOpen && canUseDevMode()) shell.append(buildSettingsDrawer());'
+    );
+    expect(renderSrc).toMatch(
+      /else if \([\s\S]*state\.settingsTab === 'migration'[\s\S]*hasUpgradeAvailable/
+    );
+  });
+
+  it('M9 skips destructive background refresh while PQ/recovery modal is open and queues it', async () => {
+    const getHealth = jest.fn(async () => ({ status: 'ok' }));
+    const getMarkets = jest.fn(async () => ({ markets: [], epochId: '1', epochTs: 1, epochRootHex: '0' }));
+    const ctx: any = {
+      state: {
+        mode: 'mainnet',
+        pqModalOpen: true,
+        recoveryModalOpen: false,
+        busy: null,
+        client: { getHealth, getMarkets },
+      },
+      rerender: jest.fn(),
+      walletAddressRaw: () => null,
+    };
+    await actionRefreshData(ctx);
+    expect(getHealth).not.toHaveBeenCalled();
+    expect(getMarkets).not.toHaveBeenCalled();
+    expect(ctx.rerender).not.toHaveBeenCalled();
+
+    ctx.state.pqModalOpen = false;
+    ctx.state.recoveryModalOpen = true;
+    await actionRefreshData(ctx);
+    expect(getHealth).not.toHaveBeenCalled();
+
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(appMain).toContain('deferredModalRefreshPending');
+    expect(appMain).toContain('backgroundRefreshDepth > 0');
+    expect(appMain).toContain('flushDeferredModalRefresh');
+    expect(appMain).toContain('state.pqModalOpen || state.recoveryModalOpen');
+  });
+
+  it('M10 app.html meta CSP matches enforced style-src self with no unsafe-inline', () => {
+    const html = fs.readFileSync(path.resolve(__dirname, '../src/tma/app.html'), 'utf8');
+    expect(html).toContain("style-src 'self';");
+    expect(html).not.toContain("'unsafe-inline'");
+    expect(html).not.toContain("'unsafe-eval'");
+  });
+
+  it('L1 restores focus to the swap pair trigger after option selection', () => {
+    const swapView = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/swapView.ts'),
+      'utf8'
+    );
+    expect(swapView).toContain('restoreSwapPairTriggerFocus');
+    expect(swapView).toContain("getElementById('swapPairDropdownBtn')");
+    expect(swapView).toContain('selectSwapPair(ctx, option, trigger)');
+  });
+});
+
+describe('Audit 90r — frontend re-check regressions', () => {
+  afterEach(() => {
+    clearSwapPostSendTimers();
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    restoreTestNavigator();
+  });
+
+  it('Finding 1: migration Step 1 draft snapshot compares Step 1 fields and re-checks after reconciliation', () => {
+    const settings = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/settingsPanels.ts'),
+      'utf8'
+    );
+    const migStart = settings.indexOf('export async function actionBuildMigrationStep1');
+    const migEnd = settings.indexOf('export async function actionBuildMigrationStep2', migStart);
+    const mig = settings.slice(migStart, migEnd);
+    expect(mig).toContain('amount: state.migrationStep1Amount,');
+    expect(mig).toContain('state.migrationStep1Asset === migrationDraftSnapshot.asset');
+    expect(mig).toContain('state.migrationStep1Amount === migrationDraftSnapshot.amount');
+    expect(mig).not.toContain('state.migrationStep2Asset === migrationDraftSnapshot.asset');
+    expect(mig).not.toContain('state.migrationStep2Amount === migrationDraftSnapshot.amount');
+    const reconcileIdx = mig.indexOf('await reconcileKeystoreForOnchainPosition(');
+    expect(reconcileIdx).toBeGreaterThan(-1);
+    const afterReconcile = mig.slice(reconcileIdx);
+    const recheckIdx = afterReconcile.indexOf('if (!migrationDraftStillMatches())');
+    const signIdx = afterReconcile.indexOf('signWithAegisPqKeystoreFromVault(');
+    expect(recheckIdx).toBeGreaterThan(-1);
+    expect(signIdx).toBeGreaterThan(recheckIdx);
+
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const mainMigStart = main.indexOf('async function handleBuildMigrationStep1');
+    const mainMigEnd = main.indexOf('async function handleBuildMigrationStep2', mainMigStart);
+    const mainMig = main.slice(mainMigStart, mainMigEnd);
+    const mainReconcileIdx = mainMig.indexOf('await reconcileKeystoreForOnchainPosition(');
+    expect(mainReconcileIdx).toBeGreaterThan(-1);
+    const mainAfterReconcile = mainMig.slice(mainReconcileIdx);
+    const mainRecheckIdx = mainAfterReconcile.indexOf('if (!migrationDraftStillMatches())');
+    const mainSignIdx = mainAfterReconcile.indexOf('signWithAegisPqKeystoreFromVault(');
+    expect(mainRecheckIdx).toBeGreaterThan(-1);
+    expect(mainSignIdx).toBeGreaterThan(mainRecheckIdx);
+  });
+
+  it('Finding 2: migration Step 1 minAssetsOut uses V1 position totals in settings and landing flows', () => {
+    const settings = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/settingsPanels.ts'),
+      'utf8'
+    );
+    const main = fs.readFileSync(path.resolve(__dirname, '../src/tma/src/main.ts'), 'utf8');
+    const slices = [
+      settings.slice(
+        settings.indexOf('export async function actionBuildMigrationStep1'),
+        settings.indexOf('export async function actionBuildMigrationStep2')
+      ),
+      main.slice(
+        main.indexOf('async function handleBuildMigrationStep1'),
+        main.indexOf('async function handleBuildMigrationStep2')
+      ),
+    ];
+    for (const mig of slices) {
+      expect(mig).toContain('v1TotalAssets > 0n && v1TotalShares > 0n');
+      expect(mig).toContain('computeAutoShareWithdrawMinAssetsOut');
+      expect(mig).toContain('cTotal: v1TotalAssets.toString(), cShares: v1TotalShares.toString()');
+      expect(mig).toContain('sTotal: v1TotalAssets.toString(), sShares: v1TotalShares.toString()');
+      expect(mig).not.toMatch(/marketTelemetry\s*\?\s*computeAutoShareWithdrawMinAssetsOut/);
+      const minStart = mig.indexOf('const migrationMinAssetsOut =');
+      expect(minStart).toBeGreaterThan(-1);
+      const minSlice = mig.slice(minStart, minStart + 500);
+      expect(minSlice).toContain('v1TotalAssets');
+      expect(minSlice).not.toContain('marketTelemetry');
+    }
+  });
+
+  it('Finding 5: backup confirmation is stale-checked, rolls back failed writes, and fails closed on corrupt/mismatched records', async () => {
+    installLocks();
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks1 = await makeKeystore(0x91);
+    const ks2 = await makeKeystore(0x92);
+
+    // Legacy vault created before the flag existed: no record -> confirmed true.
+    vault.saveKeystore(ks1);
+    expect(vault.isBackupConfirmed(ks1)).toBe(true);
+
+    await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks1,
+      expectedKeystore: ks1,
+      backupConfirmed: false,
+    });
+    const rawRecord = storage.getItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY);
+    expect(rawRecord).not.toBeNull();
+    expect(JSON.parse(rawRecord!)).toMatchObject({ version: 1, confirmed: false });
+    expect(vault.isBackupConfirmed(ks1)).toBe(false);
+
+    storage.setItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY, '{not-json');
+    expect(vault.isBackupConfirmed(ks1)).toBe(false);
+    storage.setItem(
+      AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY,
+      JSON.stringify({
+        version: 1,
+        fingerprint_sha256: ks2.public.fingerprint_sha256,
+        confirmed: true,
+      })
+    );
+    expect(vault.isBackupConfirmed(ks1)).toBe(false);
+    storage.setItem(
+      AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY,
+      JSON.stringify({
+        version: 1,
+        fingerprint_sha256: ks1.public.fingerprint_sha256,
+        confirmed: true,
+      })
+    );
+    expect(vault.isBackupConfirmed(ks1)).toBe(true);
+
+    const unreadableVault = new AegisPqKeystoreVault(
+      {
+        getItem: () => {
+          throw new Error('storage denied');
+        },
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+      AEGIS_KEYSTORE_STORAGE_KEY
+    );
+    expect(unreadableVault.isBackupConfirmed(ks1)).toBe(false);
+
+    const staleStorage = new MemoryStorage();
+    const staleVault = new AegisPqKeystoreVault(staleStorage, AEGIS_KEYSTORE_STORAGE_KEY);
+    await saveAegisPqKeystoreToVaultLocked({
+      vault: staleVault,
+      keystore: ks1,
+      expectedKeystore: null,
+      backupConfirmed: false,
+    });
+    await expect(
+      setAegisPqKeystoreBackupConfirmedLocked({
+        vault: staleVault,
+        keystore: ks2,
+        confirmed: true,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    expect(staleVault.isBackupConfirmed(ks1)).toBe(false);
+
+    await saveAegisPqKeystoreToVaultLocked({
+      vault: staleVault,
+      keystore: ks2,
+      expectedKeystore: ks1,
+      allowReplace: true,
+      backupConfirmed: false,
+    });
+    await expect(
+      setAegisPqKeystoreBackupConfirmedLocked({
+        vault: staleVault,
+        keystore: ks1,
+        confirmed: true,
+      })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    expect(staleVault.isBackupConfirmed(ks2)).toBe(false);
+
+    class FailingConfirmStorage extends MemoryStorage {
+      failConfirmWrites = false;
+      setItem(key: string, value: string): void {
+        if (this.failConfirmWrites && key === AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY) {
+          throw new Error('quota exceeded');
+        }
+        super.setItem(key, value);
+      }
+    }
+    const failStorage = new FailingConfirmStorage();
+    const failVault = new AegisPqKeystoreVault(failStorage, AEGIS_KEYSTORE_STORAGE_KEY);
+    failStorage.failConfirmWrites = true;
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault: failVault,
+        keystore: ks1,
+        expectedKeystore: null,
+        backupConfirmed: false,
+      })
+    ).rejects.toThrow('quota exceeded');
+    expect(failStorage.getItem(AEGIS_KEYSTORE_STORAGE_KEY)).toBeNull();
+    expect(failStorage.getItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY)).toBeNull();
+
+    failStorage.failConfirmWrites = false;
+    await saveAegisPqKeystoreToVaultLocked({
+      vault: failVault,
+      keystore: ks1,
+      expectedKeystore: null,
+      backupConfirmed: false,
+    });
+    const rawBefore = failStorage.getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+    failStorage.failConfirmWrites = true;
+    await expect(
+      saveAegisPqKeystoreToVaultLocked({
+        vault: failVault,
+        keystore: ks1,
+        expectedKeystore: ks1,
+        backupConfirmed: true,
+      })
+    ).rejects.toThrow('quota exceeded');
+    expect(failStorage.getItem(AEGIS_KEYSTORE_STORAGE_KEY)).toBe(rawBefore);
+    expect(failVault.isBackupConfirmed(ks1)).toBe(false);
+  });
+
+  it('Finding 6: auto-lock retries persistently every 500ms while busy from lockNow and idle expiry', () => {
+    jest.useFakeTimers();
+    let unlocked = true;
+    let busy = true;
+    const lock = jest.fn(() => {
+      unlocked = false;
+    });
+    const controller = createKeystoreAutoLock({
+      hasUnlocked: () => unlocked,
+      lock,
+      isBusy: () => busy,
+      idleMs: 10_000,
+    });
+    controller.lockNow();
+    expect(lock).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1200);
+    expect(lock).not.toHaveBeenCalled();
+    busy = false;
+    jest.advanceTimersByTime(500);
+    expect(lock).toHaveBeenCalledTimes(1);
+    controller.destroy();
+
+    unlocked = true;
+    busy = true;
+    lock.mockClear();
+    const idleController = createKeystoreAutoLock({
+      hasUnlocked: () => unlocked,
+      lock,
+      isBusy: () => busy,
+      idleMs: 1000,
+    });
+    jest.advanceTimersByTime(1000);
+    expect(lock).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1500);
+    expect(lock).not.toHaveBeenCalled();
+    busy = false;
+    jest.advanceTimersByTime(500);
+    expect(lock).toHaveBeenCalledTimes(1);
+    idleController.destroy();
+
+    unlocked = true;
+    busy = true;
+    lock.mockClear();
+    const destroyedController = createKeystoreAutoLock({
+      hasUnlocked: () => unlocked,
+      lock,
+      isBusy: () => busy,
+      idleMs: 10_000,
+    });
+    destroyedController.lockNow();
+    destroyedController.destroy();
+    busy = false;
+    jest.advanceTimersByTime(2000);
+    expect(lock).not.toHaveBeenCalled();
+  });
+
+  it('Finding 9: background renders are tagged and flush at depth zero without suppressing user modal renders', () => {
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    expect(appMain).toContain('function renderFromBackgroundRefresh(): void');
+    expect(appMain).toContain('backgroundRenderActive = true');
+    expect(appMain).toContain('settingsCtx(renderFromBackgroundRefresh)');
+    expect(appMain).toContain('deferredBackgroundRenderPending');
+    expect(appMain).toContain('flushDeferredBackgroundRender');
+    const renderStart = appMain.indexOf('function render(): void {');
+    expect(renderStart).toBeGreaterThan(-1);
+    const renderSlice = appMain.slice(renderStart, renderStart + 900);
+    expect(renderSlice).toContain('backgroundRenderActive');
+    expect(renderSlice).toContain('state.pqModalOpen || state.recoveryModalOpen');
+    expect(renderSlice).not.toMatch(/if \(\s*backgroundRefreshDepth > 0/);
+    expect(appMain).toMatch(
+      /backgroundRefreshDepth -= 1;[\s\S]{0,220}if \(backgroundRefreshDepth === 0\) flushDeferredBackgroundRender\(\);/
+    );
+  });
+
+  it('Finding 10: missing optional STON balance is 0 when jettons are available and only unknown when lookup failed', async () => {
+    const buildSpy = jest
+      .spyOn(stonfiClient, 'buildStonFiSwapTx')
+      .mockResolvedValue({
+        address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c',
+        amount: '1',
+        payload: 'te6cc',
+      });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const baseBalances: WalletTokenBalances = {
+      address: `0:${'55'.repeat(32)}`,
+      ton: 10,
+      usdt: 10,
+      tston: 0,
+      source: 'tonapi',
+      fetchedAtSec: nowSec,
+    };
+
+    const known = makeSwapExecCtx({ balances: baseBalances });
+    known.state.offerToken = 'STON';
+    known.state.askToken = 'USDT';
+    known.state.offerInput = '1';
+    known.state.simulation = makeSimulation(nowSec, {
+      offerToken: 'STON',
+      askToken: 'USDT',
+      offerAmount: 1,
+    });
+    const blocked = await executeSwap(known.ctx);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.blocked).toBe('balance');
+    expect(buildSpy).not.toHaveBeenCalled();
+    expect(known.sendTransaction).not.toHaveBeenCalled();
+
+    const unknown = makeSwapExecCtx({
+      balances: { ...baseBalances, jettonsUnavailable: true },
+    });
+    unknown.state.offerToken = 'STON';
+    unknown.state.askToken = 'USDT';
+    unknown.state.offerInput = '1';
+    unknown.state.simulation = makeSimulation(nowSec, {
+      offerToken: 'STON',
+      askToken: 'USDT',
+      offerAmount: 1,
+    });
+    const sent = await executeSwap(unknown.ctx);
+    expect(sent.ok).toBe(true);
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+    expect(unknown.sendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('Finding 11: monotonic candidate slot validation enforces bitmap window rules', async () => {
+    const ks = await makeKeystore(0x93, 10);
+    const withSlot = (slot0: { next_leaf: number; bitmap: string }): AegisPqKeystoreV1 => ({
+      ...ks,
+      public: {
+        ...ks.public,
+        slots: ks.public.slots.map((slot, idx) =>
+          idx === 0 ? { ...slot, ...slot0 } : slot
+        ),
+      },
+    });
+    // next_leaf > 0 requires bit 0 to be set.
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 1, bitmap: '0x0000000000000000' }).public
+      )
+    ).toThrow(StaleKeystoreError);
+    // No bits may be set at or above min(next_leaf, 64).
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 2, bitmap: '0x0000000000000005' }).public
+      )
+    ).toThrow(StaleKeystoreError);
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 1, bitmap: '0x0000000000000001' }).public
+      )
+    ).not.toThrow();
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 3, bitmap: '0x0000000000000003' }).public
+      )
+    ).not.toThrow();
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 64, bitmap: '0xfffffffffffffffe' }).public
+      )
+    ).toThrow(StaleKeystoreError);
+    expect(() =>
+      assertAegisPqPublicStateMonotonic(
+        ks.public,
+        withSlot({ next_leaf: 64, bitmap: '0xffffffffffffffff' }).public
+      )
+    ).not.toThrow();
+  });
+
+  it('Finding 12: clearAegisPqKeystoreVaultLocked CAS-verifies expected snapshot and replace wiring passes it', async () => {
+    installLocks();
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks1 = await makeKeystore(0x94);
+    const ks2 = await makeKeystore(0x95);
+    await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks1,
+      expectedKeystore: null,
+      backupConfirmed: false,
+    });
+    await expect(
+      clearAegisPqKeystoreVaultLocked({ vault, expectedKeystore: null })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    await expect(
+      clearAegisPqKeystoreVaultLocked({ vault, expectedKeystore: ks2 })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    expect(vault.loadKeystore()!.public.root_hex).toBe(ks1.public.root_hex);
+
+    await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks2,
+      expectedKeystore: ks1,
+      allowReplace: true,
+      backupConfirmed: false,
+    });
+    await expect(
+      clearAegisPqKeystoreVaultLocked({ vault, expectedKeystore: ks1 })
+    ).rejects.toBeInstanceOf(StaleKeystoreError);
+    expect(vault.loadKeystore()!.public.root_hex).toBe(ks2.public.root_hex);
+
+    await clearAegisPqKeystoreVaultLocked({ vault, expectedKeystore: ks2 });
+    expect(vault.loadKeystore()).toBeNull();
+    expect(storage.getItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY)).toBeNull();
+
+    const appMain = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/appMain.ts'),
+      'utf8'
+    );
+    const replaceStart = appMain.indexOf('async function handlePqReplace');
+    const replaceEnd = appMain.indexOf('async function handlePqActivateMarket', replaceStart);
+    const replaceSlice = appMain.slice(replaceStart, replaceEnd);
+    expect(replaceSlice).toContain('expectedKeystore');
+    expect(replaceSlice).toContain('clearAegisPqKeystoreVaultLocked');
+  });
+
+  it('Finding 13: actionExportKeystore persists backup confirmation for the exported key', async () => {
+    installLocks();
+    const storage = new MemoryStorage();
+    const vault = new AegisPqKeystoreVault(storage, AEGIS_KEYSTORE_STORAGE_KEY);
+    const ks = await makeKeystore(0x96);
+    await saveAegisPqKeystoreToVaultLocked({
+      vault,
+      keystore: ks,
+      expectedKeystore: null,
+      backupConfirmed: false,
+    });
+    expect(vault.isBackupConfirmed(ks)).toBe(false);
+    const state: any = {
+      unlockedKeystore: ks,
+      ksStatus: '',
+      ksStatusKind: '',
+      keystoreExportText: '',
+      busy: null,
+    };
+    const ctx: any = {
+      state,
+      keystoreVault: vault,
+      t: (key: string) => key,
+      tr: (_ru: string, en: string) => en,
+      rerender: jest.fn(),
+      syncLeafTrackerFromKeystore: jest.fn(),
+      showToast: jest.fn(),
+    };
+    await actionExportKeystore(ctx, PASS);
+    expect(state.ksStatusKind).toBe('ok');
+    expect(state.keystoreExportText.length).toBeGreaterThan(20);
+    expect(vault.isBackupConfirmed(ks)).toBe(true);
+    expect(vault.loadKeystore()!.public.slots[0].next_leaf).toBe(0);
+  });
+});

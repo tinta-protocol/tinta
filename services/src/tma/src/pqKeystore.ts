@@ -240,25 +240,38 @@ async function deriveAesKey(
 ): Promise<CryptoKey> {
   const subtle = getSubtle();
   const passwordBytes = new TextEncoder().encode(password);
-  const baseKey = await subtle.importKey(
-    'raw',
-    toArrayBuffer(passwordBytes),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-  return subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: toArrayBuffer(salt),
-      iterations: KEYSTORE_KDF_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    [usage]
-  );
+  const passwordBuffer = toArrayBuffer(passwordBytes);
+  let baseKey: CryptoKey;
+  try {
+    baseKey = await subtle.importKey(
+      'raw',
+      passwordBuffer,
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+  } finally {
+    // Never leave the UTF-8 passphrase copy in the heap after PBKDF2 import.
+    passwordBytes.fill(0);
+    new Uint8Array(passwordBuffer).fill(0);
+  }
+  const saltBuffer = toArrayBuffer(salt);
+  try {
+    return await subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: saltBuffer,
+        iterations: KEYSTORE_KDF_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      [usage]
+    );
+  } finally {
+    new Uint8Array(saltBuffer).fill(0);
+  }
 }
 
 export async function encryptKeystore(
@@ -272,7 +285,9 @@ export async function encryptKeystore(
   const iv = getRandomBytes(IV_BYTES);
   const key = await deriveAesKey(pw, salt, 'encrypt');
   const plaintext = new TextEncoder().encode(JSON.stringify(validated));
-  const aad = toArrayBuffer(new TextEncoder().encode(KEYSTORE_AAD));
+  const aadBytes = new TextEncoder().encode(KEYSTORE_AAD);
+  const aad = toArrayBuffer(aadBytes);
+  const plainBuf = toArrayBuffer(plaintext);
   try {
     const ct = await subtle.encrypt(
       {
@@ -282,7 +297,7 @@ export async function encryptKeystore(
         tagLength: 128,
       },
       key,
-      toArrayBuffer(plaintext)
+      plainBuf
     );
     return {
       version: 1,
@@ -300,6 +315,9 @@ export async function encryptKeystore(
     };
   } finally {
     plaintext.fill(0);
+    new Uint8Array(plainBuf).fill(0);
+    aadBytes.fill(0);
+    new Uint8Array(aad).fill(0);
   }
 }
 
@@ -314,30 +332,39 @@ export async function decryptKeystore(
   const iv = base64ToBytes(env.cipher.ivB64, 'cipher.ivB64');
   const ct = base64ToBytes(env.cipher.ciphertextB64, 'cipher.ciphertextB64');
   const key = await deriveAesKey(pw, salt, 'decrypt');
-  const aad = toArrayBuffer(new TextEncoder().encode(KEYSTORE_AAD));
+  const aadBytes = new TextEncoder().encode(KEYSTORE_AAD);
+  const aad = toArrayBuffer(aadBytes);
   let plaintext: ArrayBuffer;
   try {
-    plaintext = await subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: toArrayBuffer(iv),
-        additionalData: aad,
-        tagLength: 128,
-      },
-      key,
-      toArrayBuffer(ct)
-    );
-  } catch {
-    throw new Error('Invalid password or corrupted keystore');
+    try {
+      plaintext = await subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: toArrayBuffer(iv),
+          additionalData: aad,
+          tagLength: 128,
+        },
+        key,
+        toArrayBuffer(ct)
+      );
+    } catch {
+      throw new Error('Invalid password or corrupted keystore');
+    }
+    let parsed: unknown;
+    const plaintextBytes = new Uint8Array(plaintext);
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(plaintextBytes);
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('Decrypted keystore payload is malformed');
+    } finally {
+      plaintextBytes.fill(0);
+    }
+    return validatePqMasterSecret(parsed);
+  } finally {
+    aadBytes.fill(0);
+    new Uint8Array(aad).fill(0);
   }
-  let parsed: unknown;
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error('Decrypted keystore payload is malformed');
-  }
-  return validatePqMasterSecret(parsed);
 }
 
 export async function exportKeystoreJson(
@@ -410,6 +437,11 @@ export class EncryptedKeystoreVault {
 
   clear(): void {
     this.storage.removeItem(this.storageKey);
+    try {
+      this.storage.removeItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY);
+    } catch {
+      // Best-effort cleanup of the companion confirmation flag.
+    }
   }
 
   async saveSecret(secret: PqMasterSecretV1, password: string): Promise<EncryptedKeystoreV1> {
@@ -764,6 +796,8 @@ export const AEGIS_KEYSTORE_KDF_ITERATIONS = 310_000 as const;
 export const AEGIS_KEYSTORE_CIPHER = 'AES-256-GCM' as const;
 export const AEGIS_KEYSTORE_SLOT_COUNT = 4 as const;
 export const AEGIS_KEYSTORE_STORAGE_KEY = 'aegis.pq.keystore.aegis-pq-v1';
+export const AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY = 'aegis.pq.keystore.backup-confirmed.v1';
+export const AEGIS_KEYSTORE_BACKUP_CONFIRMED_VERSION = 1 as const;
 export const AEGIS_FINGERPRINT_DOMAIN = 'AEGIS-PQ-FINGERPRINT-v1';
 export const AEGIS_SEED_BYTES = 32;
 export const AEGIS_TAG_BYTES = 16;
@@ -1400,25 +1434,30 @@ async function encryptAegisPqCryptoSection(
   const iv = getRandomBytes(IV_BYTES);
   const key = await deriveAesKey(pw, salt, 'encrypt');
   let ct: Uint8Array;
+  const aadHash = sha256Bytes(aadBytes);
+  const aadCopy = toArrayBuffer(aadBytes);
+  const masterCopy = toArrayBuffer(masterSeed);
   try {
     const encrypted = await subtle.encrypt(
       {
         name: 'AES-GCM',
         iv: toArrayBuffer(iv),
-        additionalData: toArrayBuffer(aadBytes),
+        additionalData: aadCopy,
         tagLength: 128,
       },
       key,
-      toArrayBuffer(masterSeed)
+      masterCopy
     );
     ct = new Uint8Array(encrypted);
   } finally {
+    // Wipe every temporary plaintext/AAD buffer copy, even on encrypt failure.
     aadBytes.fill(0);
+    new Uint8Array(aadCopy).fill(0);
+    new Uint8Array(masterCopy).fill(0);
   }
   if (ct.length !== AEGIS_CIPHERTEXT_BYTES) {
     throw new Error('AES-256-GCM produced an unexpected ciphertext length');
   }
-  const aadHash = sha256Bytes(new TextEncoder().encode(aadText));
   return {
     salt_hex: bytesToHexLower(salt),
     iv_hex: bytesToHexLower(iv),
@@ -1538,40 +1577,44 @@ export async function decryptAegisPqKeystore(
     AEGIS_CIPHERTEXT_BYTES
   );
   const aadBytes = new TextEncoder().encode(buildAegisPqKeystoreAad(ks.public));
+  const aadCopy = toArrayBuffer(aadBytes);
   const key = await deriveAesKey(pw, salt, 'decrypt');
   let plaintextBuf: ArrayBuffer;
   try {
-    plaintextBuf = await subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: toArrayBuffer(iv),
-        additionalData: toArrayBuffer(aadBytes),
-        tagLength: 128,
-      },
-      key,
-      toArrayBuffer(ct)
-    );
-  } catch {
-    aadBytes.fill(0);
-    throw new Error('Invalid password or corrupted keystore');
-  }
-  aadBytes.fill(0);
-  const plaintext = new Uint8Array(plaintextBuf);
-  if (plaintext.length !== AEGIS_SEED_BYTES) {
+    try {
+      plaintextBuf = await subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: toArrayBuffer(iv),
+          additionalData: aadCopy,
+          tagLength: 128,
+        },
+        key,
+        toArrayBuffer(ct)
+      );
+    } catch {
+      throw new Error('Invalid password or corrupted keystore');
+    }
+    const plaintext = new Uint8Array(plaintextBuf);
+    if (plaintext.length !== AEGIS_SEED_BYTES) {
+      plaintext.fill(0);
+      throw new Error('Decrypted master_seed has unexpected length');
+    }
+    const masterSeed = plaintext.slice();
     plaintext.fill(0);
-    throw new Error('Decrypted master_seed has unexpected length');
+    return {
+      keystore: ks,
+      masterSeed,
+      masterSeedHex: bytesToHexLower(masterSeed),
+      rootHex: ks.public.root_hex,
+      pkSeedHex: ks.public.pk_seed_hex,
+      height: ks.public.height,
+      public: ks.public,
+    };
+  } finally {
+    aadBytes.fill(0);
+    new Uint8Array(aadCopy).fill(0);
   }
-  const masterSeed = plaintext.slice();
-  plaintext.fill(0);
-  return {
-    keystore: ks,
-    masterSeed,
-    masterSeedHex: bytesToHexLower(masterSeed),
-    rootHex: ks.public.root_hex,
-    pkSeedHex: ks.public.pk_seed_hex,
-    height: ks.public.height,
-    public: ks.public,
-  };
 }
 
 /**
@@ -1631,6 +1674,18 @@ export class AegisPqKeystoreVault {
 
   saveKeystore(keystore: unknown): AegisPqKeystoreV1 {
     const validated = validateAegisPqKeystore(keystore);
+    // Defense-in-depth monotonic slot protection even for direct callers that
+    // bypass the locked helpers below: an existing same-key keystore can never
+    // be regressed to an earlier leaf counter / consumed bitmap.
+    let existing: AegisPqKeystoreV1 | null = null;
+    try {
+      existing = this.loadKeystore();
+    } catch {
+      existing = null;
+    }
+    if (existing && sameAegisPqKeyIdentity(existing.public, validated.public)) {
+      assertAegisPqPublicStateMonotonic(existing.public, validated.public);
+    }
     const serialized = JSON.stringify(validated);
     for (const field of ['masterSeedHex', 'master_seed', 'masterSeed']) {
       if (serialized.includes(field)) {
@@ -1661,12 +1716,279 @@ export class AegisPqKeystoreVault {
 
   clear(): void {
     this.storage.removeItem(this.storageKey);
+    try {
+      this.storage.removeItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY);
+    } catch {
+      // Best-effort cleanup of the companion confirmation flag.
+    }
+  }
+
+  /** Persists whether the user explicitly confirmed a recovery-kit backup for this key. */
+  setBackupConfirmed(keystore: unknown, confirmed: boolean): void {
+    const ks = validateAegisPqKeystore(keystore);
+    this.storage.setItem(
+      AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY,
+      JSON.stringify({
+        version: AEGIS_KEYSTORE_BACKUP_CONFIRMED_VERSION,
+        fingerprint_sha256: ks.public.fingerprint_sha256,
+        confirmed: confirmed === true,
+      })
+    );
+  }
+
+  /**
+   * Returns false when the stored explicit flag is corrupt/unreadable, does not
+   * belong to this exact key, or says the mandatory backup has not been
+   * confirmed yet. Legacy vaults created before the confirmation flag existed
+   * have no record at all and stay treated as confirmed so existing users are
+   * not locked out; every record written by this version carries an explicit
+   * version marker so malformed records fail closed.
+   */
+  isBackupConfirmed(keystore: unknown): boolean {
+    const ks = validateAegisPqKeystore(keystore);
+    let raw: string | null = null;
+    try {
+      raw = this.storage.getItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY);
+    } catch {
+      return false;
+    }
+    if (raw === null) return true;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!isPlainObject(parsed)) return false;
+      assertExactKeys(
+        parsed,
+        ['version', 'fingerprint_sha256', 'confirmed'],
+        'Backup confirmation record'
+      );
+      if (parsed.version !== AEGIS_KEYSTORE_BACKUP_CONFIRMED_VERSION) return false;
+      if (parsed.fingerprint_sha256 !== ks.public.fingerprint_sha256) return false;
+      if (parsed.confirmed !== true && parsed.confirmed !== false) return false;
+      return parsed.confirmed;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Captures the raw keystore + companion confirmation record so a locked
+   * multi-entry write can restore the previous state if persisting the second
+   * entry fails.
+   */
+  snapshotRawState(): { keystoreRaw: string | null; backupConfirmedRaw: string | null } {
+    return {
+      keystoreRaw: this.storage.getItem(this.storageKey),
+      backupConfirmedRaw: this.storage.getItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY),
+    };
+  }
+
+  restoreRawState(snapshot: {
+    keystoreRaw: string | null;
+    backupConfirmedRaw: string | null;
+  }): void {
+    if (snapshot.keystoreRaw === null) this.storage.removeItem(this.storageKey);
+    else this.storage.setItem(this.storageKey, snapshot.keystoreRaw);
+    if (snapshot.backupConfirmedRaw === null) {
+      this.storage.removeItem(AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY);
+    } else {
+      this.storage.setItem(
+        AEGIS_KEYSTORE_BACKUP_CONFIRMED_KEY,
+        snapshot.backupConfirmedRaw
+      );
+    }
   }
 
   /** Backing ciphertext storage. */
   backingStorage(): StorageLike {
     return this.storage;
   }
+}
+
+// ------------------------------------------------------------
+// Monotonic slot-state merge + on-chain getPqState reconciliation
+// ------------------------------------------------------------
+
+const UINT64_MASK = 0xffffffffffffffffn;
+
+export interface AegisOnchainPqSlotState {
+  slot: number;
+  nextLeaf: number;
+  bitmap: string | bigint | number;
+}
+
+export interface AegisOnchainPqStateLike {
+  initialized: boolean;
+  xmssRootHex: string | null;
+  xmssHeight: number;
+  slots?: AegisOnchainPqSlotState[] | null;
+}
+
+function normalizeSlotBitmapInput(value: unknown, field: string): bigint {
+  let bm: bigint;
+  if (typeof value === 'bigint') bm = value;
+  else if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value)) {
+    bm = BigInt(value);
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^0x[0-9a-fA-F]{1,16}$/.test(trimmed)) bm = BigInt(trimmed);
+    else if (/^[0-9]+$/.test(trimmed) && trimmed.length <= 20) bm = BigInt(trimmed);
+    else throw new PqOnchainReconciliationError(`${field} is not a valid uint64 bitmap`);
+  } else {
+    throw new PqOnchainReconciliationError(`${field} is not a valid uint64 bitmap`);
+  }
+  if (bm < 0n || bm > UINT64_MASK) {
+    throw new PqOnchainReconciliationError(`${field} is out of uint64 range`);
+  }
+  return bm;
+}
+
+/**
+ * Merge two sliding-window slot counters. Incoming state is monotonically
+ * unioned into local so a local counter can never trail a consumed offset.
+ */
+export function mergeAegisSlotCounters(
+  localNext: number,
+  localBitmap: bigint,
+  incomingNext: number,
+  incomingBitmap: bigint
+): { nextLeaf: number; bitmap: bigint } {
+  if (
+    !Number.isInteger(localNext) ||
+    localNext < 0 ||
+    !Number.isInteger(incomingNext) ||
+    incomingNext < 0
+  ) {
+    throw new PqOnchainReconciliationError('Slot nextLeaf must be a non-negative integer');
+  }
+  if (
+    localBitmap < 0n ||
+    localBitmap > UINT64_MASK ||
+    incomingBitmap < 0n ||
+    incomingBitmap > UINT64_MASK
+  ) {
+    throw new PqOnchainReconciliationError('Slot bitmap must be an unsigned 64-bit integer');
+  }
+  if (incomingNext === 0 && incomingBitmap !== 0n) {
+    throw new PqOnchainReconciliationError(
+      'Slot bitmap is non-zero while nextLeaf is 0 (inconsistent consumed state)'
+    );
+  }
+  if (incomingNext >= localNext) {
+    const delta = incomingNext - localNext;
+    const shiftedLocal =
+      delta >= 64 ? 0n : (localBitmap << BigInt(delta)) & UINT64_MASK;
+    return {
+      nextLeaf: incomingNext,
+      bitmap: (incomingBitmap | shiftedLocal) & UINT64_MASK,
+    };
+  }
+  const delta = localNext - incomingNext;
+  const shiftedIncoming =
+    delta >= 64 ? 0n : (incomingBitmap << BigInt(delta)) & UINT64_MASK;
+  return {
+    nextLeaf: localNext,
+    bitmap: (localBitmap | shiftedIncoming) & UINT64_MASK,
+  };
+}
+
+export function mergeAegisPqSlotWithOnchain(
+  localSlot: AegisPqSlotInfo,
+  onchainSlot: AegisOnchainPqSlotState,
+  height: number
+): AegisPqSlotInfo {
+  const h = validateKeystoreHeight(height);
+  const capacity = 1 << (h - 2);
+  if (!onchainSlot || typeof onchainSlot !== 'object') {
+    throw new PqOnchainReconciliationError('On-chain PQ slot state is malformed');
+  }
+  if (onchainSlot.slot !== localSlot.slot) {
+    throw new PqOnchainReconciliationError(
+      `On-chain PQ slot ${String(onchainSlot.slot)} does not match local slot ${localSlot.slot}`
+    );
+  }
+  if (
+    typeof onchainSlot.nextLeaf !== 'number' ||
+    !Number.isInteger(onchainSlot.nextLeaf) ||
+    onchainSlot.nextLeaf < 0 ||
+    onchainSlot.nextLeaf > capacity
+  ) {
+    throw new PqOnchainReconciliationError(
+      `On-chain PQ slot ${localSlot.slot} nextLeaf ${String(onchainSlot.nextLeaf)} is outside [0, ${capacity}]`
+    );
+  }
+  const incomingBitmap = normalizeSlotBitmapInput(
+    onchainSlot.bitmap,
+    `onchain.slots[${localSlot.slot}].bitmap`
+  );
+  if (
+    onchainSlot.nextLeaf < 64 &&
+    (incomingBitmap >> BigInt(onchainSlot.nextLeaf)) !== 0n
+  ) {
+    throw new PqOnchainReconciliationError(
+      `On-chain PQ slot ${localSlot.slot} bitmap has bits outside its consumed window`
+    );
+  }
+  const localBitmap = parseCanonicalSlotBitmap(localSlot.bitmap, `slots[${localSlot.slot}].bitmap`);
+  const merged = mergeAegisSlotCounters(
+    localSlot.next_leaf,
+    localBitmap,
+    onchainSlot.nextLeaf,
+    incomingBitmap
+  );
+  return {
+    slot: localSlot.slot,
+    capacity,
+    next_leaf: merged.nextLeaf,
+    bitmap: formatAegisSlotBitmap(merged.bitmap),
+  };
+}
+
+export function reconcileAegisPqPublicWithOnchain(
+  publicMetadata: AegisPqPublicMetadata,
+  onchainState: AegisOnchainPqStateLike
+): AegisPqPublicMetadata {
+  const meta = validateAegisPqPublicMetadata(publicMetadata);
+  if (!onchainState || typeof onchainState !== 'object') {
+    throw new PqOnchainReconciliationError('On-chain getPqState result is unavailable');
+  }
+  if (!onchainState.initialized) return meta;
+  const slots = onchainState.slots;
+  if (!Array.isArray(slots) || slots.length !== AEGIS_KEYSTORE_SLOT_COUNT) {
+    throw new PqOnchainReconciliationError(
+      'On-chain getPqState is initialized but did not return all 4 slot counters; refusing to sign with an unreconciled keystore'
+    );
+  }
+  const rootRaw = typeof onchainState.xmssRootHex === 'string'
+    ? onchainState.xmssRootHex.trim().replace(/^0x/i, '').toLowerCase()
+    : '';
+  if (!/^[0-9a-f]{64}$/.test(rootRaw) || rootRaw !== meta.root_hex) {
+    throw new PqOnchainReconciliationError(
+      'On-chain PQ root does not match the local keystore root; refusing to reconcile/sign'
+    );
+  }
+  if (
+    typeof onchainState.xmssHeight !== 'number' ||
+    !Number.isInteger(onchainState.xmssHeight) ||
+    onchainState.xmssHeight !== meta.height
+  ) {
+    throw new PqOnchainReconciliationError(
+      `On-chain PQ height ${String(onchainState.xmssHeight)} does not match local keystore height ${meta.height}`
+    );
+  }
+  const mergedSlots = meta.slots.map((slotInfo, idx) => {
+    const chainSlot = slots[idx];
+    if (!chainSlot || chainSlot.slot !== idx) {
+      const found = slots.find((s) => s && s.slot === idx);
+      if (!found) {
+        throw new PqOnchainReconciliationError(
+          `On-chain getPqState is missing slot ${idx}; refusing to sign with incomplete slot state`
+        );
+      }
+      return mergeAegisPqSlotWithOnchain(slotInfo, found, meta.height);
+    }
+    return mergeAegisPqSlotWithOnchain(slotInfo, chainSlot, meta.height);
+  });
+  return validateAegisPqPublicMetadata({ ...meta, slots: mergedSlots });
 }
 
 // ------------------------------------------------------------
@@ -1965,6 +2287,20 @@ export class KeystoreLockUnavailableError extends Error {
  * the encrypted vault (another tab or a prior post-commit failure advanced
  * the slot counters). Carries the latest vault keystore for UI reconciliation.
  */
+export class BackupConfirmationRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackupConfirmationRequiredError';
+  }
+}
+
+export class PqOnchainReconciliationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PqOnchainReconciliationError';
+  }
+}
+
 export class StaleKeystoreError extends Error {
   constructor(
     message: string,
@@ -2035,6 +2371,68 @@ export async function withAegisKeystoreLock<T>(
   return withInProcessKeystoreMutex(lockName, () =>
     lockManager.request(lockName, () => operation())
   );
+}
+
+function sameAegisPqKeyIdentity(
+  a: AegisPqPublicMetadata,
+  b: AegisPqPublicMetadata
+): boolean {
+  return (
+    a.scheme === b.scheme &&
+    a.root_hex === b.root_hex &&
+    a.pk_seed_hex === b.pk_seed_hex &&
+    a.height === b.height &&
+    a.fingerprint_sha256 === b.fingerprint_sha256
+  );
+}
+
+/**
+ * Enforces that a same-key keystore mutation never regresses any slot counter
+ * or drops a consumed-bit window entry from an existing encrypted vault state.
+ */
+export function assertAegisPqPublicStateMonotonic(
+  previous: AegisPqPublicMetadata,
+  candidate: AegisPqPublicMetadata
+): void {
+  const prev = validateAegisPqPublicMetadata(previous);
+  const next = validateAegisPqPublicMetadata(candidate);
+  if (!sameAegisPqKeyIdentity(prev, next)) {
+    throw new StaleKeystoreError(
+      'Refusing to overwrite a different PQ keystore without explicit replacement confirmation'
+    );
+  }
+  for (let i = 0; i < AEGIS_KEYSTORE_SLOT_COUNT; i++) {
+    const pSlot = prev.slots[i];
+    const nSlot = next.slots[i];
+    const pBitmap = parseCanonicalSlotBitmap(pSlot.bitmap, `previous.slots[${i}].bitmap`);
+    const nBitmap = parseCanonicalSlotBitmap(nSlot.bitmap, `candidate.slots[${i}].bitmap`);
+    const merged = mergeAegisSlotCounters(
+      pSlot.next_leaf,
+      pBitmap,
+      nSlot.next_leaf,
+      nBitmap
+    );
+    if (nSlot.next_leaf > 0 && (nBitmap & 1n) !== 1n) {
+      throw new StaleKeystoreError(
+        `Refusing to persist invalid PQ keystore slot ${i}: candidate next_leaf=${nSlot.next_leaf} requires the latest consumed bit to be set`
+      );
+    }
+    const windowLimit = Math.min(nSlot.next_leaf, 64);
+    if (windowLimit < 64 && (nBitmap >> BigInt(windowLimit)) !== 0n) {
+      throw new StaleKeystoreError(
+        `Refusing to persist invalid PQ keystore slot ${i}: candidate bitmap has bits at or above the consumed window for next_leaf=${nSlot.next_leaf}`
+      );
+    }
+    if (
+      nSlot.next_leaf < pSlot.next_leaf ||
+      merged.nextLeaf !== nSlot.next_leaf ||
+      merged.bitmap !== nBitmap
+    ) {
+      throw new StaleKeystoreError(
+        `Refusing to persist stale PQ keystore slot ${i}: candidate next_leaf=${nSlot.next_leaf} trails or loses consumed state from vault next_leaf=${pSlot.next_leaf}`
+      );
+    }
+  }
 }
 
 function sameAegisPqPublicState(
@@ -2133,6 +2531,11 @@ export async function signWithAegisPqKeystoreFromVault(
     async () => {
       const currentRaw = params.vault.loadKeystore();
       const current = assertAegisKeystoreCurrentInVault(expected, currentRaw);
+      if (!params.vault.isBackupConfirmed(current)) {
+        throw new BackupConfirmationRequiredError(
+          'Recovery-kit backup confirmation is required before signing with this keystore; complete the backup gate first'
+        );
+      }
       params.onKeystoreLocked?.(current);
       const {
         vault: _vault,
@@ -2154,6 +2557,290 @@ export async function signWithAegisPqKeystoreFromVault(
           }
         },
       });
+    },
+    params.lockManager,
+    params.lockName
+  );
+}
+
+export interface SaveAegisPqKeystoreToVaultParams {
+  vault: AegisPqKeystoreVault;
+  keystore: unknown;
+  /**
+   * Snapshot read before the operation. `null` asserts the vault must still be
+   * empty; a keystore asserts the vault still matches it via CAS. Omit only
+   * for an explicit keep-latest replacement operation.
+   */
+  expectedKeystore?: AegisPqKeystoreV1 | null;
+  /** Must be true only after the user explicitly confirmed replacing a different key. */
+  allowReplace?: boolean;
+  /** When provided, atomically persists the recovery-backup confirmation flag. */
+  backupConfirmed?: boolean;
+  lockManager?: KeystoreLockManagerLike | null;
+  lockName?: string;
+  onKeystoreLocked?: (current: AegisPqKeystoreV1 | null) => void;
+}
+
+/**
+ * Single locked write path for create/import/restore/replace operations:
+ *   1. acquires the cross-tab Web Lock;
+ *   2. reloads the latest encrypted vault inside the lock;
+ *   3. enforces CAS against the caller's pre-confirmation snapshot;
+ *   4. refuses same-key writes that regress any WOTS+C slot counter/bitmap;
+ *   5. requires allowReplace for a different key, then persists ciphertext.
+ */
+export async function saveAegisPqKeystoreToVaultLocked(
+  params: SaveAegisPqKeystoreToVaultParams
+): Promise<AegisPqKeystoreV1> {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('saveAegisPqKeystoreToVaultLocked expects an options object');
+  }
+  const candidate = validateAegisPqKeystore(params.keystore);
+  return withAegisKeystoreLock(
+    async () => {
+      const current = params.vault.loadKeystore();
+      params.onKeystoreLocked?.(current);
+      if (params.expectedKeystore !== undefined) {
+        if (params.expectedKeystore === null) {
+          if (current !== null) {
+            throw new StaleKeystoreError(
+              'Encrypted keystore vault changed concurrently (another tab created a key); reload before retrying',
+              current
+            );
+          }
+        } else {
+          assertAegisKeystoreCurrentInVault(params.expectedKeystore, current);
+        }
+      }
+      if (current) {
+        if (sameAegisPqKeyIdentity(current.public, candidate.public)) {
+          assertAegisPqPublicStateMonotonic(current.public, candidate.public);
+        } else if (params.allowReplace !== true) {
+          throw new StaleKeystoreError(
+            'Encrypted keystore vault already contains a different PQ keystore; explicit overwrite confirmation is required',
+            current
+          );
+        }
+      }
+      const before = params.vault.snapshotRawState();
+      try {
+        params.vault.saveKeystore(candidate);
+        if (typeof params.backupConfirmed === 'boolean') {
+          params.vault.setBackupConfirmed(candidate, params.backupConfirmed);
+        }
+      } catch (err) {
+        try {
+          params.vault.restoreRawState(before);
+        } catch {
+          // If rollback itself fails, never leave a newly created key without
+          // its explicit confirmation record (which would look legacy-confirmed).
+          if (before.keystoreRaw === null) {
+            try {
+              params.vault.clear();
+            } catch {
+              // Best-effort cleanup while storage is failing.
+            }
+          }
+        }
+        throw err;
+      }
+      return candidate;
+    },
+    params.lockManager,
+    params.lockName
+  );
+}
+
+export interface ClearAegisPqKeystoreVaultLockedParams {
+  vault: AegisPqKeystoreVault;
+  /**
+   * Snapshot read before the operation. `null` asserts the vault must still be
+   * empty; a keystore asserts the vault still matches it via CAS. Omit only
+   * for explicit low-level cleanup that intentionally accepts any current key.
+   */
+  expectedKeystore?: AegisPqKeystoreV1 | null;
+  lockManager?: KeystoreLockManagerLike | null;
+  lockName?: string;
+}
+
+/** Locked removal for explicit "replace key" flows. */
+export async function clearAegisPqKeystoreVaultLocked(
+  params: ClearAegisPqKeystoreVaultLockedParams
+): Promise<void> {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('clearAegisPqKeystoreVaultLocked expects an options object');
+  }
+  return withAegisKeystoreLock(
+    async () => {
+      if (params.expectedKeystore !== undefined) {
+        const current = params.vault.loadKeystore();
+        if (params.expectedKeystore === null) {
+          if (current !== null) {
+            throw new StaleKeystoreError(
+              'Encrypted keystore vault changed concurrently (another tab created or replaced a key); reload before deleting',
+              current
+            );
+          }
+        } else {
+          assertAegisKeystoreCurrentInVault(params.expectedKeystore, current);
+        }
+      }
+      params.vault.clear();
+    },
+    params.lockManager,
+    params.lockName
+  );
+}
+
+export interface ExportAegisPqKeystoreFromVaultParams {
+  vault: AegisPqKeystoreVault;
+  passphrase: string;
+  /** In-memory fallback used only when the persistent vault is empty. */
+  fallbackKeystore?: AegisPqKeystoreV1 | null;
+  lockManager?: KeystoreLockManagerLike | null;
+  lockName?: string;
+  onKeystoreLocked?: (latest: AegisPqKeystoreV1) => void;
+}
+
+/**
+ * Exports a fresh salt/IV re-encrypted copy of the LATEST vault keystore under
+ * the cross-tab lock. Read-only: storage is never overwritten by export, so a
+ * stale unlocked snapshot can never roll back advanced slot counters.
+ */
+export async function exportAegisPqKeystoreFromVaultLocked(
+  params: ExportAegisPqKeystoreFromVaultParams
+): Promise<{ keystore: AegisPqKeystoreV1; latest: AegisPqKeystoreV1; json: string }> {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('exportAegisPqKeystoreFromVaultLocked expects an options object');
+  }
+  validatePassword(params.passphrase);
+  return withAegisKeystoreLock(
+    async () => {
+      const stored = params.vault.loadKeystore();
+      const baseRaw = stored ?? params.fallbackKeystore ?? null;
+      if (!baseRaw) {
+        throw new Error('No encrypted Tinta PQ Keystore v1 stored to export');
+      }
+      const latest = validateAegisPqKeystore(baseRaw);
+      if (stored) params.onKeystoreLocked?.(latest);
+      const fresh = await reencryptAegisPqKeystore(latest, params.passphrase);
+      return {
+        keystore: fresh,
+        latest,
+        json: exportAegisPqKeystoreJson(fresh),
+      };
+    },
+    params.lockManager,
+    params.lockName
+  );
+}
+
+export interface ReconcileAegisPqKeystoreWithOnchainParams {
+  vault: AegisPqKeystoreVault;
+  passphrase: string;
+  onchainState: AegisOnchainPqStateLike | null | undefined;
+  /** CAS snapshot for pre-sign; omit to reload latest inside the lock. */
+  expectedKeystore?: AegisPqKeystoreV1 | null;
+  lockManager?: KeystoreLockManagerLike | null;
+  lockName?: string;
+  onKeystoreLocked?: (current: AegisPqKeystoreV1) => void;
+}
+
+/**
+ * Monotonic on-chain slot reconciliation under the cross-tab Web Lock:
+ *   - loads/CAS-checks latest encrypted keystore;
+ *   - requires a complete initialized getPqState result or fails closed;
+ *   - fast-forwards local next_leaf/bitmap to max(local, onchain) with merged
+ *     consumed windows (never trailing on-chain consumed leaves);
+ *   - re-encrypts with fresh salt/IV only when state actually advanced;
+ *   - NEVER writes a keystore that regresses counters.
+ */
+export async function reconcileAegisPqKeystoreWithOnchainStateFromVault(
+  params: ReconcileAegisPqKeystoreWithOnchainParams
+): Promise<{ keystore: AegisPqKeystoreV1; updated: boolean }> {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('reconcileAegisPqKeystoreWithOnchainStateFromVault expects an options object');
+  }
+  validatePassword(params.passphrase);
+  return withAegisKeystoreLock(
+    async () => {
+      const raw = params.vault.loadKeystore();
+      if (!raw) {
+        throw new StaleKeystoreError(
+          'Persistent encrypted keystore vault is empty or was cleared; unlock or restore the keystore'
+        );
+      }
+      const current =
+        params.expectedKeystore
+          ? assertAegisKeystoreCurrentInVault(params.expectedKeystore, raw)
+          : validateAegisPqKeystore(raw);
+      params.onKeystoreLocked?.(current);
+      if (!params.onchainState) {
+        throw new PqOnchainReconciliationError(
+          'On-chain getPqState is unavailable; refusing to proceed without PQ slot reconciliation'
+        );
+      }
+      if (!params.onchainState.initialized) {
+        return { keystore: current, updated: false };
+      }
+      const nextPublic = reconcileAegisPqPublicWithOnchain(current.public, params.onchainState);
+      if (sameAegisPqPublicState(current.public, nextPublic)) {
+        return { keystore: current, updated: false };
+      }
+      const decrypted = await decryptAegisPqKeystore(current, params.passphrase);
+      let updated: AegisPqKeystoreV1;
+      try {
+        updated = await encryptKeystoreWithPublic(
+          nextPublic,
+          decrypted.masterSeed,
+          params.passphrase
+        );
+      } finally {
+        decrypted.masterSeed.fill(0);
+      }
+      assertAegisPqPublicStateMonotonic(current.public, updated.public);
+      params.vault.saveKeystore(updated);
+      return { keystore: updated, updated: true };
+    },
+    params.lockManager,
+    params.lockName
+  );
+}
+
+export interface SetAegisPqKeystoreBackupConfirmedParams {
+  vault: AegisPqKeystoreVault;
+  keystore: unknown;
+  confirmed: boolean;
+  lockManager?: KeystoreLockManagerLike | null;
+  lockName?: string;
+}
+
+/** Locked persistence for the explicit recovery-backup confirmation flag. */
+export async function setAegisPqKeystoreBackupConfirmedLocked(
+  params: SetAegisPqKeystoreBackupConfirmedParams
+): Promise<void> {
+  if (!params || typeof params !== 'object') {
+    throw new TypeError('setAegisPqKeystoreBackupConfirmedLocked expects an options object');
+  }
+  const ks = validateAegisPqKeystore(params.keystore);
+  return withAegisKeystoreLock(
+    async () => {
+      const current = params.vault.loadKeystore();
+      if (!current) {
+        throw new StaleKeystoreError(
+          'Persistent encrypted keystore vault is empty or was cleared; cannot record backup confirmation'
+        );
+      }
+      if (
+        !sameAegisPqKeyIdentity(current.public, ks.public) ||
+        current.public.fingerprint_sha256 !== ks.public.fingerprint_sha256
+      ) {
+        throw new StaleKeystoreError(
+          'Refusing to record backup confirmation for a stale or different PQ keystore than the one stored in the vault',
+          current
+        );
+      }
+      params.vault.setBackupConfirmed(current, params.confirmed === true);
     },
     params.lockManager,
     params.lockName
@@ -2196,6 +2883,11 @@ export async function reserveNextAegisPqKeystoreLeaf(
         expected,
         params.vault.loadKeystore()
       );
+      if (!params.vault.isBackupConfirmed(current)) {
+        throw new BackupConfirmationRequiredError(
+          'Recovery-kit backup confirmation is required before reserving leaves for this keystore; complete the backup gate first'
+        );
+      }
       params.onKeystoreLocked?.(current);
       const capacity = 1 << (current.public.height - 2);
       const slotInfo = current.public.slots[params.slot];

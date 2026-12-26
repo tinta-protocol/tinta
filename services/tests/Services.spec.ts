@@ -5956,6 +5956,7 @@ describe('TMA Test Web App Transaction Builder & C1 HF Simulator', () => {
         maxDebtShares: 123n,
         leafIdx: 5,
         validUntil: 2_000_000_000,
+        preview: true,
       });
       return {
         cellHash: toHex(cell.hash()),
@@ -9302,8 +9303,9 @@ describe('Standalone Aegis App invariants (app.html / app.css / appMain.ts)', ()
     expect(cspMatch).not.toBeNull();
     const csp = cspMatch![1];
     expect(csp).toBe(
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self';"
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'self';"
     );
+    expect(csp).not.toContain("'unsafe-inline'");
     expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("base-uri 'self'");
@@ -15322,8 +15324,15 @@ describe('Wave 7 Quantum Key UI & cancelable wallet tx', () => {
         expect(byClass(setup, 'pq-modal-icon')).toHaveLength(0);
         expect(byClass(setup, 'pq-status-tag')).toHaveLength(1);
         const setupInput = byId(setup, 'pqKeyCreatePassword')!;
+        const setupConfirm = byId(setup, 'pqKeyCreatePasswordConfirm')!;
         expect(setupInput.type).toBe('password');
+        expect(setupConfirm.type).toBe('password');
         setupInput.value = 'password123';
+        setupConfirm.value = 'different';
+        byId(setup, 'pqKeyCreateBtn')!.click();
+        expect(base.onCreate).not.toHaveBeenCalled();
+        expect(byId(setup, 'pqKeyCreatePasswordMismatch')!.hidden).toBe(false);
+        setupConfirm.value = 'password123';
         byId(setup, 'pqKeyCreateBtn')!.click();
         expect(base.onCreate).toHaveBeenCalledWith('password123');
         byId(setup, 'pqKeyRestoreFromSetupBtn')!.click();

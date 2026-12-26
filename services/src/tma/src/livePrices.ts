@@ -45,6 +45,8 @@ export interface WalletTokenBalances {
   tston: number;
   /** Optional STON.fi jetton balance; omitted for legacy payloads with no STON jetton. */
   ston?: number | null;
+  /** True when the TonAPI jetton lookup failed; jetton fields are unknown (not real zeros). */
+  jettonsUnavailable?: boolean;
   source: 'tonapi';
   fetchedAtSec: number;
 }
@@ -1552,6 +1554,7 @@ export async function fetchWalletTokenBalances(
       let tston = 0;
       let ston = 0;
       let hasSton = false;
+      let jettonsUnavailable = false;
       if (jettonsRes.status === 'fulfilled') {
         const parsedJettons = parseTonApiJettonBalances(jettonsRes.value, matcher);
         if (parsedJettons !== null) {
@@ -1559,7 +1562,11 @@ export async function fetchWalletTokenBalances(
           tston = parsedJettons.tston;
           ston = parsedJettons.ston;
           hasSton = parsedJettons.hasSton;
+        } else {
+          jettonsUnavailable = true;
         }
+      } else {
+        jettonsUnavailable = true;
       }
 
       const balances: WalletTokenBalances = {
@@ -1567,6 +1574,7 @@ export async function fetchWalletTokenBalances(
         ton,
         usdt,
         tston,
+        ...(jettonsUnavailable ? { jettonsUnavailable: true } : {}),
         source: 'tonapi',
         fetchedAtSec: Math.floor(Date.now() / 1000),
       };

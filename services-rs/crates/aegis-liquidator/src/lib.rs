@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aegis_core::address::{canonicalize_basechain, TonAddress};
 use aegis_core::alerts::{
@@ -42,7 +42,7 @@ use aegis_core::ton::discovery::{
 };
 use aegis_core::ton::payloads::{
     build_jetton_transfer_body, build_liquidate_forward_payload, pack_dual_oracle_proof_cell,
-    MAX_COINS, MIN_OP_GAS_LIQ,
+    MAX_COINS, MIN_OP_GAS_CLAIM,
 };
 pub use aegis_core::ton::payloads::build_claim_refund_body;
 use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
@@ -61,6 +61,49 @@ pub const DEFAULT_GAS_COST_USD_WAD: u128 = 50_000_000_000_000_000; // $0.05
 pub const MAX_MARKET_COUNT: usize = 32;
 /// Strict JSON input cap for watchlist / oracle bundle files (4 MiB).
 pub const MAX_LOCAL_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum `LIQUIDATOR_FORWARD_TON_AMOUNT_TON` (0.20 TON): on-chain
+/// `MIN_OP_GAS_LIQ` (0.15 TON) plus forwarding-fee margin. Default 0.25 TON.
+pub const MIN_LIQUIDATOR_FORWARD_TON_NANO: u128 = 200_000_000;
+/// Default `LIQUIDATOR_FORWARD_TON_AMOUNT_TON` (0.25 TON).
+pub const DEFAULT_LIQUIDATOR_FORWARD_TON_NANO: u128 = 250_000_000;
+/// On-chain `MIN_OP_GAS_CLAIM` (0.09 TON) + 0.03 TON margin for
+/// `OP_POOL_CLAIM_REFUND` message value.
+pub const MIN_REFUND_CLAIM_VALUE_NANO: u128 = MIN_OP_GAS_CLAIM + 30_000_000;
+/// Default direct refund-claim message value (0.12 TON).
+pub const DEFAULT_REFUND_CLAIM_VALUE_NANO: u128 = 120_000_000;
+/// Extra wallet TON fee margin reserved for external-in message fees.
+pub const LIQUIDATOR_WALLET_FEE_MARGIN_NANO: u128 = 50_000_000;
+/// Per-pool refund sweep cooldown after an attempt (seconds).
+pub const DEFAULT_REFUND_SWEEP_COOLDOWN_SEC: u64 = 60;
+/// Maximum exponential failure backoff for a failing refund claim pool.
+pub const MAX_REFUND_SWEEP_BACKOFF_SEC: u64 = 900;
+
+/// Validates the `OP_POOL_CLAIM_REFUND` message value floor.
+pub fn validate_refund_claim_value_nano(value_nano: u128) -> CoreResult<()> {
+    if value_nano < MIN_REFUND_CLAIM_VALUE_NANO || value_nano > MAX_COINS {
+        return Err(CoreError::Config(format!(
+            "OP_POOL_CLAIM_REFUND value_nano {} must be in [{MIN_REFUND_CLAIM_VALUE_NANO}, {MAX_COINS}] (MIN_OP_GAS_CLAIM={MIN_OP_GAS_CLAIM} + margin)",
+            value_nano
+        )));
+    }
+    Ok(())
+}
+
+/// Validates `LIQUIDATOR_FORWARD_TON_AMOUNT_TON` (on-chain gas floor + forwarding-fee margin).
+pub fn validate_liquidator_forward_ton_amount(forward_ton_amount: u128) -> CoreResult<()> {
+    if forward_ton_amount < MIN_LIQUIDATOR_FORWARD_TON_NANO {
+        return Err(CoreError::Config(format!(
+            "LIQUIDATOR_FORWARD_TON_AMOUNT_TON must be >= {} nanoTON (0.20 TON = MIN_OP_GAS_LIQ 0.15 TON + forwarding-fee margin)",
+            MIN_LIQUIDATOR_FORWARD_TON_NANO
+        )));
+    }
+    if forward_ton_amount > MAX_COINS {
+        return Err(CoreError::Config(
+            "LIQUIDATOR_FORWARD_TON_AMOUNT_TON exceeds coins bound".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Explicit off-chain market config lookup supporting markets 0..=31.
 ///
@@ -391,16 +434,7 @@ pub fn validate_live_liquidator_config(config: &LiquidatorConfig) -> CoreResult<
         ));
     };
     validate_signer_hook_file(hook)?;
-    if config.forward_ton_amount < MIN_OP_GAS_LIQ {
-        return Err(CoreError::Config(format!(
-            "LIQUIDATOR_FORWARD_TON_AMOUNT_TON must be >= MIN_OP_GAS_LIQ ({MIN_OP_GAS_LIQ} nanoTON)"
-        )));
-    }
-    if config.forward_ton_amount > MAX_COINS {
-        return Err(CoreError::Config(
-            "LIQUIDATOR_FORWARD_TON_AMOUNT_TON exceeds coins bound".to_string(),
-        ));
-    }
+    validate_liquidator_forward_ton_amount(config.forward_ton_amount)?;
     Ok(())
 }
 
@@ -626,6 +660,7 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         protocol_registry_address,
         discovery_config,
     };
+    validate_liquidator_forward_ton_amount(config.forward_ton_amount)?;
     validate_live_liquidator_config(&config)?;
     Ok(config)
 }
@@ -770,6 +805,9 @@ pub struct RefundClaimTxRequest {
     pub op_id: u64,
     pub is_col: bool,
     pub amount: u128,
+    /// TON value attached to the direct `OP_POOL_CLAIM_REFUND` internal
+    /// message (must be >= on-chain floor + margin; default 0.12 TON).
+    pub value_nano: u128,
     pub body: Cell,
 }
 
@@ -925,6 +963,7 @@ impl BocSigner for CommandBocSigner {
 
     async fn sign_claim_refund(&self, request: &RefundClaimTxRequest) -> CoreResult<Vec<u8>> {
         use base64::Engine;
+        validate_refund_claim_value_nano(request.value_nano)?;
         let body_boc = request.body.to_boc();
         let payload = serde_json::json!({
             "action": "OP_POOL_CLAIM_REFUND",
@@ -935,6 +974,7 @@ impl BocSigner for CommandBocSigner {
             "opId": request.op_id,
             "isCol": request.is_col,
             "amount": request.amount.to_string(),
+            "valueNano": request.value_nano.to_string(),
             "bodyBoc": base64::engine::general_purpose::STANDARD.encode(&body_boc),
             "bodyHash": hex::encode(request.body.hash()),
         });
@@ -997,7 +1037,19 @@ pub struct LiveTonBroadcaster {
     registry_client: Option<ProtocolRegistryClient>,
     feed_provider: Arc<dyn OracleFeedProvider>,
     forward_ton_amount: u128,
+    min_gas_reserve_nano: u128,
+    refund_claim_value_nano: u128,
+    fee_margin_nano: u128,
+    sweep_cooldown_sec: u64,
+    sweep_max_backoff_sec: u64,
+    sweep_state: Mutex<BTreeMap<String, SweepBackoff>>,
     op_id_next: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SweepBackoff {
+    failures: u32,
+    next_allowed_ts: u64,
 }
 
 impl std::fmt::Debug for LiveTonBroadcaster {
@@ -1073,11 +1125,7 @@ impl LiveTonBroadcaster {
                 "liquidator wallet address must be Basechain (wc=0)".to_string(),
             ));
         }
-        if forward_ton_amount < MIN_OP_GAS_LIQ || forward_ton_amount > MAX_COINS {
-            return Err(CoreError::Config(format!(
-                "forward_ton_amount must be >= MIN_OP_GAS_LIQ ({MIN_OP_GAS_LIQ}) and <= MAX_COINS"
-            )));
-        }
+        validate_liquidator_forward_ton_amount(forward_ton_amount)?;
         let registry_mode = registry_client.is_some();
         if market_pools.is_empty() && !registry_mode {
             return Err(CoreError::Config(
@@ -1199,6 +1247,12 @@ impl LiveTonBroadcaster {
             registry_client,
             feed_provider,
             forward_ton_amount,
+            min_gas_reserve_nano: 0,
+            refund_claim_value_nano: DEFAULT_REFUND_CLAIM_VALUE_NANO,
+            fee_margin_nano: LIQUIDATOR_WALLET_FEE_MARGIN_NANO,
+            sweep_cooldown_sec: DEFAULT_REFUND_SWEEP_COOLDOWN_SEC,
+            sweep_max_backoff_sec: MAX_REFUND_SWEEP_BACKOFF_SEC,
+            sweep_state: Mutex::new(BTreeMap::new()),
             op_id_next: AtomicU64::new(seed.max(1)),
         })
     }
@@ -1255,13 +1309,110 @@ impl LiveTonBroadcaster {
     }
 
     pub fn with_forward_ton_amount(mut self, amount: u128) -> CoreResult<Self> {
-        if amount < MIN_OP_GAS_LIQ || amount > MAX_COINS {
-            return Err(CoreError::Config(format!(
-                "forward_ton_amount must be >= MIN_OP_GAS_LIQ ({MIN_OP_GAS_LIQ}) and <= MAX_COINS"
-            )));
-        }
+        validate_liquidator_forward_ton_amount(amount)?;
         self.forward_ton_amount = amount;
         Ok(self)
+    }
+
+    /// Sets the wallet minimum TON reserve enforced before signing/broadcasting.
+    pub fn with_min_gas_reserve_nano(mut self, min_gas_reserve_nano: u128) -> Self {
+        self.min_gas_reserve_nano = min_gas_reserve_nano;
+        self
+    }
+
+    /// Sets the TON value attached to direct `OP_POOL_CLAIM_REFUND` messages.
+    pub fn with_refund_claim_value_nano(mut self, value_nano: u128) -> CoreResult<Self> {
+        validate_refund_claim_value_nano(value_nano)?;
+        self.refund_claim_value_nano = value_nano;
+        Ok(self)
+    }
+
+    /// Configures per-pool refund sweep cooldown and failure backoff bounds.
+    pub fn with_refund_sweep_policy(
+        mut self,
+        cooldown_sec: u64,
+        max_backoff_sec: u64,
+    ) -> Self {
+        self.sweep_cooldown_sec = cooldown_sec.max(1);
+        self.sweep_max_backoff_sec = max_backoff_sec.max(self.sweep_cooldown_sec);
+        self
+    }
+
+    fn sweep_pool_allowed(&self, pool_key: &str, now_ts: u64) -> bool {
+        let state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .get(pool_key)
+            .map(|entry| now_ts >= entry.next_allowed_ts)
+            .unwrap_or(true)
+    }
+
+    fn record_sweep_success(&self, pool_key: &str, now_ts: u64) {
+        let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.insert(
+            pool_key.to_string(),
+            SweepBackoff {
+                failures: 0,
+                next_allowed_ts: now_ts.saturating_add(self.sweep_cooldown_sec),
+            },
+        );
+    }
+
+    fn record_sweep_failure(&self, pool_key: &str, now_ts: u64) {
+        let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = state
+            .get(pool_key)
+            .map(|entry| entry.failures.saturating_add(1))
+            .unwrap_or(1);
+        let shift = failures.saturating_sub(1).min(20);
+        let delay = self
+            .sweep_cooldown_sec
+            .saturating_mul(1u64 << shift)
+            .min(self.sweep_max_backoff_sec);
+        state.insert(
+            pool_key.to_string(),
+            SweepBackoff {
+                failures,
+                next_allowed_ts: now_ts.saturating_add(delay),
+            },
+        );
+    }
+
+    async fn ensure_wallet_gas_for(&self, budget_nano: u128, action: &str) -> CoreResult<()> {
+        let required = self
+            .min_gas_reserve_nano
+            .saturating_add(budget_nano)
+            .saturating_add(self.fee_margin_nano);
+        match self.transport.get_address_balance(&self.wallet_address).await {
+            Ok(Some(balance)) => {
+                if balance < required {
+                    let message = format!(
+                        "wallet TON balance underfunded for {action}: have {} nanoTON < required {} nanoTON (min_gas_reserve={} + value={} + fee_margin={})",
+                        balance,
+                        required,
+                        self.min_gas_reserve_nano,
+                        budget_nano,
+                        self.fee_margin_nano
+                    );
+                    log_warn("aegis-liquidator", &message);
+                    return Err(CoreError::Config(message));
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                let message = format!(
+                    "wallet TON balance lookup unavailable for {action}; refusing to sign/broadcast (fail-closed gas reserve pre-check)"
+                );
+                log_warn("aegis-liquidator", &message);
+                Err(CoreError::RpcTransport(message))
+            }
+            Err(err) => {
+                log_warn(
+                    "aegis-liquidator",
+                    &format!("wallet TON balance lookup failed for {action}: {err}"),
+                );
+                Err(err)
+            }
+        }
     }
 
     fn allocate_op_id(&self) -> u64 {
@@ -1357,10 +1508,10 @@ impl LiveTonBroadcaster {
                 ))
             }
         }
-        if self.forward_ton_amount < MIN_OP_GAS_LIQ {
+        if self.forward_ton_amount < MIN_LIQUIDATOR_FORWARD_TON_NANO {
             return Err(CoreError::invalid(format!(
-                "pre-flight rejected: forward_ton_amount {} below MIN_OP_GAS_LIQ {}",
-                self.forward_ton_amount, MIN_OP_GAS_LIQ
+                "pre-flight rejected: forward_ton_amount {} below minimum {} (MIN_OP_GAS_LIQ + forwarding-fee margin)",
+                self.forward_ton_amount, MIN_LIQUIDATOR_FORWARD_TON_NANO
             )));
         }
         Ok((market_id, market))
@@ -1617,6 +1768,8 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
             min_seize: candidate.min_seize,
             body,
         };
+        self.ensure_wallet_gas_for(self.forward_ton_amount, "liquidation")
+            .await?;
         let boc = self.signer.sign_transfer(&request).await?;
         if boc.is_empty() || boc.len() > 4_000_000 {
             return Err(CoreError::Protocol(
@@ -1640,7 +1793,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
         Ok(())
     }
 
-    async fn sweep_refunds(&self, _now_ts: u64) -> CoreResult<u64> {
+    async fn sweep_refunds(&self, now_ts: u64) -> CoreResult<u64> {
         let mut pools: BTreeMap<String, (TonAddress, Option<u16>)> = BTreeMap::new();
         for ((mid, _), binding) in &self.markets {
             pools
@@ -1672,6 +1825,10 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
         let owner_hash = owner_hash_u256.to_be_bytes();
         let mut swept = 0u64;
         for (_, (pool, market_id)) in pools {
+            let pool_key = pool.to_raw_string();
+            if !self.sweep_pool_allowed(&pool_key, now_ts) {
+                continue;
+            }
             let rpc = AegisTonRpc::new(self.transport.clone(), pool, None, None)?;
             let (refund_l, refund_c) = match rpc.get_pending_refund(owner_hash_u256).await {
                 Ok(v) => v,
@@ -1680,13 +1837,42 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         "aegis-liquidator",
                         &format!(
                             "refund balance lookup failed for pool {}: {}",
-                            pool.to_raw_string(),
-                            err
+                            pool_key, err
                         ),
                     );
+                    self.record_sweep_failure(&pool_key, now_ts);
                     continue;
                 }
             };
+            if refund_l == 0 && refund_c == 0 {
+                continue;
+            }
+            // Count every non-zero claim side actually sent in this sweep so
+            // two-sided sweeps budget both message values and cannot breach
+            // MIN_GAS_RESERVE_TON.
+            let claim_count =
+                u128::from(refund_c > 0) + u128::from(refund_l > 0);
+            let refund_gas_budget = self
+                .refund_claim_value_nano
+                .saturating_mul(claim_count);
+            // M6: enforce wallet TON gas reserve before signing/broadcasting
+            // all refund claims (min reserve + total claim values + fee margin).
+            if let Err(err) = self
+                .ensure_wallet_gas_for(refund_gas_budget, "refund claim")
+                .await
+            {
+                log_warn(
+                    "aegis-liquidator",
+                    &format!(
+                        "skipping refund sweep for pool {}: {}",
+                        pool_key,
+                        truncate_chars(&err.to_string(), 200)
+                    ),
+                );
+                self.record_sweep_failure(&pool_key, now_ts);
+                continue;
+            }
+            let mut pool_failed = false;
             for (is_col, amount) in [(true, refund_c), (false, refund_l)] {
                 if amount == 0 {
                     continue;
@@ -1700,6 +1886,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                     op_id,
                     is_col,
                     amount,
+                    value_nano: self.refund_claim_value_nano,
                     body,
                 };
                 let boc = match self.signer.sign_claim_refund(&request).await {
@@ -1709,11 +1896,10 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                             "aegis-liquidator",
                             &format!(
                                 "claim-refund signing failed for pool {} (isCol={}): {}",
-                                pool.to_raw_string(),
-                                is_col,
-                                err
+                                pool_key, is_col, err
                             ),
                         );
+                        pool_failed = true;
                         continue;
                     }
                 };
@@ -1722,6 +1908,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         "aegis-liquidator",
                         "claim-refund signer returned empty or oversized BOC; skipping",
                     );
+                    pool_failed = true;
                     continue;
                 }
                 match self.transport.send_boc(&boc).await {
@@ -1730,11 +1917,12 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         log_info(
                             "aegis-liquidator",
                             &format!(
-                                "claim-refund submitted pool={} opId={} isCol={} amount={} hash={}",
-                                pool.to_raw_string(),
+                                "claim-refund submitted pool={} opId={} isCol={} amount={} valueNano={} hash={}",
+                                pool_key,
                                 op_id,
                                 is_col,
                                 amount,
+                                request.value_nano,
                                 res.hash.unwrap_or_else(|| "unknown".to_string())
                             ),
                         );
@@ -1742,23 +1930,23 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                     Ok(_) => {
                         log_warn(
                             "aegis-liquidator",
-                            &format!(
-                                "claim-refund BOC not accepted for pool {}",
-                                pool.to_raw_string()
-                            ),
+                            &format!("claim-refund BOC not accepted for pool {}", pool_key),
                         );
+                        pool_failed = true;
                     }
                     Err(err) => {
                         log_warn(
                             "aegis-liquidator",
-                            &format!(
-                                "claim-refund send failed for pool {}: {}",
-                                pool.to_raw_string(),
-                                err
-                            ),
+                            &format!("claim-refund send failed for pool {}: {}", pool_key, err),
                         );
+                        pool_failed = true;
                     }
                 }
+            }
+            if pool_failed {
+                self.record_sweep_failure(&pool_key, now_ts);
+            } else {
+                self.record_sweep_success(&pool_key, now_ts);
             }
         }
         Ok(swept)
@@ -2574,6 +2762,73 @@ impl MultiMarketScanningProvider {
         targets.truncate(self.max_tracked_positions);
         Ok(targets)
     }
+
+    /// Collects one market's operational alert snapshot. Any RPC error is
+    /// returned to the caller for per-market isolation; a pool balance lookup
+    /// failure only omits that pool's gas alert so oracle/market alerts are
+    /// still emitted.
+    async fn collect_market_operational_snapshot(
+        &self,
+        binding: &MarketBinding,
+        now_ts: u64,
+    ) -> CoreResult<(MarketAlertSnapshot, Option<GasAlertSnapshot>)> {
+        let pool = binding.rpc.get_pool_state().await?;
+        let oracle = binding.rpc.get_oracle_state().await?;
+        let escrow = binding.rpc.get_escrow_counts().await?;
+        let cb = binding.rpc.get_circuit_breaker_state().await?;
+        let threshold =
+            aegis_core::u256::mul_div_floor_u128(cb.tvl_ref_ema, cb.cb_gamma_wad, WAD)?;
+        let cb_triggered = threshold > 0 && cb.outflow_ewma >= threshold;
+        let cb_utilization_pct = if threshold > 0 {
+            Some(aegis_core::env::ratio_pct(cb.outflow_ewma, threshold, 2))
+        } else {
+            Some(0.0)
+        };
+        let oracle_age_sec = if oracle.epoch_ts == 0 {
+            (self.max_oracle_age_sec + 1) as i64
+        } else {
+            now_ts.saturating_sub(oracle.epoch_ts as u64) as i64
+        };
+        let gas = match binding.rpc.get_address_balance().await {
+            Ok(Some(balance)) => Some(GasAlertSnapshot {
+                account: if binding.is_sunset {
+                    format!("pool-{}-sunset", binding.market.market_id)
+                } else {
+                    format!("pool-{}", binding.market.market_id)
+                },
+                gas_reserve_nano: balance,
+                min_gas_reserve_nano: self.min_gas_reserve_nano,
+            }),
+            Ok(None) => None,
+            Err(err) => {
+                log_warn(
+                    "aegis-liquidator",
+                    &format!(
+                        "pool {} gas balance lookup failed for operational snapshot: {}",
+                        binding.pool_address,
+                        truncate_chars(&err.to_string(), 200)
+                    ),
+                );
+                None
+            }
+        };
+        Ok((
+            MarketAlertSnapshot {
+                market_id: binding.market.market_id as u32,
+                name: binding.market.name.clone(),
+                paused: pool.paused,
+                halted_insolvent: pool.halted_insolvent,
+                bad_debt_socialized: pool.bad_debt_socialized,
+                cb_triggered,
+                cb_utilization_pct,
+                quarantined_count: escrow.quarantine,
+                quarantine_amount_loan: 0,
+                oracle_age_sec,
+                max_oracle_age_sec: self.max_oracle_age_sec,
+            },
+            gas,
+        ))
+    }
 }
 
 #[async_trait]
@@ -2618,28 +2873,82 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
         let bundle = OracleBundle::from_feed_snapshots(&feeds)?;
         let expected_root = U256::from_be_bytes(bundle.root());
         let mut candidates = Vec::new();
+        let targets_total = targets.len();
+        let mut markets_with_targets = 0usize;
+        let mut markets_evaluated = 0usize;
+        let mut targets_evaluated = 0usize;
+        let mut last_scan_error: Option<String> = None;
         for binding in &bindings {
+            let market_id = binding.market.market_id;
             let market_targets: Vec<&PositionTarget> = targets
                 .iter()
-                .filter(|t| t.market_id == binding.market.market_id)
+                .filter(|t| t.market_id == market_id)
                 .collect();
             if market_targets.is_empty() {
                 continue;
             }
-            let col_feed = Self::feed_for(&feeds, binding.market.col_feed_id)?;
-            let loan_feed = Self::feed_for(&feeds, binding.market.loan_feed_id)?;
-            let pool_state = binding.rpc.get_pool_state().await?;
-            let oracle_state = binding.rpc.get_oracle_state().await?;
+            markets_with_targets += 1;
+            // M7: isolate per-market binding failures so one degraded market
+            // never aborts scanning/liquidation of healthy markets.
+            let col_feed = match Self::feed_for(&feeds, binding.market.col_feed_id) {
+                Ok(feed) => feed,
+                Err(err) => {
+                    let reason = format!(
+                        "market {market_id} scan skipped (degraded fail-closed): oracle feed {} unavailable: {err}",
+                        binding.market.col_feed_id
+                    );
+                    log_warn("aegis-liquidator", &reason);
+                    last_scan_error = Some(reason);
+                    continue;
+                }
+            };
+            let loan_feed = match Self::feed_for(&feeds, binding.market.loan_feed_id) {
+                Ok(feed) => feed,
+                Err(err) => {
+                    let reason = format!(
+                        "market {market_id} scan skipped (degraded fail-closed): oracle feed {} unavailable: {err}",
+                        binding.market.loan_feed_id
+                    );
+                    log_warn("aegis-liquidator", &reason);
+                    last_scan_error = Some(reason);
+                    continue;
+                }
+            };
+            let pool_state = match binding.rpc.get_pool_state().await {
+                Ok(state) => state,
+                Err(err) => {
+                    let reason = format!(
+                        "market {market_id} scan skipped (degraded fail-closed): getPoolState failed: {err}"
+                    );
+                    log_warn("aegis-liquidator", &reason);
+                    last_scan_error = Some(reason);
+                    continue;
+                }
+            };
+            let oracle_state = match binding.rpc.get_oracle_state().await {
+                Ok(state) => state,
+                Err(err) => {
+                    let reason = format!(
+                        "market {market_id} scan skipped (degraded fail-closed): getOracleState failed: {err}"
+                    );
+                    log_warn("aegis-liquidator", &reason);
+                    last_scan_error = Some(reason);
+                    continue;
+                }
+            };
             if !oracle_state.epoch_price_root.is_zero()
                 && oracle_state.epoch_price_root != expected_root
             {
-                return Err(CoreError::Protocol(format!(
-                    "market {}: local oracle bundle root {} does not match on-chain epoch root {}",
-                    binding.market.market_id,
+                let reason = format!(
+                    "market {market_id} scan skipped (degraded fail-closed): local oracle bundle root {} does not match on-chain epoch root {}",
                     bundle.root_hex(),
                     oracle_state.epoch_price_root.to_hex_string()
-                )));
+                );
+                log_warn("aegis-liquidator", &reason);
+                last_scan_error = Some(reason);
+                continue;
             }
+            markets_evaluated += 1;
             let pool = PoolStateSnapshot {
                 market_id: pool_state.market_id,
                 c_total: pool_state.c_total,
@@ -2659,20 +2968,34 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
                 now_ts.saturating_sub(oracle_state.epoch_ts as u64)
             };
             for target in market_targets {
-                let pos_state = binding
+                let pos_state = match binding
                     .rpc
                     .get_position_state(&target.position_address)
-                    .await?;
+                    .await
+                {
+                    Ok(state) => state,
+                    Err(err) => {
+                        let reason = format!(
+                            "position {} in market {market_id} scan skipped (degraded fail-closed): getPositionState failed: {err}",
+                            target.position_address
+                        );
+                        log_warn("aegis-liquidator", &reason);
+                        last_scan_error = Some(reason);
+                        continue;
+                    }
+                };
                 if !pos_state.initialized || pos_state.debt_shares == 0 {
+                    targets_evaluated += 1;
                     continue;
                 }
                 if pos_state.pool_addr != binding.pool_address {
+                    targets_evaluated += 1;
                     continue;
                 }
                 let owner_addr = TonAddress::new(0, pos_state.owner_hash.to_be_bytes());
                 let owner = owner_addr.to_raw_string();
                 let pos = PositionSnapshot {
-                    market_id: binding.market.market_id,
+                    market_id,
                     owner: owner.clone(),
                     col_shares: pos_state.col_shares,
                     sup_shares: pos_state.sup_shares,
@@ -2680,14 +3003,26 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
                     pending_wd_col: pos_state.pending_wd_col,
                     pending_wd_sup: pos_state.pending_wd_sup,
                 };
-                let scan = scan_position(
+                let scan = match scan_position(
                     &binding.market,
                     &pool,
                     &pos,
                     &col_feed,
                     &loan_feed,
                     now_ts,
-                )?;
+                ) {
+                    Ok(scan) => scan,
+                    Err(err) => {
+                        let reason = format!(
+                            "position {} in market {market_id} scan skipped (degraded fail-closed): {err}",
+                            target.position_address
+                        );
+                        log_warn("aegis-liquidator", &reason);
+                        last_scan_error = Some(reason);
+                        continue;
+                    }
+                };
+                targets_evaluated += 1;
                 if !scan.is_liquidatable {
                     continue;
                 }
@@ -2700,7 +3035,7 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
                 let max_debt_repay = scan.debt_amount.max(repay_amount);
                 let min_seize = scan.min_seize_recommended.min(scan.seize_amount_col_units);
                 candidates.push(LiquidationCandidate {
-                    market_id: binding.market.market_id as u32,
+                    market_id: market_id as u32,
                     owner,
                     health_factor_wad: i128::try_from(scan.health_factor_wad)
                         .unwrap_or(i128::MAX),
@@ -2724,6 +3059,16 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
                 });
             }
         }
+        if (markets_with_targets > 0 && markets_evaluated == 0)
+            || (targets_total > 0 && targets_evaluated == 0)
+        {
+            let detail = last_scan_error
+                .unwrap_or_else(|| "no market or target could be evaluated".to_string());
+            return Err(CoreError::RpcTransport(format!(
+                "multi-market scan failed: evaluated {} of {} target(s) across {} market(s); all markets/targets were skipped: {}",
+                targets_evaluated, targets_total, markets_with_targets, detail
+            )));
+        }
         Ok(candidates)
     }
 
@@ -2737,57 +3082,67 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
         }
         let mut markets = Vec::with_capacity(bindings.len());
         let mut gas = Vec::new();
+        let mut successful_markets = 0usize;
+        let mut market_errors: Vec<(u16, CoreError)> = Vec::new();
         for binding in &bindings {
-            let pool = binding.rpc.get_pool_state().await?;
-            let oracle = binding.rpc.get_oracle_state().await?;
-            let escrow = binding.rpc.get_escrow_counts().await?;
-            let cb = binding.rpc.get_circuit_breaker_state().await?;
-            let threshold =
-                aegis_core::u256::mul_div_floor_u128(cb.tvl_ref_ema, cb.cb_gamma_wad, WAD)?;
-            let cb_triggered = threshold > 0 && cb.outflow_ewma >= threshold;
-            let cb_utilization_pct = if threshold > 0 {
-                Some(aegis_core::env::ratio_pct(cb.outflow_ewma, threshold, 2))
-            } else {
-                Some(0.0)
-            };
-            let oracle_age_sec = if oracle.epoch_ts == 0 {
-                (self.max_oracle_age_sec + 1) as i64
-            } else {
-                now_ts.saturating_sub(oracle.epoch_ts as u64) as i64
-            };
-            if let Some(balance) = binding.rpc.get_address_balance().await? {
-                let account = if binding.is_sunset {
-                    format!("pool-{}-sunset", binding.market.market_id)
-                } else {
-                    format!("pool-{}", binding.market.market_id)
-                };
-                gas.push(GasAlertSnapshot {
-                    account,
-                    gas_reserve_nano: balance,
-                    min_gas_reserve_nano: self.min_gas_reserve_nano,
-                });
+            match self
+                .collect_market_operational_snapshot(binding, now_ts)
+                .await
+            {
+                Ok((market, gas_alert)) => {
+                    markets.push(market);
+                    if let Some(gas_alert) = gas_alert {
+                        gas.push(gas_alert);
+                    }
+                    successful_markets += 1;
+                }
+                Err(err) => {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "market {} operational snapshot skipped (degraded): {}",
+                            binding.market.market_id,
+                            truncate_chars(&err.to_string(), 200)
+                        ),
+                    );
+                    market_errors.push((binding.market.market_id, err));
+                }
             }
-            markets.push(MarketAlertSnapshot {
-                market_id: binding.market.market_id as u32,
-                name: binding.market.name.clone(),
-                paused: pool.paused,
-                halted_insolvent: pool.halted_insolvent,
-                bad_debt_socialized: pool.bad_debt_socialized,
-                cb_triggered,
-                cb_utilization_pct,
-                quarantined_count: escrow.quarantine,
-                quarantine_amount_loan: 0,
-                oracle_age_sec,
-                max_oracle_age_sec: self.max_oracle_age_sec,
-            });
+        }
+        if successful_markets == 0 {
+            let detail = market_errors
+                .iter()
+                .map(|(market_id, err)| {
+                    format!(
+                        "market {market_id}: {}",
+                        truncate_chars(&err.to_string(), 160)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(CoreError::RpcTransport(format!(
+                "operational snapshot failed for all {} market(s): {}",
+                bindings.len(),
+                detail
+            )));
         }
         if let Some(wallet) = self.wallet_address {
-            if let Some(balance) = self.transport.get_address_balance(&wallet).await? {
-                gas.push(GasAlertSnapshot {
+            match self.transport.get_address_balance(&wallet).await {
+                Ok(Some(balance)) => gas.push(GasAlertSnapshot {
                     account: "liquidator".to_string(),
                     gas_reserve_nano: balance,
                     min_gas_reserve_nano: self.min_gas_reserve_nano,
-                });
+                }),
+                Ok(None) => {}
+                Err(err) => {
+                    log_warn(
+                        "aegis-liquidator",
+                        &format!(
+                            "liquidator wallet balance lookup failed for operational snapshot: {}",
+                            truncate_chars(&err.to_string(), 200)
+                        ),
+                    );
+                }
             }
         }
         Ok(Some(OperationalSnapshot {
@@ -3180,18 +3535,22 @@ pub fn build_daemon_from_env(
                                 feeds.clone(),
                                 config.forward_ton_amount,
                             )?
-                            .with_optional_markets(optional_market_ids.iter().copied()),
+                            .with_optional_markets(optional_market_ids.iter().copied())
+                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
                         )
                     } else {
-                        Arc::new(LiveTonBroadcaster::new(
-                            transport.clone(),
-                            signer,
-                            wallet,
-                            markets.clone(),
-                            jetton_wallets,
-                            feeds.clone(),
-                            config.forward_ton_amount,
-                        )?)
+                        Arc::new(
+                            LiveTonBroadcaster::new(
+                                transport.clone(),
+                                signer,
+                                wallet,
+                                markets.clone(),
+                                jetton_wallets,
+                                feeds.clone(),
+                                config.forward_ton_amount,
+                            )?
+                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
+                        )
                     }
                 };
                 (provider, broadcaster)
@@ -3239,7 +3598,7 @@ mod tests {
     use aegis_core::liquidation::simulate_liquidation;
     use aegis_core::ton::stack::{GetMethodResult, SendBocResult, StackValue};
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -3271,7 +3630,7 @@ mod tests {
             explicit_jetton_wallet_markets: BTreeSet::new(),
             signer_hook_path: None,
             signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
-            forward_ton_amount: MIN_OP_GAS_LIQ,
+            forward_ton_amount: DEFAULT_LIQUIDATOR_FORWARD_TON_NANO,
             protocol_registry_address: None,
             discovery_config: DiscoveryConfig::default(),
         }
@@ -4170,6 +4529,7 @@ mod tests {
             assert!(c.health_factor_wad < WAD as i128);
             assert!(c.repay_amount > 0);
             assert!(c.repay_amount <= c.max_debt_repay);
+            assert!(c.min_seize > 0);
             assert!(c.min_seize <= c.seize_amt);
             assert!(c.expected_profit_usd_wad > c.gas_cost_usd_wad);
         }
@@ -4262,7 +4622,7 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             feed_provider.clone(),
-            MIN_OP_GAS_LIQ - 1,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO - 1,
         )
         .is_err());
         let broadcaster = LiveTonBroadcaster::new(
@@ -4272,7 +4632,7 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             feed_provider.clone(),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap()
         .with_op_id_seed(77);
@@ -4283,10 +4643,10 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             feed_provider.clone(),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap()
-        .with_forward_ton_amount(MIN_OP_GAS_LIQ - 1)
+        .with_forward_ton_amount(MIN_LIQUIDATOR_FORWARD_TON_NANO - 1)
         .is_err());
 
         let mut candidate = good_candidate(now, &owner_raw(0));
@@ -4310,7 +4670,7 @@ mod tests {
         assert_eq!(req.market_id, 0);
         assert_eq!(req.op_id, 77);
         assert_eq!(req.amount, 900_000_000);
-        assert_eq!(req.forward_ton_amount, MIN_OP_GAS_LIQ);
+        assert_eq!(req.forward_ton_amount, MIN_LIQUIDATOR_FORWARD_TON_NANO);
         assert_eq!(req.min_seize, 5);
         assert_eq!(req.pool_address, pool);
         assert_eq!(req.jetton_wallet, jetton_wallet);
@@ -4337,7 +4697,7 @@ mod tests {
             900_000_000,
             &pool,
             &wallet,
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
             Some(&forward),
         )
         .unwrap();
@@ -4442,7 +4802,7 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             Arc::new(StaticFeedProvider::new(feeds.clone())),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap();
         let mut candidate = good_candidate(now, &owner);
@@ -4483,7 +4843,7 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             Arc::new(StaticFeedProvider::new(feeds)),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap();
         let err = healthy_broadcaster
@@ -4661,6 +5021,12 @@ mod tests {
         let env = live_env(dir.path(), &hook, &feeds_path);
         let cfg = load_liquidator_config(&env).unwrap();
         let http = Arc::new(MockHttpTransport::default());
+        // 1) getAddressBalance (wallet gas reserve pre-check) 2) sendBoc.
+        http.responses.lock().unwrap().push_back(HttpResponse {
+            status: 200,
+            body: br#"{"result":"1000000000"}"#.to_vec(),
+            headers: Vec::new(),
+        });
         http.responses.lock().unwrap().push_back(HttpResponse {
             status: 200,
             body: br#"{"ok":true,"result":{}}"#.to_vec(),
@@ -4681,10 +5047,13 @@ mod tests {
             .await
             .unwrap();
         let reqs = http.requests.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].url, "https://toncenter.example.com/api/v2/jsonRPC");
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0]
+            .url
+            .starts_with("https://toncenter.example.com/api/v2/getAddressBalance?address="));
+        assert_eq!(reqs[1].url, "https://toncenter.example.com/api/v2/jsonRPC");
         let body: serde_json::Value =
-            serde_json::from_slice(reqs[0].body.as_ref().unwrap()).unwrap();
+            serde_json::from_slice(reqs[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body["method"], "sendBoc");
         assert_eq!(body["params"]["boc"], empty_b64);
         drop(reqs);
@@ -4904,6 +5273,10 @@ mod tests {
                 hash: Some("sunset-hash".to_string()),
             })
         }
+
+        async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
+            Ok(Some(1_000_000_000))
+        }
     }
 
     struct LiquidatorOptionalMarketErrorTransport {
@@ -5012,7 +5385,7 @@ mod tests {
             registry,
             vec![(0, jw), (1, jw), (2, jw)],
             feeds.clone(),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap();
         let decision = PolicyDecision {
@@ -5168,7 +5541,7 @@ mod tests {
                 response_destination: TonAddress::new(0, [0x41; 32]),
                 op_id: 1,
                 amount: 1,
-                forward_ton_amount: MIN_OP_GAS_LIQ,
+                forward_ton_amount: DEFAULT_LIQUIDATOR_FORWARD_TON_NANO,
                 min_seize: 0,
                 body,
             };
@@ -5195,7 +5568,7 @@ mod tests {
             vec![(0, pool)],
             vec![(0, jetton_wallet)],
             Arc::new(StaticFeedProvider::new(feeds)),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap();
         let mut bad_cap = good_candidate(now, &owner_raw(0));
@@ -5403,7 +5776,7 @@ mod tests {
             vec![(0, TonAddress::new(0, [0x11; 32]))],
             vec![(0, TonAddress::new(0, [0x61; 32]))],
             Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
-            MIN_OP_GAS_LIQ,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
         .unwrap();
         let mut candidate = good_candidate(now, &owner_raw(0));
@@ -5570,5 +5943,748 @@ mod tests {
         let wallet_ids: Vec<u16> = wallets.iter().map(|(id, _)| *id).collect();
         assert_eq!(wallet_ids, vec![0, 1, 2]);
         assert!(validate_live_liquidator_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn l1_forward_amount_minimum_includes_forwarding_fee_margin() {
+        assert!(validate_liquidator_forward_ton_amount(MIN_LIQUIDATOR_FORWARD_TON_NANO - 1).is_err());
+        assert!(validate_liquidator_forward_ton_amount(MIN_LIQUIDATOR_FORWARD_TON_NANO).is_ok());
+        assert_eq!(DEFAULT_LIQUIDATOR_FORWARD_TON_NANO, 250_000_000);
+        let mut env = EnvMap::new();
+        env.insert("LIQUIDATOR_FORWARD_TON_AMOUNT_TON".to_string(), "0.15".to_string());
+        let err = load_liquidator_config(&env).unwrap_err();
+        assert!(err.to_string().contains("0.20 TON"), "{err}");
+        env.insert("LIQUIDATOR_FORWARD_TON_AMOUNT_TON".to_string(), "0.19".to_string());
+        assert!(load_liquidator_config(&env).is_err());
+        env.insert("LIQUIDATOR_FORWARD_TON_AMOUNT_TON".to_string(), "0.20".to_string());
+        assert_eq!(
+            load_liquidator_config(&env).unwrap().forward_ton_amount,
+            200_000_000
+        );
+        let default = load_liquidator_config(&EnvMap::new()).unwrap();
+        assert_eq!(default.forward_ton_amount, 250_000_000);
+    }
+
+    struct RefundRecordingSigner {
+        transfers: Mutex<Vec<LiquidationTxRequest>>,
+        refunds: Mutex<Vec<RefundClaimTxRequest>>,
+        boc: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl BocSigner for RefundRecordingSigner {
+        async fn sign_transfer(&self, request: &LiquidationTxRequest) -> CoreResult<Vec<u8>> {
+            self.transfers.lock().unwrap().push(request.clone());
+            Ok(self.boc.clone())
+        }
+        async fn sign_claim_refund(&self, request: &RefundClaimTxRequest) -> CoreResult<Vec<u8>> {
+            self.refunds.lock().unwrap().push(request.clone());
+            Ok(self.boc.clone())
+        }
+    }
+
+    struct RefundSweepTransport {
+        refund_l: Mutex<u128>,
+        refund_c: Mutex<u128>,
+        balance: Mutex<Option<u128>>,
+        sends: Mutex<Vec<Vec<u8>>>,
+        fail_send: AtomicBool,
+        send_attempts: AtomicUsize,
+        refund_queries: AtomicUsize,
+    }
+
+    impl RefundSweepTransport {
+        fn new(refund_l: u128, refund_c: u128, balance: Option<u128>) -> Self {
+            Self {
+                refund_l: Mutex::new(refund_l),
+                refund_c: Mutex::new(refund_c),
+                balance: Mutex::new(balance),
+                sends: Mutex::new(Vec::new()),
+                fail_send: AtomicBool::new(false),
+                send_attempts: AtomicUsize::new(0),
+                refund_queries: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for RefundSweepTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if method == "getRefundBalances" {
+                self.refund_queries.fetch_add(1, Ordering::SeqCst);
+                let l = *self.refund_l.lock().unwrap();
+                let c = *self.refund_c.lock().unwrap();
+                return Ok(GetMethodResult {
+                    exit_code: 0,
+                    gas_used: None,
+                    stack: vec![StackValue::int(l), StackValue::int(c)],
+                });
+            }
+            Err(CoreError::NotFound(format!("unexpected method {method}")))
+        }
+
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+            self.send_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_send.load(Ordering::SeqCst) {
+                return Err(CoreError::RpcTransport("simulated send failure".to_string()));
+            }
+            self.sends.lock().unwrap().push(boc.to_vec());
+            Ok(SendBocResult {
+                accepted: true,
+                hash: Some("refund-hash".to_string()),
+            })
+        }
+
+        async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
+            Ok(*self.balance.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn m3_refund_claim_value_floor_and_signer_json_include_value_nano() {
+        assert!(validate_refund_claim_value_nano(MIN_REFUND_CLAIM_VALUE_NANO - 1).is_err());
+        assert!(validate_refund_claim_value_nano(MIN_REFUND_CLAIM_VALUE_NANO).is_ok());
+        assert_eq!(MIN_REFUND_CLAIM_VALUE_NANO, 120_000_000);
+        assert_eq!(DEFAULT_REFUND_CLAIM_VALUE_NANO, 120_000_000);
+
+        let transport = Arc::new(RefundSweepTransport::new(0, 0, Some(1_000_000_000)));
+        let signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            transport,
+            signer,
+            TonAddress::new(0, [0x51; 32]),
+            vec![(0, TonAddress::new(0, [0x11; 32]))],
+            vec![(0, TonAddress::new(0, [0x61; 32]))],
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap();
+        assert!(broadcaster
+            .with_refund_claim_value_nano(MIN_REFUND_CLAIM_VALUE_NANO - 1)
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            use base64::Engine;
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir().unwrap();
+            let stdin_path = dir.path().join("refund-stdin.json");
+            let hook = dir.path().join("refund-hook.sh");
+            let empty_boc = CellBuilder::new().build().unwrap().to_boc();
+            let empty_b64 = base64::engine::general_purpose::STANDARD.encode(&empty_boc);
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"boc\":\"{}\"}}'\n",
+                    stdin_path.display(),
+                    empty_b64
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let signer = CommandBocSigner::new(hook).unwrap();
+            let req = RefundClaimTxRequest {
+                market_id: 0,
+                pool_address: TonAddress::new(0, [0x21; 32]),
+                owner_hash: [0x11; 32],
+                op_id: 7,
+                is_col: true,
+                amount: 500,
+                value_nano: DEFAULT_REFUND_CLAIM_VALUE_NANO,
+                body: CellBuilder::new().build().unwrap(),
+            };
+            signer.sign_claim_refund(&req).await.unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&stdin_path).unwrap()).unwrap();
+            assert_eq!(payload["action"], "OP_POOL_CLAIM_REFUND");
+            assert_eq!(payload["valueNano"], "120000000");
+            let mut bad = req;
+            bad.value_nano = MIN_REFUND_CLAIM_VALUE_NANO - 1;
+            let err = signer.sign_claim_refund(&bad).await.unwrap_err();
+            assert!(err.to_string().contains("value_nano"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn m3_refund_sweep_uses_value_nano_cooldown_and_failure_backoff() {
+        let pool = TonAddress::new(0, [0x11; 32]);
+        let jw = TonAddress::new(0, [0x61; 32]);
+        let wallet = TonAddress::new(0, [0x51; 32]);
+        let transport = Arc::new(RefundSweepTransport::new(
+            2_000,
+            500,
+            Some(1_000_000_000),
+        ));
+        let signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            transport.clone(),
+            signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_refund_sweep_policy(10, 100);
+
+        // First sweep claims both refundC and refundL with value_nano set.
+        assert_eq!(broadcaster.sweep_refunds(1_000).await.unwrap(), 2);
+        {
+            let requests = signer.refunds.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|r| r.value_nano == DEFAULT_REFUND_CLAIM_VALUE_NANO));
+            let total_amount: u128 = requests.iter().map(|r| r.amount).sum();
+            assert_eq!(total_amount, 2_500);
+        }
+        assert_eq!(transport.sends.lock().unwrap().len(), 2);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 1);
+        // Within cooldown: no RPC query / signer / send.
+        assert_eq!(broadcaster.sweep_refunds(1_005).await.unwrap(), 0);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(signer.refunds.lock().unwrap().len(), 2);
+
+        // At cooldown expiry, simulate send failure: records failure & backs off.
+        transport.fail_send.store(true, Ordering::SeqCst);
+        assert_eq!(broadcaster.sweep_refunds(1_010).await.unwrap(), 0);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(signer.refunds.lock().unwrap().len(), 4);
+        // Next allowed at 1_010 + 10 = 1_020; failing again doubles backoff to 20s.
+        assert_eq!(broadcaster.sweep_refunds(1_025).await.unwrap(), 0);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 3);
+        assert_eq!(signer.refunds.lock().unwrap().len(), 6);
+        // 1_030 is inside the 20s backoff from 1_025 (next = 1_045).
+        assert_eq!(broadcaster.sweep_refunds(1_030).await.unwrap(), 0);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 3);
+        assert_eq!(signer.refunds.lock().unwrap().len(), 6);
+        // After backoff expiry and recovery, sweep succeeds and resets backoff.
+        transport.fail_send.store(false, Ordering::SeqCst);
+        assert_eq!(broadcaster.sweep_refunds(1_045).await.unwrap(), 2);
+        assert_eq!(transport.refund_queries.load(Ordering::SeqCst), 4);
+        assert_eq!(transport.sends.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn m6_two_sided_refund_sweep_budgets_both_claim_values() {
+        let pool = TonAddress::new(0, [0x11; 32]);
+        let jw = TonAddress::new(0, [0x61; 32]);
+        let wallet = TonAddress::new(0, [0x51; 32]);
+        // Required = min reserve 0.50 + 2 * refund value 0.12 + fee margin 0.05 = 0.79 TON.
+        let two_sided_required = 500_000_000u128
+            + 2 * DEFAULT_REFUND_CLAIM_VALUE_NANO
+            + LIQUIDATOR_WALLET_FEE_MARGIN_NANO;
+        assert_eq!(two_sided_required, 790_000_000);
+        let transport = Arc::new(RefundSweepTransport::new(
+            2_000,
+            500,
+            Some(two_sided_required - 1),
+        ));
+        let signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            transport.clone(),
+            signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000)
+        .with_refund_sweep_policy(10, 100);
+        // 0.70 TON covered the old single-claim budget (0.67 TON) but must
+        // NOT allow broadcasting two claims that would breach the reserve.
+        *transport.balance.lock().unwrap() = Some(700_000_000);
+        assert_eq!(broadcaster.sweep_refunds(3_000).await.unwrap(), 0);
+        assert!(signer.refunds.lock().unwrap().is_empty());
+        assert_eq!(transport.send_attempts.load(Ordering::SeqCst), 0);
+
+        // Exactly the two-claim budget succeeds after cooldown expiry.
+        *transport.balance.lock().unwrap() = Some(two_sided_required);
+        assert_eq!(broadcaster.sweep_refunds(3_010).await.unwrap(), 2);
+        assert_eq!(signer.refunds.lock().unwrap().len(), 2);
+        assert_eq!(transport.send_attempts.load(Ordering::SeqCst), 2);
+
+        // A single-sided refund is still allowed at the single-claim budget.
+        let single_transport = Arc::new(RefundSweepTransport::new(
+            0,
+            500,
+            Some(
+                500_000_000
+                    + DEFAULT_REFUND_CLAIM_VALUE_NANO
+                    + LIQUIDATOR_WALLET_FEE_MARGIN_NANO,
+            ),
+        ));
+        let single_signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let single_broadcaster = LiveTonBroadcaster::new(
+            single_transport,
+            single_signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000);
+        assert_eq!(single_broadcaster.sweep_refunds(3_020).await.unwrap(), 1);
+        assert_eq!(single_signer.refunds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m6_underfunded_wallet_skips_liquidation_and_refund_broadcast() {
+        let now = 1_700_000_000u64;
+        let feeds = Arc::new(StaticFeedProvider::new(liquidator_feeds(now)));
+        let pool = TonAddress::new(0, [0x11; 32]);
+        let jw = TonAddress::new(0, [0x61; 32]);
+        let wallet = TonAddress::new(0, [0x51; 32]);
+        let decision = PolicyDecision {
+            allow: true,
+            reasons: Vec::new(),
+            net_profit_usd_wad: 1_000_000_000_000_000_000,
+        };
+
+        // Liquidation: required = min_gas_reserve 0.5 + forward 0.2 + fee 0.05 = 0.75 TON.
+        let transport = Arc::new(RefundSweepTransport::new(0, 0, Some(749_999_999)));
+        let signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            transport.clone(),
+            signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            feeds.clone(),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000);
+        let candidate = good_candidate(now, &owner_raw(0));
+        let err = broadcaster.broadcast(&candidate, &decision).await.unwrap_err();
+        assert!(err.to_string().contains("underfunded"), "{err}");
+        assert!(signer.transfers.lock().unwrap().is_empty());
+        assert_eq!(transport.send_attempts.load(Ordering::SeqCst), 0);
+
+        // Exactly sufficient balance succeeds.
+        *transport.balance.lock().unwrap() = Some(750_000_000);
+        broadcaster.broadcast(&candidate, &decision).await.unwrap();
+        assert_eq!(signer.transfers.lock().unwrap().len(), 1);
+        assert_eq!(transport.send_attempts.load(Ordering::SeqCst), 1);
+
+        // Unknown wallet balance fails closed for liquidation.
+        let unknown_transport = Arc::new(RefundSweepTransport::new(0, 0, None));
+        let unknown_signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let unknown_broadcaster = LiveTonBroadcaster::new(
+            unknown_transport,
+            unknown_signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            feeds,
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap();
+        let err = unknown_broadcaster
+            .broadcast(&candidate, &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unavailable"), "{err}");
+        assert!(unknown_signer.transfers.lock().unwrap().is_empty());
+
+        // Refund claim underfunded: required = 0.5 + 0.12 + 0.05 = 0.67 TON.
+        let refund_transport = Arc::new(RefundSweepTransport::new(0, 500, Some(669_999_999)));
+        let refund_signer = Arc::new(RefundRecordingSigner {
+            transfers: Mutex::new(Vec::new()),
+            refunds: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let refund_broadcaster = LiveTonBroadcaster::new(
+            refund_transport.clone(),
+            refund_signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000)
+        .with_refund_sweep_policy(10, 100);
+        assert_eq!(refund_broadcaster.sweep_refunds(2_000).await.unwrap(), 0);
+        assert!(refund_signer.refunds.lock().unwrap().is_empty());
+        assert_eq!(refund_transport.send_attempts.load(Ordering::SeqCst), 0);
+        // Underfunded attempt still records cooldown/backoff.
+        *refund_transport.balance.lock().unwrap() = Some(1_000_000_000);
+        assert_eq!(refund_broadcaster.sweep_refunds(2_005).await.unwrap(), 0);
+        assert_eq!(refund_transport.refund_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(refund_broadcaster.sweep_refunds(2_010).await.unwrap(), 1);
+        assert_eq!(refund_transport.refund_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(refund_signer.refunds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m7_multi_market_scan_isolates_root_mismatch_and_position_rpc_failures() {
+        struct IsolationTransport {
+            inner: Arc<RoutingTransport>,
+            bad_oracle_pool: TonAddress,
+            bad_position: TonAddress,
+        }
+
+        #[async_trait]
+        impl TonRpcTransport for IsolationTransport {
+            async fn run_get_method(
+                &self,
+                address: &TonAddress,
+                method: &str,
+                stack: Vec<StackValue>,
+            ) -> CoreResult<GetMethodResult> {
+                if method == "getOracleState" && *address == self.bad_oracle_pool {
+                    return Ok(GetMethodResult {
+                        exit_code: 0,
+                        gas_used: None,
+                        stack: vec![
+                            StackValue::int_u64(1042),
+                            StackValue::int(1_700_000_000u128),
+                            StackValue::int(99),
+                        ],
+                    });
+                }
+                if method == "getPositionState" && *address == self.bad_position {
+                    return Err(CoreError::RpcTransport(
+                        "isolated position RPC failure".to_string(),
+                    ));
+                }
+                self.inner.run_get_method(address, method, stack).await
+            }
+            async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+                self.inner.send_boc(boc).await
+            }
+            async fn get_transactions(
+                &self,
+                address: &TonAddress,
+                limit: usize,
+                after_lt: Option<u64>,
+                after_hash: Option<&str>,
+            ) -> CoreResult<Vec<TonTransaction>> {
+                self.inner
+                    .get_transactions(address, limit, after_lt, after_hash)
+                    .await
+            }
+        }
+
+        let now = 1_700_000_000u64;
+        let feeds = liquidator_feeds(now);
+        let bundle = OracleBundle::from_feed_snapshots(&feeds).unwrap();
+        let root = U256::from_be_bytes(bundle.root());
+        let mut transport = RoutingTransport::new(root, now as u32);
+        let pools = [
+            (0u16, TonAddress::new(0, [0x14u8; 32])),
+            (1u16, TonAddress::new(0, [0x15u8; 32])),
+            (2u16, TonAddress::new(0, [0x16u8; 32])),
+        ];
+        let owner_hashes = [[0x31u8; 32], [0x32u8; 32], [0x33u8; 32]];
+        let pos0 = TonAddress::new(0, [0x21u8; 32]);
+        let pos1 = TonAddress::new(0, [0x22u8; 32]);
+        let pos1_bad = TonAddress::new(0, [0x24u8; 32]);
+        let pos2 = TonAddress::new(0, [0x23u8; 32]);
+        for (market_id, pool) in pools.iter() {
+            transport.pools.insert(pool.to_raw_string(), *market_id);
+        }
+        transport.positions.insert(
+            pos0.to_raw_string(),
+            position_stack(&pools[0].1, owner_hashes[0], 1_000_000_000_000, 900_000_000),
+        );
+        transport.positions.insert(
+            pos1.to_raw_string(),
+            position_stack(&pools[1].1, owner_hashes[1], 1_000_000_000_000, 900_000_000),
+        );
+        transport.positions.insert(
+            pos2.to_raw_string(),
+            position_stack(&pools[2].1, owner_hashes[2], 1_000_000_000_000, 1_100_000_000_000),
+        );
+        let transport = Arc::new(IsolationTransport {
+            inner: Arc::new(transport),
+            bad_oracle_pool: pools[0].1,
+            bad_position: pos1_bad,
+        });
+        let targets = vec![
+            PositionTarget {
+                market_id: 0,
+                owner: TonAddress::new(0, owner_hashes[0]).to_raw_string(),
+                position_address: pos0,
+            },
+            PositionTarget {
+                market_id: 1,
+                owner: TonAddress::new(0, owner_hashes[1]).to_raw_string(),
+                position_address: pos1,
+            },
+            PositionTarget {
+                market_id: 1,
+                owner: TonAddress::new(0, owner_hashes[1]).to_raw_string(),
+                position_address: pos1_bad,
+            },
+            PositionTarget {
+                market_id: 2,
+                owner: TonAddress::new(0, owner_hashes[2]).to_raw_string(),
+                position_address: pos2,
+            },
+        ];
+        let provider = MultiMarketScanningProvider::new(
+            transport,
+            pools.to_vec(),
+            DiscoveryConfig::default(),
+            targets,
+            Arc::new(StaticFeedProvider::new(feeds)),
+            120,
+            DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+            DEFAULT_GAS_COST_USD_WAD,
+        )
+        .unwrap();
+        let candidates = provider.list_candidates(now).await.unwrap();
+        let market_ids: Vec<u32> = candidates.iter().map(|c| c.market_id).collect();
+        // Market 0 skipped (root mismatch); bad position in market 1 skipped;
+        // healthy market 1 position and market 2 still scanned & liquidatable.
+        assert_eq!(market_ids, vec![1, 2], "candidates: {candidates:?}");
+        assert!(candidates.iter().all(|c| c.min_seize > 0));
+        assert!(candidates.iter().any(|c| c.market_id == 1
+            && c.position_address == Some(pos1)));
+        assert!(candidates.iter().all(|c| c.position_address != Some(pos1_bad)));
+    }
+
+    struct FailingScanTransport {
+        inner: Arc<RoutingTransport>,
+        fail_oracle: bool,
+        fail_positions: bool,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for FailingScanTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if self.fail_oracle && method == "getOracleState" {
+                return Err(CoreError::RpcTransport("oracle down".to_string()));
+            }
+            if self.fail_positions && method == "getPositionState" {
+                return Err(CoreError::RpcTransport(
+                    "position rpc down".to_string(),
+                ));
+            }
+            self.inner.run_get_method(address, method, stack).await
+        }
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+            self.inner.send_boc(boc).await
+        }
+        async fn get_transactions(
+            &self,
+            address: &TonAddress,
+            limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.inner
+                .get_transactions(address, limit, after_lt, after_hash)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn all_market_scan_failures_return_error_but_healthy_empty_cycle_is_ok() {
+        let now = 1_700_000_000u64;
+        let feeds = liquidator_feeds(now);
+        let bundle = OracleBundle::from_feed_snapshots(&feeds).unwrap();
+        let root = U256::from_be_bytes(bundle.root());
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let pos = TonAddress::new(0, [0x21u8; 32]);
+        let owner_hash = [0x31u8; 32];
+        let mut inner = RoutingTransport::new(root, now as u32);
+        inner.pools.insert(pool.to_raw_string(), 0);
+        inner.positions.insert(
+            pos.to_raw_string(),
+            position_stack(&pool, owner_hash, 1_000_000_000_000, 900_000_000),
+        );
+        let inner = Arc::new(inner);
+        let targets = vec![PositionTarget {
+            market_id: 0,
+            owner: TonAddress::new(0, owner_hash).to_raw_string(),
+            position_address: pos,
+        }];
+        let make_provider = |transport: Arc<dyn TonRpcTransport>| {
+            MultiMarketScanningProvider::new(
+                transport,
+                vec![(0, pool)],
+                DiscoveryConfig::default(),
+                targets.clone(),
+                Arc::new(StaticFeedProvider::new(feeds.clone())),
+                120,
+                DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+                DEFAULT_GAS_COST_USD_WAD,
+            )
+            .unwrap()
+        };
+
+        let all_oracle_down = make_provider(Arc::new(FailingScanTransport {
+            inner: inner.clone(),
+            fail_oracle: true,
+            fail_positions: false,
+        }));
+        let err = all_oracle_down.list_candidates(now).await.unwrap_err();
+        assert!(
+            err.to_string().contains("multi-market scan failed"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("all markets/targets"), "{err}");
+
+        let all_positions_down = make_provider(Arc::new(FailingScanTransport {
+            inner: inner.clone(),
+            fail_oracle: false,
+            fail_positions: true,
+        }));
+        let err = all_positions_down.list_candidates(now).await.unwrap_err();
+        assert!(
+            err.to_string().contains("multi-market scan failed"),
+            "{err}"
+        );
+
+        // Healthy scan that finds only non-liquidatable/zero-debt positions
+        // remains a normal empty cycle (not an error).
+        let mut healthy = RoutingTransport::new(root, now as u32);
+        healthy.pools.insert(pool.to_raw_string(), 0);
+        healthy.positions.insert(
+            pos.to_raw_string(),
+            position_stack(&pool, owner_hash, 1_000_000_000_000, 0),
+        );
+        let healthy_provider = make_provider(Arc::new(healthy));
+        let candidates = healthy_provider.list_candidates(now).await.unwrap();
+        assert!(candidates.is_empty());
+    }
+
+    struct FailingPoolSnapshotTransport {
+        inner: Arc<RoutingTransport>,
+        failing_pools: Mutex<BTreeSet<String>>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for FailingPoolSnapshotTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if method == "getPoolState"
+                && self
+                    .failing_pools
+                    .lock()
+                    .unwrap()
+                    .contains(&address.to_raw_string())
+            {
+                return Err(CoreError::RpcTransport(format!(
+                    "pool {address} unavailable"
+                )));
+            }
+            self.inner.run_get_method(address, method, stack).await
+        }
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+            self.inner.send_boc(boc).await
+        }
+        async fn get_transactions(
+            &self,
+            address: &TonAddress,
+            limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.inner
+                .get_transactions(address, limit, after_lt, after_hash)
+                .await
+        }
+        async fn get_address_balance(
+            &self,
+            address: &TonAddress,
+        ) -> CoreResult<Option<u128>> {
+            self.inner.get_address_balance(address).await
+        }
+    }
+
+    #[tokio::test]
+    async fn operational_snapshot_isolates_market_errors_and_fails_only_if_all_fail() {
+        let now = 1_700_000_000u64;
+        let pool0 = TonAddress::new(0, [0x14u8; 32]);
+        let pool1 = TonAddress::new(0, [0x15u8; 32]);
+        let wallet = TonAddress::new(0, [0x51u8; 32]);
+        let mut inner = RoutingTransport::new(U256::ZERO, now as u32);
+        inner.pools.insert(pool0.to_raw_string(), 0);
+        inner.pools.insert(pool1.to_raw_string(), 1);
+        let transport = Arc::new(FailingPoolSnapshotTransport {
+            inner: Arc::new(inner),
+            failing_pools: Mutex::new(BTreeSet::from([pool1.to_raw_string()])),
+        });
+        let provider = MultiMarketScanningProvider::new(
+            transport.clone(),
+            vec![(0, pool0), (1, pool1)],
+            DiscoveryConfig::default(),
+            Vec::new(),
+            Arc::new(StaticFeedProvider::new(Vec::new())),
+            120,
+            DEFAULT_MAX_RELATIVE_SPREAD_WAD,
+            DEFAULT_GAS_COST_USD_WAD,
+        )
+        .unwrap()
+        .with_min_gas_reserve_nano(500_000_000)
+        .with_wallet_address(Some(wallet));
+
+        let snapshot = provider
+            .get_operational_snapshot(now)
+            .await
+            .unwrap()
+            .expect("healthy market should still produce a snapshot");
+        assert_eq!(snapshot.markets.len(), 1);
+        assert_eq!(snapshot.markets[0].market_id, 0);
+        assert!(snapshot.gas.iter().any(|g| g.account == "pool-0"));
+        assert!(snapshot.gas.iter().any(|g| g.account == "liquidator"));
+        assert!(!snapshot.gas.iter().any(|g| g.account == "pool-1"));
+
+        transport
+            .failing_pools
+            .lock()
+            .unwrap()
+            .insert(pool0.to_raw_string());
+        let err = provider
+            .get_operational_snapshot(now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("all 2 market"), "{err}");
     }
 }

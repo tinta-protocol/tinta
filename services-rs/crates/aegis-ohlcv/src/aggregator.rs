@@ -3,7 +3,7 @@
 //! retention, idempotent `(lt, tx_hash)` deduplication, persisted sync cursors,
 //! and bounded 64 MiB atomic JSON checkpoints.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,11 @@ pub const MAX_RETENTION_HOURLY_CANDLES: usize = 20_000;
 pub const MAX_RETENTION_DAILY_CANDLES: usize = 5_000;
 /// Hard bound for checkpoint JSON input/output (64 MiB).
 pub const MAX_CHECKPOINT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Bound on per-market swap dedup entries retained in memory/checkpoints.
+/// Swaps still needed by retained 1m/1h/1d tiers are kept up to this cap;
+/// when exceeded, the oldest `(utime, lt, tx_hash)` entries are evicted so
+/// high-volume pools cannot grow the 64 MiB checkpoint without bound.
+pub const MAX_SEEN_SWAPS: usize = 50_000;
 /// Checkpoint format version.
 pub const CHECKPOINT_VERSION: u32 = 1;
 
@@ -902,8 +907,14 @@ pub struct OhlcvAggregator {
     /// Compact rolled-up long-horizon `1d` retention tier (default 1 year).
     daily_horizon: BTreeMap<u64, BucketState>,
     /// `(lt, tx_hash) -> utime` for idempotent ingestion of overlapping sync
-    /// windows. Pruned together with the oldest retained `1m` bucket.
+    /// windows. Retained while the swap can still affect any retained tier
+    /// (`1m`, `1h` or `1d`) up to [`MAX_SEEN_SWAPS`] entries so re-fetch/
+    /// backfill of recent swaps never double-counts long-horizon volume/trade
+    /// counts after `1m` eviction, while serialized checkpoints stay bounded.
     seen: HashMap<(u64, String), u64>,
+    /// `(utime, lt, tx_hash)` ordered view of `seen` for deterministic
+    /// oldest-first eviction at [`MAX_SEEN_SWAPS`].
+    seen_order: BTreeSet<(u64, u64, String)>,
     /// Persisted incremental sync cursor (highest observed transaction lt).
     last_seen_lt: Option<u64>,
     /// Persisted historical backfill cursor (`before_lt` for next older page).
@@ -955,6 +966,7 @@ impl OhlcvAggregator {
             hourly_horizon: BTreeMap::new(),
             daily_horizon: BTreeMap::new(),
             seen: HashMap::new(),
+            seen_order: BTreeSet::new(),
             last_seen_lt: None,
             backfill_before_lt: None,
             backfill_complete: false,
@@ -1074,22 +1086,26 @@ impl OhlcvAggregator {
 
         let inserted_m1 =
             apply_swap_to_map(&mut self.buckets, self.max_candles, m1_open, swap, false)?;
-        apply_swap_to_map(
+        let inserted_h1 = apply_swap_to_map(
             &mut self.hourly_horizon,
             self.max_hourly_candles,
             h1_open,
             swap,
             true,
         )?;
-        apply_swap_to_map(
+        let inserted_d1 = apply_swap_to_map(
             &mut self.daily_horizon,
             self.max_daily_candles,
             d1_open,
             swap,
             true,
         )?;
-        if inserted_m1 {
+        // L2: record every accepted horizon swap in dedup tracking, not only
+        // swaps that inserted into the (possibly overflowing) 1m ring.
+        if inserted_m1 || inserted_h1 || inserted_d1 {
             self.seen.insert(seen_key, swap.utime);
+            self.seen_order
+                .insert((swap.utime, swap.lt, swap.tx_hash.clone()));
         }
         self.enforce_retention();
         Ok(IngestOutcome::Inserted)
@@ -1209,11 +1225,42 @@ impl OhlcvAggregator {
         while self.daily_horizon.len() > self.max_daily_candles {
             self.daily_horizon.pop_first();
         }
-        if let Some(oldest) = self.buckets.keys().next().copied() {
-            self.seen.retain(|_, utime| *utime >= oldest);
+        // Keep dedup entries while their swap can still influence any retained
+        // tier; prune only once its bucket has aged out of 1m, 1h and 1d.
+        let oldest_retained = [
+            self.buckets.keys().next().copied(),
+            self.hourly_horizon.keys().next().copied(),
+            self.daily_horizon.keys().next().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(oldest) = oldest_retained {
+            while self
+                .seen_order
+                .first()
+                .is_some_and(|(utime, _, _)| *utime < oldest)
+            {
+                let (_, lt, tx_hash) = self
+                    .seen_order
+                    .pop_first()
+                    .expect("seen_order is non-empty");
+                self.seen.remove(&(lt, tx_hash));
+            }
         } else {
             self.seen.clear();
+            self.seen_order.clear();
         }
+        // Hard per-market cap so a full year of high-volume swaps cannot grow
+        // memory/checkpoint state without bound. Evict oldest first while
+        // keeping recent swaps (and backfill dedup) intact.
+        while self.seen.len() > MAX_SEEN_SWAPS {
+            let Some((_, lt, tx_hash)) = self.seen_order.pop_first() else {
+                break;
+            };
+            self.seen.remove(&(lt, tx_hash));
+        }
+        debug_assert_eq!(self.seen.len(), self.seen_order.len());
     }
 
     fn merged_horizon(&self, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
@@ -1408,13 +1455,16 @@ impl OhlcvAggregator {
             daily_horizon = rebuild_horizon_from_m1(&buckets, Timeframe::D1);
         }
         let mut seen = HashMap::new();
+        let mut seen_order = BTreeSet::new();
         for s in saved.seen {
             if s.tx_hash.trim().is_empty() || s.lt == 0 {
                 return Err(CoreError::invalid("checkpoint seen entry invalid"));
             }
-            if seen.insert((s.lt, s.tx_hash), s.utime).is_some() {
+            if seen.contains_key(&(s.lt, s.tx_hash.clone())) {
                 return Err(CoreError::invalid("checkpoint has duplicate seen entry"));
             }
+            seen_order.insert((s.utime, s.lt, s.tx_hash.clone()));
+            seen.insert((s.lt, s.tx_hash), s.utime);
         }
         let mut agg = Self {
             market,
@@ -1425,6 +1475,7 @@ impl OhlcvAggregator {
             hourly_horizon,
             daily_horizon,
             seen,
+            seen_order,
             last_seen_lt: saved.last_seen_lt,
             backfill_before_lt: saved.backfill_before_lt,
             backfill_complete: saved.backfill_complete,
@@ -1734,8 +1785,9 @@ mod tests {
         assert_eq!(agg.candle_count(), 2);
         assert_eq!(agg.earliest_open_time(), Some(1_798_214_400 + 120));
         assert_eq!(agg.latest_open_time(), Some(1_798_214_400 + 180));
-        // Only swaps in retained buckets remain in the dedupe set.
-        assert_eq!(agg.seen_count(), 2);
+        // Dedup retains every swap still represented in any horizon tier
+        // (all 4 are in the same retained 1h/1d bucket).
+        assert_eq!(agg.seen_count(), 4);
         let old = swap(
             &market,
             1_798_214_400,
@@ -1746,11 +1798,51 @@ mod tests {
             700_000,
             true,
         );
-        assert_eq!(agg.ingest_swap(&old).unwrap(), IngestOutcome::Inserted);
-        // f0 was re-inserted and immediately evicted as oldest, leaving the
-        // two newest buckets intact.
+        assert_eq!(agg.ingest_swap(&old).unwrap(), IngestOutcome::Duplicate);
+        // 1m ring is unchanged and the swap was not re-applied to horizons.
         assert_eq!(agg.earliest_open_time(), Some(1_798_214_400 + 120));
         assert_eq!(agg.latest_open_time(), Some(1_798_214_400 + 180));
+    }
+
+    #[test]
+    fn old_swap_evicted_from_m1_is_deduped_in_hourly_daily_horizons() {
+        let market = market0();
+        let mut agg = OhlcvAggregator::with_retention(market.clone(), 2, 720, 365);
+        let base = 1_798_214_400u64; // aligned day/hour/minute
+        let swaps: Vec<DecodedSwap> = (0..3u64)
+            .map(|i| {
+                swap(
+                    &market,
+                    base + i * 60,
+                    i + 1,
+                    &format!("m{i}"),
+                    0.70 + i as f64 * 0.02,
+                    1_000_000_000,
+                    700_000,
+                    true,
+                )
+            })
+            .collect();
+        for s in &swaps {
+            assert_eq!(agg.ingest_swap(s).unwrap(), IngestOutcome::Inserted);
+        }
+        // First swap aged out of the 2-candle 1m ring but remains in 1h/1d.
+        assert_eq!(agg.candle_count(), 2);
+        let h1_before = agg.candle(Timeframe::H1, base).unwrap();
+        let d1_before = agg.candle(Timeframe::D1, base).unwrap();
+        assert_eq!(h1_before.trade_count, 3);
+        assert_eq!(d1_before.trade_count, 3);
+        assert!((h1_before.volume_quote - 2.1).abs() < 1e-9);
+        assert!((d1_before.volume_quote - 2.1).abs() < 1e-9);
+        // Re-fetching the old swap must be a duplicate and must NOT touch
+        // hourly/daily volume or trade counts.
+        assert_eq!(agg.ingest_swap(&swaps[0]).unwrap(), IngestOutcome::Duplicate);
+        let h1_after = agg.candle(Timeframe::H1, base).unwrap();
+        let d1_after = agg.candle(Timeframe::D1, base).unwrap();
+        assert_eq!(h1_after.trade_count, 3);
+        assert_eq!(d1_after.trade_count, 3);
+        assert!((h1_after.volume_quote - 2.1).abs() < 1e-9);
+        assert!((d1_after.volume_quote - 2.1).abs() < 1e-9);
     }
 
     #[test]
@@ -2375,5 +2467,71 @@ mod tests {
         assert!((h.close - 7.77).abs() < 1e-12);
         assert_eq!(h.trade_count, 1);
         assert!((h.volume_quote - 7.77).abs() < 1e-12);
+    }
+
+    #[test]
+    fn seen_dedup_is_bounded_by_max_seen_swaps_in_memory_and_checkpoint() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bounded-seen.json");
+        let mut agg = OhlcvAggregator::with_retention(market.clone(), 4, 720, 365);
+        let base = Timeframe::D1.bucket_start(1_798_214_400);
+        let total = MAX_SEEN_SWAPS + 25;
+        for i in 0..total {
+            let s = swap(
+                &market,
+                base + i as u64,
+                i as u64 + 1,
+                &format!("s{i}"),
+                1.0 + (i % 5) as f64 * 0.01,
+                1_000_000_000,
+                1_000_000,
+                i % 2 == 0,
+            );
+            assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
+        }
+        assert_eq!(agg.seen_count(), MAX_SEEN_SWAPS);
+        assert!(!agg.seen.contains_key(&(1, "s0".to_string())));
+        assert!(!agg.seen.contains_key(&(25, "s24".to_string())));
+        assert!(agg.seen.contains_key(&(26, "s25".to_string())));
+        let newest_lt = total as u64;
+        let newest_hash = format!("s{}", total - 1);
+        assert!(agg.seen.contains_key(&(newest_lt, newest_hash.clone())));
+
+        // Recent swaps remain deduped after cap eviction.
+        let newest = swap(
+            &market,
+            base + (total as u64 - 1),
+            newest_lt,
+            &newest_hash,
+            1.0,
+            1_000_000_000,
+            1_000_000,
+            true,
+        );
+        assert_eq!(agg.ingest_swap(&newest).unwrap(), IngestOutcome::Duplicate);
+
+        agg.save_checkpoint(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["seen"].as_array().unwrap().len(), MAX_SEEN_SWAPS);
+        let mut loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.seen_count(), MAX_SEEN_SWAPS);
+        assert!(!loaded.seen.contains_key(&(1, "s0".to_string())));
+        assert!(loaded.seen.contains_key(&(newest_lt, newest_hash.clone())));
+        assert_eq!(loaded.ingest_swap(&newest).unwrap(), IngestOutcome::Duplicate);
+        // Oldest entries were evicted from dedup tracking (re-ingest inserts),
+        // keeping checkpoint/memory bounded on high-volume pools.
+        let evicted = swap(
+            &market,
+            base,
+            1,
+            "s0",
+            1.0,
+            1_000_000_000,
+            1_000_000,
+            true,
+        );
+        assert_eq!(loaded.ingest_swap(&evicted).unwrap(), IngestOutcome::Inserted);
     }
 }

@@ -277,6 +277,10 @@ function balanceForToken(ctx: SwapViewContext, token: StonFiTokenId): number | n
   if (!ctx.walletConnected()) return null;
   const balances = ctx.walletBalances();
   if (!balances) return null;
+  // Failed TonAPI jetton lookups are unknown, not a real zero balance.
+  // Otherwise missing optional fields (e.g. legacy payloads without STON)
+  // are real zero balances.
+  if (balances.jettonsUnavailable && token !== 'GRAM') return null;
   const value = balances[walletBalanceKey(token)];
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -1203,14 +1207,44 @@ function selectSwapToken(
   maybeScheduleSwapQuote(ctx);
 }
 
-function selectSwapPair(ctx: SwapViewContext, pair: SwapPairMeta): void {
+function restoreSwapPairTriggerFocus(fallbackTrigger?: HTMLElement | null): void {
+  let trigger: HTMLElement | null = null;
+  if (typeof document !== 'undefined') {
+    const found = document.getElementById('swapPairDropdownBtn');
+    if (found instanceof HTMLElement) trigger = found;
+    else if (found && typeof (found as HTMLElement).focus === 'function') {
+      trigger = found as HTMLElement;
+    }
+  }
+  if (!trigger) trigger = fallbackTrigger ?? null;
+  if (!trigger || typeof trigger.focus !== 'function') return;
+  try {
+    trigger.focus({ preventScroll: true });
+  } catch {
+    try {
+      trigger.focus();
+    } catch {
+      // Ignore focus failures in restricted/headless DOM environments.
+    }
+  }
+}
+
+function selectSwapPair(
+  ctx: SwapViewContext,
+  pair: SwapPairMeta,
+  fallbackTrigger?: HTMLElement | null
+): void {
   const state = ctx.state;
-  if (state.offerToken === pair.base && state.askToken === pair.quote) return;
+  if (state.offerToken === pair.base && state.askToken === pair.quote) {
+    restoreSwapPairTriggerFocus(fallbackTrigger);
+    return;
+  }
   state.offerToken = pair.base;
   state.askToken = pair.quote;
   state.receipt = null;
   invalidateSwapQuote(ctx);
   ctx.rerender();
+  restoreSwapPairTriggerFocus(fallbackTrigger);
   maybeScheduleSwapQuote(ctx);
 }
 
@@ -1258,7 +1292,7 @@ function handleSlippageSelect(ctx: SwapViewContext, pct: number): void {
 export interface ExecuteSwapResult {
   ok: boolean;
   error?: string;
-  blocked?: 'busy' | 'testnet' | 'wallet' | 'chain' | 'simulation';
+  blocked?: 'busy' | 'testnet' | 'wallet' | 'chain' | 'simulation' | 'balance' | 'draft';
 }
 
 function swapChainMismatchMessage(ctx: SwapViewContext): string {
@@ -1392,6 +1426,41 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     openWalletModalFallback(ctx);
     return { ok: false, error: 'wallet', blocked: 'wallet' };
   }
+  // M2: validate the live offer amount against the spendable wallet balance
+  // (native GRAM keeps the gas reserve) whenever the balance is known.
+  const spendable = spendableBalance(ctx, simulation.offerToken);
+  if (spendable !== null && simulation.offerAmount > spendable + 1e-9) {
+    const offerSymbol = displayTokenSymbol(simulation.offerToken);
+    const message = ctx.tr(
+      `Недостаточно ${offerSymbol} на балансе (доступно: ${formatPlainAmount(spendable, 6)} ${offerSymbol})`,
+      `Insufficient ${offerSymbol} balance (available: ${formatPlainAmount(spendable, 6)} ${offerSymbol})`
+    );
+    state.receipt = {
+      kind: 'error',
+      title: ctx.tr('Недостаточно средств', 'Insufficient balance'),
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(message);
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked: 'balance' };
+  }
+  const submittedDraft = {
+    offerToken: state.offerToken,
+    askToken: state.askToken,
+    offerInput: state.offerInput,
+    simulation,
+    walletAddress: userWalletAddress,
+    mode,
+  };
+  const submittedDraftMatches = (): boolean =>
+    ctx.mode() === submittedDraft.mode &&
+    ctx.walletAddressRaw() === submittedDraft.walletAddress &&
+    ctx.walletMode() === 'tonconnect' &&
+    state.offerToken === submittedDraft.offerToken &&
+    state.askToken === submittedDraft.askToken &&
+    state.offerInput === submittedDraft.offerInput &&
+    state.simulation === submittedDraft.simulation;
 
   state.busy = true;
   state.receipt = null;
@@ -1405,6 +1474,20 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
         ? { referralAddress: referral.address, referralBps: referral.bps }
         : {}),
     });
+    if (!submittedDraftMatches()) {
+      const message = ctx.tr(
+        'Черновик обмена или кошелёк изменился во время подготовки — отправка отменена. Повторите расчёт.',
+        'Swap draft or wallet changed during preparation — send cancelled. Please recalculate.'
+      );
+      state.receipt = {
+        kind: 'error',
+        title: ctx.tr('Обмен отменён', 'Swap cancelled'),
+        detail: message,
+        timeSec: Math.floor(Date.now() / 1000),
+      };
+      ctx.showToast(message);
+      return { ok: false, error: message, blocked: 'draft' };
+    }
     const request: TonConnectRequest = {
       validUntil: Math.floor(Date.now() / 1000) + 600,
       messages: [tx],
@@ -1433,12 +1516,15 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
       balanceUpdating: true,
       timeSec: Math.floor(Date.now() / 1000),
     };
-    state.offerInput = '';
-    state.simulation = null;
-    state.simulationError = null;
-    state.quoteStatusNotice = null;
-    state.quoteRefreshPending = false;
-    state.quoteGeneration += 1;
+    const draftStillCurrent = submittedDraftMatches();
+    if (state.offerInput === submittedDraft.offerInput) state.offerInput = '';
+    if (draftStillCurrent) {
+      state.simulation = null;
+      state.simulationError = null;
+      state.quoteStatusNotice = null;
+      state.quoteRefreshPending = false;
+      state.quoteGeneration += 1;
+    }
     ctx.showToast(ctx.tr('Обмен отправлен', 'Swap sent'));
     scheduleSwapPostSendRefresh(ctx);
     try {
@@ -1506,12 +1592,48 @@ function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLEl
 
   let isOpen = false;
   let detachDocumentListeners: (() => void) | null = null;
+  const optionButtons: HTMLButtonElement[] = [];
+  let focusedIndex = -1;
+  const selectedIndex = Math.max(
+    0,
+    SWAP_PAIRS.findIndex((option) => option.id === pair.id)
+  );
 
   const nodeWithin = (node: unknown, container: unknown): boolean => {
     let current: unknown = node;
     while (current && typeof current === 'object') {
       if (current === container) return true;
       current = (current as { parentNode?: unknown }).parentNode;
+    }
+    return false;
+  };
+
+  const focusOption = (index: number): void => {
+    if (optionButtons.length === 0) return;
+    const count = optionButtons.length;
+    const normalized = ((index % count) + count) % count;
+    focusedIndex = normalized;
+    const btn = optionButtons[normalized];
+    if (typeof btn?.focus === 'function') btn.focus();
+  };
+
+  const moveFocus = (key: string): boolean => {
+    if (optionButtons.length === 0) return false;
+    if (key === 'ArrowDown') {
+      focusOption(focusedIndex < 0 ? 0 : focusedIndex + 1);
+      return true;
+    }
+    if (key === 'ArrowUp') {
+      focusOption(focusedIndex < 0 ? optionButtons.length - 1 : focusedIndex - 1);
+      return true;
+    }
+    if (key === 'Home') {
+      focusOption(0);
+      return true;
+    }
+    if (key === 'End') {
+      focusOption(optionButtons.length - 1);
+      return true;
     }
     return false;
   };
@@ -1523,10 +1645,21 @@ function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLEl
   };
   const onDocumentKeydown = (event: { key?: string; preventDefault?: () => void }): void => {
     if (!isOpen) return;
-    if (event?.key !== 'Escape') return;
-    if (typeof event.preventDefault === 'function') event.preventDefault();
-    setOpen(false);
-    if (typeof trigger.focus === 'function') trigger.focus();
+    const key = event?.key;
+    if (key === 'Escape') {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      setOpen(false);
+      if (typeof trigger.focus === 'function') trigger.focus();
+      return;
+    }
+    if (key === 'Tab') {
+      // Close without blocking the browser's natural Tab focus movement.
+      setOpen(false);
+      return;
+    }
+    if (key && moveFocus(key)) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+    }
   };
 
   const detach = (): void => {
@@ -1551,12 +1684,16 @@ function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLEl
     menu.hidden = !open;
     trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) attach();
-    else detach();
+    else {
+      focusedIndex = -1;
+      detach();
+    }
   };
 
   const closeForDispose = (): void => {
     detach();
     isOpen = false;
+    focusedIndex = -1;
     menu.hidden = true;
     trigger.setAttribute('aria-expanded', 'false');
   };
@@ -1564,8 +1701,30 @@ function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLEl
 
   trigger.addEventListener('click', (event) => {
     if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-    setOpen(!isOpen);
+    if (isOpen) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    focusOption(selectedIndex);
   });
+  trigger.addEventListener(
+    'keydown',
+    (event: {
+      key?: string;
+      preventDefault?: () => void;
+      stopPropagation?: () => void;
+    }) => {
+      if (isOpen) return; // The open menu handles keys through the document listener.
+      if (event?.key !== 'ArrowDown' && event?.key !== 'ArrowUp') return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      // Do not let this opening keydown bubble into the document listener
+      // that `setOpen(true)` is about to attach for the same event.
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      setOpen(true);
+      focusOption(event.key === 'ArrowDown' ? 0 : optionButtons.length - 1);
+    }
+  );
 
   for (const option of SWAP_PAIRS) {
     const active = option.id === pair.id;
@@ -1584,8 +1743,10 @@ function buildSwapPairDropdown(ctx: SwapViewContext, pair: SwapPairMeta): HTMLEl
     item.addEventListener('click', (event) => {
       if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
       setOpen(false);
-      selectSwapPair(ctx, option);
+      selectSwapPair(ctx, option, trigger);
+      restoreSwapPairTriggerFocus(trigger);
     });
+    optionButtons.push(item);
     menu.append(item);
   }
 

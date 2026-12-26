@@ -30,6 +30,7 @@ import {
   AegisWasmLike,
   decryptAegisPqKeystore,
   EncryptedKeystoreVault,
+  exportAegisPqKeystoreFromVaultLocked,
   exportAegisPqKeystoreJson,
   extractCommittedKeystoreFromError,
   FourSlotLeafTracker,
@@ -40,11 +41,27 @@ import {
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
+  saveAegisPqKeystoreToVaultLocked,
+  setAegisPqKeystoreBackupConfirmedLocked,
   setDefaultAegisWasmLoader,
   signWithAegisPqKeystoreFromVault,
   StaleKeystoreError,
   verifyAegisPqSignature,
+  withAegisKeystoreLock,
 } from './pqKeystore';
+import {
+  precheckRestoredKeystoreAgainstOnchain,
+  reconcileKeystoreAcrossOnchainPositions,
+  reconcileKeystoreForOnchainPosition,
+} from './app/pqOnchainGate';
+import { createKeystoreAutoLock, type KeystoreAutoLockController } from './app/keystoreAutoLock';
+import {
+  checkAmountAgainstAvailableBalance,
+  evaluateUnsafeActionGuard,
+  resolveGuardMarketPricesUsd,
+  validateOracleProofFreshness,
+  type TradeViewContext,
+} from './app/tradeView';
 import { loadAegisWasm } from './wasm/aegisWasm';
 import {
   AegisIndexerClient,
@@ -81,6 +98,7 @@ import {
 import {
   canonicalizeTonAddress,
   createWalletAdapter,
+  DEFAULT_TEST_WALLET_ADDRESS,
   toTonConnectRequest,
   validateTonAddress,
   WalletAdapterError,
@@ -94,6 +112,11 @@ import {
   screenTransactionActors,
 } from './kytClient';
 import { fetchLiveMarketPrices, type LiveMarketPricesSnapshot } from './livePrices';
+import {
+  fetchWalletTokenBalances,
+  resolveWalletJettonMasters,
+  type WalletTokenBalances,
+} from './livePrices';
 import {
   buildMigrationStep1ExitTx,
   buildMigrationStep2DepositTx,
@@ -111,6 +134,8 @@ import {
   actionRequiresPqSignature,
   buildTransaction,
   BuiltTransaction,
+  computeAutoBorrowMaxDebtShares,
+  computeAutoShareWithdrawMinAssetsOut,
   convertAssetsToShares,
   formatUnitsDisplay,
   generateRandomOpId,
@@ -635,6 +660,7 @@ interface AppState {
   kytCheckError: string | null;
   kytWidgetResult: KytActorScreening | null;
   openPanels: Set<string>;
+  walletBalances: WalletTokenBalances | null;
   vaultPassword: string;
   vaultLeftTab: VaultLeftTab;
   vaultRightTab: VaultRightTab;
@@ -646,6 +672,21 @@ interface AppState {
 }
 
 declare const __VITE_APP_URL__: string | undefined;
+declare const __VITE_ENABLE_DEV_MODE__: string | undefined;
+
+function canUseDevMode(): boolean {
+  try {
+    // @ts-ignore -- Vite injects import.meta.env at build time.
+    const viteDev = Boolean(import.meta.env?.DEV);
+    if (viteDev) return true;
+  } catch {
+    // Ignore import.meta access outside Vite.
+  }
+  return (
+    typeof __VITE_ENABLE_DEV_MODE__ === 'string' &&
+    __VITE_ENABLE_DEV_MODE__ === 'true'
+  );
+}
 
 const CANONICAL_GITHUB_URL = 'https://github.com/tinta-protocol/tinta';
 const FORMAL_SPEC_URL = 'https://github.com/tinta-protocol/tinta/tree/main/formal';
@@ -823,6 +864,7 @@ const state: AppState = {
   kytCheckError: null,
   kytWidgetResult: null,
   openPanels: new Set<string>(),
+  walletBalances: null,
   vaultPassword: '',
   vaultLeftTab: 'key',
   vaultRightTab: 'devices',
@@ -908,13 +950,27 @@ async function createEncryptedKeystore(password: string): Promise<void> {
     render();
     return;
   }
+  let existing: AegisPqKeystoreV1 | null = null;
+  try {
+    existing = await withAegisKeystoreLock(async () => keystoreVault!.loadKeystore());
+  } catch {
+    existing = null;
+  }
   state.busy = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatus = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatusKind = 'info';
   render();
   try {
-    const ks = await generateAegisPqKeystore({ height: 12, passphrase: password });
-    keystoreVault.saveKeystore(ks);
+    const generated = await generateAegisPqKeystore({ height: 12, passphrase: password });
+    const ks = await saveAegisPqKeystoreToVaultLocked({
+      vault: keystoreVault,
+      keystore: generated,
+      expectedKeystore: existing,
+      allowReplace: existing !== null,
+      // Landing has no mandatory backup modal; its vault export flow marks
+      // this flag true once the user actually exports the recovery JSON.
+      backupConfirmed: false,
+    });
     state.unlockedKeystore = ks;
     state.unlockedPassphrase = password;
     syncLeafTrackerFromKeystore(ks);
@@ -942,17 +998,56 @@ async function unlockKeystore(password: string): Promise<void> {
   state.busy = 'Unlocking encrypted keystore…';
   render();
   try {
-    const ks = keystoreVault.loadKeystore();
+    let ks: AegisPqKeystoreV1 | null = null;
+    try {
+      ks = await withAegisKeystoreLock(async () => keystoreVault.loadKeystore());
+    } catch {
+      ks = null;
+    }
     if (!ks) {
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
       state.ksStatusKind = 'error';
     } else {
-      const decrypted = await decryptAegisPqKeystore(ks, password);
-      decrypted.masterSeed.fill(0);
-      state.unlockedKeystore = ks;
+      try {
+        const decrypted = await decryptAegisPqKeystore(ks, password);
+        decrypted.masterSeed.fill(0);
+      } catch {
+        state.unlockedKeystore = null;
+        state.unlockedPassphrase = '';
+        state.ksStatus = 'Invalid password or corrupted keystore.';
+        state.ksStatusKind = 'error';
+        showToast(t('toast_error'));
+        return;
+      }
+      let active = ks;
+      if (state.mode !== 'demo') {
+        const positions = state.account?.positions ?? [];
+        try {
+          const reconciled = await reconcileKeystoreAcrossOnchainPositions({
+            vault: keystoreVault,
+            expectedKeystore: ks,
+            passphrase: password,
+            mode: state.mode,
+            positions,
+            requireComplete: positions.length > 0,
+          });
+          active = reconciled.keystore;
+        } catch (reconcileErr) {
+          state.unlockedKeystore = null;
+          state.unlockedPassphrase = '';
+          state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
+            reconcileErr,
+            'unable to reconcile consumed leaf state'
+          )}`;
+          state.ksStatusKind = 'error';
+          showToast(t('toast_error'));
+          return;
+        }
+      }
+      state.unlockedKeystore = active;
       state.unlockedPassphrase = password;
-      syncLeafTrackerFromKeystore(ks);
-      state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${ks.public.root_hex.slice(0, 12)}…, fingerprint 0x${ks.public.fingerprint_sha256.slice(0, 12)}…).`;
+      syncLeafTrackerFromKeystore(active);
+      state.ksStatus = `Unlocked Tinta PQ Keystore v1 (root 0x${active.public.root_hex.slice(0, 12)}…, fingerprint 0x${active.public.fingerprint_sha256.slice(0, 12)}…).`;
       state.ksStatusKind = 'ok';
       showToast(t('toast_keystore_unlocked'));
     }
@@ -969,6 +1064,12 @@ async function unlockKeystore(password: string): Promise<void> {
 }
 
 async function exportKeystore(password: string): Promise<void> {
+  if (!keystoreVault) {
+    state.ksStatus = 'Persistent local storage is unavailable.';
+    state.ksStatusKind = 'error';
+    render();
+    return;
+  }
   if (!state.unlockedKeystore) {
     state.ksStatus = 'Unlock or create a keystore before exporting.';
     state.ksStatusKind = 'error';
@@ -978,10 +1079,28 @@ async function exportKeystore(password: string): Promise<void> {
   state.busy = 'Re-encrypting keystore with fresh salt/IV…';
   render();
   try {
-    const fresh = await reencryptAegisPqKeystore(state.unlockedKeystore, password);
-    keystoreVault?.saveKeystore(fresh);
-    state.unlockedKeystore = fresh;
-    state.keystoreExportText = exportAegisPqKeystoreJson(fresh);
+    const exported = await exportAegisPqKeystoreFromVaultLocked({
+      vault: keystoreVault,
+      passphrase: password,
+      fallbackKeystore: state.unlockedKeystore,
+      onKeystoreLocked: (latest) => {
+        state.unlockedKeystore = latest;
+        syncLeafTrackerFromKeystore(latest);
+      },
+    });
+    // Export is read-only: storage keeps the advanced slot counters.
+    state.unlockedKeystore = exported.keystore;
+    syncLeafTrackerFromKeystore(exported.keystore);
+    state.keystoreExportText = exported.json;
+    try {
+      await setAegisPqKeystoreBackupConfirmedLocked({
+        vault: keystoreVault,
+        keystore: exported.keystore,
+        confirmed: true,
+      });
+    } catch {
+      // If confirmation cannot be persisted, signing remains fail-closed.
+    }
     state.ksStatus = 'Exported Tinta PQ Keystore v1 JSON (fresh salt/IV; ciphertext only).';
     state.ksStatusKind = 'ok';
     showToast(t('toast_keystore_exported'));
@@ -1002,6 +1121,12 @@ async function importKeystore(password: string): Promise<void> {
     render();
     return;
   }
+  let existing: AegisPqKeystoreV1 | null = null;
+  try {
+    existing = await withAegisKeystoreLock(async () => keystoreVault!.loadKeystore());
+  } catch {
+    existing = null;
+  }
   state.busy = 'Importing and re-encrypting keystore…';
   render();
   try {
@@ -1012,16 +1137,29 @@ async function importKeystore(password: string): Promise<void> {
     } finally {
       decrypted.masterSeed.fill(0);
     }
-    keystoreVault.saveKeystore(fresh);
-    state.unlockedKeystore = fresh;
+    const precheck = await precheckRestoredKeystoreAgainstOnchain({
+      keystore: fresh,
+      mode: state.mode,
+      positions: state.account?.positions ?? [],
+    });
+    const saved = await saveAegisPqKeystoreToVaultLocked({
+      vault: keystoreVault,
+      keystore: fresh,
+      expectedKeystore: existing,
+      allowReplace: existing !== null,
+      backupConfirmed: true,
+    });
+    state.unlockedKeystore = saved;
     state.unlockedPassphrase = password;
-    syncLeafTrackerFromKeystore(fresh);
+    syncLeafTrackerFromKeystore(saved);
     state.keystoreImportText = '';
-    state.ksStatus = 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
+    state.ksStatus = precheck.trailsOnchain
+      ? 'Imported Tinta PQ Keystore v1 JSON (on-chain slots are ahead; unlock will fast-forward counters under lock).'
+      : 'Imported Tinta PQ Keystore v1 JSON and re-encrypted with fresh salt/IV.';
     state.ksStatusKind = 'ok';
     showToast(t('toast_keystore_imported'));
   } catch {
-    state.ksStatus = 'Import failed: malformed JSON, bad schema, or wrong password.';
+    state.ksStatus = 'Import failed: malformed JSON, bad schema, wrong password, or on-chain slot reconciliation error.';
     state.ksStatusKind = 'error';
     showToast(t('toast_error'));
   } finally {
@@ -1033,6 +1171,7 @@ async function importKeystore(password: string): Promise<void> {
 function lockKeystore(): void {
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
+  state.vaultPassword = '';
   state.keystoreExportText = '';
   state.lastSign = null;
   state.signError = null;
@@ -1456,6 +1595,19 @@ async function refreshLivePrices(): Promise<void> {
 }
 
 function selectMode(mode: UiMode): void {
+  if (
+    (mode === 'demo' || mode === 'local' || mode === 'custom') &&
+    !canUseDevMode()
+  ) {
+    showToast(
+      ui(
+        'Этот режим доступен только в режиме разработчика.',
+        'This mode is only available in developer mode.'
+      )
+    );
+    return;
+  }
+  state.walletBalances = null;
   state.dataError = null;
   state.buildError = null;
   state.signError = null;
@@ -1598,6 +1750,9 @@ async function handleWatchAddress(): Promise<void> {
     state.walletError = null;
     state.walletNotice = ui(`Наблюдение: ${canonical.raw}`, `Watching ${canonical.raw}`);
     state.built = null;
+    state.buildError = null;
+    state.signError = null;
+    state.walletBalances = null;
     state.account = null;
     state.accountError = null;
     state.kytScreening = null;
@@ -1606,6 +1761,7 @@ async function handleWatchAddress(): Promise<void> {
     // Automatically screen the connected/watched wallet on watch.
     await refreshKytScreening();
     await fetchAccount();
+    await refreshLandingWalletBalances(true);
     showToast(t('toast_wallet_watching'));
   } catch (err) {
     state.walletError = errorMessage(err, ui('Не удалось загрузить кошелёк', 'Wallet watch failed'));
@@ -1629,6 +1785,13 @@ async function handleTonConnect(): Promise<void> {
       `TON Connect подключён: ${canonical.raw}`,
       `TON Connect connected: ${canonical.raw}`
     );
+    // Wallet connect/switch invalidates any prior wallet's draft, owner,
+    // previews, errors, and cached balances.
+    state.built = null;
+    state.buildError = null;
+    state.signError = null;
+    state.lastSign = null;
+    state.walletBalances = null;
     state.account = null;
     state.accountError = null;
     state.kytScreening = null;
@@ -1636,6 +1799,7 @@ async function handleTonConnect(): Promise<void> {
     // Automatically screen the connected wallet on TON Connect.
     await refreshKytScreening();
     await fetchAccount();
+    await refreshLandingWalletBalances(true);
     showToast(t('toast_wallet_connected'));
   } catch (err) {
     state.walletError = errorMessage(err, ui('Ошибка TON Connect', 'TON Connect failed'));
@@ -1651,6 +1815,9 @@ function handleDisconnectWallet(): void {
   state.account = null;
   state.accountError = null;
   state.built = null;
+  state.buildError = null;
+  state.signError = null;
+  state.walletBalances = null;
   state.kytScreening = null;
   state.kytError = null;
   state.walletNotice = ui(
@@ -1936,11 +2103,41 @@ async function handleBuildMigrationStep1(): Promise<void> {
     const recipientRaw = state.recipientInput.trim() || owner;
     const actors = [owner, recipientRaw];
     const liveMode = state.mode !== 'demo';
+    const migrationDraftSnapshot = {
+      marketId: market.marketId,
+      asset,
+      amount: state.migrationStep1Amount,
+      recipient: state.recipientInput,
+      owner,
+    };
+    const migrationDraftStillMatches = (): boolean =>
+      (walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null)) ===
+        migrationDraftSnapshot.owner &&
+      state.migrationStep1Asset === migrationDraftSnapshot.asset &&
+      state.migrationStep1Amount === migrationDraftSnapshot.amount &&
+      state.recipientInput === migrationDraftSnapshot.recipient &&
+      currentUpgradeMarketRaw()?.marketId === migrationDraftSnapshot.marketId;
     const gate = await runKytScreenedAction(
       actors,
       ui('миграция V1→V2', 'V1→V2 migration'),
       async () => {
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         if (walletAdapter.address && !state.account) await fetchAccount();
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         const positions = state.account?.positions ?? [];
         const record = selectV1MigrationPosition(positions, market.marketId, verified.v1PoolAddr);
         const v1UserPos = resolveV1UserPositionAddress(
@@ -1966,20 +2163,20 @@ async function handleBuildMigrationStep1(): Promise<void> {
         }
 
         let shares = parsed;
+        let v1TotalAssets = 0n;
+        let v1TotalShares = 0n;
         if (asset !== 'repay') {
-          let totalAssets = 0n;
-          let totalShares = 0n;
           if (record) {
             if (asset === 'col') {
-              totalAssets = parseIndexedUnits(record.colAmount, marketColDecimals(market.marketId));
-              totalShares = parseShareString(record.colShares) ?? 0n;
+              v1TotalAssets = parseIndexedUnits(record.colAmount, marketColDecimals(market.marketId));
+              v1TotalShares = parseShareString(record.colShares) ?? 0n;
             } else {
-              totalAssets = parseIndexedUnits(record.supAmount, marketLoanDecimals(market.marketId));
-              totalShares = parseShareString(record.supplyShares) ?? 0n;
+              v1TotalAssets = parseIndexedUnits(record.supAmount, marketLoanDecimals(market.marketId));
+              v1TotalShares = parseShareString(record.supplyShares) ?? 0n;
             }
           }
-          if (totalAssets > 0n && totalShares > 0n) {
-            shares = convertMigrationAssetsToShares(parsed, totalAssets, totalShares);
+          if (v1TotalAssets > 0n && v1TotalShares > 0n) {
+            shares = convertMigrationAssetsToShares(parsed, v1TotalAssets, v1TotalShares);
           } else if (!liveMode) {
             shares = convertAssetsToShares(parsed, 0n, 0n);
           } else {
@@ -1999,6 +2196,9 @@ async function handleBuildMigrationStep1(): Promise<void> {
         }
 
         const hasDebt = asset === 'col' && positionHasDebt(record, marketLoanDecimals(market.marketId));
+        const marketTelemetry = state.marketsResp?.markets.find(
+          (m) => m.marketId === market.marketId
+        );
         let proof: import('./apiClient').OracleDualProof | null = null;
         if (asset === 'col' && hasDebt) {
           const proofResult = await fetchOracleProofIfNeeded(market.marketId, 'withdraw_col', true);
@@ -2009,6 +2209,19 @@ async function handleBuildMigrationStep1(): Promise<void> {
                 'Для выхода из залога V1 с долгом требуется двойное доказательство оракула.',
                 'Oracle dual proof is required for V1 collateral exit with debt.'
               );
+            return;
+          }
+          const freshnessError = validateOracleProofFreshness(
+            { state, tr: (_ru: string, en: string) => ui(_ru, en) } as unknown as TradeViewContext,
+            marketTelemetry ?? ({} as MarketTelemetry),
+            proofResult.proof,
+            'withdraw_col',
+            true,
+            Math.floor(Date.now() / 1000)
+          );
+          if (freshnessError) {
+            state.migrationStep1 = null;
+            state.migrationError = freshnessError;
             return;
           }
           proof = proofResult.proof;
@@ -2051,10 +2264,52 @@ async function handleBuildMigrationStep1(): Promise<void> {
           );
           return;
         }
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
         const slot = state.selectedSlot;
-        const height = keystore.public.height;
+        const networkId = currentNetworkId();
+        let workingKeystore = keystore;
+        if (liveMode && keystoreVault) {
+          try {
+            const reconciled = await reconcileKeystoreForOnchainPosition({
+              vault: keystoreVault,
+              expectedKeystore: workingKeystore,
+              passphrase,
+              mode: state.mode,
+              network: networkId === -3 ? 'testnet' : 'mainnet',
+              positionAddress: v1UserPos ?? '',
+            });
+            workingKeystore = reconciled.keystore;
+            if (reconciled.updated) {
+              state.unlockedKeystore = reconciled.keystore;
+              syncLeafTrackerFromKeystore(reconciled.keystore);
+            }
+          } catch (err) {
+            state.migrationStep1 = null;
+            state.migrationError = ui(
+              `Ошибка сверки PQ-слотов с цепочкой перед миграцией: ${errorMessage(err, 'неизвестная ошибка')}`,
+              `On-chain PQ slot reconciliation failed before migration signing: ${errorMessage(err, 'unknown error')}`
+            );
+            return;
+          }
+        }
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep1 = null;
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
+        const height = workingKeystore.public.height;
         const capacity = 1 << (height - 2);
-        const slotInfo = keystore.public.slots[slot];
+        const slotInfo = workingKeystore.public.slots[slot];
         if (!slotInfo || slotInfo.next_leaf >= capacity) {
           state.migrationError = ui(
             `Слот устройства ${slot} исчерпан; замените ключ или выберите другой слот.`,
@@ -2064,11 +2319,17 @@ async function handleBuildMigrationStep1(): Promise<void> {
         }
         const leafIdx = slot * capacity + slotInfo.next_leaf;
         const validUntil = Math.floor(Date.now() / 1000) + 600;
-        const networkId = currentNetworkId();
         const action = asset === 'col' ? 'withdraw_col' : 'withdraw_sup';
-        const marketTelemetry = state.marketsResp?.markets.find(
-          (m) => m.marketId === market.marketId
-        );
+        const migrationMinAssetsOut =
+          v1TotalAssets > 0n && v1TotalShares > 0n
+            ? computeAutoShareWithdrawMinAssetsOut(
+                shares,
+                asset === 'col'
+                  ? { cTotal: v1TotalAssets.toString(), cShares: v1TotalShares.toString() }
+                  : { sTotal: v1TotalAssets.toString(), sShares: v1TotalShares.toString() },
+                asset === 'col'
+              )
+            : 0n;
         const preErr = validateActionPreSign({
           marketId: market.marketId,
           action,
@@ -2110,11 +2371,12 @@ async function handleBuildMigrationStep1(): Promise<void> {
             demoMode: !liveMode,
             liveMode,
             kytAllowed: true,
-            minAssetsOut: 0n,
+            minAssetsOut: migrationMinAssetsOut,
             leafIdx,
             validUntil,
             oracleDualProof: proof?.dualProofCell ?? null,
             networkId,
+            signatureHeight: workingKeystore.public.height,
             ...(v1UserPos ? { v1UserPositionAddress: v1UserPos } : {}),
             preview: true,
           };
@@ -2133,7 +2395,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
           );
           const result = await signWithAegisPqKeystoreFromVault({
             vault: keystoreVault,
-            expectedKeystore: keystore,
+            expectedKeystore: workingKeystore,
             passphrase,
             slot,
             validUntil,
@@ -2344,7 +2606,22 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
       [owner, recipient],
       ui('отправка миграции через TON Connect', 'migration TON Connect Send'),
       async () => {
+        const currentResult = step === 'step1' ? state.migrationStep1 : state.migrationStep2;
+        if (currentResult !== result) {
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — отправка отменена. Пересоберите шаг миграции.',
+            'Migration draft changed during verification — send cancelled. Rebuild the migration step.'
+          );
+          return;
+        }
         const built = result.tx;
+        if (built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+          state.migrationError = ui(
+            'Черновик миграции собран для другого кошелька — пересоберите его перед отправкой.',
+            'This migration draft was built for a different wallet — rebuild it before sending.'
+          );
+          return;
+        }
         if (built.requiresPqSignature && !built.signed) {
           state.migrationError = ui(
             'Подпишите этот выход миграции ключом WOTS+C перед отправкой через TON Connect.',
@@ -2369,6 +2646,14 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
           state.migrationError = ui(
             'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
             'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+          );
+          return;
+        }
+        const liveOwner = walletAdapter.address?.raw ?? null;
+        if (liveOwner !== owner || walletAdapter.mode !== 'tonconnect') {
+          state.migrationError = ui(
+            'Кошелёк изменился во время подготовки — пересоберите шаг миграции и повторите отправку.',
+            'Wallet changed during preparation — rebuild the migration step and send again.'
           );
           return;
         }
@@ -2632,6 +2917,22 @@ interface PreparedActionParams {
   error?: string;
 }
 
+function landingGuardContext(): TradeViewContext {
+  return {
+    state: state as unknown as TradeViewContext['state'],
+    t,
+    tr: (_ru: string, en: string) => ui(_ru, en),
+    sortedMarkets: () => sortedMarkets(),
+    currentMarket: () => currentMarket(),
+    currentMetrics: (market: MarketTelemetry) => currentMetrics(market),
+    resolveActivePositionRecord: (marketId: number) => resolveActivePositionRecord(marketId),
+    resolveSelectedPoolAddress: (marketId: number) => resolveSelectedPoolAddress(marketId),
+    ownerRaw: () => walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null),
+    walletAddressRaw: () => walletAdapter.address?.raw ?? null,
+    devModeAvailable: canUseDevMode,
+  } as unknown as TradeViewContext;
+}
+
 async function makeBuildParams(opts: {
   market: MarketTelemetry;
   opId: bigint;
@@ -2694,9 +2995,11 @@ async function makeBuildParams(opts: {
         ),
       };
     }
-    maxDebtShares = guard;
+    maxDebtShares =
+      guard > 0n ? guard : computeAutoBorrowMaxDebtShares(amount, market);
   } else if (isShareAction(action)) {
     const guardRaw = state.guardInput.trim();
+    let explicitGuard = 0n;
     if (guardRaw !== '') {
       const guard = parseDecimalUnits(guardRaw, decimals);
       if (guard === null) {
@@ -2707,7 +3010,15 @@ async function makeBuildParams(opts: {
           ),
         };
       }
-      minAssetsOut = guard;
+      explicitGuard = guard;
+    }
+    if (explicitGuard > 0n) {
+      minAssetsOut = explicitGuard;
+    } else if (shares !== undefined && shares > 0n) {
+      const isColSide =
+        action === 'withdraw_col' ||
+        (action === 'emergency_exit' && state.exitIsCol);
+      minAssetsOut = computeAutoShareWithdrawMinAssetsOut(shares, market, isColSide);
     }
   }
 
@@ -2719,6 +3030,32 @@ async function makeBuildParams(opts: {
     hasDebt
   );
   if (proofError) return { error: proofError };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const guardCtx = landingGuardContext();
+  const proofFreshnessError = validateOracleProofFreshness(
+    guardCtx,
+    market,
+    proof,
+    action,
+    hasDebt,
+    nowSec
+  );
+  if (proofFreshnessError) return { error: proofFreshnessError };
+  const priceDependent =
+    action === 'borrow' || (action === 'withdraw_col' && hasDebt);
+  const priceGuardResult = priceDependent
+    ? resolveGuardMarketPricesUsd(guardCtx, market, proof, nowSec)
+    : null;
+  if (priceDependent && (!priceGuardResult || !priceGuardResult.prices)) {
+    return {
+      error:
+        priceGuardResult?.error ??
+        ui(
+          'Цены недоступны или устарели — обновите цены перед подписанием.',
+          'Prices are unavailable or stale — refresh prices before signing.'
+        ),
+    };
+  }
 
   let userPositionRaw =
     state.userPositionAddressInput.trim() ||
@@ -2738,7 +3075,6 @@ async function makeBuildParams(opts: {
     };
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
   const preSignError = validateActionPreSign({
     marketId: market.marketId,
     action,
@@ -2752,6 +3088,12 @@ async function makeBuildParams(opts: {
     leafIdx: actionRequiresPqSignature(action) ? opts.leafIdx : undefined,
     liveMode: state.mode !== 'demo',
     nowSec,
+    ...(priceDependent
+      ? {
+          pricesFresh: Boolean(priceGuardResult?.prices),
+          priceGuardError: priceGuardResult?.error ?? null,
+        }
+      : {}),
     market,
   });
   if (preSignError) return { error: preSignError };
@@ -3143,8 +3485,101 @@ function refreshSimulatorReadout(): void {
   host.replaceChildren(buildSimulatorReadout(market, buildUiSnapshot(market)));
 }
 
+interface LandingDraftSnapshot {
+  marketId: number;
+  action: TxAction;
+  amountInput: string;
+  recipientInput: string;
+  guardInput: string;
+  exitIsCol: boolean;
+  claimIsCol: boolean;
+  oneClickDepositCol: boolean;
+  ownerRaw: string | null;
+}
+
+function currentLandingOwnerRaw(): string | null {
+  return walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null);
+}
+
+function captureLandingDraftSnapshot(): LandingDraftSnapshot {
+  return {
+    marketId: state.selectedMarketId,
+    action: state.action,
+    amountInput: state.amountInput,
+    recipientInput: state.recipientInput,
+    guardInput: state.guardInput,
+    exitIsCol: state.exitIsCol,
+    claimIsCol: state.claimIsCol,
+    oneClickDepositCol: state.oneClickDepositCol,
+    ownerRaw: currentLandingOwnerRaw(),
+  };
+}
+
+function landingDraftMatches(snapshot: LandingDraftSnapshot): boolean {
+  return (
+    state.selectedMarketId === snapshot.marketId &&
+    state.action === snapshot.action &&
+    state.amountInput === snapshot.amountInput &&
+    state.recipientInput === snapshot.recipientInput &&
+    state.guardInput === snapshot.guardInput &&
+    state.exitIsCol === snapshot.exitIsCol &&
+    state.claimIsCol === snapshot.claimIsCol &&
+    state.oneClickDepositCol === snapshot.oneClickDepositCol &&
+    currentLandingOwnerRaw() === snapshot.ownerRaw
+  );
+}
+
+function abortLandingStaleDraft(): void {
+  state.built = null;
+  const message = ui(
+    'Черновик транзакции изменился во время проверки — действие отменено. Повторите сборку.',
+    'Transaction draft changed during verification — action aborted. Please rebuild.'
+  );
+  state.buildError = message;
+  state.signError = message;
+}
+
+function isLandingDefaultTestWalletAddress(address: string | null | undefined): boolean {
+  if (!address) return false;
+  try {
+    const expected = canonicalizeTonAddress(DEFAULT_TEST_WALLET_ADDRESS).raw.toLowerCase();
+    return canonicalizeTonAddress(address).raw.toLowerCase() === expected;
+  } catch {
+    return address.trim().toLowerCase() === DEFAULT_TEST_WALLET_ADDRESS.trim().toLowerCase();
+  }
+}
+
+async function refreshLandingWalletBalances(forceRefresh = false): Promise<void> {
+  const watched = walletAdapter.address;
+  if (!watched) {
+    state.walletBalances = null;
+    return;
+  }
+  if (isLandingDefaultTestWalletAddress(watched.raw)) {
+    state.walletBalances = null;
+    return;
+  }
+  try {
+    const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
+    const masters = resolveWalletJettonMasters(state.marketsResp?.markets);
+    const balances = await fetchWalletTokenBalances(watched.raw, {
+      network,
+      usdtMaster: masters.usdtMaster,
+      tstonMaster: masters.tstonMaster,
+      ...(masters.stonMaster ? { stonMaster: masters.stonMaster } : {}),
+      ...(forceRefresh ? { forceRefresh: true } : {}),
+    });
+    if (walletAdapter.address?.raw === watched.raw) {
+      state.walletBalances = balances;
+    }
+  } catch {
+    // Keep last-known balances; guards fail closed on stale/missing prices.
+  }
+}
+
 async function handleBuild(): Promise<void> {
   if (state.busy) return;
+  const snapshot = captureLandingDraftSnapshot();
   state.busy = ui('Сборка payload…', 'Building payload…');
   try {
     state.signError = null;
@@ -3154,8 +3589,8 @@ async function handleBuild(): Promise<void> {
       state.buildError = ui('Рынок не выбран.', 'No market selected.');
       return;
     }
-    const owner = walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null);
-    const recipientRaw = state.recipientInput.trim();
+    const owner = snapshot.ownerRaw;
+    const recipientRaw = snapshot.recipientInput.trim();
     const actors: string[] = [];
     if (owner) actors.push(owner);
     if (recipientRaw) actors.push(recipientRaw);
@@ -3165,7 +3600,33 @@ async function handleBuild(): Promise<void> {
       actors,
       ui('сборка транзакции', 'transaction build'),
       async () => {
+        if (!landingDraftMatches(snapshot)) return;
         if (walletAdapter.address && !state.account) await fetchAccount();
+        if (!landingDraftMatches(snapshot)) return;
+        if (state.mode !== 'demo' && walletAdapter.address) {
+          await refreshLandingWalletBalances();
+          if (!landingDraftMatches(snapshot)) return;
+        }
+        if (legacyWalletChainMismatch()) {
+          state.built = null;
+          state.buildError = ui(
+            'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+            'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+          );
+          return;
+        }
+        const guard = evaluateUnsafeActionGuard(landingGuardContext(), market);
+        if (guard) {
+          state.built = null;
+          state.buildError = guard.message;
+          return;
+        }
+        const balanceCheck = checkAmountAgainstAvailableBalance(landingGuardContext(), market);
+        if (balanceCheck.insufficient) {
+          state.built = null;
+          state.buildError = balanceCheck.message;
+          return;
+        }
         const opId = state.built && !state.built.signed ? state.built.opId : nextOpId();
         const validUntil = Math.floor(Date.now() / 1000) + 600;
         const prepared = await makeBuildParams({
@@ -3175,6 +3636,7 @@ async function handleBuild(): Promise<void> {
           validUntil,
           preview: true,
         });
+        if (!landingDraftMatches(snapshot)) return;
         if (!prepared.params || prepared.error) {
           state.buildError =
             prepared.error ?? ui('Некорректные параметры сборки', 'Invalid build parameters');
@@ -3194,7 +3656,9 @@ async function handleBuild(): Promise<void> {
         }
       }
     );
-    if (!gate.allowed) {
+    if (!landingDraftMatches(snapshot)) {
+      abortLandingStaleDraft();
+    } else if (!gate.allowed) {
       state.built = null;
       state.buildError =
         gate.error ??
@@ -3226,6 +3690,7 @@ async function handleSignAndBuild(): Promise<void> {
     render();
     return;
   }
+  const draftSnapshot = captureLandingDraftSnapshot();
   state.busy = ui('Проверка KYT…', 'Screening KYT…');
   try {
     state.signError = null;
@@ -3239,24 +3704,21 @@ async function handleSignAndBuild(): Promise<void> {
       );
       return;
     }
+    if (keystoreVault && !keystoreVault.isBackupConfirmed(keystore)) {
+      state.signError = ui(
+        'Сначала сохраните резервную копию Quantum Key и подтвердите её — подпись заблокирована до подтверждения.',
+        'Back up your Quantum Key recovery kit and confirm it before signing.'
+      );
+      return;
+    }
     const market = currentMarket();
     if (!market) {
       state.signError = ui('Рынок не выбран.', 'No market selected.');
       return;
     }
     const slot = state.selectedSlot;
-    const height = keystore.public.height;
-    const capacity = 1 << (height - 2);
-    const slotInfo = keystore.public.slots[slot];
-    if (!slotInfo || slotInfo.next_leaf >= capacity) {
-      state.signError = ui(
-        `Слот устройства ${slot} исчерпан; замените ключ или выберите другой слот.`,
-        `Device slot ${slot} is exhausted; rotate or choose another slot.`
-      );
-      return;
-    }
-    const owner = walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null);
-    const recipientRaw = state.recipientInput.trim();
+    const owner = draftSnapshot.ownerRaw;
+    const recipientRaw = draftSnapshot.recipientInput.trim();
     const actors: string[] = [];
     if (owner) actors.push(owner);
     if (recipientRaw) actors.push(recipientRaw);
@@ -3266,8 +3728,91 @@ async function handleSignAndBuild(): Promise<void> {
     // UserPosition resolution all run BEFORE any vault WOTS+C signing call; a
     // blocked/unavailable/invalid action never reserves a one-time leaf.
     const gate = await runKytScreenedAction(actors, ui('подпись PQ', 'PQ signing'), async () => {
+      if (!landingDraftMatches(draftSnapshot)) return;
       if (state.built?.signed === true) return;
       if (walletAdapter.address && !state.account) await fetchAccount();
+      if (!landingDraftMatches(draftSnapshot)) return;
+      if (legacyWalletChainMismatch()) {
+        state.built = null;
+        state.buildError = ui(
+          'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках',
+          'Wallet is connected to a different TON network — switch networks in your wallet or settings'
+        );
+        state.signError = state.buildError;
+        return;
+      }
+      if (state.mode !== 'demo' && walletAdapter.address) {
+        await refreshLandingWalletBalances();
+        if (!landingDraftMatches(draftSnapshot)) return;
+      }
+      const healthGuard = evaluateUnsafeActionGuard(landingGuardContext(), market);
+      if (healthGuard) {
+        state.built = null;
+        state.buildError = healthGuard.message;
+        state.signError = healthGuard.message;
+        return;
+      }
+      const balanceCheck = checkAmountAgainstAvailableBalance(landingGuardContext(), market);
+      if (balanceCheck.insufficient) {
+        state.built = null;
+        state.buildError = balanceCheck.message;
+        state.signError = balanceCheck.message;
+        return;
+      }
+      const keyVault = keystoreVault;
+      let workingKeystore = keystore;
+      if (state.mode !== 'demo') {
+        if (!keyVault) {
+          const vaultErr = ui(
+            'Хранилище ключей недоступно — невозможно сверить PQ-слоты с цепочкой.',
+            'Persistent keystore vault is unavailable — cannot reconcile PQ slots with the chain.'
+          );
+          state.built = null;
+          state.buildError = vaultErr;
+          state.signError = vaultErr;
+          return;
+        }
+        try {
+          const reconciled = await reconcileKeystoreForOnchainPosition({
+            vault: keyVault,
+            expectedKeystore: workingKeystore,
+            passphrase,
+            mode: state.mode,
+            network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
+            positionAddress:
+              resolveActiveUserPositionAddress(market.marketId) ??
+              state.userPositionAddressInput.trim(),
+          });
+          workingKeystore = reconciled.keystore;
+          if (reconciled.updated) {
+            state.unlockedKeystore = reconciled.keystore;
+            syncLeafTrackerFromKeystore(reconciled.keystore);
+          }
+        } catch (err) {
+          const msg = ui(
+            `Не удалось сверить PQ-слоты с ончейн-состоянием: ${errorMessage(err, 'неизвестная ошибка')}`,
+            `Failed to reconcile PQ slots with on-chain state: ${errorMessage(err, 'unknown error')}`
+          );
+          state.built = null;
+          state.buildError = msg;
+          state.signError = msg;
+          return;
+        }
+      }
+      if (!landingDraftMatches(draftSnapshot)) return;
+      const height = workingKeystore.public.height;
+      const capacity = 1 << (height - 2);
+      const slotInfo = workingKeystore.public.slots[slot];
+      if (!slotInfo || slotInfo.next_leaf >= capacity) {
+        const slotErr = ui(
+          `Слот устройства ${slot} исчерпан; замените ключ или выберите другой слот.`,
+          `Device slot ${slot} is exhausted; rotate or choose another slot.`
+        );
+        state.built = null;
+        state.buildError = slotErr;
+        state.signError = slotErr;
+        return;
+      }
       const leafIdx = slot * capacity + slotInfo.next_leaf;
       const validUntil = Math.floor(Date.now() / 1000) + 600;
       const opId = state.built && !state.built.signed ? state.built.opId : nextOpId();
@@ -3278,6 +3823,7 @@ async function handleSignAndBuild(): Promise<void> {
         validUntil,
         preview: true,
       });
+      if (!landingDraftMatches(draftSnapshot)) return;
       if (!prepared.params || prepared.error) {
         state.buildError =
           prepared.error ?? ui('Некорректные параметры сборки', 'Invalid build parameters');
@@ -3328,7 +3874,10 @@ async function handleSignAndBuild(): Promise<void> {
       }
       let preview: BuiltTransaction;
       try {
-        preview = buildTransaction(prepared.params);
+        preview = buildTransaction({
+          ...prepared.params,
+          signatureHeight: workingKeystore.public.height,
+        });
       } catch (err) {
         state.buildError = errorMessage(
           err,
@@ -3345,6 +3894,24 @@ async function handleSignAndBuild(): Promise<void> {
         );
         return;
       }
+      const signHasDebt = positionHasDebt(
+        resolveActivePositionRecord(market.marketId),
+        marketLoanDecimals(market.marketId)
+      );
+      const freshProofError = validateOracleProofFreshness(
+        { state, tr: (_ru: string, en: string) => ui(_ru, en) } as unknown as TradeViewContext,
+        market,
+        prepared.proof ?? null,
+        state.action,
+        signHasDebt,
+        Math.floor(Date.now() / 1000)
+      );
+      if (freshProofError) {
+        state.built = null;
+        state.buildError = freshProofError;
+        state.signError = freshProofError;
+        return;
+      }
       state.busy = ui(
         'Подпись WOTS+C-256-Fast в WASM (commit-before-sign)…',
         'Signing WOTS+C-256-Fast in WASM (commit-before-sign)…'
@@ -3356,7 +3923,7 @@ async function handleSignAndBuild(): Promise<void> {
       const networkId = preview.pqMessage.networkId;
       const started = nowMs();
       try {
-        if (!keystoreVault) {
+        if (!keyVault) {
           throw new Error(
             ui('Хранилище ключей недоступно.', 'Persistent keystore vault is unavailable')
           );
@@ -3365,8 +3932,8 @@ async function handleSignAndBuild(): Promise<void> {
         // `signWithAegisPqKeystoreFromVault`; the callback below persists the
         // updated keystore (fresh salt/IV + AAD) before WASM signing.
         const result = await signWithAegisPqKeystoreFromVault({
-          vault: keystoreVault,
-          expectedKeystore: keystore,
+          vault: keyVault,
+          expectedKeystore: workingKeystore,
           passphrase,
           slot,
           validUntil,
@@ -3382,7 +3949,7 @@ async function handleSignAndBuild(): Promise<void> {
             syncLeafTrackerFromKeystore(current);
           },
           commit: async (updated) => {
-            keystoreVault.saveKeystore(updated);
+            keyVault.saveKeystore(updated);
           },
         });
         const signedAt = nowMs();
@@ -3402,9 +3969,14 @@ async function handleSignAndBuild(): Promise<void> {
         }
         state.unlockedKeystore = result.keystore;
         syncLeafTrackerFromKeystore(result.keystore);
+        if (!landingDraftMatches(draftSnapshot)) {
+          abortLandingStaleDraft();
+          return;
+        }
         const signedParams = {
           ...prepared.params,
           preview: false,
+          signatureHeight: workingKeystore.public.height,
           signature: result.signature as WotsSignatureInput,
           leafIdx: result.reservation.leafIdx,
           validUntil,
@@ -3451,6 +4023,11 @@ async function handleSignAndBuild(): Promise<void> {
           state.unlockedKeystore = err.currentKeystore;
           syncLeafTrackerFromKeystore(err.currentKeystore);
         }
+        if (!landingDraftMatches(draftSnapshot)) {
+          abortLandingStaleDraft();
+          showToast(t('toast_error'));
+          return;
+        }
         state.signError = ui(
           `Ошибка подписи PQ: ${errorMessage(err, 'неизвестная ошибка')}`,
           `PQ signing failed: ${errorMessage(err, 'unknown error')}`
@@ -3463,7 +4040,10 @@ async function handleSignAndBuild(): Promise<void> {
         reconcileKeystoreFromVault();
       }
     });
-    if (!gate.allowed) {
+    if (!landingDraftMatches(draftSnapshot)) {
+      abortLandingStaleDraft();
+      showToast(t('toast_error'));
+    } else if (!gate.allowed) {
       state.built = null;
       state.signError =
         gate.error ?? ui('KYT-скрининг отклонил подпись PQ', 'KYT screening refused PQ signing');
@@ -3552,6 +4132,7 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
 
 async function handleTonConnectSend(): Promise<void> {
   if (state.busy) return;
+  const draftSnapshot = captureLandingDraftSnapshot();
   state.busy = ui('Отправка через TON Connect…', 'Sending via TON Connect…');
   try {
     state.signError = null;
@@ -3598,11 +4179,37 @@ async function handleTonConnectSend(): Promise<void> {
       actors,
       'TON Connect Send',
       async () => {
+        if (!landingDraftMatches(draftSnapshot)) return;
         if (!state.account) await fetchAccount();
+        if (!landingDraftMatches(draftSnapshot)) return;
+        if (state.mode !== 'demo' && walletAdapter.address) {
+          await refreshLandingWalletBalances();
+          if (!landingDraftMatches(draftSnapshot)) return;
+        }
+        const guard = evaluateUnsafeActionGuard(landingGuardContext(), market);
+        if (guard) {
+          state.built = null;
+          state.signError = guard.message;
+          return;
+        }
+        const balanceCheck = checkAmountAgainstAvailableBalance(landingGuardContext(), market);
+        if (balanceCheck.insufficient) {
+          state.built = null;
+          state.signError = balanceCheck.message;
+          return;
+        }
         let built =
           state.built && (state.built.signed || !state.built.requiresPqSignature)
             ? state.built
             : null;
+        if (built && built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+          state.built = null;
+          state.signError = ui(
+            'Черновик собран для другого кошелька — пересоберите его перед отправкой.',
+            'This draft was built for a different wallet — rebuild it before sending.'
+          );
+          return;
+        }
         if (!built) {
           const opId = nextOpId();
           const validUntil = Math.floor(Date.now() / 1000) + 600;
@@ -3611,8 +4218,9 @@ async function handleTonConnectSend(): Promise<void> {
             opId,
             leafIdx: previewLeafIdx(),
             validUntil,
-            preview: false,
+            preview: true,
           });
+          if (!landingDraftMatches(draftSnapshot)) return;
           if (!prepared.params || prepared.error) {
             state.signError =
               prepared.error ?? ui('Некорректные параметры отправки', 'Invalid send parameters');
@@ -3635,6 +4243,14 @@ async function handleTonConnectSend(): Promise<void> {
             );
             return;
           }
+        }
+        if (built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+          state.built = null;
+          state.signError = ui(
+            'Черновик собран для другого кошелька — пересоберите его перед отправкой.',
+            'This draft was built for a different wallet — rebuild it before sending.'
+          );
+          return;
         }
         if (isJettonAction(built.action) && !built.userJettonWalletAddress) {
           state.signError = ui(
@@ -3665,6 +4281,24 @@ async function handleTonConnectSend(): Promise<void> {
           );
           return;
         }
+        if (!landingDraftMatches(draftSnapshot)) return;
+        const liveOwner = walletAdapter.address?.raw ?? null;
+        if (liveOwner !== owner || walletAdapter.mode !== 'tonconnect') {
+          state.built = null;
+          state.signError = ui(
+            'Кошелёк изменился во время подготовки — пересоберите черновик и повторите отправку.',
+            'Wallet changed during preparation — rebuild the draft and send again.'
+          );
+          return;
+        }
+        if (built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+          state.built = null;
+          state.signError = ui(
+            'Черновик собран для другого кошелька — пересоберите его перед отправкой.',
+            'This draft was built for a different wallet — rebuild it before sending.'
+          );
+          return;
+        }
         const networkId = built.pqMessage?.networkId ?? currentNetworkId();
         const request = toTonConnectRequest({
           destination: dest.address.toRawString(),
@@ -3688,7 +4322,9 @@ async function handleTonConnectSend(): Promise<void> {
         }
       }
     );
-    if (!gate.allowed) {
+    if (!landingDraftMatches(draftSnapshot)) {
+      abortLandingStaleDraft();
+    } else if (!gate.allowed) {
       state.signError =
         gate.error ??
         ui('KYT-скрининг отклонил отправку через TON Connect', 'KYT screening refused TON Connect Send');
@@ -5143,15 +5779,20 @@ function buildNavPopover(): HTMLElement {
 
   const modeSection = el('div', 'popover-section');
   modeSection.append(el('div', 'micro-label', t('nav_popover_mode')));
+  const landingModeOptions: Array<{ value: UiMode; label: string }> = [
+    { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
+    { value: 'testnet', label: ui('Тестнет', 'Testnet') },
+  ];
+  if (canUseDevMode()) {
+    landingModeOptions.unshift(
+      { value: 'demo', label: ui('Демо', 'Demo') },
+      { value: 'local', label: ui('Локальный API', 'Local API') }
+    );
+    landingModeOptions.push({ value: 'custom', label: ui('Свой URL', 'Custom URL') });
+  }
   const modeSelect = selectInput(
     'nav-mode-select',
-    [
-      { value: 'demo', label: ui('Демо', 'Demo') },
-      { value: 'local', label: ui('Локальный API', 'Local API') },
-      { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
-      { value: 'testnet', label: ui('Тестнет', 'Testnet') },
-      { value: 'custom', label: ui('Свой URL', 'Custom URL') },
-    ],
+    landingModeOptions,
     state.customUrlSelected ? 'custom' : state.mode
   );
   modeSelect.className = 'select nav-select';
@@ -5164,7 +5805,7 @@ function buildNavPopover(): HTMLElement {
     showToast(`${t('toast_mode')}: ${next.toUpperCase()}`);
   });
   modeSection.append(modeSelect);
-  if (state.mode === 'custom' || state.customUrlSelected) {
+  if (canUseDevMode() && (state.mode === 'custom' || state.customUrlSelected)) {
     const customRow = el('div', 'nav-custom-row');
     const input = textInput(
       'nav-custom-url-input',
@@ -8106,15 +8747,20 @@ function buildNetworkKytCard(): HTMLElement {
   card.append(head);
 
   const netGrid = el('div', 'form-grid network-form');
+  const landingSecurityModeOptions: Array<{ value: UiMode; label: string }> = [
+    { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
+    { value: 'testnet', label: ui('Тестнет', 'Testnet') },
+  ];
+  if (canUseDevMode()) {
+    landingSecurityModeOptions.unshift(
+      { value: 'demo', label: ui('Демо', 'Demo') },
+      { value: 'local', label: ui('Локальный API', 'Local API') }
+    );
+    landingSecurityModeOptions.push({ value: 'custom', label: ui('Свой URL', 'Custom URL') });
+  }
   const modeSelect = selectInput(
     'mode-select',
-    [
-      { value: 'demo', label: ui('Демо', 'Demo') },
-      { value: 'local', label: ui('Локальный API', 'Local API') },
-      { value: 'mainnet', label: ui('Мейннет', 'Mainnet') },
-      { value: 'testnet', label: ui('Тестнет', 'Testnet') },
-      { value: 'custom', label: ui('Свой URL', 'Custom URL') },
-    ],
+    landingSecurityModeOptions,
     state.customUrlSelected ? 'custom' : state.mode
   );
   modeSelect.setAttribute('aria-label', ui('Режим индексера', 'Indexer mode'));
@@ -8127,7 +8773,7 @@ function buildNetworkKytCard(): HTMLElement {
   });
   netGrid.append(field(t('sec_network_mode'), modeSelect));
 
-  if (state.mode === 'custom' || state.customUrlSelected) {
+  if (canUseDevMode() && (state.mode === 'custom' || state.customUrlSelected)) {
     const customInput = textInput(
       'security-custom-url-input',
       state.customUrl,
@@ -8602,6 +9248,26 @@ initAsciiShader({
   canvasId: 'asciiBg',
   mapImgId: 'refractMapImg',
   dispMapId: 'refractDispMap',
+});
+
+const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
+  win: window,
+  doc: document,
+  hasUnlocked: () =>
+    state.unlockedKeystore !== null || state.unlockedPassphrase.length > 0,
+  isBusy: () => state.busy !== null,
+  lock: () => {
+    lockKeystore();
+  },
+});
+window.addEventListener('pagehide', () => {
+  keystoreAutoLock.destroy();
+  state.unlockedKeystore = null;
+  state.unlockedPassphrase = '';
+  state.vaultPassword = '';
+  state.keystoreExportText = '';
+  state.lastSign = null;
+  state.signError = null;
 });
 
 window.addEventListener('keydown', (event) => {

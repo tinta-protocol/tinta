@@ -14,7 +14,9 @@ use crate::error::{CoreError, CoreResult};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Maximum accepted checkpoint JSON size (4 MiB) to bound untrusted file input.
+/// Default maximum accepted checkpoint JSON size (4 MiB) for small daemons.
+/// Large stores (e.g. indexer state) can raise this with
+/// [`CheckpointStore::with_max_bytes`].
 pub const MAX_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Serializes `u128` as a decimal string and accepts decimal strings, `0x`
@@ -144,20 +146,162 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Writes JSON atomically: serialize first, write to a unique temp file in the
-/// same directory, fsync, rename over target, then best-effort fsync parent.
-/// On any error the previous checkpoint is preserved and the temp file removed.
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
-    // R-H4: compact JSON is ~3x smaller than pretty-printed JSON, keeping
-    // multi-thousand-account checkpoints comfortably under the 4 MiB read cap.
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn validate_existing_target(path: &Path) -> CoreResult<Option<fs::File>> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(CoreError::Io(format!(
+                    "refusing symlink checkpoint path {}",
+                    path.display()
+                )));
+            }
+            if !md.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            let existing = fs::File::open(path).map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to open existing checkpoint {}: {e}",
+                    path.display()
+                ))
+            })?;
+            same_file_and_not_symlink(path, &existing)?;
+            Ok(Some(existing))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CoreError::Io(format!(
+            "failed to stat checkpoint {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn write_backup_bytes(backup_path: &Path, bytes: &[u8], max_bytes: usize) -> CoreResult<()> {
+    if bytes.len() > max_bytes {
+        return Err(CoreError::Json(format!(
+            "Checkpoint backup at {} exceeds max size {} bytes",
+            backup_path.display(),
+            max_bytes
+        )));
+    }
+    // Fail closed on symlink/non-regular existing backup targets.
+    if let Some(_existing) = validate_existing_target(backup_path)? {}
+    let tmp_path = unique_tmp_path(backup_path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| -> CoreResult<()> {
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        let tmp_meta = file.metadata()?;
+        drop(file);
+        // Re-check backup target immediately before rename.
+        if let Some(_existing) = validate_existing_target(backup_path)? {}
+        fs::rename(&tmp_path, backup_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let final_meta = fs::symlink_metadata(backup_path).map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to stat checkpoint backup after rename {}: {e}",
+                    backup_path.display()
+                ))
+            })?;
+            if final_meta.file_type().is_symlink() || !final_meta.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint backup path became a symlink/non-file after rename: {}",
+                    backup_path.display()
+                )));
+            }
+            if final_meta.dev() != tmp_meta.dev() || final_meta.ino() != tmp_meta.ino() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint backup path changed during rename (TOCTOU refused): {}",
+                    backup_path.display()
+                )));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn read_previous_good_for_backup(
+    path: &Path,
+    existing: &mut fs::File,
+    max_bytes: usize,
+) -> CoreResult<Option<Vec<u8>>> {
+    let meta = existing.metadata()?;
+    if meta.len() > max_bytes as u64 {
+        crate::daemon::log_warn(
+            "checkpoint",
+            &format!(
+                "checkpoint_backup_skip path={} reason=primary_exceeds_cap len={} cap={}",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ),
+        );
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    existing
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Ok(None);
+    }
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+        // Never rotate a corrupt primary over a good previous-good backup.
+        crate::daemon::log_warn(
+            "checkpoint",
+            &format!(
+                "checkpoint_backup_skip path={} reason=primary_corrupt_json",
+                path.display()
+            ),
+        );
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn write_json_atomic_capped<T: Serialize>(
+    path: &Path,
+    value: &T,
+    max_bytes: usize,
+    rotate_backup: bool,
+) -> CoreResult<()> {
+    // R-H4: compact JSON is ~3x smaller than pretty-printed JSON.
     let mut json = serde_json::to_string(value)?;
     json.push('\n');
     let bytes = json.as_bytes();
-    if bytes.len() > MAX_CHECKPOINT_BYTES {
+    if bytes.len() > max_bytes {
         return Err(CoreError::Json(format!(
             "Checkpoint JSON at {} exceeds max size {} bytes (serialized {} bytes)",
             path.display(),
-            MAX_CHECKPOINT_BYTES,
+            max_bytes,
             bytes.len()
         )));
     }
@@ -185,34 +329,20 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()>
         drop(file);
         // Reject a symlink/non-regular target and verify the existing target
         // handle matches the path via post-open fstat dev/ino compare.
-        match fs::symlink_metadata(path) {
-            Ok(md) => {
-                if md.file_type().is_symlink() {
-                    return Err(CoreError::Io(format!(
-                        "refusing symlink checkpoint path {}",
-                        path.display()
-                    )));
+        let mut existing = validate_existing_target(path)?;
+        let bak_path = backup_path_for(path);
+        let mut backup_written = false;
+        if rotate_backup {
+            // Fail closed on a symlinked/non-regular backup target even when
+            // no previous primary is available yet.
+            let _ = validate_existing_target(&bak_path)?;
+            if let Some(existing_file) = existing.as_mut() {
+                if let Some(prev_bytes) =
+                    read_previous_good_for_backup(path, existing_file, max_bytes)?
+                {
+                    write_backup_bytes(&bak_path, &prev_bytes, max_bytes)?;
+                    backup_written = true;
                 }
-                if !md.file_type().is_file() {
-                    return Err(CoreError::Io(format!(
-                        "checkpoint path is not a regular file: {}",
-                        path.display()
-                    )));
-                }
-                let existing = fs::File::open(path).map_err(|e| {
-                    CoreError::Io(format!(
-                        "failed to open existing checkpoint {}: {e}",
-                        path.display()
-                    ))
-                })?;
-                same_file_and_not_symlink(path, &existing)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(CoreError::Io(format!(
-                    "failed to stat checkpoint {}: {e}",
-                    path.display()
-                )))
             }
         }
         fs::rename(&tmp_path, path)?;
@@ -238,6 +368,23 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()>
                 )));
             }
         }
+        if rotate_backup && !backup_written {
+            // First save (or a corrupt primary with no good backup): ensure a
+            // valid `.bak` exists so single-save corruption is recoverable,
+            // while never overwriting an existing valid previous-good backup.
+            let backup_valid = match read_json_file_capped::<serde::de::IgnoredAny>(
+                &bak_path,
+                max_bytes,
+            ) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(CoreError::Json(_)) => false,
+                Err(other) => return Err(other),
+            };
+            if !backup_valid {
+                write_backup_bytes(&bak_path, bytes, max_bytes)?;
+            }
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(dir_handle) = fs::File::open(parent) {
                 let _ = dir_handle.sync_all();
@@ -251,9 +398,18 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()>
     result
 }
 
-/// Reads and parses JSON; missing file returns `Ok(None)`, malformed JSON is
-/// an error.
-pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CoreResult<Option<T>> {
+/// Writes JSON atomically: serialize first, write to a unique temp file in the
+/// same directory, fsync, rename over target, then best-effort fsync parent.
+/// On any error the previous checkpoint is preserved and the temp file removed.
+/// Default cap is the 4 MiB [`MAX_CHECKPOINT_BYTES`] bound.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
+    write_json_atomic_capped(path, value, MAX_CHECKPOINT_BYTES, false)
+}
+
+fn read_json_file_capped<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+) -> CoreResult<Option<T>> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -262,23 +418,23 @@ pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CoreResult
     // Post-open fstat dev/ino verification matches `keystore.rs` and closes
     // the check-then-open symlink TOCTOU window.
     same_file_and_not_symlink(path, &file)?;
-    if file.metadata()?.len() > MAX_CHECKPOINT_BYTES as u64 {
+    if file.metadata()?.len() > max_bytes as u64 {
         return Err(CoreError::Json(format!(
             "Checkpoint JSON at {} exceeds max size {} bytes",
             path.display(),
-            MAX_CHECKPOINT_BYTES
+            max_bytes
         )));
     }
     let mut bytes = Vec::new();
-    let mut limited = file.take(MAX_CHECKPOINT_BYTES as u64 + 1);
+    let mut limited = file.take(max_bytes as u64 + 1);
     limited
         .read_to_end(&mut bytes)
         .map_err(|e| CoreError::Io(e.to_string()))?;
-    if bytes.len() > MAX_CHECKPOINT_BYTES {
+    if bytes.len() > max_bytes {
         return Err(CoreError::Json(format!(
             "Checkpoint JSON at {} exceeds max size {} bytes",
             path.display(),
-            MAX_CHECKPOINT_BYTES
+            max_bytes
         )));
     }
     let text = String::from_utf8(bytes).map_err(|_| {
@@ -296,9 +452,86 @@ pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CoreResult
     Ok(Some(parsed))
 }
 
+/// Reads and parses JSON; missing file returns `Ok(None)`, malformed JSON is
+/// an error. Uses the default 4 MiB [`MAX_CHECKPOINT_BYTES`] cap.
+pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CoreResult<Option<T>> {
+    read_json_file_capped(path, MAX_CHECKPOINT_BYTES)
+}
+
+fn load_json_with_backup<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+) -> CoreResult<Option<T>> {
+    match read_json_file_capped::<T>(path, max_bytes) {
+        Ok(value) => Ok(value),
+        Err(primary_err @ CoreError::Json(_)) => {
+            let bak = backup_path_for(path);
+            crate::daemon::log_warn(
+                "checkpoint",
+                &format!(
+                    "checkpoint_primary_corrupt path={} error=\"{}\" action=recover backup={}",
+                    path.display(),
+                    primary_err,
+                    bak.display()
+                ),
+            );
+            match read_json_file_capped::<T>(&bak, max_bytes) {
+                Ok(Some(recovered)) => {
+                    crate::daemon::log_warn(
+                        "checkpoint",
+                        &format!(
+                            "checkpoint_recovered path={} backup={}",
+                            path.display(),
+                            bak.display()
+                        ),
+                    );
+                    Ok(Some(recovered))
+                }
+                Ok(None) => Err(primary_err),
+                Err(CoreError::Json(bak_msg)) => {
+                    crate::daemon::log_error(
+                        "checkpoint",
+                        &format!(
+                            "checkpoint_backup_corrupt path={} error=\"{}\" backup={} backup_error=\"{}\"",
+                            path.display(),
+                            primary_err,
+                            bak.display(),
+                            bak_msg
+                        ),
+                    );
+                    let primary_msg = match &primary_err {
+                        CoreError::Json(m) => m.clone(),
+                        _ => primary_err.to_string(),
+                    };
+                    Err(CoreError::Json(format!(
+                        "{primary_msg}; backup {} also corrupt: {bak_msg}",
+                        bak.display()
+                    )))
+                }
+                Err(other) => {
+                    // Symlink/permission errors on the backup fail closed.
+                    crate::daemon::log_error(
+                        "checkpoint",
+                        &format!(
+                            "checkpoint_backup_refused path={} error=\"{}\" backup={} backup_error=\"{}\"",
+                            path.display(),
+                            primary_err,
+                            bak.display(),
+                            other
+                        ),
+                    );
+                    Err(other)
+                }
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckpointStore<T> {
     path: PathBuf,
+    max_bytes: usize,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -306,8 +539,21 @@ impl<T: Serialize + serde::de::DeserializeOwned> CheckpointStore<T> {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            max_bytes: MAX_CHECKPOINT_BYTES,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    /// Overrides the per-store checkpoint JSON byte cap (default
+    /// [`MAX_CHECKPOINT_BYTES`], 4 MiB). Large daemons such as the indexer use
+    /// 32 MiB while small daemons keep the 4 MiB default.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub fn path(&self) -> &Path {
@@ -315,11 +561,11 @@ impl<T: Serialize + serde::de::DeserializeOwned> CheckpointStore<T> {
     }
 
     pub fn load(&self) -> CoreResult<Option<T>> {
-        read_json_file(&self.path)
+        load_json_with_backup::<T>(&self.path, self.max_bytes)
     }
 
     pub fn save(&self, value: &T) -> CoreResult<()> {
-        write_json_atomic(&self.path, value)
+        write_json_atomic_capped(&self.path, value, self.max_bytes, true)
     }
 
     pub fn load_or_default(&self, factory: impl FnOnce() -> T) -> CoreResult<T> {
@@ -339,7 +585,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use tempfile::tempdir;
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct TestCheckpoint {
         version: u32,
         #[serde(with = "u128_serde")]
@@ -426,9 +672,88 @@ mod tests {
         };
         store.save(&cp2).unwrap();
         assert_eq!(store.load().unwrap().unwrap().label, "new");
+        // Corrupting the primary recovers the previous-good .bak written by
+        // the last save (cp with label "old").
         fs::write(&path, "{not json").unwrap();
+        let recovered = store.load().unwrap().unwrap();
+        assert_eq!(recovered.label, "old");
+        // Corrupting the backup as well surfaces the malformed JSON error.
+        fs::write(&backup_path_for(&path), "{also not json").unwrap();
         let err = store.load().unwrap_err();
-        assert!(err.to_string().contains("Malformed checkpoint JSON"));
+        assert!(err.to_string().contains("Malformed checkpoint JSON"), "{err}");
+    }
+
+    #[test]
+    fn corrupt_primary_recovers_from_bak_and_keeps_symlink_errors_fatal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = CheckpointStore::<TestCheckpoint>::new(&path);
+        let cp1 = TestCheckpoint {
+            version: 1,
+            total: 1,
+            max: 2,
+            zero: 0,
+            label: "first".to_string(),
+        };
+        let cp2 = TestCheckpoint {
+            label: "second".to_string(),
+            ..cp1.clone()
+        };
+        store.save(&cp1).unwrap();
+        // First save seeds .bak with the new good state for single-save recovery.
+        assert!(backup_path_for(&path).exists());
+        assert_eq!(
+            read_json_file_capped::<TestCheckpoint>(&backup_path_for(&path), MAX_CHECKPOINT_BYTES)
+                .unwrap()
+                .unwrap(),
+            cp1
+        );
+        store.save(&cp2).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().label, "second");
+        assert_eq!(store.load().unwrap().unwrap().total, 1);
+        // Primary corrupt -> recover previous-good backup.
+        fs::write(&path, b"{\"version\":1,\"total\":\"broken").unwrap();
+        let recovered = store.load().unwrap().unwrap();
+        assert_eq!(recovered, cp1);
+        // Backup path itself must not be a symlink (fail closed).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let bak = backup_path_for(&path);
+            fs::remove_file(&bak).unwrap();
+            let real = dir.path().join("real-bak.json");
+            fs::write(&real, serde_json::to_string(&cp2).unwrap()).unwrap();
+            symlink(&real, &bak).unwrap();
+            let err = store.load().unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_store_with_max_bytes_allows_large_indexer_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large-state.json");
+        let big = TestCheckpoint {
+            version: 1,
+            total: 7,
+            max: 8,
+            zero: 0,
+            label: "x".repeat(MAX_CHECKPOINT_BYTES + 1024),
+        };
+        let default_store = CheckpointStore::<TestCheckpoint>::new(&path);
+        assert_eq!(default_store.max_bytes(), MAX_CHECKPOINT_BYTES);
+        let err = default_store.save(&big).unwrap_err();
+        assert!(err.to_string().contains("exceeds max size"), "{err}");
+
+        let cap = 32 * 1024 * 1024;
+        let big_store = CheckpointStore::<TestCheckpoint>::new(&path).with_max_bytes(cap);
+        assert_eq!(big_store.max_bytes(), cap);
+        big_store.save(&big).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > MAX_CHECKPOINT_BYTES as u64);
+        assert_eq!(big_store.load().unwrap().unwrap(), big);
+        // The default-capped store still refuses to read an oversized primary.
+        let err = default_store.load().unwrap_err();
+        assert!(err.to_string().contains("exceeds max size"), "{err}");
     }
 
     #[test]

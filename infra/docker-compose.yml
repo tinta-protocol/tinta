@@ -81,10 +81,16 @@ x-oracle-env: &oracle-env
   ORACLE_INLINE_POOLS: "${ORACLE_INLINE_POOLS:-}"
   ORACLE_SIGNER_HOOK_PATH: "${ORACLE_SIGNER_HOOK_PATH:-}"
   ORACLE_SIGNER_HOOK_TIMEOUT_MS: "${ORACLE_SIGNER_HOOK_TIMEOUT_MS:-10000}"
-  ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.05}"
+  # On-chain oracle epoch gas floor is 60m + sigCount * 60m nanoTON; 0.30 TON
+  # covers min_quorum=2 (and up to 3 signatures) plus a safety margin.
+  ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.30}"
   ORACLE_BUNDLE_OUT_PATH: "${ORACLE_BUNDLE_OUT_PATH:-}"
   ORACLE_QUORUM_SIGNERS_JSON: "${ORACLE_QUORUM_SIGNERS_JSON:-}"
   ORACLE_COSIGNER_SIGNATURES_DIR: "${ORACLE_COSIGNER_SIGNATURES_DIR:-}"
+  # Optional comma-separated 64-hex allowlists for distributed cosigner
+  # attestation root/pkSeed verification (blank = accept any verified signer).
+  ORACLE_COSIGNER_ALLOWED_ROOTS: "${ORACLE_COSIGNER_ALLOWED_ROOTS:-}"
+  ORACLE_COSIGNER_ALLOWED_PK_SEEDS: "${ORACLE_COSIGNER_ALLOWED_PK_SEEDS:-}"
   ORACLE_MIN_QUORUM_SIGNATURES: "${ORACLE_MIN_QUORUM_SIGNATURES:-2}"
   ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
   PYTH_HERMES_URL: "${PYTH_HERMES_URL:-https://hermes.pyth.network}"
@@ -92,10 +98,12 @@ x-oracle-env: &oracle-env
   PYTH_TON_PRICE_ID: "${PYTH_TON_PRICE_ID:-0x8963217838ab4cf5cadc172203c1f0b763fbaa45f346d8ee50ba994bbcac3026}"
   PYTH_USDT_PRICE_ID: "${PYTH_USDT_PRICE_ID:-0x2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b}"
   BINANCE_BASE_URL: "${BINANCE_BASE_URL:-https://api.binance.com}"
-  BINANCE_TON_SYMBOL: "${BINANCE_TON_SYMBOL:-TONUSDT}"
+  # Native TON is listed/traded as GRAM on Binance/OKX/STON.fi (TONUSDT is
+  # delisted/BREAK and OKX TON-USDT returns 51001); keep all feeds aligned.
+  BINANCE_TON_SYMBOL: "${BINANCE_TON_SYMBOL:-GRAMUSDT}"
   BINANCE_USDT_SYMBOL: "${BINANCE_USDT_SYMBOL:-USDCUSDT}"
   OKX_BASE_URL: "${OKX_BASE_URL:-https://www.okx.com}"
-  OKX_TON_INST_ID: "${OKX_TON_INST_ID:-TON-USDT}"
+  OKX_TON_INST_ID: "${OKX_TON_INST_ID:-GRAM-USDT}"
   OKX_USDT_INST_ID: "${OKX_USDT_INST_ID:-USDT-USDC}"
   STONFI_BASE_URL: "${STONFI_BASE_URL:-https://api.ston.fi}"
   STONFI_TON_ASSET: "${STONFI_TON_ASSET:-EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c}"
@@ -176,6 +184,10 @@ x-indexer-env: &indexer-env
   MAX_CONSECUTIVE_ERRORS: "10"
   HEALTHCHECK_PATH: "/tmp/aegis-indexer.healthy"
   EPOCH_MAX_AGE_SEC: "${EPOCH_MAX_AGE_SEC:-120}"
+  # When true, /health returns 503 if the oracle epoch is stale/missing; default
+  # false so testnet manual-epoch operation stays ready while degraded fields
+  # (oracleFresh/oracleAgeSec/degraded/degradedReasons) remain visible.
+  INDEXER_HEALTH_REQUIRE_FRESH_ORACLE: "${INDEXER_HEALTH_REQUIRE_FRESH_ORACLE:-false}"
   MIN_GAS_RESERVE_TON: "${MIN_GAS_RESERVE_TON:-0.5}"
   RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
   RPC_API_KEY: "${RPC_API_KEY:-}"
@@ -224,12 +236,17 @@ x-indexer-env: &indexer-env
   # Fail startup when local_denylist loads 0 entries (API-M-04); production
   # default is true so an empty denylist can never run silently (P1-5).
   KYT_REQUIRE_NONEMPTY_DENYLIST: "${KYT_REQUIRE_NONEMPTY_DENYLIST:-true}"
+  # Synthetic demo denylist fixture requires explicit testnet/dev opt-in;
+  # default false fails closed / reports kytReady=false in production.
+  KYT_ALLOW_DEMO_DENYLIST: "${KYT_ALLOW_DEMO_DENYLIST:-false}"
   # Clean-room on-chain STON.fi OHLCV candles (aegis-ohlcv, disabled by default)
   INDEXER_OHLCV_ENABLED: "${INDEXER_OHLCV_ENABLED:-false}"
   INDEXER_OHLCV_DIR: "${INDEXER_OHLCV_DIR:-/app/data/ohlcv}"
   INDEXER_OHLCV_SYNC_INTERVAL_SEC: "${INDEXER_OHLCV_SYNC_INTERVAL_SEC:-60}"
   INDEXER_OHLCV_CHECKPOINT_INTERVAL_SEC: "${INDEXER_OHLCV_CHECKPOINT_INTERVAL_SEC:-300}"
   INDEXER_OHLCV_BACKFILL_DAYS: "${INDEXER_OHLCV_BACKFILL_DAYS:-7}"
+  # Seed historical OHLCV candles on first sync (default true).
+  INDEXER_OHLCV_SEED_HISTORY: "${INDEXER_OHLCV_SEED_HISTORY:-true}"
   INDEXER_OHLCV_TONAPI_MIN_SPACING_MS: "${INDEXER_OHLCV_TONAPI_MIN_SPACING_MS:-}"
   TONAPI_API_KEY: "${TONAPI_API_KEY:-}"
   # Optional Toncenter v3 failover endpoint (default https://toncenter.com).

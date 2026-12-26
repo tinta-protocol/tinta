@@ -50,6 +50,18 @@ pub const KYT_REASON_MAX_CHARS: usize = 300;
 /// `KYT_PROVIDER=local_denylist` loads zero entries (API-M-04).
 pub const EMPTY_DENYLIST_WARNING: &str =
     "local_denylist has 0 entries — sanctions screening inactive until KYT_DENYLIST_PATH or remote KYT_PROVIDER is configured";
+/// Canonical synthetic demo denylist address shipped in
+/// `infra/kyt-denylist.example.json`.
+pub const DEMO_DENYLIST_ADDRESS: &str =
+    "0:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+/// Explicit startup warning emitted when the local denylist is detected as
+/// the synthetic demo fixture and `KYT_ALLOW_DEMO_DENYLIST` is false.
+pub const SYNTHETIC_DEMO_DENYLIST_WARNING: &str =
+    "local_denylist contains synthetic demo entries — screening fails closed until a vetted production denylist is configured or KYT_ALLOW_DEMO_DENYLIST=true is explicitly set for testnet/dev";
+/// Stable client-facing reason when a synthetic demo denylist is loaded
+/// without the explicit `KYT_ALLOW_DEMO_DENYLIST` opt-in.
+pub const KYT_SYNTHETIC_DEMO_DENYLIST_CLOSED_REASON: &str =
+    "KYT local denylist is synthetic demo data (fail-closed)";
 /// Stable client-facing reason for remote KYT provider failures (API-L-06).
 pub const KYT_PROVIDER_UNAVAILABLE_CLOSED_REASON: &str =
     "KYT provider unavailable (fail-closed)";
@@ -163,6 +175,10 @@ pub struct KytConfig {
     pub timeout_ms: u64,
     /// When true, fail startup if `local_denylist` loads zero entries.
     pub require_nonempty_denylist: bool,
+    /// Explicit testnet/dev opt-in allowing the synthetic demo denylist
+    /// (`infra/kyt-denylist.example.json`) to be treated as operational.
+    /// Defaults to false so production fails closed / reports not-ready.
+    pub allow_demo_denylist: bool,
 }
 
 impl Default for KytConfig {
@@ -178,6 +194,7 @@ impl Default for KytConfig {
             cache_ttl_sec: DEFAULT_KYT_CACHE_TTL_SEC,
             timeout_ms: DEFAULT_KYT_TIMEOUT_MS,
             require_nonempty_denylist: false,
+            allow_demo_denylist: false,
         }
     }
 }
@@ -205,6 +222,7 @@ impl fmt::Debug for KytConfig {
                 "require_nonempty_denylist",
                 &self.require_nonempty_denylist,
             )
+            .field("allow_demo_denylist", &self.allow_demo_denylist)
             .finish()
     }
 }
@@ -249,6 +267,8 @@ impl KytConfig {
         let timeout_ms = parse_u64_env(env, "KYT_TIMEOUT_MS", DEFAULT_KYT_TIMEOUT_MS, 100, 120_000)?;
         let require_nonempty_denylist =
             parse_boolean_env(env, "KYT_REQUIRE_NONEMPTY_DENYLIST", false)?;
+        let allow_demo_denylist =
+            parse_boolean_env(env, "KYT_ALLOW_DEMO_DENYLIST", false)?;
 
         let config = Self {
             enabled,
@@ -261,6 +281,7 @@ impl KytConfig {
             cache_ttl_sec,
             timeout_ms,
             require_nonempty_denylist,
+            allow_demo_denylist,
         };
         config.validate()?;
         Ok(config)
@@ -474,6 +495,10 @@ pub trait KytProvider: Send + Sync {
     fn denylist_entry_count(&self) -> Option<usize> {
         None
     }
+    /// True when the loaded local denylist is the synthetic demo fixture.
+    fn is_synthetic_demo_denylist(&self) -> bool {
+        false
+    }
 }
 
 /// Reads a local denylist file with symlink, 4 MiB size and post-open fstat
@@ -568,6 +593,11 @@ enum DenylistRawEntry {
 
 struct LocalDenylistProvider {
     entries: HashMap<String, KytVerdict>,
+    synthetic_demo: bool,
+}
+
+fn is_synthetic_demo_text(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("synthetic demo")
 }
 
 impl LocalDenylistProvider {
@@ -576,16 +606,28 @@ impl LocalDenylistProvider {
         let Some(path) = path else {
             // Blank KYT_DENYLIST_PATH => empty denylist (dev/default offline
             // mode), no file access and no crash.
-            return Ok(Self { entries });
+            return Ok(Self {
+                entries,
+                synthetic_demo: false,
+            });
         };
         let bytes = read_denylist_file(path)?;
-        let parsed: DenylistFile = serde_json::from_slice(&bytes).map_err(|e| {
+        let raw_value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            CoreError::Config(format!("KYT_DENYLIST_PATH JSON is malformed: {e}"))
+        })?;
+        let notice_is_synthetic_demo = raw_value
+            .get("notice")
+            .and_then(|v| v.as_str())
+            .map(is_synthetic_demo_text)
+            .unwrap_or(false);
+        let parsed: DenylistFile = serde_json::from_value(raw_value).map_err(|e| {
             CoreError::Config(format!("KYT_DENYLIST_PATH JSON is malformed: {e}"))
         })?;
         let raw_entries = match parsed {
             DenylistFile::Wrapped { entries } => entries,
             DenylistFile::Bare(entries) => entries,
         };
+        let mut synthetic_demo = notice_is_synthetic_demo;
         if raw_entries.len() > MAX_KYT_DENYLIST_ENTRIES {
             return Err(CoreError::Config(format!(
                 "KYT_DENYLIST_PATH exceeds {MAX_KYT_DENYLIST_ENTRIES} entries"
@@ -606,6 +648,14 @@ impl LocalDenylistProvider {
                     "KYT_DENYLIST_PATH entry {idx} is not a valid Basechain (wc=0) address: {e}"
                 ))
             })?;
+            if canonical == DEMO_DENYLIST_ADDRESS
+                || raw_reason
+                    .as_deref()
+                    .map(is_synthetic_demo_text)
+                    .unwrap_or(false)
+            {
+                synthetic_demo = true;
+            }
             let risk_level = match raw_risk {
                 Some(text) => {
                     let level = parse_risk_level_value(&Value::String(text)).ok_or_else(|| {
@@ -642,7 +692,10 @@ impl LocalDenylistProvider {
                 },
             );
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            synthetic_demo,
+        })
     }
 }
 
@@ -661,6 +714,10 @@ impl KytProvider for LocalDenylistProvider {
 
     fn denylist_entry_count(&self) -> Option<usize> {
         Some(self.entries.len())
+    }
+
+    fn is_synthetic_demo_denylist(&self) -> bool {
+        self.synthetic_demo
     }
 }
 
@@ -1293,6 +1350,7 @@ impl KytGateway {
             // provider credentials; `screen_at` returns early before lookup.
             Arc::new(LocalDenylistProvider {
                 entries: HashMap::new(),
+                synthetic_demo: false,
             })
         } else {
             match config.provider {
@@ -1308,18 +1366,28 @@ impl KytGateway {
                 )?),
             }
         };
-        // API-M-04: make an empty default local denylist loudly visible and
-        // optionally fail closed at startup when operators opt in.
-        if config.enabled
-            && config.provider == KytProviderKind::LocalDenylist
-            && provider.denylist_entry_count().unwrap_or(0) == 0
-        {
-            if config.require_nonempty_denylist {
-                return Err(CoreError::Config(
-                    "KYT_PROVIDER=local_denylist has 0 entries and KYT_REQUIRE_NONEMPTY_DENYLIST=true; configure KYT_DENYLIST_PATH with at least one entry or a remote KYT_PROVIDER".to_string(),
-                ));
+        // API-M-04 / H2: make an empty or synthetic-demo local denylist loudly
+        // visible and fail closed at startup when operators opt in (default
+        // production posture KYT_REQUIRE_NONEMPTY_DENYLIST=true).
+        if config.enabled && config.provider == KytProviderKind::LocalDenylist {
+            let entry_count = provider.denylist_entry_count().unwrap_or(0);
+            let demo_blocked =
+                provider.is_synthetic_demo_denylist() && !config.allow_demo_denylist;
+            if entry_count == 0 {
+                if config.require_nonempty_denylist {
+                    return Err(CoreError::Config(
+                        "KYT_PROVIDER=local_denylist has 0 entries and KYT_REQUIRE_NONEMPTY_DENYLIST=true; configure KYT_DENYLIST_PATH with at least one entry or a remote KYT_PROVIDER".to_string(),
+                    ));
+                }
+                crate::daemon::log_warn("aegis-indexer", EMPTY_DENYLIST_WARNING);
+            } else if demo_blocked {
+                if config.require_nonempty_denylist {
+                    return Err(CoreError::Config(
+                        "KYT_DENYLIST_PATH contains synthetic demo entries and KYT_REQUIRE_NONEMPTY_DENYLIST=true; replace with a vetted production denylist or set KYT_ALLOW_DEMO_DENYLIST=true only for testnet/dev".to_string(),
+                    ));
+                }
+                crate::daemon::log_warn("aegis-indexer", SYNTHETIC_DEMO_DENYLIST_WARNING);
             }
-            crate::daemon::log_warn("aegis-indexer", EMPTY_DENYLIST_WARNING);
         }
         Ok(Self::from_validated_provider(config, provider))
     }
@@ -1356,6 +1424,7 @@ impl KytGateway {
             config,
             Arc::new(LocalDenylistProvider {
                 entries: HashMap::new(),
+                synthetic_demo: false,
             }),
         )
     }
@@ -1382,28 +1451,39 @@ impl KytGateway {
         self.provider.denylist_entry_count().unwrap_or(0)
     }
 
+    fn demo_denylist_blocked(&self) -> bool {
+        self.config.enabled
+            && self.config.provider == KytProviderKind::LocalDenylist
+            && self.provider.is_synthetic_demo_denylist()
+            && !self.config.allow_demo_denylist
+    }
+
     /// Whether KYT screening is operational (R-H3): disabled by config,
-    /// backed by a remote provider, or backed by a non-empty local denylist.
+    /// backed by a remote provider, or backed by a non-empty local denylist
+    /// that is not the synthetic demo fixture without explicit opt-in.
     pub fn is_ready(&self) -> bool {
         if !self.config.enabled {
             return true;
         }
         match self.config.provider {
-            KytProviderKind::LocalDenylist => self.denylist_entry_count() > 0,
+            KytProviderKind::LocalDenylist => {
+                self.denylist_entry_count() > 0 && !self.demo_denylist_blocked()
+            }
             KytProviderKind::Chainalysis | KytProviderKind::Trm | KytProviderKind::Custom => true,
         }
     }
 
     /// Startup warnings that operators/tests can surface or assert on.
     pub fn startup_warnings(&self) -> Vec<String> {
-        if self.config.enabled
-            && self.config.provider == KytProviderKind::LocalDenylist
-            && self.denylist_entry_count() == 0
-        {
-            vec![EMPTY_DENYLIST_WARNING.to_string()]
-        } else {
-            Vec::new()
+        if self.config.enabled && self.config.provider == KytProviderKind::LocalDenylist {
+            if self.denylist_entry_count() == 0 {
+                return vec![EMPTY_DENYLIST_WARNING.to_string()];
+            }
+            if self.demo_denylist_blocked() {
+                return vec![SYNTHETIC_DEMO_DENYLIST_WARNING.to_string()];
+            }
         }
+        Vec::new()
     }
 
     pub fn cache_len(&self) -> usize {
@@ -1564,6 +1644,22 @@ impl KytGateway {
             self.cache_insert(canonical, result.clone(), now_sec);
             return Ok(result);
         }
+        // H2: synthetic demo denylist data must never be treated as a vetted
+        // production sanctions list unless explicitly opted in for testnet/dev.
+        if self.demo_denylist_blocked() {
+            let result = KytScreenResult {
+                address: canonical.clone(),
+                allowed: false,
+                risk_level: KytRiskLevel::Unavailable,
+                categories: vec!["provider_unavailable".to_string()],
+                provider: provider_name,
+                screened_at: now_sec,
+                cached: false,
+                reason: KYT_SYNTHETIC_DEMO_DENYLIST_CLOSED_REASON.to_string(),
+            };
+            self.cache_insert(canonical, result.clone(), now_sec);
+            return Ok(result);
+        }
         let result = match self.provider.lookup(&canonical).await {
             Ok(verdict) => {
                 let allowed = self.verdict_allowed(&verdict);
@@ -1720,6 +1816,7 @@ mod tests {
         let path = write_denylist(dir, &sample_denylist());
         let config = KytConfig {
             denylist_path: Some(path),
+            allow_demo_denylist: true,
             ..KytConfig::default()
         };
         KytGateway::new(config, Arc::new(MockHttp::new(vec![]))).unwrap()
@@ -1752,6 +1849,7 @@ mod tests {
         assert_eq!(cfg.cache_ttl_sec, 300);
         assert_eq!(cfg.timeout_ms, 5000);
         assert!(!cfg.require_nonempty_denylist);
+        assert!(!cfg.allow_demo_denylist);
 
         let cfg = KytConfig::from_env(&env(&[
             ("KYT_ENABLED", "false"),
@@ -1762,6 +1860,7 @@ mod tests {
             ("KYT_CACHE_TTL_SEC", "60"),
             ("KYT_TIMEOUT_MS", "2500"),
             ("KYT_REQUIRE_NONEMPTY_DENYLIST", "true"),
+            ("KYT_ALLOW_DEMO_DENYLIST", "true"),
         ]))
         .unwrap();
         assert!(!cfg.enabled);
@@ -1771,6 +1870,7 @@ mod tests {
         assert_eq!(cfg.cache_ttl_sec, 60);
         assert_eq!(cfg.timeout_ms, 2500);
         assert!(cfg.require_nonempty_denylist);
+        assert!(cfg.allow_demo_denylist);
         assert!(KytConfig::from_env(&env(&[(
             "KYT_REQUIRE_NONEMPTY_DENYLIST",
             "maybe"
@@ -1902,6 +2002,98 @@ mod tests {
         let clear = populated.screen(CLEAN_ADDR).await.unwrap();
         assert!(clear.allowed);
         assert_eq!(clear.risk_level, KytRiskLevel::Low);
+    }
+
+    #[tokio::test]
+    async fn synthetic_demo_denylist_requires_explicit_opt_in_and_fails_closed() {
+        let dir = tempdir().unwrap();
+        let path = write_denylist(dir.path(), &sample_denylist());
+
+        // Default (no opt-in): gateway constructs but is NOT ready, screening
+        // fails closed as unavailable, and a startup warning is surfaced.
+        let gateway = KytGateway::new(
+            KytConfig {
+                denylist_path: Some(path.clone()),
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap();
+        assert!(gateway.is_enabled());
+        assert_eq!(gateway.denylist_entry_count(), 1);
+        assert!(!gateway.is_ready());
+        assert_eq!(
+            gateway.startup_warnings(),
+            vec![SYNTHETIC_DEMO_DENYLIST_WARNING.to_string()]
+        );
+        let blocked = gateway.screen(SYNTHETIC_SANCTIONED).await.unwrap();
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.risk_level, KytRiskLevel::Unavailable);
+        assert_eq!(blocked.reason, KYT_SYNTHETIC_DEMO_DENYLIST_CLOSED_REASON);
+        let clean = gateway.screen(CLEAN_ADDR).await.unwrap();
+        assert!(!clean.allowed);
+        assert_eq!(clean.risk_level, KytRiskLevel::Unavailable);
+
+        // Production strict posture fails startup instead of running with demo data.
+        let err = KytGateway::new(
+            KytConfig {
+                denylist_path: Some(path.clone()),
+                require_nonempty_denylist: true,
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("KYT_ALLOW_DEMO_DENYLIST"), "{err}");
+
+        // Explicit opt-in (testnet/dev): demo list works and reports ready.
+        let opted_in = KytGateway::new(
+            KytConfig {
+                denylist_path: Some(path),
+                allow_demo_denylist: true,
+                require_nonempty_denylist: true,
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap();
+        assert!(opted_in.is_ready());
+        assert!(opted_in.startup_warnings().is_empty());
+        let blocked = opted_in.screen(SYNTHETIC_SANCTIONED).await.unwrap();
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.risk_level, KytRiskLevel::Severe);
+
+        // Detection also triggers on the demo sentinel address alone (no notice).
+        let sentinel_only = write_denylist(
+            dir.path(),
+            &json!({ "entries": [SYNTHETIC_SANCTIONED] }).to_string(),
+        );
+        let gateway = KytGateway::new(
+            KytConfig {
+                denylist_path: Some(sentinel_only),
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap();
+        assert!(!gateway.is_ready());
+        assert!(gateway.screen(CLEAN_ADDR).await.unwrap().reason
+            == KYT_SYNTHETIC_DEMO_DENYLIST_CLOSED_REASON);
+
+        // A real non-demo denylist is unaffected.
+        let real_path = write_denylist(
+            dir.path(),
+            &json!({ "entries": [{ "address": CLEAN_ADDR, "riskLevel": "severe" }] }).to_string(),
+        );
+        let real = KytGateway::new(
+            KytConfig {
+                denylist_path: Some(real_path),
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap();
+        assert!(real.is_ready());
     }
 
     #[tokio::test]
@@ -2307,6 +2499,7 @@ mod tests {
             KytConfig {
                 denylist_path: Some(write_denylist(dir.path(), &sample_denylist())),
                 require_nonempty_denylist: true,
+                allow_demo_denylist: true,
                 ..KytConfig::default()
             },
             Arc::new(MockHttp::new(vec![])),

@@ -644,8 +644,16 @@ function spendableWalletBalance(
 }
 
 export function getAvailableActionBalance(params: {
-  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston' | 'ston'> | null;
-  position: { colTokens: number; supTokens: number; debtTokens: number } | null;
+  balances: Pick<WalletTokenBalances, 'ton' | 'usdt' | 'tston' | 'ston' | 'jettonsUnavailable'> | null;
+  position: {
+    colTokens: number;
+    /** Explicit free (not pending-withdraw) collateral tokens for capacity guards. */
+    freeColTokens?: number;
+    /** Free + pendingWdCol collateral tokens (display/HF semantics only). */
+    effectiveColTokens?: number;
+    supTokens: number;
+    debtTokens: number;
+  } | null;
   market: Pick<MarketTelemetry, 'marketId' | 'colSymbol' | 'loanSymbol' | 'lltvPct'>;
   action: string;
   colPriceUsd: number;
@@ -664,7 +672,12 @@ export function getAvailableActionBalance(params: {
   const colPriceUsd = nonNegativeNumber(p.colPriceUsd);
   const loanPriceUsd = nonNegativeNumber(p.loanPriceUsd);
   const lltvPct = nonNegativeNumber(market.lltvPct);
-  const posCol = position ? nonNegativeNumber(position.colTokens) : 0;
+  // Capacity/withdraw/emergency-exit guards must strictly use FREE collateral.
+  // Pending withdrawal shares are already earmarked on-chain and cannot be
+  // borrowed against or withdrawn again.
+  const posCol = position
+    ? nonNegativeNumber(position.freeColTokens ?? position.colTokens)
+    : 0;
   const posSup = position ? nonNegativeNumber(position.supTokens) : 0;
   const posDebt = position ? nonNegativeNumber(position.debtTokens) : 0;
   const exitIsCol = p.exitIsCol === true;

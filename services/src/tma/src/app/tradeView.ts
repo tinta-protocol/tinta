@@ -13,6 +13,8 @@ import {
   buildPosInitTx,
   buildTransaction,
   canUseOneClickWtonWrap,
+  computeAutoBorrowMaxDebtShares,
+  computeAutoShareWithdrawMinAssetsOut,
   convertAssetsToShares,
   formatUnitsDisplay,
   getDefaultPoolAddress,
@@ -108,6 +110,10 @@ import {
   type OnchainHistoryEntry,
   type OnchainNetwork,
 } from './onchainHistory';
+import {
+  PqOnchainReconciliationError,
+  reconcileKeystoreForOnchainPosition,
+} from './pqOnchainGate';
 import type { UiLang } from './i18n';
 import {
   buildPoolSeries,
@@ -1316,14 +1322,32 @@ const DEMO_OFFLINE_PRICES_USD: Readonly<Record<string, number>> = {
   STON: 0.3,
 };
 
+/** Maximum age of a client live-price snapshot accepted by HF/slippage guards. */
+export const LIVE_PRICES_MAX_AGE_SEC = 120;
+
+export function isLivePricesSnapshotFresh(
+  snapshot: LiveMarketPricesSnapshot | null | undefined,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): boolean {
+  if (!snapshot) return false;
+  const raw = (snapshot as { fetchedAtSec?: unknown }).fetchedAtSec;
+  const fetchedAtSec = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(fetchedAtSec) || fetchedAtSec <= 0) return false;
+  const ageSec = nowSec - fetchedAtSec;
+  return ageSec <= LIVE_PRICES_MAX_AGE_SEC;
+}
+
 export function resolveLiveMarketPricesUsd(
   ctx: TradeViewContext,
-  market: MarketTelemetry
+  market: MarketTelemetry,
+  nowSec: number = Math.floor(Date.now() / 1000)
 ): { colPriceUsd: number; loanPriceUsd: number } | null {
-  const colPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.colSymbol);
-  const loanPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
-  if (colPriceUsd !== null && loanPriceUsd !== null) return { colPriceUsd, loanPriceUsd };
-  if (ctx.state.mode === 'demo' && ctx.state.livePrices === null) {
+  if (isLivePricesSnapshotFresh(ctx.state.livePrices, nowSec)) {
+    const colPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.colSymbol);
+    const loanPriceUsd = resolveLiveTokenPriceUsd(ctx.state.livePrices, market.loanSymbol);
+    if (colPriceUsd !== null && loanPriceUsd !== null) return { colPriceUsd, loanPriceUsd };
+  }
+  if (ctx.state.mode === 'demo' && !isLivePricesSnapshotFresh(ctx.state.livePrices, nowSec)) {
     const demoCol = DEMO_OFFLINE_PRICES_USD[normalizeMarketTokenSymbol(market.colSymbol)];
     const demoLoan = DEMO_OFFLINE_PRICES_USD[normalizeMarketTokenSymbol(market.loanSymbol)];
     if (demoCol !== undefined && demoLoan !== undefined) {
@@ -1331,6 +1355,103 @@ export function resolveLiveMarketPricesUsd(
     }
   }
   return null;
+}
+
+export interface GuardMarketPricesResult {
+  prices: { colPriceUsd: number; loanPriceUsd: number } | null;
+  source: 'live' | 'oracle' | 'proof' | 'demo' | null;
+  error: string | null;
+}
+
+/**
+ * Fail-closed price resolution for borrow / debt-bearing withdraw HF guards:
+ *   1. fresh client live snapshot (TTL-bounded);
+ *   2. fresh indexer oracle prices from market telemetry;
+ *   3. fresh oracle dual proof sample prices;
+ *   4. demo offline preview prices (demo mode only).
+ * Returns an explicit stale/unavailable error instead of silently passing.
+ */
+export function resolveGuardMarketPricesUsd(
+  ctx: TradeViewContext,
+  market: MarketTelemetry,
+  proof?: OracleDualProof | null,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): GuardMarketPricesResult {
+  const live = resolveLiveMarketPricesUsd(ctx, market, nowSec);
+  if (live) {
+    return {
+      prices: live,
+      source: ctx.state.mode === 'demo' && !isLivePricesSnapshotFresh(ctx.state.livePrices, nowSec)
+        ? 'demo'
+        : 'live',
+      error: null,
+    };
+  }
+  let metrics: MarketMetrics | null = null;
+  if (typeof ctx.currentMetrics === 'function') {
+    try {
+      metrics = ctx.currentMetrics(market);
+    } catch {
+      metrics = null;
+    }
+  }
+  if (metrics) {
+    const freshness = resolveOracleFreshness(
+      metrics.oracleAgeSec,
+      ctx.state.mode === 'testnet' ? 'testnet' : 'mainnet'
+    );
+    const hasExplicitOraclePrice =
+      market.oraclePriceUsd !== undefined || market.pairPrice !== undefined;
+    if (
+      hasExplicitOraclePrice &&
+      freshness === 'fresh' &&
+      Number.isFinite(metrics.oracleColPriceUsd) &&
+      metrics.oracleColPriceUsd > 0 &&
+      Number.isFinite(metrics.oracleLoanPriceUsd) &&
+      metrics.oracleLoanPriceUsd > 0
+    ) {
+      return {
+        prices: {
+          colPriceUsd: metrics.oracleColPriceUsd,
+          loanPriceUsd: metrics.oracleLoanPriceUsd,
+        },
+        source: 'oracle',
+        error: null,
+      };
+    }
+  }
+  if (proof) {
+    const sampleTs = Number(proof.sampleTs);
+    const proofAgeSec = nowSec - sampleTs;
+    const colPriceUsd = Number(proof.colPriceWad) / 1e18;
+    const loanPriceUsd = Number(proof.loanPriceWad) / 1e18;
+    if (
+      Number.isFinite(sampleTs) &&
+      proofAgeSec <= ORACLE_PROOF_MAX_AGE_SEC &&
+      Number.isFinite(colPriceUsd) &&
+      colPriceUsd > 0 &&
+      Number.isFinite(loanPriceUsd) &&
+      loanPriceUsd > 0
+    ) {
+      return {
+        prices: { colPriceUsd, loanPriceUsd },
+        source: 'proof',
+        error: null,
+      };
+    }
+  }
+  return {
+    prices: null,
+    source: null,
+    error: ctx.tr(
+      `Цены недоступны или устарели (live snapshot > ${LIVE_PRICES_MAX_AGE_SEC}с и свежие oracle-цены отсутствуют) — обновите цены перед подписанием.`,
+      `Prices are unavailable or stale (live snapshot > ${LIVE_PRICES_MAX_AGE_SEC}s and no fresh oracle prices) — refresh prices before signing.`
+    ),
+  };
+}
+
+function isNativeWalletTokenSymbol(symbol: string): boolean {
+  return normalizeMarketTokenSymbol(symbol) === 'TON';
 }
 
 function refundAmountsForMarket(
@@ -1395,7 +1516,12 @@ export function normalizeActionForCurrentMarket(ctx: TradeViewContext): void {
 }
 
 interface PositionHumanAmounts {
+  /** Strictly free collateral tokens (excludes pending withdrawal shares). */
   colTokens: number;
+  /** free + pendingWdCol, used only for HF/display semantics. */
+  effectiveColTokens: number;
+  /** Alias of colTokens for callers that want to be explicit. */
+  freeColTokens: number;
   supTokens: number;
   debtTokens: number;
 }
@@ -1422,7 +1548,15 @@ function positionHumanAmounts(
   market: MarketTelemetry,
   record: UserPositionRecord | null
 ): PositionHumanAmounts {
-  if (!record) return { colTokens: 0, supTokens: 0, debtTokens: 0 };
+  if (!record) {
+    return {
+      colTokens: 0,
+      effectiveColTokens: 0,
+      freeColTokens: 0,
+      supTokens: 0,
+      debtTokens: 0,
+    };
+  }
   const colDecimals = marketColDecimals(market);
   const loanDecimals = marketLoanDecimals(market);
   const totals = resolveColPoolTotals(market);
@@ -1436,8 +1570,11 @@ function positionHumanAmounts(
     cTotal: totals.cTotal,
     cShares: totals.cShares,
   });
+  const effectiveColTokens = freeColTokens + pendingColTokens;
   return {
-    colTokens: freeColTokens + pendingColTokens,
+    colTokens: freeColTokens,
+    freeColTokens,
+    effectiveColTokens,
     supTokens: unitsToNumber(
       parseIndexedUnits(record.supAmount, loanDecimals),
       loanDecimals
@@ -1459,7 +1596,7 @@ function computePositionMetrics(
   return {
     amounts,
     metrics: computeLiquidationMetrics({
-      colTokens: amounts.colTokens,
+      colTokens: amounts.effectiveColTokens,
       debtLoanTokens: amounts.debtTokens,
       lltvPct: market.lltvPct,
       colPriceUsd: livePrices.colPriceUsd,
@@ -1634,13 +1771,15 @@ export function orderPresetBaseUnits(
   const action = ctx.state.action;
   if (!ctx.walletAddressRaw()) return null;
   const snapshot = buildUiSnapshot(ctx, market);
-  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
+  const guardPrices = resolveGuardMarketPricesUsd(ctx, market).prices;
   const amounts = positionHumanAmounts(market, snapshot.record);
   const available = getAvailableActionBalance({
     balances: presetWalletBalances(ctx),
     position: snapshot.record
       ? {
           colTokens: amounts.colTokens,
+          freeColTokens: amounts.colTokens,
+          effectiveColTokens: amounts.effectiveColTokens,
           supTokens: amounts.supTokens,
           debtTokens: amounts.debtTokens,
         }
@@ -1648,8 +1787,8 @@ export function orderPresetBaseUnits(
     market,
     action,
     exitIsCol: ctx.state.exitIsCol,
-    colPriceUsd: livePrices?.colPriceUsd ?? 0,
-    loanPriceUsd: livePrices?.loanPriceUsd ?? 0,
+    colPriceUsd: guardPrices?.colPriceUsd ?? 0,
+    loanPriceUsd: guardPrices?.loanPriceUsd ?? 0,
   });
   if (!Number.isFinite(available.amount) || !(available.amount > 0)) return null;
   const decimals = presetDecimalsFor(ctx, market, action);
@@ -1688,7 +1827,7 @@ function computePreviewOrderMath(
   market: MarketTelemetry,
   snapshot: UiSnapshot
 ): PreviewOrderMath {
-  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
+  const livePrices = resolveGuardMarketPricesUsd(ctx, market).prices;
   const connected = ctx.walletAddressRaw() !== null;
   const decimals = actionDecimals(ctx, market);
   const parsed = parseDecimalUnits(ctx.state.amountInput, decimals);
@@ -1707,7 +1846,7 @@ function computePreviewOrderMath(
     };
   }
   const base = positionHumanAmounts(market, snapshot.record);
-  let colTokens = base.colTokens;
+  let colTokens = base.effectiveColTokens;
   let debtTokens = base.debtTokens;
   if (hasAmount) {
     switch (ctx.state.action) {
@@ -1728,7 +1867,7 @@ function computePreviewOrderMath(
     }
   }
   const currentMetrics = computeLiquidationMetrics({
-    colTokens: base.colTokens,
+    colTokens: base.effectiveColTokens,
     debtLoanTokens: base.debtTokens,
     lltvPct: market.lltvPct,
     colPriceUsd: livePrices.colPriceUsd,
@@ -1809,38 +1948,51 @@ export function evaluateUnsafeActionGuard(
   if (action !== 'borrow' && action !== 'withdraw_col') return null;
   if (!ctx.walletAddressRaw()) return null;
   const snap = snapshot ?? buildUiSnapshot(ctx, market);
-  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
   const amounts = positionHumanAmounts(market, snap.record);
   const decimals = actionDecimals(ctx, market);
   const parsed = parseDecimalUnits(ctx.state.amountInput, decimals);
   const amountHuman = parsed !== null && parsed > 0n ? unitsToNumber(parsed, decimals) : 0;
+  const needsPriceGuard =
+    action === 'borrow' || (action === 'withdraw_col' && amounts.debtTokens > 0);
+  const priceResult = needsPriceGuard
+    ? resolveGuardMarketPricesUsd(ctx, market)
+    : { prices: null, source: null, error: null };
+  const prices = priceResult.prices;
   let unsafe = false;
+  let stalePriceMessage: string | null = null;
+  // Free collateral only: pending withdrawal shares are already earmarked.
   if (amounts.colTokens <= 0) {
     unsafe = true;
-  } else if (action === 'borrow') {
-    if (livePrices) {
-      const projectedDebt = amounts.debtTokens + amountHuman;
-      const metrics = computeLiquidationMetrics({
-        colTokens: amounts.colTokens,
-        debtLoanTokens: projectedDebt,
-        lltvPct: market.lltvPct,
-        colPriceUsd: livePrices.colPriceUsd,
-        loanPriceUsd: livePrices.loanPriceUsd,
-      });
-      if (Number.isFinite(metrics.healthFactor) && metrics.healthFactor < 1.05) {
-        unsafe = true;
-      }
+  } else if (needsPriceGuard && !prices) {
+    unsafe = true;
+    stalePriceMessage =
+      priceResult.error ??
+      ctx.tr(
+        'Цены недоступны или устарели — обновите цены перед операцией',
+        'Prices are unavailable or stale — refresh prices before continuing'
+      );
+  } else if (action === 'borrow' && prices) {
+    const projectedDebt = amounts.debtTokens + amountHuman;
+    const metrics = computeLiquidationMetrics({
+      colTokens: amounts.colTokens,
+      debtLoanTokens: projectedDebt,
+      lltvPct: market.lltvPct,
+      colPriceUsd: prices.colPriceUsd,
+      loanPriceUsd: prices.loanPriceUsd,
+    });
+    if (Number.isFinite(metrics.healthFactor) && metrics.healthFactor < 1.05) {
+      unsafe = true;
     }
   } else {
     if (amounts.colTokens - amountHuman < 0) {
       unsafe = true;
-    } else if (livePrices) {
+    } else if (needsPriceGuard && prices) {
       const metrics = computeLiquidationMetrics({
         colTokens: Math.max(0, amounts.colTokens - amountHuman),
         debtLoanTokens: amounts.debtTokens,
         lltvPct: market.lltvPct,
-        colPriceUsd: livePrices.colPriceUsd,
-        loanPriceUsd: livePrices.loanPriceUsd,
+        colPriceUsd: prices.colPriceUsd,
+        loanPriceUsd: prices.loanPriceUsd,
       });
       if (Number.isFinite(metrics.healthFactor) && metrics.healthFactor < 1.05) {
         unsafe = true;
@@ -1849,12 +2001,13 @@ export function evaluateUnsafeActionGuard(
   }
   if (!unsafe) return null;
   const message =
-    action === 'borrow'
+    stalePriceMessage ??
+    (action === 'borrow'
       ? ctx.tr('Недостаточно залога для займа', 'Insufficient collateral for borrow')
       : ctx.tr(
           'Недостаточно залога: фактор здоровья упадёт ниже 1.05',
           'Insufficient collateral: health factor would fall below 1.05'
-        );
+        ));
   const collateralSymbol = displayTokenSymbol(market.colSymbol);
   const buttonLabel = ctx.tr(
     `Добавить залог (${collateralSymbol})`,
@@ -2321,9 +2474,13 @@ export async function prepareBuildParams(
         ),
       };
     }
-    maxDebtShares = guard;
+    maxDebtShares =
+      guard > 0n
+        ? guard
+        : computeAutoBorrowMaxDebtShares(amount, market);
   } else if (isShareAction(action)) {
     const guardRaw = ctx.state.guardInput.trim();
+    let explicitGuard = 0n;
     if (guardRaw !== '') {
       const guard = parseDecimalUnits(guardRaw, decimals);
       if (guard === null) {
@@ -2334,7 +2491,15 @@ export async function prepareBuildParams(
           ),
         };
       }
-      minAssetsOut = guard;
+      explicitGuard = guard;
+    }
+    if (explicitGuard > 0n) {
+      minAssetsOut = explicitGuard;
+    } else if (shares !== undefined && shares > 0n) {
+      const isColSide =
+        action === 'withdraw_col' ||
+        (action === 'emergency_exit' && ctx.state.exitIsCol);
+      minAssetsOut = computeAutoShareWithdrawMinAssetsOut(shares, market, isColSide);
     }
   }
 
@@ -2358,6 +2523,25 @@ export async function prepareBuildParams(
     nowSec
   );
   if (proofFreshnessError) return { error: proofFreshnessError };
+
+  // H2: borrow and debt-bearing withdraw_col fail closed if neither fresh live
+  // prices nor fresh indexer oracle prices are available (stale live snapshot
+  // is rejected by resolveGuardMarketPricesUsd's TTL).
+  const priceDependent =
+    action === 'borrow' || (action === 'withdraw_col' && hasDebt);
+  const priceGuardResult = priceDependent
+    ? resolveGuardMarketPricesUsd(ctx, market, proof, nowSec)
+    : null;
+  if (priceDependent && (!priceGuardResult || !priceGuardResult.prices)) {
+    return {
+      error:
+        priceGuardResult?.error ??
+        ctx.tr(
+          'Цены недоступны или устарели — обновите цены перед подписанием',
+          'Prices are unavailable or stale — refresh prices before signing'
+        ),
+    };
+  }
 
   let userPositionRaw =
     ctx.state.userPositionAddressInput.trim() ||
@@ -2390,6 +2574,12 @@ export async function prepareBuildParams(
     liveMode: ctx.state.mode !== 'demo',
     nowSec,
     exitIsCol: ctx.state.exitIsCol,
+    ...(priceDependent
+      ? {
+          pricesFresh: Boolean(priceGuardResult?.prices),
+          priceGuardError: priceGuardResult?.error ?? null,
+        }
+      : {}),
     market,
   });
   if (preSignError) return { error: preSignError };
@@ -2743,13 +2933,15 @@ function ticketAvailableBalanceInfo(
       clickable: false,
     };
   }
-  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
+  const livePrices = resolveGuardMarketPricesUsd(ctx, market).prices;
   const amounts = positionHumanAmounts(market, snapshot.record);
   const balances = presetWalletBalances(ctx);
   const available = getAvailableActionBalance({
     balances,
     position: {
       colTokens: amounts.colTokens,
+      freeColTokens: amounts.colTokens,
+      effectiveColTokens: amounts.effectiveColTokens,
       supTokens: amounts.supTokens,
       debtTokens: amounts.debtTokens,
     },
@@ -2796,6 +2988,14 @@ function ticketAvailableBalanceInfo(
   if (needsWalletBalance && balances === null) {
     return { label, value: '—', clickable: false };
   }
+  if (
+    needsWalletBalance &&
+    balances &&
+    balances.jettonsUnavailable &&
+    !isNativeWalletTokenSymbol(symbol)
+  ) {
+    return { label, value: '—', clickable: false };
+  }
   if (action === 'borrow' && livePrices === null) {
     return { label, value: '—', clickable: false };
   }
@@ -2824,16 +3024,38 @@ export function checkAmountAgainstAvailableBalance(
   if (parsed === null || parsed <= 0n) return ok;
   const entered = unitsToNumber(parsed, decimals);
   if (!Number.isFinite(entered) || entered <= 0) return ok;
-  const livePrices = resolveLiveMarketPricesUsd(ctx, market);
   const balances = presetWalletBalances(ctx);
   const needsWalletBalance =
     action === 'supply' || action === 'deposit_col' || action === 'repay' || action === 'wton_wrap';
-  if (needsWalletBalance && (balances === null || balances === undefined)) return ok;
-  if (action === 'borrow' && livePrices === null) return ok;
+  if (needsWalletBalance) {
+    if (balances === null || balances === undefined) return ok;
+    const walletSymbol = actionSymbol(ctx, market);
+    if (balances.jettonsUnavailable && !isNativeWalletTokenSymbol(walletSymbol)) return ok;
+  }
   const record =
     typeof ctx.resolveActivePositionRecord === 'function'
       ? ctx.resolveActivePositionRecord(market.marketId)
       : null;
+  const hasDebt = record ? positionHasDebt(record, marketLoanDecimals(market)) : false;
+  const needsPriceGuard =
+    action === 'borrow' || (action === 'withdraw_col' && hasDebt);
+  let guardPrices: { colPriceUsd: number; loanPriceUsd: number } | null = null;
+  if (needsPriceGuard) {
+    const priceResult = resolveGuardMarketPricesUsd(ctx, market);
+    if (!priceResult.prices) {
+      return {
+        insufficient: true,
+        message:
+          priceResult.error ??
+          ctx.tr(
+            'Цены недоступны или устарели — обновите цены перед подписанием',
+            'Prices are unavailable or stale — refresh prices before signing'
+          ),
+        availableText: null,
+      };
+    }
+    guardPrices = priceResult.prices;
+  }
   const needsPositionCapacity =
     action === 'borrow' ||
     action === 'withdraw_col' ||
@@ -2846,27 +3068,21 @@ export function checkAmountAgainstAvailableBalance(
   ) {
     return ok;
   }
-  if (
-    action === 'withdraw_col' &&
-    record &&
-    positionHasDebt(record, marketLoanDecimals(market)) &&
-    livePrices === null
-  ) {
-    return ok;
-  }
   const amounts = positionHumanAmounts(market, record);
   const available = getAvailableActionBalance({
     balances: balances ?? null,
     position: {
       colTokens: amounts.colTokens,
+      freeColTokens: amounts.colTokens,
+      effectiveColTokens: amounts.effectiveColTokens,
       supTokens: amounts.supTokens,
       debtTokens: amounts.debtTokens,
     },
     market,
     action,
     exitIsCol: ctx.state.exitIsCol,
-    colPriceUsd: livePrices?.colPriceUsd ?? 0,
-    loanPriceUsd: livePrices?.loanPriceUsd ?? 0,
+    colPriceUsd: guardPrices?.colPriceUsd ?? 0,
+    loanPriceUsd: guardPrices?.loanPriceUsd ?? 0,
   });
   if (!Number.isFinite(available.amount)) return ok;
   const availableSafe = Math.max(0, available.amount);
@@ -7905,13 +8121,10 @@ async function handleSignAndBuild(): Promise<void> {
     return;
   }
   const slot = state.selectedSlot;
-  const height = keystore.public.height;
-  const capacity = 1 << (height - 2);
-  const slotInfo = keystore.public.slots[slot];
-  if (!slotInfo || slotInfo.next_leaf >= capacity) {
+  if (keystoreVault && !keystoreVault.isBackupConfirmed(keystore)) {
     state.signError = tr(
-      `Слот устройства ${slot} исчерпан; выберите другой слот или ротируйте ключ.`,
-      `Device slot ${slot} is exhausted; rotate or choose another slot.`
+      'Сначала сохраните резервную копию Quantum Key и подтвердите её в окне бэкапа — подпись заблокирована до подтверждения.',
+      'Back up your Quantum Key recovery kit and confirm it in the backup gate before signing.'
     );
     render();
     return;
@@ -7969,6 +8182,62 @@ async function handleSignAndBuild(): Promise<void> {
           state.signError = liveBalanceCheck.message;
           return;
         }
+        const keyVault = keystoreVault;
+        let workingKeystore = keystore;
+        if (state.mode !== 'demo') {
+          if (!keyVault) {
+            const vaultErr = tr(
+              'Хранилище ключей недоступно — невозможно сверить PQ-слоты с цепочкой.',
+              'Persistent keystore vault is unavailable — cannot reconcile PQ slots with the chain.'
+            );
+            state.built = null;
+            state.buildError = vaultErr;
+            state.signError = vaultErr;
+            return;
+          }
+          try {
+            const reconciled = await reconcileKeystoreForOnchainPosition({
+              vault: keyVault,
+              expectedKeystore: workingKeystore,
+              passphrase,
+              mode: state.mode,
+              positionAddress: resolveEffectiveUserPositionAddress(tradeCtx(), market),
+            });
+            workingKeystore = reconciled.keystore;
+            if (reconciled.updated) {
+              state.unlockedKeystore = reconciled.keystore;
+              syncLeafTrackerFromKeystore(reconciled.keystore);
+            }
+          } catch (err) {
+            const msg = humanizePreSignError(
+              tradeCtx(),
+              errorMessage(
+                err,
+                tr(
+                  'Не удалось сверить PQ-слоты с ончейн-состоянием',
+                  'Failed to reconcile PQ slots with on-chain state'
+                )
+              )
+            );
+            state.built = null;
+            state.buildError = msg;
+            state.signError = msg;
+            return;
+          }
+        }
+        const height = workingKeystore.public.height;
+        const capacity = 1 << (height - 2);
+        const slotInfo = workingKeystore.public.slots[slot];
+        if (!slotInfo || slotInfo.next_leaf >= capacity) {
+          const slotErr = tr(
+            `Слот устройства ${slot} исчерпан; выберите другой слот или ротируйте ключ.`,
+            `Device slot ${slot} is exhausted; rotate or choose another slot.`
+          );
+          state.built = null;
+          state.buildError = slotErr;
+          state.signError = slotErr;
+          return;
+        }
         const leafIdx = slot * capacity + slotInfo.next_leaf;
         const validUntil = Math.floor(Date.now() / 1000) + 600;
         const opId =
@@ -8019,7 +8288,7 @@ async function handleSignAndBuild(): Promise<void> {
         try {
           preview = buildTransaction({
             ...prepared.params,
-            signatureHeight: keystore.public.height,
+            signatureHeight: workingKeystore.public.height,
           });
         } catch (err) {
           state.buildError = humanizePreSignError(
@@ -8074,11 +8343,10 @@ async function handleSignAndBuild(): Promise<void> {
         const payloadHash = preview.pqMessage.payloadHash;
         const started = nowMs();
         try {
-          const keyVault = keystoreVault;
           if (!keyVault) throw new Error('Persistent keystore vault is unavailable');
           const result = await signWithAegisPqKeystoreFromVault({
             vault: keyVault,
-            expectedKeystore: keystore,
+            expectedKeystore: workingKeystore,
             passphrase,
             slot,
             validUntil,
@@ -8127,7 +8395,7 @@ async function handleSignAndBuild(): Promise<void> {
           const signedParams = {
             ...prepared.params,
             preview: false,
-            signatureHeight: keystore.public.height,
+            signatureHeight: workingKeystore.public.height,
             signature: result.signature as WotsSignatureInput,
             leafIdx: result.reservation.leafIdx,
             validUntil,
@@ -8623,7 +8891,7 @@ async function handleTonConnectSend(): Promise<void> {
             opId,
             leafIdx: previewLeafIdx(),
             validUntil,
-            preview: false,
+            preview: true,
           });
           if (!draftStillMatches(snapshot, 'both')) return;
           if (!prepared.params || prepared.error) {
@@ -8660,6 +8928,14 @@ async function handleTonConnectSend(): Promise<void> {
             );
             return;
           }
+        }
+        if (built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+          state.built = null;
+          state.signError = tr(
+            'Черновик транзакции собран для другого кошелька — пересоберите его перед отправкой.',
+            'This transaction draft was built for a different wallet — rebuild it before sending.'
+          );
+          return;
         }
         if (isJettonAction(built.action) && !built.userJettonWalletAddress) {
           state.signError =

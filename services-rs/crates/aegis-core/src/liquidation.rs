@@ -478,6 +478,32 @@ pub struct ScannedOpportunity {
     pub min_seize_recommended: u128,
 }
 
+/// Default slippage tolerance (basis points) for the recommended `minSeize`
+/// liquidation guard. Non-zombie liquidations protect the liquidator against
+/// collateral seizure slippage while still allowing 1.5% price movement.
+pub const DEFAULT_MIN_SEIZE_SLIPPAGE_BPS: u32 = 150;
+
+/// Computes the recommended `minSeize` guard for a liquidation:
+/// - zombie liquidations MUST send `minSeize == 0` to hit the contract's
+///   zero-asset collateral debt branch;
+/// - non-zombie liquidations use `expected_seize * (10_000 - slippage_bps) /
+///   10_000` (floor division), with a minimum of `1` whenever `expected_seize > 0`.
+pub fn recommended_min_seize(
+    expected_seize: u128,
+    is_zombie: bool,
+    slippage_bps: u32,
+) -> u128 {
+    if is_zombie || expected_seize == 0 {
+        return 0;
+    }
+    let bps = u128::from(slippage_bps.min(10_000));
+    let factor = 10_000u128.saturating_sub(bps);
+    let reduced = (expected_seize / 10_000)
+        .saturating_mul(factor)
+        .saturating_add(((expected_seize % 10_000).saturating_mul(factor)) / 10_000);
+    reduced.max(1)
+}
+
 /// H-8 corrected scanner using effective collateral shares, zombie debt branch
 /// and actual-collateral seizure caps.
 pub fn scan_position(
@@ -515,6 +541,11 @@ pub fn scan_position(
         debt_amount,
         0,
     )?;
+    let min_seize_recommended = recommended_min_seize(
+        sim.seize_amt,
+        sim.is_zombie,
+        DEFAULT_MIN_SEIZE_SLIPPAGE_BPS,
+    );
     Ok(ScannedOpportunity {
         market_id: market.market_id,
         market_name: market.name.clone(),
@@ -544,7 +575,7 @@ pub fn scan_position(
         bad_debt_shares: sim.bad_debt_shares,
         refund_amount: sim.refund_amt,
         expected_profit_usd_wad: sim.expected_profit_usd_wad,
-        min_seize_recommended: 0,
+        min_seize_recommended,
     })
 }
 
@@ -817,5 +848,61 @@ mod tests {
         )
         .is_err());
         assert!(scan_position(&market, &pool, &pos, &feed(0, 0), &loan, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn recommended_min_seize_scales_with_expected_seize_and_keeps_zombie_zero() {
+        // Zombie liquidations must send minSeize == 0 and are never recommended > 0.
+        assert_eq!(recommended_min_seize(0, true, 150), 0);
+        assert_eq!(recommended_min_seize(1_000_000, true, 150), 0);
+        // Non-zombie uses (10_000 - bps) / 10_000 floor, minimum 1.
+        assert_eq!(recommended_min_seize(1_000_000, false, 150), 985_000);
+        assert_eq!(recommended_min_seize(1_000_000, false, 100), 990_000);
+        assert_eq!(recommended_min_seize(1_000_000, false, 200), 980_000);
+        assert_eq!(recommended_min_seize(1, false, 200), 1);
+        assert_eq!(recommended_min_seize(100, false, 10_000), 1);
+        assert_eq!(recommended_min_seize(0, false, 150), 0);
+        // Extreme u128 values do not overflow.
+        assert_eq!(
+            recommended_min_seize(u128::MAX, false, 0),
+            u128::MAX
+        );
+    }
+
+    #[test]
+    fn scanner_recommends_positive_min_seize_for_non_zombie() {
+        let market = test_market();
+        let pool = test_pool(1_000_000_000, 1_000_000_000, 1_000_000_000, 1_000_000_000);
+        let pos = PositionSnapshot {
+            market_id: 0,
+            owner: "0:05".to_string(),
+            col_shares: 1_000,
+            sup_shares: 0,
+            debt_shares: 900,
+            pending_wd_col: 0,
+            pending_wd_sup: 0,
+        };
+        let scan = scan_position(
+            &market,
+            &pool,
+            &pos,
+            &feed(0, WAD),
+            &feed(1, WAD),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(scan.is_liquidatable);
+        assert!(!scan.is_zombie);
+        assert!(scan.seize_amount_col_units > 0);
+        assert!(scan.min_seize_recommended > 0);
+        assert!(scan.min_seize_recommended < scan.seize_amount_col_units);
+        assert_eq!(
+            scan.min_seize_recommended,
+            recommended_min_seize(
+                scan.seize_amount_col_units,
+                false,
+                DEFAULT_MIN_SEIZE_SLIPPAGE_BPS
+            )
+        );
     }
 }

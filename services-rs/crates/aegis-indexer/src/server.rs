@@ -25,7 +25,8 @@ use url::Url;
 
 use aegis_core::address::canonicalize_basechain;
 use aegis_core::error::{CoreError, CoreResult};
-use aegis_core::kyt::KytGateway;
+use aegis_core::kyt::{KytFailMode, KytGateway};
+use aegis_core::oracle::sources::system_now_sec;
 use aegis_ohlcv::Timeframe;
 
 use crate::ohlcv::OhlcvRuntime;
@@ -343,6 +344,8 @@ pub struct IndexerServerState {
     pub oracle_proofs: Arc<RwLock<std::collections::BTreeMap<u16, OracleProofTelemetry>>>,
     pub ticks_completed: Arc<AtomicU64>,
     pub ready: Arc<AtomicBool>,
+    pub epoch_max_age_sec: u64,
+    pub require_fresh_oracle: bool,
     pub ohlcv: Option<Arc<OhlcvRuntime>>,
 }
 
@@ -370,6 +373,8 @@ impl IndexerServerState {
             // shared counters starting at 0 / ready=false (SIM-H6).
             ticks_completed: Arc::new(AtomicU64::new(1)),
             ready: Arc::new(AtomicBool::new(true)),
+            epoch_max_age_sec: 120,
+            require_fresh_oracle: false,
             ohlcv: None,
         }
     }
@@ -392,6 +397,17 @@ impl IndexerServerState {
     pub fn with_live_health(mut self, ticks: Arc<AtomicU64>, ready: Arc<AtomicBool>) -> Self {
         self.ticks_completed = ticks;
         self.ready = ready;
+        self
+    }
+
+    /// Configures oracle-freshness telemetry/degradation policy for `/health`.
+    pub fn with_health_policy(
+        mut self,
+        epoch_max_age_sec: u64,
+        require_fresh_oracle: bool,
+    ) -> Self {
+        self.epoch_max_age_sec = epoch_max_age_sec.max(1);
+        self.require_fresh_oracle = require_fresh_oracle;
         self
     }
 
@@ -733,9 +749,44 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
         )
     };
     let ticks_completed = app.ticks_completed.load(Ordering::SeqCst);
-    let ready = app.ready.load(Ordering::SeqCst) && ticks_completed > 0;
-    // API-H-01: readiness endpoint returns 503 until a tick completes so
-    // Docker/LB readiness probes fail while degraded; `/livez` stays 200.
+    let base_ready = app.ready.load(Ordering::SeqCst) && ticks_completed > 0;
+    let now_ts = system_now_sec();
+    let oracle_age_sec = if epoch_ts == 0 {
+        None
+    } else {
+        Some(now_ts.saturating_sub(epoch_ts))
+    };
+    let oracle_fresh = oracle_age_sec
+        .map(|age| age <= app.epoch_max_age_sec)
+        .unwrap_or(false);
+    let kyt_enabled = app.kyt.is_enabled();
+    let kyt_ready = app.kyt.is_ready();
+    let kyt_fail_closed = app.kyt.config().fail_mode == KytFailMode::Closed;
+    let kyt_gates_readiness = kyt_enabled && kyt_fail_closed && !kyt_ready;
+    let oracle_gates_readiness = app.require_fresh_oracle && !oracle_fresh;
+    let ready = base_ready && !kyt_gates_readiness && !oracle_gates_readiness;
+
+    let mut degraded_reasons: Vec<&str> = Vec::new();
+    if !app.ready.load(Ordering::SeqCst) {
+        degraded_reasons.push("not_ready");
+    }
+    if ticks_completed == 0 {
+        degraded_reasons.push("ticks_not_completed");
+    }
+    if kyt_enabled && !kyt_ready {
+        degraded_reasons.push("kyt_not_ready");
+    }
+    if !oracle_fresh {
+        degraded_reasons.push(if epoch_ts == 0 {
+            "oracle_missing"
+        } else {
+            "oracle_stale"
+        });
+    }
+    let degraded = !degraded_reasons.is_empty();
+    // API-H-01: readiness endpoint returns 503 until a tick completes (and
+    // while required KYT/oracle readiness gates fail) so Docker/LB readiness
+    // probes fail while degraded; `/livez` stays 200.
     let status = if ready {
         StatusCode::OK
     } else {
@@ -746,6 +797,10 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
         json!({
             "status": if ready { "ok" } else { "degraded" },
             "ready": ready,
+            "degraded": degraded,
+            "degradedReasons": degraded_reasons,
+            "oracleFresh": oracle_fresh,
+            "oracleAgeSec": oracle_age_sec,
             "ticksCompleted": ticks_completed,
             "uptimeSec": app.metrics.uptime_sec(),
             "pqTlsRecommended": "X25519MLKEM768",
@@ -753,10 +808,10 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
             "epochId": epoch_id,
             "epochTs": epoch_ts,
             "epochRootHex": epoch_root_hex,
-            "kytEnabled": app.kyt.is_enabled(),
+            "kytEnabled": kyt_enabled,
             "kytProvider": app.kyt.provider_name(),
             "kytDenylistEntries": app.kyt.denylist_entry_count(),
-            "kytReady": app.kyt.is_ready()
+            "kytReady": kyt_ready
         }),
     )
 }
@@ -1748,6 +1803,34 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
 
+    struct ReadyLocalDenylistProvider;
+
+    #[async_trait::async_trait]
+    impl aegis_core::kyt::KytProvider for ReadyLocalDenylistProvider {
+        fn kind(&self) -> aegis_core::kyt::KytProviderKind {
+            aegis_core::kyt::KytProviderKind::LocalDenylist
+        }
+        async fn lookup(
+            &self,
+            _canonical_address: &str,
+        ) -> CoreResult<aegis_core::kyt::KytVerdict> {
+            Ok(aegis_core::kyt::KytVerdict::clear("test clear"))
+        }
+        fn denylist_entry_count(&self) -> Option<usize> {
+            Some(1)
+        }
+    }
+
+    fn ready_kyt_gateway() -> Arc<KytGateway> {
+        Arc::new(
+            KytGateway::from_provider(
+                aegis_core::kyt::KytConfig::default(),
+                Arc::new(ReadyLocalDenylistProvider),
+            )
+            .unwrap(),
+        )
+    }
+
     fn test_app(cors: Vec<&str>, burst: f64, max_ips: usize) -> (Router, Arc<IndexerServerState>) {
         let mut state = create_default_indexer_state(1_700_000_000);
         let zero = "0:0000000000000000000000000000000000000000000000000000000000000000";
@@ -1763,14 +1846,10 @@ mod tests {
         let shared = Arc::new(RwLock::new(state));
         let cors = Arc::new(CorsConfig::new(cors, true).unwrap());
         let limiter = Arc::new(RateLimiter::new(1.0, burst, max_ips).unwrap());
-        let app_state = Arc::new(IndexerServerState::new(
-            shared,
-            cors,
-            limiter,
-            true,
-            1,
-            MAX_URL_LENGTH,
-        ));
+        let app_state = Arc::new(
+            IndexerServerState::new(shared, cors, limiter, true, 1, MAX_URL_LENGTH)
+                .with_kyt(ready_kyt_gateway()),
+        );
         (build_router(app_state.clone()), app_state)
     }
 
@@ -2146,6 +2225,8 @@ mod tests {
             oracle_proofs: state.oracle_proofs.clone(),
             ticks_completed: state.ticks_completed.clone(),
             ready: state.ready.clone(),
+            epoch_max_age_sec: state.epoch_max_age_sec,
+            require_fresh_oracle: state.require_fresh_oracle,
             ohlcv: state.ohlcv.clone(),
         });
         (build_router(new_state.clone()), new_state)
@@ -2470,6 +2551,7 @@ mod tests {
             KytGateway::new(
                 KytConfig {
                     denylist_path: Some(denylist),
+                    allow_demo_denylist: true,
                     ..KytConfig::default()
                 },
                 Arc::new(UreqHttpTransport),
@@ -2869,9 +2951,16 @@ mod tests {
         assert_eq!(body["ready"], true);
         assert_eq!(body["kytEnabled"], true);
         assert_eq!(body["kytProvider"], "local_denylist");
-        assert_eq!(body["kytDenylistEntries"], 0);
-        // Offline empty local denylist is operable but not screening-ready (R-H3).
-        assert_eq!(body["kytReady"], false);
+        assert_eq!(body["kytDenylistEntries"], 1);
+        assert_eq!(body["kytReady"], true);
+        assert_eq!(body["oracleFresh"], false); // fixture epoch is old vs wall clock
+        assert!(body["oracleAgeSec"].as_u64().is_some());
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "oracle_stale"));
 
         // Cold/degraded: /health returns 503 with the full degraded JSON body.
         state.ticks_completed.store(0, Ordering::SeqCst);
@@ -2899,6 +2988,18 @@ mod tests {
         assert_eq!(body["epochRootHex"].as_str().unwrap().len(), 64);
         assert_eq!(body["kytEnabled"], true);
         assert_eq!(body["kytProvider"], "local_denylist");
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "not_ready"));
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "ticks_not_completed"));
 
         // Liveness stays 200 in degraded state, GET and HEAD.
         let (status, body) = get_json(&app, "/livez").await;
@@ -3117,11 +3218,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_surfaces_oracle_freshness_kyt_readiness_and_strict_oracle_gate() {
+        use aegis_core::http::UreqHttpTransport;
+        use aegis_core::kyt::{KytConfig, KytFailMode, KytGateway};
+
+        async fn health_for(
+            epoch_ts: u64,
+            kyt: Arc<KytGateway>,
+            require_fresh_oracle: bool,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut state = create_default_indexer_state(1_700_000_000);
+            state.epoch_ts = epoch_ts;
+            let shared = Arc::new(RwLock::new(state));
+            let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+            let limiter = Arc::new(RateLimiter::new(1.0, 100.0, 100).unwrap());
+            let app_state = Arc::new(
+                IndexerServerState::new(shared, cors, limiter, true, 1, MAX_URL_LENGTH)
+                    .with_kyt(kyt)
+                    .with_health_policy(120, require_fresh_oracle),
+            );
+            get_json(&build_router(app_state), "/health").await
+        }
+
+        let now = system_now_sec();
+        let ready_kyt = ready_kyt_gateway();
+        // Fresh oracle + ready KYT: fully healthy (200, degraded=false).
+        let (status, body) = health_for(now.saturating_sub(10), ready_kyt.clone(), false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["oracleFresh"], true);
+        assert!(body["oracleAgeSec"].as_u64().unwrap() < 120);
+        assert_eq!(body["degraded"], false);
+        assert_eq!(body["degradedReasons"], json!([]));
+
+        // Stale oracle without strict gate: surfaced as degraded telemetry
+        // while readiness/HTTP stays 200 for testnet manual-epoch operation.
+        let stale_ts = now.saturating_sub(3_600);
+        let (status, body) = health_for(stale_ts, ready_kyt.clone(), false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["oracleFresh"], false);
+        assert!(body["oracleAgeSec"].as_u64().unwrap() >= 3_600);
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "oracle_stale"));
+
+        // Strict INDEXER_HEALTH_REQUIRE_FRESH_ORACLE=true gates readiness 503.
+        let (status, body) = health_for(stale_ts, ready_kyt.clone(), true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["oracleFresh"], false);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "oracle_stale"));
+
+        // Missing epoch_ts reports oracle_missing and is not fresh.
+        let (status, body) = health_for(0, ready_kyt.clone(), false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["oracleFresh"], false);
+        assert!(body["oracleAgeSec"].is_null());
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "oracle_missing"));
+
+        // Enabled + fail-closed KYT that is not ready gates readiness to 503
+        // even with a fresh oracle.
+        let offline_closed = Arc::new(
+            KytGateway::new(
+                KytConfig {
+                    fail_mode: KytFailMode::Closed,
+                    ..KytConfig::default()
+                },
+                Arc::new(UreqHttpTransport),
+            )
+            .unwrap(),
+        );
+        let (status, body) = health_for(now.saturating_sub(10), offline_closed, false).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["kytEnabled"], true);
+        assert_eq!(body["kytReady"], false);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "kyt_not_ready"));
+
+        // Fail-open KYT that is not ready does not gate readiness, but remains
+        // visible as degraded telemetry.
+        let offline_open = Arc::new(
+            KytGateway::new(
+                KytConfig {
+                    fail_mode: KytFailMode::Open,
+                    ..KytConfig::default()
+                },
+                Arc::new(UreqHttpTransport),
+            )
+            .unwrap(),
+        );
+        let (status, body) = health_for(now.saturating_sub(10), offline_open, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["kytReady"], false);
+        assert_eq!(body["degraded"], true);
+        assert!(body["degradedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "kyt_not_ready"));
+    }
+
+    #[tokio::test]
     async fn api_m04_health_reports_kyt_denylist_entries_and_require_flag() {
         use aegis_core::kyt::{KytConfig, KytGateway};
         use aegis_core::http::UreqHttpTransport;
         let dir = tempfile::tempdir().unwrap();
-        let sanctioned = format!("0:{}", "deadbeef".repeat(8));
+        let sanctioned = format!("0:{}", "ab".repeat(32));
         let denylist = dir.path().join("denylist.json");
         std::fs::write(
             &denylist,
