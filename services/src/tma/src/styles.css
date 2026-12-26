@@ -461,10 +461,32 @@ progress.bar.danger::-moz-progress-bar { background: rgba(251, 113, 133, 0.88); 
   justify-content: center; gap: clamp(24px, 4vh, 44px); padding: 28px 0 12px; text-align: center;
 }
 .hero-inner { display: flex; flex-direction: column; align-items: center; gap: clamp(16px, 2.4vh, 24px); max-width: 920px; width: 100%; }
+.hero-eyebrow-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+}
 .hero-eyebrow {
   display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px;
   font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
   color: rgba(255, 255, 255, 0.9);
+}
+.hero-testnet-badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 999px;
+  font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.14em;
+  text-transform: uppercase; white-space: nowrap;
+  color: #fde68a; background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.08) inset;
+}
+.hero-testnet-badge.demo {
+  color: #c4b5fd; background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+.hero-testnet-dot {
+  width: 6px; height: 6px; border-radius: 999px; background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.85); flex-shrink: 0;
+}
+.hero-testnet-badge.demo .hero-testnet-dot {
+  background: #a78bfa; box-shadow: 0 0 8px rgba(167, 139, 250, 0.85);
 }
 .hero-title {
   font-family: var(--display); font-weight: 800; font-size: clamp(2.2rem, 5vw, 4.2rem);

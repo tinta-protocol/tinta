@@ -3989,6 +3989,7 @@ async function handleSignAndBuild(): Promise<void> {
           signatureHex.length > 96
             ? `${signatureHex.slice(0, 96)}… (${result.signature.signature.length} bytes)`
             : signatureHex;
+        const displayMarket = displayPairLabel(market.colSymbol, market.loanSymbol);
         state.lastSign = {
           leafIdx: result.reservation.leafIdx,
           slot: result.reservation.slot,
@@ -4005,11 +4006,11 @@ async function handleSignAndBuild(): Promise<void> {
           verifyMs: finishedAt - signedAt,
           opId,
           actionLabel: signedBuild.actionLabel,
-          marketName: signedBuild.marketName,
+          marketName: displayMarket,
           bocHex: signedBuild.bocHex,
           bocBase64: signedBuild.bocBase64,
         };
-        state.ksStatus = `Signed ${signedBuild.actionLabel} on ${signedBuild.marketName} at leaf ${result.reservation.leafIdx} (slot ${result.reservation.slot}, offset ${result.reservation.slotOffset}, counter ${result.signature.counter}); verified in WASM; slot state committed before signing.`;
+        state.ksStatus = `Signed ${signedBuild.actionLabel} on ${displayMarket} at leaf ${result.reservation.leafIdx} (slot ${result.reservation.slot}, offset ${result.reservation.slotOffset}, counter ${result.signature.counter}); verified in WASM; slot state committed before signing.`;
         state.ksStatusKind = 'ok';
         state.signError = null;
         state.buildError = null;
@@ -6444,11 +6445,25 @@ function buildHeroSection(): HTMLElement {
   const section = el('section', 'hero');
 
   const inner = el('div', 'hero-inner');
+  const eyebrowRow = el('div', 'hero-eyebrow-row');
   const eyebrow = el('div', 'hero-eyebrow glass-pill');
   eyebrow.append(
     el('span', 'pulse-dot'),
     el('span', undefined, t('hero_eyebrow'))
   );
+  eyebrowRow.append(eyebrow);
+  if (state.mode === 'testnet' || state.mode === 'demo') {
+    const netLabel =
+      state.mode === 'testnet' ? ui('ТЕСТНЕТ', 'TON TESTNET') : ui('ДЕМО', 'LOCAL DEMO');
+    const netBadge = el('span', `hero-testnet-badge ${state.mode}`);
+    netBadge.id = 'heroTestnetBadge';
+    netBadge.setAttribute('role', 'status');
+    netBadge.append(
+      el('span', 'hero-testnet-dot'),
+      el('span', undefined, netLabel)
+    );
+    eyebrowRow.append(netBadge);
+  }
 
   const h1 = el('h1', 'hero-title display');
   const line2 = el('span', 'hero-line');
@@ -6474,7 +6489,7 @@ function buildHeroSection(): HTMLElement {
     }
   });
   ctas.append(launch, buildGithubButton());
-  inner.append(eyebrow, h1, sub, ctas);
+  inner.append(eyebrowRow, h1, sub, ctas);
 
   const status = heroApiStatus();
   if (status !== 'ok') {

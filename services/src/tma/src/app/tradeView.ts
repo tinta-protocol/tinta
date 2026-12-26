@@ -956,6 +956,8 @@ export interface TradeViewContext {
   primaryActionLabel(market: MarketTelemetry): string;
   buildPostTradeHfDelta(market: MarketTelemetry, snapshot: UiSnapshot): string;
   onOpenSettings(tab?: 'pq'): void;
+  onOpenPqModal?(): void;
+  onRequestPqAuth?(): boolean;
   keystoreVault: AegisPqKeystoreVault | null;
   runKytScreenedAction<T>(
     actorAddresses: Array<string | null | undefined>,
@@ -2855,6 +2857,40 @@ export function fillTradePreview(
     kyt.kind === 'neutral' ? '' : kyt.kind
   );
   const previewAction = ctx.state.action;
+  if (actionRequiresPqSignature(previewAction)) {
+    const unlocked = ctx.state.unlockedKeystore;
+    const hasStored = Boolean(unlocked) || ctx.hasLiveStoredKeystore();
+    let pqValue: string;
+    let pqKind: 'ok' | 'warn';
+    if (unlocked) {
+      let remaining = 0;
+      const fallbackCap = Number(unlocked.public?.slot_capacity) || 0;
+      for (const slot of unlocked.public?.slots ?? []) {
+        const cap = Number.isFinite(slot.capacity) ? Number(slot.capacity) : fallbackCap;
+        const nextLeaf = Number.isFinite(slot.next_leaf) ? Number(slot.next_leaf) : 0;
+        if (cap > 0) remaining += Math.max(0, cap - Math.max(0, nextLeaf));
+      }
+      const leftText = String(remaining).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      pqValue = ctx.tr(`Готов · ${leftText} подп.`, `Ready · ${leftText} left`);
+      pqKind = 'ok';
+    } else if (hasStored) {
+      pqValue = ctx.tr('Заблокирован · Открыть', 'Locked · Unlock');
+      pqKind = 'warn';
+    } else {
+      pqValue = ctx.tr('Нужен ключ · Настроить', 'Required · Set up');
+      pqKind = 'warn';
+    }
+    const pqBtn = button('', `sim-card preview-item preview-item-btn preview-item-pq ${pqKind}`, 'tradePqStatusCard');
+    pqBtn.setAttribute('aria-label', `Quantum Key — ${pqValue}`);
+    const pqMeta = el('span', 'preview-pq-meta');
+    pqMeta.append(el('strong', pqKind, pqValue), buildArrowSvg('right'));
+    pqBtn.append(el('span', 'micro-label', 'Quantum Key'), pqMeta);
+    pqBtn.addEventListener('click', () => {
+      if (typeof ctx.onOpenPqModal === 'function') ctx.onOpenPqModal();
+      else ctx.onOpenSettings('pq');
+    });
+    host.append(pqBtn);
+  }
   const oracleAgeSec = ctx.currentMetrics(market)?.oracleAgeSec;
   if (
     (previewAction === 'borrow' ||
@@ -3255,6 +3291,36 @@ export function refreshOrderTicketLiveState(ctx: TradeViewContext): void {
   }
   refreshTradePreview(ctx);
   refreshTradeHfReadouts(ctx);
+  const statusLineEl = document.getElementById('orderStatusLine');
+  if (
+    statusLineEl instanceof HTMLElement &&
+    !ctx.state.busy &&
+    !ctx.state.built &&
+    !ctx.state.buildError &&
+    !ctx.state.signError
+  ) {
+    if (ctx.state.inlinePqPrompt) {
+      statusLineEl.hidden = true;
+      statusLineEl.textContent = '';
+    } else if (ctx.state.amountInput.trim().length > 0) {
+      if (actionRequiresPqSignature(ctx.state.action) && !ctx.state.unlockedKeystore) {
+        statusLineEl.hidden = false;
+        statusLineEl.textContent = ctx.tr(
+          'Нажмите кнопку — откроется окно Quantum Key для подписи.',
+          'Press the button to set up or unlock your Quantum Key and sign.'
+        );
+      } else {
+        statusLineEl.hidden = true;
+        statusLineEl.textContent = '';
+      }
+    } else {
+      statusLineEl.hidden = false;
+      statusLineEl.textContent = ctx.tr(
+        'Введите сумму и нажмите кнопку операции.',
+        'Enter an amount and press the action button.'
+      );
+    }
+  }
 }
 
 export function refreshTradeHfReadouts(ctx: TradeViewContext): void {
@@ -5444,6 +5510,15 @@ export function buildTxReceiptCard(ctx: TradeViewContext, market: MarketTelemetr
   );
   addRow(ctx.tr('Сумма', 'Amount'), amountText);
   addRow(ctx.tr('Газ', 'Gas'), `${built.attachedTon} ${displayTokenSymbol('TON')}`);
+  if (built.requiresPqSignature && built.signed) {
+    const usedLeaf = ctx.state.lastSign?.leafIdx ?? built.pqMessage?.leafIdx;
+    addRow(
+      'Quantum Key',
+      usedLeaf !== undefined
+        ? ctx.tr(`Подтверждён · leaf #${usedLeaf}`, `Verified · leaf #${usedLeaf}`)
+        : ctx.tr('Подтверждён', 'Verified')
+    );
+  }
   addRow(ctx.tr('Статус', 'Status'), statusText);
   return card;
 }
@@ -5829,6 +5904,19 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     inlineStatus.append(document.createTextNode(' '), historyBtn);
   } else if (ctx.state.buildError || ctx.state.signError) {
     inlineStatus.textContent = ctx.tr('Исправьте ошибку и повторите.', 'Fix the error and try again.');
+  } else if (ctx.state.inlinePqPrompt) {
+    inlineStatus.hidden = true;
+    inlineStatus.textContent = '';
+  } else if (ctx.state.amountInput.trim().length > 0) {
+    if (actionRequiresPqSignature(ctx.state.action) && !ctx.state.unlockedKeystore) {
+      inlineStatus.textContent = ctx.tr(
+        'Нажмите кнопку — откроется окно Quantum Key для подписи.',
+        'Press the button to set up or unlock your Quantum Key and sign.'
+      );
+    } else {
+      inlineStatus.hidden = true;
+      inlineStatus.textContent = '';
+    }
   } else {
     inlineStatus.textContent = ctx.tr(
       'Введите сумму и нажмите кнопку операции.',
@@ -8108,6 +8196,9 @@ async function handleSignAndBuild(): Promise<void> {
   const keystore = state.unlockedKeystore;
   const passphrase = state.unlockedPassphrase;
   if (!keystore || !passphrase) {
+    if (typeof ctx.onRequestPqAuth === 'function' && ctx.onRequestPqAuth()) {
+      return;
+    }
     state.inlinePqPrompt = true;
     ctx.setPendingFocus('inline-pq-password');
     render();
@@ -8408,6 +8499,7 @@ async function handleSignAndBuild(): Promise<void> {
             signatureHex.length > 96
               ? `${signatureHex.slice(0, 96)}… (${result.signature.signature.length} ${tr('байт', 'bytes')})`
               : signatureHex;
+          const displayMarket = displayPairLabel(market.colSymbol, market.loanSymbol);
           state.lastSign = {
             leafIdx: result.reservation.leafIdx,
             slot: result.reservation.slot,
@@ -8424,11 +8516,11 @@ async function handleSignAndBuild(): Promise<void> {
             verifyMs: finishedAt - signedAt,
             opId,
             actionLabel: signedBuild.actionLabel,
-            marketName: signedBuild.marketName,
+            marketName: displayMarket,
             bocHex: signedBuild.bocHex,
             bocBase64: signedBuild.bocBase64,
           };
-          state.ksStatus = `Signed ${signedBuild.actionLabel} on ${signedBuild.marketName} at leaf ${result.reservation.leafIdx} (slot ${result.reservation.slot}, offset ${result.reservation.slotOffset}, counter ${result.signature.counter}); verified in WASM; slot state committed before signing.`;
+          state.ksStatus = `Signed ${signedBuild.actionLabel} on ${displayMarket} at leaf ${result.reservation.leafIdx} (slot ${result.reservation.slot}, offset ${result.reservation.slotOffset}, counter ${result.signature.counter}); verified in WASM; slot state committed before signing.`;
           state.ksStatusKind = 'ok';
           state.signError = null;
           state.buildError = null;
@@ -8620,7 +8712,13 @@ async function handlePrimaryAction(): Promise<void> {
     render();
     return;
   }
-  if (state.inlinePqPrompt) return;
+  if (
+    state.inlinePqPrompt ||
+    (actionRequiresPqSignature(state.action) &&
+      (!state.unlockedKeystore || !state.unlockedPassphrase))
+  ) {
+    return;
+  }
   await finishPrimaryAction();
   if (!state.lastTxSent && !state.localTestApplied && !draftSnapshotMatches(snapshot)) {
     abortStaleDraft('both');

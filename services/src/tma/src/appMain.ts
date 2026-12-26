@@ -217,6 +217,7 @@ interface AppState {
   recoveryRestoreError: string | null; recoveryKeystoreJson: string | null;
   confirmOverwriteRestore: boolean;
   pqModalOpen: boolean; pqModalError: string | null; pqModalNotice: string | null;
+  pendingPqActionResume: boolean;
   accountNotice: string | null;
   pendingTradeTx: {
     marketId: number; action: TxAction; amountInput: string; amountLabel: string;
@@ -503,6 +504,7 @@ const state: AppState = {
   recoveryConfirmed: false, recoveryCodeRevealed: false, recoveryRestoreInput: '',
   recoveryRestoreError: null, recoveryKeystoreJson: null, confirmOverwriteRestore: false,
   pqModalOpen: false, pqModalError: null, pqModalNotice: null,
+  pendingPqActionResume: false,
   accountNotice: null, pendingTradeTx: null, migrationStep1Sent: false, migrationStep2Sent: false,
 };
 
@@ -985,21 +987,45 @@ function closeRecoveryModal(): void {
   if (wasMandatory) {
     if (state.recoverySavedMethod === 'none' || !state.recoveryConfirmed) return;
   }
+  const shouldResume = wasMandatory && state.pendingPqActionResume;
+  state.pendingPqActionResume = false;
   state.recoveryModalOpen = false;
+  if (shouldResume) state.pqModalOpen = false;
   state.recoveryRestoreError = null;
   state.recoveryCodeRevealed = false;
   state.confirmOverwriteRestore = false;
+  const resumeIfReady = (): void => {
+    if (
+      shouldResume &&
+      state.unlockedKeystore &&
+      state.unlockedPassphrase &&
+      state.route === 'trade' &&
+      !state.busy
+    ) {
+      void handlePrimaryAction();
+    }
+  };
   if (wasMandatory && keystoreVault) {
     const current = state.unlockedKeystore ?? readStoredKeystoreSafe();
     if (current) {
       // Persist the explicit backup confirmation across reloads via the
-      // cross-tab lock (queued before any subsequent sign request).
+      // cross-tab lock before resuming any queued PQ trade action.
       void setAegisPqKeystoreBackupConfirmedLocked({
         vault: keystoreVault,
         keystore: current,
         confirmed: true,
-      }).catch(() => undefined);
+      })
+        .then(() => {
+          resumeIfReady();
+        })
+        .catch(() => {
+          // Do not resume signing if backup confirmation failed to persist.
+        });
+    } else {
+      resumeIfReady();
     }
+  } else if (shouldResume) {
+    resumeIfReady();
   }
   pendingFocusId = 'navWalletCta';
   render();
@@ -1585,6 +1611,7 @@ function closePqKeyModal(): void {
   if (!state.pqModalOpen) return;
   if (state.busy !== null) return;
   state.pqModalOpen = false;
+  state.pendingPqActionResume = false;
   state.pqModalError = null;
   state.pqModalNotice = null;
   pendingFocusId = 'navWalletCta';
@@ -1612,6 +1639,11 @@ async function handlePqCreate(password: string): Promise<void> {
   state.pqModalError = null;
   state.pqModalNotice = null;
   await actionCreateEncryptedKeystore(settingsCtx(), password);
+  if (state.recoveryModalOpen) {
+    state.pqModalOpen = false;
+    render();
+    return;
+  }
   if (!state.unlockedKeystore || !state.hasStoredKeystore) {
     state.pqModalError = /storage|хранилищ/i.test(state.ksStatus)
       ? tr(
@@ -1644,13 +1676,24 @@ async function handlePqUnlock(password: string): Promise<void> {
     return;
   }
   if (keystoreVault && !keystoreVault.isBackupConfirmed(state.unlockedKeystore)) {
+    state.pqModalOpen = false;
     openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '');
     render();
+    return;
+  }
+  if (state.pendingPqActionResume) {
+    state.pendingPqActionResume = false;
+    state.pqModalOpen = false;
+    render();
+    if (state.route === 'trade' && !state.busy) {
+      await handlePrimaryAction();
+    }
   }
 }
 
 function handlePqLock(): void {
   if (state.busy !== null) return;
+  state.pendingPqActionResume = false;
   state.pqModalError = null;
   state.pqModalNotice = null;
   actionLockKeystore(settingsCtx());
@@ -1701,6 +1744,7 @@ async function handlePqReplace(): Promise<void> {
   state.recoveryKeystoreJson = null;
   state.lastSign = null;
   state.signError = null;
+  state.pendingPqActionResume = false;
   state.pqModalError = null;
   state.pqModalNotice = null;
   state.ksStatus =
@@ -1760,15 +1804,17 @@ function pqModalBusyLabel(busy: string | null): string | null {
 }
 
 function buildPqKeyModalNode(): HTMLElement {
-  const keystore = readStoredKeystoreSafe();
+  const liveHasStored = hasLiveStoredKeystore();
+  state.hasStoredKeystore = liveHasStored;
+  const keystore = liveHasStored ? readStoredKeystoreSafe() : null;
   const busy = state.busy !== null;
   const busyIsActivation = busy && /activati|активац/i.test(state.busy ?? '');
   const status = state.pqModalNotice;
   return buildPqKeyModal({
     lang: 'en',
     keystore,
-    unlockedKeystore: state.unlockedKeystore,
-    hasStoredKeystore: state.hasStoredKeystore || hasLiveStoredKeystore(),
+    unlockedKeystore: liveHasStored ? state.unlockedKeystore : null,
+    hasStoredKeystore: liveHasStored,
     markets: buildPqMarketActivations(),
     busy,
     busyLabel: pqModalBusyLabel(state.busy),
@@ -2106,6 +2152,7 @@ function resetWalletSessionState(): void {
   clearPostSendRefreshTimers();
   state.walletMenuOpen = false;
   state.walletConnecting = false;
+  state.pendingPqActionResume = false;
 }
 
 async function refreshWalletAccountAndKyt(): Promise<void> {
@@ -2398,6 +2445,7 @@ function selectMode(mode: UiMode): void {
     return;
   }
   const previousMode = state.mode;
+  state.pendingPqActionResume = false;
   clearPendingPosInitConfirmation();
   clearPostSendRefreshTimers();
   persistNetworkMode(mode);
@@ -2647,6 +2695,7 @@ function invalidateDraft(): void {
   state.signError = null;
   state.lastTxSent = false;
   state.localTestApplied = false;
+  state.pendingPqActionResume = false;
   const ctx = tradeCtx();
   refreshOutputPanel(ctx);
   refreshOrderTicketLiveState(ctx);
@@ -2919,6 +2968,7 @@ function navigate(route: AppRoute): void {
   state.walletMenuOpen = false;
   state.settingsOpen = false;
   state.inlinePqPrompt = false;
+  state.pendingPqActionResume = false;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.route = route;
@@ -2948,6 +2998,7 @@ function syncRouteFromHash(): void {
   state.route = parseRouteFromHash(hash);
   state.walletMenuOpen = false;
   state.inlinePqPrompt = false;
+  state.pendingPqActionResume = false;
   state.pairDropdownOpen = false;
   resetChartViewState();
   state.settingsOpen = false;
@@ -2988,6 +3039,7 @@ function openTradeForMarket(
       state.poolAddressInput = '';
       state.userPositionAddressInput = '';
       state.inlinePqPrompt = false;
+      state.pendingPqActionResume = false;
       targetMarketId = marketId;
     }
   }
@@ -2995,6 +3047,7 @@ function openTradeForMarket(
     state.action = opts.action;
     state.guardInput = '0';
     state.inlinePqPrompt = false;
+    state.pendingPqActionResume = false;
     if (opts.action !== 'supply' && opts.action !== 'borrow') state.terminalMoreOpen = true;
   }
   state.poolAddressInput = '';
@@ -3044,6 +3097,7 @@ function handleActionSelect(action: TxAction): void {
   state.action = action;
   if (action !== 'supply' && action !== 'borrow') state.terminalMoreOpen = true;
   state.inlinePqPrompt = false;
+  state.pendingPqActionResume = false;
   state.guardInput = '0';
   state.built = null;
   state.lastTxSent = false;
@@ -3106,6 +3160,16 @@ function buildTopBar(): HTMLElement {
   left.append(brand, nav);
 
   const right = el('div', 'topbar-right');
+  if (state.mode === 'testnet' || state.mode === 'demo') {
+    const netPill = el('span', `topbar-network-pill ${state.mode}`);
+    netPill.id = 'topbarNetworkBadge';
+    netPill.setAttribute('role', 'status');
+    netPill.append(
+      el('span', 'topbar-network-dot'),
+      el('span', undefined, state.mode === 'testnet' ? 'Testnet' : 'Demo')
+    );
+    right.append(netPill);
+  }
 
   const watched = walletAdapter.address;
   const walletText = watched ? shortFriendly(watched.friendly) : t('nav_connect_wallet');
@@ -3492,6 +3556,12 @@ function tradeCtx(): TradeViewContext {
     primaryActionLabel: (market) => tradeActions().primaryActionLabel(market),
     buildPostTradeHfDelta: (market, snapshot) => buildPostTradeHfDelta(tradeCtx(), market, snapshot),
     onOpenSettings: (tab) => openSettings(tab ?? 'pq'),
+    onOpenPqModal: () => openPqKeyModal(),
+    onRequestPqAuth: () => {
+      state.pendingPqActionResume = true;
+      openPqKeyModal();
+      return true;
+    },
     keystoreVault, walletAddressRaw: () => walletAdapter.address?.raw ?? null,
     // Live getters: this context is memoized before TON Connect connects, so
     // plain values would freeze walletMode/sendTransaction to their initial state.
@@ -4017,7 +4087,10 @@ function render(): void {
   const pending = pendingFocusId;
   pendingFocusId = null;
   let targetId: string | null = pending;
-  if (!targetId && promptNowOpen && !inlinePromptWasOpen) targetId = 'inline-pq-password';
+  if (!targetId && promptNowOpen && !inlinePromptWasOpen) {
+    targetId = 'inline-pq-password';
+    document.getElementById('inline-pq-prompt')?.scrollIntoView?.({ block: 'nearest' });
+  }
   if (!targetId && state.settingsOpen && canUseDevMode() && !focusSnapshot) {
     targetId = 'settingsCloseBtn';
   }

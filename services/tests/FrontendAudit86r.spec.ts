@@ -34,9 +34,12 @@ import {
   reconcileKeystoreForOnchainPosition,
 } from '../src/tma/src/app/pqOnchainGate';
 import {
+  buildTerminalBuilderCard,
+  buildTxReceiptCard,
   checkAmountAgainstAvailableBalance,
   createTradeActions,
   evaluateUnsafeActionGuard,
+  fillTradePreview,
   isLivePricesSnapshotFresh,
   LIVE_PRICES_MAX_AGE_SEC,
   prepareBuildParams,
@@ -2009,5 +2012,471 @@ describe('Audit 90r — frontend re-check regressions', () => {
     expect(state.keystoreExportText.length).toBeGreaterThan(20);
     expect(vault.isBackupConfirmed(ks)).toBe(true);
     expect(vault.loadKeystore()!.public.slots[0].next_leaf).toBe(0);
+  });
+});
+
+describe('UX fixes: Testnet badges, centered Quantum Key modal flow & receipt polish', () => {
+  class MiniEl {
+    tag: string;
+    className = '';
+    id = '';
+    textContent = '';
+    type = '';
+    disabled = false;
+    hidden = false;
+    title = '';
+    value = '';
+    placeholder = '';
+    checked = false;
+    children: MiniEl[] = [];
+    attrs = new Map<string, string>();
+    dataset: Record<string, string> = {};
+    listeners = new Map<string, Array<(...args: any[]) => void>>();
+    constructor(tag: string) {
+      this.tag = tag;
+    }
+    setAttribute(name: string, val: string) {
+      this.attrs.set(name, String(val));
+    }
+    getAttribute(name: string) {
+      return this.attrs.get(name) ?? null;
+    }
+    append(...nodes: Array<MiniEl | string | { text: string }>) {
+      for (const n of nodes) {
+        if (typeof n === 'string') {
+          const t = new MiniEl('#text');
+          t.textContent = n;
+          this.children.push(t);
+        } else if (n && 'tag' in n) {
+          this.children.push(n);
+        } else if (n && 'text' in n) {
+          const t = new MiniEl('#text');
+          t.textContent = n.text;
+          this.children.push(t);
+        }
+      }
+    }
+    replaceChildren(...nodes: Array<MiniEl | string>) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    addEventListener(type: string, fn: (...args: any[]) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of this.listeners.get('click') ?? []) fn({ stopPropagation() {}, preventDefault() {} });
+    }
+    classList = {
+      add: (c: string) => {
+        if (!this.className.split(/\s+/).includes(c)) this.className = `${this.className} ${c}`.trim();
+      },
+      remove: (c: string) => {
+        this.className = this.className
+          .split(/\s+/)
+          .filter((x) => x && x !== c)
+          .join(' ');
+      },
+      contains: (c: string) => this.className.split(/\s+/).includes(c),
+    };
+  }
+
+  function findById(node: MiniEl, id: string): MiniEl | null {
+    if (node.id === id) return node;
+    for (const child of node.children) {
+      const hit = findById(child, id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function textOf(node: MiniEl | null): string {
+    if (!node) return '';
+    return [node.textContent, ...node.children.map((c) => textOf(c))].filter(Boolean).join(' ');
+  }
+
+  function installMiniDocument(): () => void {
+    const prev = (globalThis as any).document;
+    (globalThis as any).document = {
+      createElement: (tag: string) => new MiniEl(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createTextNode: (text: string) => {
+        const n = new MiniEl('#text');
+        n.textContent = text;
+        return n;
+      },
+      getElementById: () => null,
+    };
+    return () => {
+      if (prev === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prev;
+    };
+  }
+
+  function makeUiCtx(overrides: Partial<TradeViewContext> = {}, stateOverrides: Record<string, any> = {}): TradeViewContext {
+    const market = DEMO_MARKETS[0]!;
+    return {
+      state: {
+        lang: 'en',
+        mode: 'demo',
+        selectedMarketId: 0,
+        action: 'borrow',
+        amountInput: '',
+        guardInput: '0',
+        recipientInput: '',
+        userPositionAddressInput: '',
+        userJettonWalletAddressInput: '',
+        wtonMasterInput: '',
+        oneClickDepositCol: false,
+        exitIsCol: true,
+        claimIsCol: true,
+        selectedSlot: 0,
+        terminalMoreOpen: false,
+        inlinePqPrompt: false,
+        openPanels: new Set<string>(),
+        busy: null,
+        built: null,
+        buildError: null,
+        signError: null,
+        hasStoredKeystore: false,
+        unlockedKeystore: null,
+        unlockedPassphrase: '',
+        ksStatus: '',
+        ksStatusKind: 'info',
+        lastSign: null,
+        account: null,
+        pairDropdownOpen: false,
+        chartMetric: 'price',
+        tradeChartMode: 'price',
+        chartTimeframe: '7d',
+        chartLineStyle: 'area',
+        chartLogScale: false,
+        chartShowVolume: true,
+        chartShowGrid: true,
+        chartShowLastLine: true,
+        chartShowMa7: false,
+        chartShowEma20: false,
+        chartViewStart: null,
+        chartViewEnd: null,
+        chartOpenPopover: null,
+        chartHoverNormX: null,
+        tradeBottomTab: 'position',
+        kytScreening: null,
+        livePrices: null,
+        livePriceHistory: {},
+        realPoolHistory: {},
+        sessionFlowsUsd: {},
+        sessionTxHistory: [],
+        lastTxSent: false,
+        pendingTradeTx: null,
+        localTestApplied: false,
+        irmUtilPct: null,
+        localLedger: { ton: 0, usdt: 0, tston: 0, ston: 0, positions: {} },
+        walletBalances: null,
+        devModeUnlocked: true,
+        ...stateOverrides,
+      } as any,
+      t: (k: string) => k,
+      tr: (_ru: string, en: string) => en,
+      sortedMarkets: () => DEMO_MARKETS,
+      currentMarket: () => market,
+      currentMetrics: () => ({
+        tvlUsd: 1_000_000,
+        borrowedUsd: 200_000,
+        supplyAprPct: 3.5,
+        borrowAprPct: 5.4,
+        utilizationPct: 50,
+        maxLtvPct: 77,
+        colPriceUsd: 0.74,
+        loanPriceUsd: 1.0,
+        oracleColPriceUsd: 0.74,
+        oracleLoanPriceUsd: 1.0,
+        oracleAgeSec: 10,
+        freshness: 'fresh',
+      } as any),
+      resolveActivePositionRecord: () => null,
+      resolveSelectedPoolAddress: () => null,
+      ownerRaw: () => null,
+      fetchOracleDualProof: async () => {
+        throw new Error('unused');
+      },
+      currentNetworkId: () => -3,
+      hasLiveStoredKeystore: () => false,
+      copyText: async () => true,
+      showToast: jest.fn(),
+      rerender: jest.fn(),
+      invalidateDraft: jest.fn(),
+      actionDisplayLabel: (a) => a,
+      onActionSelect: jest.fn(),
+      onMoreToggle: jest.fn(),
+      onPanelToggle: jest.fn(),
+      onPrimaryAction: jest.fn(),
+      onInlinePqSubmit: jest.fn(),
+      onCancelInlinePq: jest.fn(),
+      onClaimRefund: jest.fn(),
+      onResetDraft: jest.fn(),
+      onTxHistoryLink: jest.fn(),
+      onOpenTrade: jest.fn(),
+      onPairDropdownToggle: jest.fn(),
+      onChartModeSelect: jest.fn(),
+      onTimeframeSelect: jest.fn(),
+      onBottomTabSelect: jest.fn(),
+      onSelectSlot: jest.fn(),
+      slotLeafNext: () => 0,
+      modalMaxAmount: () => '100',
+      presetAmountFor: () => '25',
+      primaryActionLabel: () => 'Borrow 145.655 USDT',
+      buildPostTradeHfDelta: () => '—',
+      onOpenSettings: jest.fn(),
+      onOpenPqModal: jest.fn(),
+      keystoreVault: null,
+      runKytScreenedAction: async (_a, _l, fn) => ({ allowed: true, result: await fn() } as any),
+      fetchAccount: async () => undefined,
+      nextOpId: () => 1n,
+      syncLeafTrackerFromKeystore: jest.fn(),
+      reconcileKeystoreFromVault: () => null,
+      setPendingFocus: jest.fn(),
+      openWalletModal: jest.fn(),
+      createEncryptedKeystore: async () => undefined,
+      unlockKeystore: async () => undefined,
+      walletAddressRaw: () => null,
+      walletMode: null,
+      walletSendTransaction: null,
+      isTestWallet: () => false,
+      isLocalLoopback: () => false,
+      isLocalTestMode: () => false,
+      applyLocalTestAction: () => ({ applied: false, reason: 'stub' } as any),
+      refreshWalletAfterSend: async () => undefined,
+      onChartPopoverToggle: jest.fn(),
+      onChartLineStyleSelect: jest.fn(),
+      onChartOptionToggle: jest.fn(),
+      onChartResetView: jest.fn(),
+      ...overrides,
+    };
+  }
+
+  it('fillTradePreview shows clickable #tradePqStatusCard only for PQ-gated actions', () => {
+    const restore = installMiniDocument();
+    try {
+      const market = DEMO_MARKETS[0]!;
+      const onOpenPqModal = jest.fn();
+
+      const borrowHost = new MiniEl('div');
+      fillTradePreview(makeUiCtx({ onOpenPqModal }, { action: 'borrow' }), borrowHost as any, market);
+      const borrowPq = findById(borrowHost, 'tradePqStatusCard');
+      expect(borrowPq).not.toBeNull();
+      expect(textOf(borrowPq)).toContain('Quantum Key');
+      expect(textOf(borrowPq)).toContain('Required · Set up');
+      borrowPq!.click();
+      expect(onOpenPqModal).toHaveBeenCalledTimes(1);
+
+      const withdrawHost = new MiniEl('div');
+      fillTradePreview(
+        makeUiCtx({ hasLiveStoredKeystore: () => true }, { action: 'withdraw_col' }),
+        withdrawHost as any,
+        market
+      );
+      expect(textOf(findById(withdrawHost, 'tradePqStatusCard'))).toContain('Locked · Unlock');
+
+      const unlockedHost = new MiniEl('div');
+      fillTradePreview(
+        makeUiCtx(
+          {},
+          {
+            action: 'borrow',
+            unlockedKeystore: {
+              public: {
+                slot_capacity: 1024,
+                slots: [
+                  { capacity: 1024, next_leaf: 1 },
+                  { capacity: 1024, next_leaf: 0 },
+                  { capacity: 1024, next_leaf: 0 },
+                  { capacity: 1024, next_leaf: 0 },
+                ],
+              },
+            },
+          }
+        ),
+        unlockedHost as any,
+        market
+      );
+      expect(textOf(findById(unlockedHost, 'tradePqStatusCard'))).toContain('Ready · 4,095 left');
+
+      for (const nonPq of ['supply', 'deposit_col'] as const) {
+        const host = new MiniEl('div');
+        fillTradePreview(makeUiCtx({}, { action: nonPq }), host as any, market);
+        expect(findById(host, 'tradePqStatusCard')).toBeNull();
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it('buildTxReceiptCard shows Quantum Key leaf verification row for signed PQ operations', () => {
+    const restore = installMiniDocument();
+    try {
+      const market = DEMO_MARKETS[0]!;
+      const card = buildTxReceiptCard(
+        makeUiCtx(
+          {},
+          {
+            action: 'borrow',
+            amountInput: '10',
+            built: {
+              action: 'borrow',
+              marketId: 0,
+              attachedTon: '0.4',
+              requiresPqSignature: true,
+              signed: true,
+              pqMessage: { leafIdx: 0 },
+            },
+            lastSign: { leafIdx: 0 },
+          }
+        ),
+        market
+      ) as unknown as MiniEl;
+      expect(card).not.toBeNull();
+      expect(textOf(card)).toContain('Quantum Key');
+      expect(textOf(card)).toContain('Verified · leaf #0');
+    } finally {
+      restore();
+    }
+  });
+
+  it('buildTerminalBuilderCard hides stale Enter-an-amount hint when amount is set or inlinePqPrompt is open', () => {
+    const restore = installMiniDocument();
+    try {
+      const emptyCard = buildTerminalBuilderCard(makeUiCtx({}, { action: 'borrow', amountInput: '' })) as unknown as MiniEl;
+      const emptyStatus = findById(emptyCard, 'orderStatusLine');
+      expect(emptyStatus!.hidden).toBe(false);
+      expect(textOf(emptyStatus)).toContain('Enter an amount and press the action button.');
+
+      const filledPqCard = buildTerminalBuilderCard(
+        makeUiCtx({}, { action: 'borrow', amountInput: '50' })
+      ) as unknown as MiniEl;
+      const filledPqStatus = findById(filledPqCard, 'orderStatusLine');
+      expect(filledPqStatus!.hidden).toBe(false);
+      expect(textOf(filledPqStatus)).not.toContain('Enter an amount');
+      expect(textOf(filledPqStatus)).toContain('Quantum Key');
+
+      const filledSupplyCard = buildTerminalBuilderCard(
+        makeUiCtx({}, { action: 'supply', amountInput: '50' })
+      ) as unknown as MiniEl;
+      const filledSupplyStatus = findById(filledSupplyCard, 'orderStatusLine');
+      expect(filledSupplyStatus!.hidden).toBe(true);
+      expect(textOf(filledSupplyStatus)).toBe('');
+
+      const promptCard = buildTerminalBuilderCard(
+        makeUiCtx({}, { action: 'borrow', amountInput: '50', inlinePqPrompt: true })
+      ) as unknown as MiniEl;
+      const promptStatus = findById(promptCard, 'orderStatusLine');
+      expect(promptStatus!.hidden).toBe(true);
+      expect(textOf(promptStatus)).toBe('');
+    } finally {
+      restore();
+    }
+  });
+
+  it('onRequestPqAuth intercepts missing keystore without enabling inlinePqPrompt or calling finishPrimaryAction', async () => {
+    const onRequestPqAuth = jest.fn(() => true);
+    const walletSendTransaction = jest.fn();
+    const pos = {
+      marketId: 0,
+      isSunset: false,
+      positionAddress: '0:' + '22'.repeat(32),
+      colAmount: '2000000000000',
+      supAmount: '0',
+      debtAmount: '0',
+      pendingWdCol: '0',
+      pendingWdSup: '0',
+      pqInitialized: true,
+    };
+    const ctx = makeUiCtx(
+      {
+        onRequestPqAuth,
+        walletAddressRaw: () => '0:' + '11'.repeat(32),
+        walletMode: 'tonconnect',
+        walletSendTransaction,
+        resolveActivePositionRecord: () => pos as any,
+      } as any,
+      {
+        action: 'borrow',
+        amountInput: '10',
+        inlinePqPrompt: false,
+        unlockedKeystore: null,
+        unlockedPassphrase: '',
+        livePrices: {
+          fetchedAtSec: Math.floor(Date.now() / 1000),
+          TON: { priceUsd: 0.74, source: 'tonapi' },
+          USDT: { priceUsd: 1.0, source: 'tonapi' },
+        },
+        account: { address: '0:' + '11'.repeat(32), positions: [pos] },
+      }
+    );
+    const actions = createTradeActions(ctx);
+    await actions.handlePrimaryAction();
+    expect(onRequestPqAuth).toHaveBeenCalledTimes(1);
+    expect(ctx.state.inlinePqPrompt).toBe(false);
+    expect(walletSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it('preserves Testnet badges, backup-chained PQ resume, CSP hygiene, and CSS invariants', () => {
+    const tmaRoot = path.resolve(__dirname, '../src/tma');
+    const mainSrc = fs.readFileSync(path.join(tmaRoot, 'src/main.ts'), 'utf8');
+    const appMainSrc = fs.readFileSync(path.join(tmaRoot, 'src/appMain.ts'), 'utf8');
+    const tradeSrc = fs.readFileSync(path.join(tmaRoot, 'src/app/tradeView.ts'), 'utf8');
+
+    expect(mainSrc).toContain("netBadge.id = 'heroTestnetBadge'");
+    expect(mainSrc).toContain("const displayMarket = displayPairLabel(market.colSymbol, market.loanSymbol);");
+    expect(appMainSrc).toContain("netPill.id = 'topbarNetworkBadge'");
+    expect(appMainSrc).toContain('pendingPqActionResume: boolean;');
+    expect(appMainSrc).toContain('scrollIntoView');
+    expect(appMainSrc).toContain('state.pqModalOpen || state.recoveryModalOpen');
+    expect(tradeSrc).toContain('const displayMarket = displayPairLabel(market.colSymbol, market.loanSymbol);');
+
+    const closeRecStart = appMainSrc.indexOf('function closeRecoveryModal');
+    const closeRecEnd = appMainSrc.indexOf('\nfunction downloadRecoveryKeystoreFile', closeRecStart);
+    const closeRecSlice = appMainSrc.slice(closeRecStart, closeRecEnd);
+    const persistIdx = closeRecSlice.indexOf('setAegisPqKeystoreBackupConfirmedLocked');
+    const resumeIdx = closeRecSlice.indexOf('resumeIfReady()', persistIdx);
+    expect(persistIdx).toBeGreaterThan(-1);
+    expect(resumeIdx).toBeGreaterThan(persistIdx);
+
+    const bannedPatterns = [
+      /innerHTML/i,
+      /outerHTML/i,
+      /insertAdjacentHTML/i,
+      /eval\s*\(/,
+      /new\s+Function/i,
+      /\.style\s*\./,
+    ];
+    for (const rel of ['src/main.ts', 'src/appMain.ts', 'src/app/tradeView.ts']) {
+      const content = fs.readFileSync(path.join(tmaRoot, rel), 'utf8');
+      for (const re of bannedPatterns) {
+        expect({ rel, re: String(re), hit: re.test(content) }).toEqual({
+          rel,
+          re: String(re),
+          hit: false,
+        });
+      }
+    }
+
+    for (const cssRel of ['src/app.css', 'src/styles.css']) {
+      const css = fs.readFileSync(path.join(tmaRoot, cssRel), 'utf8');
+      let depth = 0;
+      let minDepth = 0;
+      for (const ch of css) {
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth < minDepth) minDepth = depth;
+        }
+      }
+      expect(minDepth).toBe(0);
+      expect(depth).toBe(0);
+      const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
+      if (zIndexes.length > 0) expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
+    }
   });
 });
