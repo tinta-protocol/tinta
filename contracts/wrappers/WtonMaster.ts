@@ -13,8 +13,8 @@ import {
 import { Opcodes } from './MarketConfigs';
 
 export const OP_WTON_WRAP = Opcodes.WTON_WRAP;
-export const WTON_INTERNAL_TRANSFER_GAS = 30_000_000n;
-export const WTON_WRAP_GAS_RESERVE = 40_000_000n;
+export const WTON_INTERNAL_TRANSFER_GAS = 40_000_000n;
+export const WTON_WRAP_GAS_RESERVE = 50_000_000n;
 
 export const WTON_MASTER_METADATA = {
   name: 'Wrapped GRAM (Tinta)',

@@ -81,9 +81,10 @@ x-oracle-env: &oracle-env
   ORACLE_INLINE_POOLS: "${ORACLE_INLINE_POOLS:-}"
   ORACLE_SIGNER_HOOK_PATH: "${ORACLE_SIGNER_HOOK_PATH:-}"
   ORACLE_SIGNER_HOOK_TIMEOUT_MS: "${ORACLE_SIGNER_HOOK_TIMEOUT_MS:-10000}"
-  # On-chain oracle epoch gas floor is 60m + sigCount * 60m nanoTON; 0.30 TON
-  # covers min_quorum=2 (and up to 3 signatures) plus a safety margin.
-  ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.30}"
+  # On-chain oracle epoch gas floor is 60m + sigCount * 60m + poolPushCount * 25m
+  # nanoTON; 0.40 TON covers 3-of-5 quorum + 3 canonical pools plus safety margin
+  # (unused value is refunded on-chain via mode 128|2).
+  ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.40}"
   ORACLE_BUNDLE_OUT_PATH: "${ORACLE_BUNDLE_OUT_PATH:-}"
   ORACLE_QUORUM_SIGNERS_JSON: "${ORACLE_QUORUM_SIGNERS_JSON:-}"
   ORACLE_COSIGNER_SIGNATURES_DIR: "${ORACLE_COSIGNER_SIGNATURES_DIR:-}"
@@ -105,6 +106,10 @@ x-oracle-env: &oracle-env
   OKX_BASE_URL: "${OKX_BASE_URL:-https://www.okx.com}"
   OKX_TON_INST_ID: "${OKX_TON_INST_ID:-GRAM-USDT}"
   OKX_USDT_INST_ID: "${OKX_USDT_INST_ID:-USDT-USDC}"
+  KRAKEN_BASE_URL: "${KRAKEN_BASE_URL:-https://api.kraken.com}"
+  KRAKEN_USDT_PAIR: "${KRAKEN_USDT_PAIR:-USDTUSD}"
+  COINBASE_BASE_URL: "${COINBASE_BASE_URL:-https://api.exchange.coinbase.com}"
+  COINBASE_USDT_PRODUCT_ID: "${COINBASE_USDT_PRODUCT_ID:-USDT-USD}"
   STONFI_BASE_URL: "${STONFI_BASE_URL:-https://api.ston.fi}"
   STONFI_TON_ASSET: "${STONFI_TON_ASSET:-EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c}"
   STONFI_USDT_ASSET: "${STONFI_USDT_ASSET:-EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs}"
@@ -169,13 +174,17 @@ x-indexer-env: &indexer-env
   RATE_LIMIT_PER_SEC: "${RATE_LIMIT_PER_SEC:-10}"
   RATE_LIMIT_BURST: "${RATE_LIMIT_BURST:-60}"
   RATE_LIMIT_MAX_IPS: "${RATE_LIMIT_MAX_IPS:-10000}"
-  # Client-IP trust for per-IP rate limiting: TRUST_PROXY=true only when the
-  # indexer is exclusively behind a trusted reverse proxy (Cloudflare -> Caddy/Nginx).
-  # When true: a valid single CF-Connecting-IP wins, then the rightmost untrusted
-  # X-Forwarded-For hop (TRUSTED_PROXY_HOPS = number of trusted proxy hops appended
-  # to XFF; 1 for a single Caddy/Nginx), then X-Real-IP, then the TCP peer.
-  # When false (default): all forwarded headers are ignored (no spoofing).
-  TRUST_PROXY: "${TRUST_PROXY:-false}"
+  # Client-IP trust for per-IP rate limiting: Docker Compose exposes `indexer`
+  # only on the internal network behind `caddy` (no published host port), so
+  # TRUST_PROXY defaults to true and TRUSTED_PROXY_HOPS defaults to 1.
+  # TRUST_CLOUDFLARE_HEADER defaults to false: a valid single CF-Connecting-IP
+  # is only honored when both TRUST_PROXY=true and TRUST_CLOUDFLARE_HEADER=true
+  # (enable only when the origin is strictly behind Cloudflare and firewalled
+  # to Cloudflare IP ranges). Otherwise the rightmost untrusted X-Forwarded-For
+  # hop, then X-Real-IP, then the TCP peer is used. When TRUST_PROXY=false all
+  # forwarded headers are ignored (no spoofing).
+  TRUST_PROXY: "${TRUST_PROXY:-true}"
+  TRUST_CLOUDFLARE_HEADER: "${TRUST_CLOUDFLARE_HEADER:-false}"
   TRUSTED_PROXY_HOPS: "${TRUSTED_PROXY_HOPS:-1}"
   MAX_URL_LENGTH: "${MAX_URL_LENGTH:-2048}"
   CHECKPOINT_PATH: "/app/data/indexer-state.json"

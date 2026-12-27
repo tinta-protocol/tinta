@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use aegis_pq::{
     chain_hash, compute_leaf_public_key, compute_msg_hash, derive_chain_sk, extract_digits,
-    grind_counter_with_stats, leaf_slot_and_offset, verify, DeviceSlotTracker, Hash32,
+    grind_counter_with_stats, leaf_slot_and_offset, verify_with_height, DeviceSlotTracker, Hash32,
     OracleMerkleTree, OraclePriceLeaf, PqError, XmssTree, WOTS_L, WOTS_TARGET_SUM,
 };
 use sha2::{Digest, Sha256};
@@ -241,7 +241,7 @@ fn hill_climb_edge_cases() {
 
     let mut bad_root = tree16.root();
     bad_root[0] ^= 1;
-    assert!(!verify(&sig, &msg, &pk_seed, &bad_root));
+    assert!(!verify_with_height(&sig, &msg, &pk_seed, &bad_root, 16));
 
     assert_eq!(
         grind_counter_with_stats(&golden_msg, 100),

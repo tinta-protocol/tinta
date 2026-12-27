@@ -60,9 +60,56 @@ export interface CommonAdapterOptions {
   futureSkewSec?: number;
 }
 
+/**
+ * Currency in which an adapter quote is denominated. `USDT` quotes are
+ * normalized by the canonical USDT/USD aggregate before TON/tsTON feeds are
+ * aggregated. `USDC` marks proxy quotes on the USDT/USD feed derived from a
+ * USDC cross (e.g. inverted `USDCUSDT` or `USDT-USDC`) so a USDC depeg cannot
+ * masquerade as a USDT depeg when correlated crosses are collapsed.
+ */
+export type QuoteCurrency = 'USD' | 'USDT' | 'USDC';
+
 export interface PriceSourceAdapter {
   readonly sourceId: string;
+  /**
+   * Currency in which this adapter's quote is denominated. `USDT` quotes are
+   * normalized by the canonical USDT/USD aggregate before TON/tsTON feeds are
+   * aggregated. Defaults to `USD` when omitted.
+   */
+  readonly quoteCurrency?: QuoteCurrency;
   fetchQuote(): Promise<PriceQuote>;
+}
+
+function normalizeQuoteCurrency(raw: QuoteCurrency | undefined): QuoteCurrency {
+  const value = raw ?? 'USD';
+  if (value !== 'USD' && value !== 'USDT' && value !== 'USDC') {
+    throw new Error('Invalid quoteCurrency (expected USD, USDT, or USDC)');
+  }
+  return value;
+}
+
+/** Returns true when `symbol` is a USDT-quoted pair (ends with `USDT`). */
+export function isUsdtQuotedSymbol(symbol: string): boolean {
+  return symbol.trim().toUpperCase().endsWith('USDT');
+}
+
+/**
+ * Returns true when `symbol` is an inverted USDT pair such as `USDCUSDT`
+ * that must be inverted to obtain USDT/USD (but not `USDTUSDC`).
+ */
+export function isInvertedUsdtSymbol(symbol: string): boolean {
+  const s = symbol.trim().toUpperCase();
+  return s.endsWith('USDT') && !s.startsWith('USDT');
+}
+
+/** Returns true when `instId` is a USDT-quoted OKX instrument (ends `-USDT`). */
+export function isUsdtQuotedInstId(instId: string): boolean {
+  return instId.trim().toUpperCase().endsWith('-USDT');
+}
+
+/** Returns true when `instId` is a USDC-quoted OKX instrument (ends `-USDC`). */
+export function isUsdcQuotedInstId(instId: string): boolean {
+  return instId.trim().toUpperCase().endsWith('-USDC');
 }
 
 // ============================================================
@@ -330,6 +377,7 @@ export function createPythHermesAdapter(
 
   return {
     sourceId,
+    quoteCurrency: 'USD',
     async fetchQuote(): Promise<PriceQuote> {
       const url = `${baseUrl}/v2/updates/price/latest?ids[]=${encodeURIComponent(priceId)}`;
       const headers: Record<string, string> = {};
@@ -378,6 +426,9 @@ export interface BinanceAdapterOptions extends CommonAdapterOptions {
   symbol: string;
   baseUrl?: string;
   priceField?: 'lastPrice' | 'weightedAvgPrice' | 'price';
+  /** Invert the price (`WAD^2 / raw`) for pairs such as `USDCUSDT`. */
+  invert?: boolean;
+  quoteCurrency?: QuoteCurrency;
 }
 
 export function createBinanceAdapter(
@@ -390,10 +441,13 @@ export function createBinanceAdapter(
   }
   const baseUrl = (opts.baseUrl ?? 'https://api.binance.com').replace(/\/+$/, '');
   const priceField = opts.priceField ?? 'lastPrice';
+  const invert = opts.invert === true;
+  const quoteCurrency = normalizeQuoteCurrency(opts.quoteCurrency);
   normalizeBounds(opts);
 
   return {
     sourceId,
+    quoteCurrency,
     async fetchQuote(): Promise<PriceQuote> {
       const url = `${baseUrl}/api/v3/ticker/24hr?symbol=${encodeURIComponent(symbol)}`;
       const json = await fetchJson(url, opts);
@@ -403,7 +457,13 @@ export function createBinanceAdapter(
       }
       const rawPrice = isRecord(json) ? json[priceField] : undefined;
       if (rawPrice === undefined) throw new Error(`${sourceId}: missing ${priceField}`);
-      const priceWad = parsePositiveDecimalToWad(rawPrice, `${sourceId}.${priceField}`);
+      const rawPriceWad = parsePositiveDecimalToWad(rawPrice, `${sourceId}.${priceField}`);
+      let priceWad = rawPriceWad;
+      if (invert) {
+        if (rawPriceWad <= 0n) throw new Error(`${sourceId}: raw price is zero`);
+        priceWad = muldiv(WAD, WAD, rawPriceWad);
+        if (priceWad <= 0n) throw new Error(`${sourceId}: inverted price is zero`);
+      }
       const sampleTs = parseTimestampMsToSec(json.closeTime, `${sourceId}.closeTime`);
       return finalizeQuote(sourceId, priceWad, 0n, sampleTs, opts);
     },
@@ -417,6 +477,7 @@ export function createBinanceAdapter(
 export interface OkxAdapterOptions extends CommonAdapterOptions {
   instId: string;
   baseUrl?: string;
+  quoteCurrency?: QuoteCurrency;
 }
 
 export function createOkxAdapter(opts: OkxAdapterOptions): PriceSourceAdapter {
@@ -426,10 +487,12 @@ export function createOkxAdapter(opts: OkxAdapterOptions): PriceSourceAdapter {
     throw new Error('Invalid OKX instId');
   }
   const baseUrl = (opts.baseUrl ?? 'https://www.okx.com').replace(/\/+$/, '');
+  const quoteCurrency = normalizeQuoteCurrency(opts.quoteCurrency);
   normalizeBounds(opts);
 
   return {
     sourceId,
+    quoteCurrency,
     async fetchQuote(): Promise<PriceQuote> {
       const url = `${baseUrl}/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`;
       const json = await fetchJson(url, opts);
@@ -518,6 +581,7 @@ export interface StonFiSpotAdapterOptions extends CommonAdapterOptions {
   /** Alias for `allowStableSwap`. */
   allowStableswap?: boolean;
   baseUrl?: string;
+  quoteCurrency?: QuoteCurrency;
 }
 
 function isStonFiStableSwapPool(pool: Record<string, unknown>): boolean {
@@ -654,9 +718,11 @@ export function createStonFiSpotAdapter(
   normalizeBounds(opts);
   const pinnedPool = opts.poolAddress !== undefined;
   const allowStableSwap = opts.allowStableSwap === true || opts.allowStableswap === true;
+  const quoteCurrency = normalizeQuoteCurrency(opts.quoteCurrency);
 
   return {
     sourceId,
+    quoteCurrency,
     async fetchQuote(): Promise<PriceQuote> {
       const url =
         `${baseUrl}/v1/pools/by_market/` +
@@ -740,6 +806,7 @@ export interface DeDustSpotAdapterOptions extends CommonAdapterOptions {
   quoteDecimals: number;
   poolAddress?: string;
   baseUrl?: string;
+  quoteCurrency?: QuoteCurrency;
 }
 
 function assetMatches(asset: unknown, ref: DeDustAssetRef): boolean {
@@ -766,10 +833,12 @@ export function createDeDustSpotAdapter(
   if (opts.quoteAsset.type === 'jetton' && !opts.quoteAsset.address) {
     throw new Error('DeDust quote jetton address is required');
   }
+  const quoteCurrency = normalizeQuoteCurrency(opts.quoteCurrency);
   normalizeBounds(opts);
 
   return {
     sourceId,
+    quoteCurrency,
     async fetchQuote(): Promise<PriceQuote> {
       const url = `${baseUrl}/v2/pools`;
       const json = await fetchJson(url, {
@@ -848,6 +917,7 @@ export function createTonstakersAdapter(
 
   return {
     sourceId,
+    quoteCurrency: 'USD',
     async fetchQuote(): Promise<PriceQuote> {
       const url = `${baseUrl}/cache/v1/blockchain/staking`;
       const json = await fetchJson(url, opts);
@@ -867,6 +937,186 @@ export function createTonstakersAdapter(
         fetchedAt.staking_data,
         `${sourceId}.fetched_at.staking_data`
       );
+      return finalizeQuote(sourceId, priceWad, 0n, sampleTs, opts);
+    },
+  };
+}
+
+// ============================================================
+// Kraken public ticker
+// ============================================================
+
+export const DEFAULT_KRAKEN_BASE_URL = 'https://api.kraken.com';
+export const DEFAULT_KRAKEN_USDT_PAIR = 'USDTUSD';
+export const DEFAULT_COINBASE_BASE_URL = 'https://api.exchange.coinbase.com';
+export const DEFAULT_COINBASE_USDT_PRODUCT_ID = 'USDT-USD';
+
+export interface KrakenAdapterOptions extends CommonAdapterOptions {
+  /** Kraken pair symbol (default `USDTUSD`). */
+  pair?: string;
+  baseUrl?: string;
+}
+
+function validateHttpsBaseUrl(raw: string, fieldName: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${fieldName}: invalid URL`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${fieldName}: must use HTTPS`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${fieldName}: must not contain embedded credentials`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${fieldName}: base URL must not contain a query string or fragment`);
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+function validateKrakenBaseUrl(raw: string): string {
+  return validateHttpsBaseUrl(raw, 'KRAKEN_BASE_URL');
+}
+
+function validateCoinbaseBaseUrl(raw: string): string {
+  return validateHttpsBaseUrl(raw, 'COINBASE_BASE_URL');
+}
+
+/** Validates a Coinbase product id (`BASE-QUOTE`, e.g. `USDT-USD`). */
+export function normalizeCoinbaseProductId(raw: string): string {
+  const product = raw.trim().toUpperCase();
+  if (!/^[A-Z0-9]{2,12}-[A-Z0-9]{2,12}$/.test(product)) {
+    throw new Error('Invalid Coinbase productId (expected BASE-QUOTE, e.g. USDT-USD)');
+  }
+  return product;
+}
+
+/**
+ * Strict UTC RFC3339 parser accepting `YYYY-MM-DDTHH:MM:SS(.fraction)?Z`
+ * and returning Unix seconds.
+ */
+export function parseRfc3339UtcSec(raw: unknown, field: string): number {
+  if (typeof raw !== 'string') {
+    throw new Error(`${field}: expected RFC3339 UTC timestamp string`);
+  }
+  const s = raw.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/.exec(s);
+  if (!m) throw new Error(`${field}: malformed RFC3339 UTC timestamp`);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    year < 1970 ||
+    month < 1 ||
+    month > 12 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    throw new Error(`${field}: malformed RFC3339 UTC timestamp`);
+  }
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (day < 1 || day > daysInMonth[month - 1]) {
+    throw new Error(`${field}: malformed RFC3339 UTC timestamp`);
+  }
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second);
+  const sec = Math.floor(ms / 1000);
+  if (!Number.isFinite(sec) || sec < 0 || sec > MAX_U32) {
+    throw new Error(`${field}: timestamp out of range`);
+  }
+  return sec;
+}
+
+export function createKrakenAdapter(opts: KrakenAdapterOptions = {}): PriceSourceAdapter {
+  const sourceId = opts.sourceId ?? 'kraken';
+  const pair = (opts.pair ?? DEFAULT_KRAKEN_USDT_PAIR).trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,24}$/.test(pair)) {
+    throw new Error('Invalid Kraken pair');
+  }
+  const baseUrl = validateKrakenBaseUrl(opts.baseUrl ?? DEFAULT_KRAKEN_BASE_URL);
+  normalizeBounds(opts);
+
+  return {
+    sourceId,
+    quoteCurrency: 'USD',
+    async fetchQuote(): Promise<PriceQuote> {
+      const url = `${baseUrl}/0/public/Ticker?pair=${encodeURIComponent(pair)}`;
+      const json = await fetchJson(url, opts);
+      if (!isRecord(json)) throw new Error(`${sourceId}: malformed ticker payload`);
+      if (!Array.isArray(json.error)) {
+        throw new Error(`${sourceId}: missing or malformed error array`);
+      }
+      if (json.error.length > 0) {
+        throw new Error(
+          `${sourceId}: Kraken error ${json.error.map((e) => String(e)).join(', ')}`
+        );
+      }
+      if (!isRecord(json.result) || Object.keys(json.result).length === 0) {
+        throw new Error(`${sourceId}: empty ticker result`);
+      }
+      const resultKeys = Object.keys(json.result);
+      const exactKey = resultKeys.find((k) => k.toUpperCase() === pair);
+      const entryKey =
+        exactKey ?? (resultKeys.length === 1 ? resultKeys[0] : undefined);
+      if (entryKey === undefined) {
+        throw new Error(`${sourceId}: ambiguous or missing Kraken ticker result`);
+      }
+      const ticker = json.result[entryKey];
+      if (
+        !isRecord(ticker) ||
+        !Array.isArray(ticker.c) ||
+        ticker.c.length === 0
+      ) {
+        throw new Error(`${sourceId}: missing c[0] close price`);
+      }
+      const priceWad = parsePositiveDecimalToWad(ticker.c[0], `${sourceId}.c[0]`);
+      // Kraken's Ticker payload carries no timestamp; use the observation
+      // clock (mirroring STON.fi / DeDust spot adapters).
+      const sampleTs = resolveNow(opts);
+      return finalizeQuote(sourceId, priceWad, 0n, sampleTs, opts);
+    },
+  };
+}
+
+// ============================================================
+// Coinbase public Exchange Ticker (true-USD anchor for USDT/USD)
+// ============================================================
+
+export interface CoinbaseAdapterOptions extends CommonAdapterOptions {
+  /** Coinbase product id (default `USDT-USD`). */
+  productId?: string;
+  baseUrl?: string;
+}
+
+export function createCoinbaseAdapter(
+  opts: CoinbaseAdapterOptions = {}
+): PriceSourceAdapter {
+  const sourceId = opts.sourceId ?? 'coinbase';
+  const productId = normalizeCoinbaseProductId(
+    opts.productId ?? DEFAULT_COINBASE_USDT_PRODUCT_ID
+  );
+  const baseUrl = validateCoinbaseBaseUrl(opts.baseUrl ?? DEFAULT_COINBASE_BASE_URL);
+  normalizeBounds(opts);
+
+  return {
+    sourceId,
+    quoteCurrency: 'USD',
+    async fetchQuote(): Promise<PriceQuote> {
+      const url = `${baseUrl}/products/${productId}/ticker`;
+      const json = await fetchJson(url, opts);
+      if (!isRecord(json)) throw new Error(`${sourceId}: malformed ticker payload`);
+      const priceWad = parsePositiveDecimalToWad(json.price, `${sourceId}.price`);
+      const sampleTs =
+        json.time !== undefined
+          ? parseRfc3339UtcSec(json.time, `${sourceId}.time`)
+          : resolveNow(opts);
       return finalizeQuote(sourceId, priceWad, 0n, sampleTs, opts);
     },
   };
@@ -894,9 +1144,16 @@ export function createProductPriceAdapter(
   opts: ProductAdapterOptions
 ): PriceSourceAdapter {
   const { sourceId } = opts;
+  const quoteCurrency: QuoteCurrency =
+    opts.first.quoteCurrency === 'USDT' || opts.second.quoteCurrency === 'USDT'
+      ? 'USDT'
+      : opts.first.quoteCurrency === 'USDC' || opts.second.quoteCurrency === 'USDC'
+        ? 'USDC'
+        : 'USD';
 
   return {
     sourceId,
+    quoteCurrency,
     async fetchQuote(): Promise<PriceQuote> {
       const [a, b] = await Promise.all([opts.first.fetchQuote(), opts.second.fetchQuote()]);
       const priceWad = muldiv(a.priceWad, b.priceWad, WAD);

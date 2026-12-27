@@ -1523,7 +1523,8 @@ fun handleWithdrawReserve(
     var sGrp = st.state.load();
     var ledgers = sGrp.ledgers.load();
     var extra = sGrp.extraLedgers.load();
-    val dyn = sGrp.dynamic.load();
+    var dyn = sGrp.dynamic.load();
+    accrueIrm(mutate ledgers, mutate dyn, cfg.params);
     val (withdrawable, _minCushion) = calcReserveCushion(
         ledgers.rReserve as int,
         ledgers.bTotal as int,
@@ -3209,6 +3210,9 @@ get fun getEscrowCounts(): (int, int, int, int, int) {
 }
 
 get fun getRefundBalances(ownerHash: uint256): (uint128, uint128) {
+    if (ownerHash == CAP_SUPPLY_KEY || ownerHash == CAP_COL_KEY) {
+        return (0, 0);
+    }
     val st = PoolStorage.load();
     val aux = st.aux.load();
     val rl = aux.refundL.get(ownerHash);
@@ -3221,9 +3225,12 @@ get fun getRefundBalances(ownerHash: uint256): (uint128, uint128) {
 
 // Additive non-breaking getter alias with int-typed ownerHash/return values.
 get fun getPendingRefund(ownerHash: int): (int, int) {
+    val key = (ownerHash & 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff) as uint256;
+    if (key == CAP_SUPPLY_KEY || key == CAP_COL_KEY) {
+        return (0, 0);
+    }
     val st = PoolStorage.load();
     val aux = st.aux.load();
-    val key = (ownerHash & 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff) as uint256;
     val rl = aux.refundL.get(key);
     val rc = aux.refundC.get(key);
     return (

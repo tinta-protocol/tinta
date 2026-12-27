@@ -194,15 +194,27 @@ fun enqueueTx(
     return txId;
 }
 
+// Preserve all pre-existing contract TON above MIN_STORAGE_RESERVE so
+// SEND_MODE_CARRY_ALL_BALANCE can only forward value originating from the current inbound message.
 @inline
-fun refundExcess(dest: address) {
-    reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+fun reservePreFunded(inValue: coins) {
+    val origBal = contract.getOriginalBalance() as int;
+    val inVal = inValue as int;
+    val preBal = origBal > inVal ? (origBal - inVal) : 0;
+    val minRes = MIN_STORAGE_RESERVE as int;
+    val reserveAmt = preBal > minRes ? preBal : minRes;
+    reserveGramsOnBalance(reserveAmt as coins, RESERVE_MODE_AT_MOST);
+}
+
+@inline
+fun refundExcess(inValue: coins, dest: address) {
+    reservePreFunded(inValue);
     val excess = createMessage({
         bounce: BounceMode.NoBounce,
         value: 0,
         dest,
     });
-    excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+    excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
 }
 
 fun onExternalMessage(inMsg: slice) {
@@ -222,21 +234,21 @@ fun onBouncedMessage(in: InMessageBounced) {
     val originalBody = rb.loadRef();
     var st = GuardianStorage.load();
     if (st.pendingExecTxId == 0) { return; }
+    val txId = st.pendingExecTxId;
+    val found = st.queue.get(txId);
+    if (!found.isFound) { return; }
+    var q = loadQueuedTx(found.loadValue());
     val (_, senderHash) = parseStdAddress(in.senderAddress);
     if (senderHash != st.pendingExecTargetHash) { return; }
+    if (in.senderAddress != q.target) { return; }
     if (originalBody.hash() != st.pendingExecPayloadHash) { return; }
-    val txId = st.pendingExecTxId;
     st.pendingExecTxId = 0;
     st.pendingExecTargetHash = 0;
     st.pendingExecPayloadHash = 0;
-    val found = st.queue.get(txId);
-    if (found.isFound) {
-        var q = loadQueuedTx(found.loadValue());
-        if (q.executed && !q.cancelled) {
-            q.executed = false;
-            q.executedAt = 0;
-            st.queue.set(txId, storeQueuedTx(q));
-        }
+    if (q.executed && !q.cancelled) {
+        q.executed = false;
+        q.executedAt = 0;
+        st.queue.set(txId, storeQueuedTx(q));
     }
     st.save();
     return;
@@ -334,20 +346,20 @@ fun onInternalMessage(in: InMessage) {
             .storeUint(opId, 64)
             .storeBool(true)
             .endCell();
-        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        reservePreFunded(in.valueCoins);
         val pauseMsg = createMessage({
             bounce: BounceMode.NoBounce,
             value: GOV_EXEC_GAS,
             dest: targetPool,
             body: pauseBody,
         });
-        pauseMsg.send(SEND_MODE_REGULAR);
+        pauseMsg.send(SEND_MODE_REGULAR | SEND_MODE_BOUNCE_ON_ACTION_FAIL);
         val excess = createMessage({
             bounce: BounceMode.NoBounce,
             value: 0,
             dest: in.senderAddress,
         });
-        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 
@@ -374,7 +386,7 @@ fun onInternalMessage(in: InMessage) {
             .endCell();
         enqueueTx(mutate st, targetPool, unpauseBody, GOV_EXEC_GAS, st.delaySec);
         st.save();
-        refundExcess(in.senderAddress);
+        refundExcess(in.valueCoins, in.senderAddress);
         return;
     }
 
@@ -404,7 +416,7 @@ fun onInternalMessage(in: InMessage) {
         verifyAndConsumeQuorum(mutate st, payloadHash, sigCount, sigListRef);
         enqueueTx(mutate st, target, opPayloadCell, valueCoins, delay);
         st.save();
-        refundExcess(in.senderAddress);
+        refundExcess(in.valueCoins, in.senderAddress);
         return;
     }
 
@@ -490,30 +502,39 @@ fun onInternalMessage(in: InMessage) {
                 throw ERR_INVALID_PARAM;
             }
             st.save();
-            refundExcess(in.senderAddress);
+            refundExcess(in.valueCoins, in.senderAddress);
             return;
         }
 
         val (_, targetHash) = parseStdAddress(q.target);
+        val sendVal: coins = (q.valueCoins as int) > 0 ? q.valueCoins : GOV_EXEC_GAS;
+        val origBal = contract.getOriginalBalance() as int;
+        val inVal = in.valueCoins as int;
+        val preBal = origBal > inVal ? (origBal - inVal) : 0;
+        val callerBudget = inVal > (MIN_OP_GAS_GOV_BASE as int) ? (inVal - (MIN_OP_GAS_GOV_BASE as int)) : 0;
+        val prefundDraw = ((q.valueCoins as int) > 0 && (sendVal as int) > callerBudget)
+            ? ((sendVal as int) - callerBudget) : 0;
+        val targetPreBal = preBal > prefundDraw ? (preBal - prefundDraw) : 0;
+        val reserveAmt = targetPreBal > (MIN_STORAGE_RESERVE as int) ? targetPreBal : (MIN_STORAGE_RESERVE as int);
+        assert(origBal - reserveAmt >= (sendVal as int) + 20000000) throw ERR_INSUFFICIENT_GAS;
         st.pendingExecTxId = txId;
         st.pendingExecTargetHash = targetHash;
         st.pendingExecPayloadHash = q.payload.hash();
         st.save();
-        val sendVal: coins = (q.valueCoins as int) > 0 ? q.valueCoins : GOV_EXEC_GAS;
-        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        reserveToncoinsOnBalance(reserveAmt as coins, RESERVE_MODE_AT_MOST);
         val outMsg = createMessage({
             bounce: BounceMode.RichBounce,
             value: sendVal,
             dest: q.target,
             body: q.payload,
         });
-        outMsg.send(SEND_MODE_REGULAR);
+        outMsg.send(SEND_MODE_REGULAR | SEND_MODE_BOUNCE_ON_ACTION_FAIL);
         val excess = createMessage({
             bounce: BounceMode.NoBounce,
             value: 0,
             dest: in.senderAddress,
         });
-        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 
@@ -539,7 +560,7 @@ fun onInternalMessage(in: InMessage) {
         q.cancelled = true;
         st.queue.set(txId, storeQueuedTx(q));
         st.save();
-        refundExcess(in.senderAddress);
+        refundExcess(in.valueCoins, in.senderAddress);
         return;
     }
 
@@ -569,7 +590,7 @@ fun onInternalMessage(in: InMessage) {
             .endCell();
         enqueueTx(mutate st, contract.getAddress(), regPayload, 0, st.delaySec);
         st.save();
-        refundExcess(in.senderAddress);
+        refundExcess(in.valueCoins, in.senderAddress);
         return;
     }
 
@@ -597,7 +618,7 @@ fun onInternalMessage(in: InMessage) {
             .endCell();
         enqueueTx(mutate st, contract.getAddress(), rotPayload, 0, st.delaySec);
         st.save();
-        refundExcess(in.senderAddress);
+        refundExcess(in.valueCoins, in.senderAddress);
         return;
     }
 

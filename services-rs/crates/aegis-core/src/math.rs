@@ -13,6 +13,7 @@ pub const VIRTUAL_SHARES: u128 = 1_000_000; // 10^6
 pub const VIRTUAL_ASSETS: u128 = 1;
 pub const RAY_PER_WAD: u128 = 1_000_000_000; // 10^9
 pub const MAX_EXP_INPUT_RAY: u128 = 4_000_000_000_000_000_000_000_000_000; // 4 * RAY
+pub const STEP_4_RAY: u128 = 54_598_150_033_273_397_717_982_283_319; // exact pade33_m6(MAX_EXP_INPUT_RAY)
 pub const MAX_UINT128: u128 = u128::MAX;
 pub const HF_INFINITE_WAD: u128 = 1_000_000_000_000_000_000_000_000_000_000; // 10^30
 
@@ -204,12 +205,96 @@ pub fn exp_neg_ray(x_ray: u128) -> CoreResult<u128> {
     let mut remaining = x_ray;
     let mut res = RAY;
     while remaining > MAX_EXP_INPUT_RAY {
-        let pos = pade33_m6(MAX_EXP_INPUT_RAY)?;
-        res = mul_div_floor_u128(res, RAY, pos)?;
+        res = mul_div_floor_u128(res, RAY, STEP_4_RAY)?;
         remaining -= MAX_EXP_INPUT_RAY;
     }
     let pos = pade33_m6(remaining)?;
     mul_div_floor_u128(res, RAY, pos)
+}
+
+/// Exact `floor(a * b / c)` using a 512-bit intermediate product, returning U256.
+/// Mirrors TVM `mulDivFloor`, whose intermediate is 513-bit.
+fn mul_div_floor_wide_u256(a: U256, b: U256, c: U256) -> CoreResult<U256> {
+    if c.is_zero() {
+        return Err(CoreError::math("wide mul_div_floor division by zero"));
+    }
+    // 256 x 256 -> 512-bit product in 8 little-endian 64-bit limbs.
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let ai = a.0[i] as u128;
+        if ai == 0 {
+            continue;
+        }
+        let mut carry: u128 = 0;
+        for j in 0..4 {
+            let t = ai * (b.0[j] as u128) + (prod[i + j] as u128) + carry;
+            prod[i + j] = t as u64;
+            carry = t >> 64;
+        }
+        let mut k = i + 4;
+        while carry != 0 {
+            if k >= 8 {
+                return Err(CoreError::overflow("wide mul_div_floor product overflow"));
+            }
+            let t = (prod[k] as u128) + carry;
+            prod[k] = t as u64;
+            carry = t >> 64;
+            k += 1;
+        }
+    }
+    // Exact binary long division of the 512-bit product by the 256-bit divisor.
+    let mut q = [0u64; 4];
+    let mut r = U256::ZERO;
+    for bit in (0..512).rev() {
+        let next_bit = (prod[bit / 64] >> (bit % 64)) & 1;
+        let overflow = (r.0[3] >> 63) != 0;
+        let mut nr = [0u64; 4];
+        let mut carry = next_bit;
+        for limb in 0..4 {
+            nr[limb] = (r.0[limb] << 1) | carry;
+            carry = r.0[limb] >> 63;
+        }
+        r = U256(nr);
+        if overflow || r >= c {
+            let mut borrow: u128 = 0;
+            let mut out = [0u64; 4];
+            for limb in 0..4 {
+                let ai = r.0[limb] as u128;
+                let bi = c.0[limb] as u128 + borrow;
+                if ai >= bi {
+                    out[limb] = (ai - bi) as u64;
+                    borrow = 0;
+                } else {
+                    out[limb] = ((1u128 << 64) + ai - bi) as u64;
+                    borrow = 1;
+                }
+            }
+            r = U256(out);
+            if bit >= 256 {
+                return Err(CoreError::overflow("wide mul_div_floor quotient overflow"));
+            }
+            q[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+    Ok(U256(q))
+}
+
+/// RAY-scaled exponentiation via binary exponentiation, matching Tolk `powRay`.
+fn pow_ray_u256(base_ray: u128, exp: u32) -> CoreResult<U256> {
+    let ray = U256::from_u128(RAY);
+    let mut result = ray;
+    let mut base = U256::from_u128(base_ray);
+    let mut e = exp;
+    while e > 0 {
+        if (e & 1) != 0 {
+            result = mul_div_floor_wide_u256(result, base, ray)?;
+        }
+        e >>= 1;
+        if e > 0 {
+            base = mul_div_floor_wide_u256(base, base, ray)?;
+        }
+    }
+    Ok(result)
 }
 
 // ============================================================================
@@ -356,34 +441,51 @@ pub fn compute_irm_accrual(
             .and_then(|v| v.checked_mul(U256::from_u128(dt_sec)))
             .map_err(|_| CoreError::overflow("IRM xRay overflow"))?;
         let x_ray = x_ray_prod.div_rem(U256::from_u128(SECONDS_PER_YEAR))?.0;
-        if x_ray <= U256::from_u128(MAX_EXP_INPUT_RAY) {
+        let max_step = U256::from_u128(MAX_EXP_INPUT_RAY);
+        if x_ray <= max_step {
             let factor_ray = pade33_m6(x_ray.to_u128()?)?;
-            delta_borrow = mul_div_floor_u128(
-                total_borrow,
-                factor_ray
-                    .checked_sub(RAY)
-                    .ok_or_else(|| CoreError::overflow("IRM factor below RAY"))?,
-                RAY,
-            )?;
+            let factor_minus_ray = factor_ray
+                .checked_sub(RAY)
+                .ok_or_else(|| CoreError::overflow("IRM factor below RAY"))?;
+            let raw_delta = U256::from_u128(total_borrow)
+                .mul_div_floor(U256::from_u128(factor_minus_ray), U256::from_u128(RAY))?;
+            delta_borrow = if raw_delta >= U256::from_u128(u128::MAX) {
+                u128::MAX
+            } else {
+                raw_delta.to_u128()?
+            };
             delta_reserve = mul_div_floor_u128(delta_borrow, reserve_factor_wad, WAD)?;
         } else {
-            let mut rem = x_ray;
-            let max_step = U256::from_u128(MAX_EXP_INPUT_RAY);
-            let step_ray = pade33_m6(MAX_EXP_INPUT_RAY)?;
-            let mut acc = U256::from_u128(total_borrow);
-            while rem > max_step {
-                acc = acc.mul_div_floor(U256::from_u128(step_ray), U256::from_u128(RAY))?;
-                rem = rem
-                    .checked_sub(max_step)
-                    .map_err(|_| CoreError::overflow("IRM chunk underflow"))?;
+            let (k, rem) = x_ray.div_rem(max_step)?;
+            if k >= U256::from_u64(23) {
+                delta_borrow = MAX_UINT128;
+                delta_reserve = mul_div_floor_u128(delta_borrow, reserve_factor_wad, WAD)?;
+            } else {
+                let factor_ray = pow_ray_u256(STEP_4_RAY, k.to_u64()? as u32)?;
+                let total_b = U256::from_u128(total_borrow);
+                let ray = U256::from_u128(RAY);
+                let acc0 = mul_div_floor_wide_u256(total_b, factor_ray, ray)?;
+                let delta0 = acc0.checked_sub(total_b)?;
+                if delta0 >= U256::from_u128(MAX_UINT128) {
+                    delta_borrow = MAX_UINT128;
+                    delta_reserve =
+                        mul_div_floor_u128(delta_borrow, reserve_factor_wad, WAD)?;
+                } else {
+                    let mut acc = acc0;
+                    if !rem.is_zero() {
+                        let last_step = pade33_m6(rem.to_u128()?)?;
+                        acc = acc.mul_div_floor(U256::from_u128(last_step), ray)?;
+                    }
+                    let delta = acc.checked_sub(total_b)?;
+                    delta_borrow = if delta >= U256::from_u128(MAX_UINT128) {
+                        MAX_UINT128
+                    } else {
+                        delta.to_u128()?
+                    };
+                    delta_reserve =
+                        mul_div_floor_u128(delta_borrow, reserve_factor_wad, WAD)?;
+                }
             }
-            let last_step = pade33_m6(rem.to_u128()?)?;
-            acc = acc.mul_div_floor(U256::from_u128(last_step), U256::from_u128(RAY))?;
-            let acc_u128 = acc.to_u128()?;
-            delta_borrow = acc_u128
-                .checked_sub(total_borrow)
-                .ok_or_else(|| CoreError::overflow("IRM deltaBorrow underflow"))?;
-            delta_reserve = mul_div_floor_u128(delta_borrow, reserve_factor_wad, WAD)?;
         }
     }
 
@@ -699,10 +801,169 @@ mod tests {
         let x = 5 * RAY;
         let chunked = exp_neg_ray(x).unwrap();
         let pos1 = pade33_m6(MAX_EXP_INPUT_RAY).unwrap();
+        assert_eq!(pos1, STEP_4_RAY);
         let pos2 = pade33_m6(RAY).unwrap();
         let manual =
-            mul_div_floor_u128(mul_div_floor_u128(RAY, RAY, pos1).unwrap(), RAY, pos2).unwrap();
+            mul_div_floor_u128(mul_div_floor_u128(RAY, RAY, STEP_4_RAY).unwrap(), RAY, pos2)
+                .unwrap();
         assert_eq!(chunked, manual);
+    }
+
+    #[test]
+    fn step_4_ray_matches_pade33_m6_max_and_saturates_at_k23() {
+        assert_eq!(STEP_4_RAY, pade33_m6(MAX_EXP_INPUT_RAY).unwrap());
+        assert_eq!(STEP_4_RAY, 54_598_150_033_273_397_717_982_283_319);
+        // STEP_4_RAY^23 / RAY^22 > 2^128 => k >= 23 always saturates.
+        let factor23 = pow_ray_u256(STEP_4_RAY, 23).unwrap();
+        let acc = mul_div_floor_wide_u256(U256::ONE, factor23, U256::from_u128(RAY)).unwrap();
+        assert!(acc > U256::from_u128(MAX_UINT128));
+    }
+
+    #[test]
+    fn irm_accrual_chunked_pow_matches_reference_and_saturates() {
+        let reserve_factor = WAD / 10;
+        let call = |total_supply: u128, total_borrow: u128, dt_sec: u128| {
+            compute_irm_accrual(
+                total_supply,
+                total_borrow,
+                WAD,                      // rStar
+                dt_sec,
+                WAD / 2,                  // uStar = 50%
+                2 * WAD,
+                3 * WAD,
+                2 * WAD,
+                WAD / 5,
+                0,
+                10 * WAD,
+                0,
+                10 * WAD,
+                reserve_factor,
+            )
+            .unwrap()
+        };
+        let ray = U256::from_u128(RAY);
+        let max_u128 = U256::from_u128(MAX_UINT128);
+        for k in 1u32..=22 {
+            // totalSupply = 2 * totalBorrow with totalBorrow = 1 => u == uStar, e == 0,
+            // so avgRate == WAD and xRay == floor(RAY * dt / SECONDS_PER_YEAR).
+            let dt_exact = (k as u128) * 4 * SECONDS_PER_YEAR;
+            let r0 = call(2, 1, dt_exact);
+            let factor = pow_ray_u256(STEP_4_RAY, k).unwrap();
+            let acc0 = mul_div_floor_wide_u256(U256::ONE, factor, ray).unwrap();
+            let delta0 = acc0.checked_sub(U256::ONE).unwrap();
+            let expected0 = if delta0 >= max_u128 {
+                MAX_UINT128
+            } else {
+                delta0.to_u128().unwrap()
+            };
+            assert_eq!(r0.delta_borrow, expected0, "k={k}");
+            assert_eq!(
+                r0.delta_reserve,
+                mul_div_floor_u128(expected0, reserve_factor, WAD).unwrap(),
+                "k={k} reserve"
+            );
+
+            // Add exactly one 4*RAY step remainder (rem == RAY > 0).
+            let dt_rem = dt_exact + SECONDS_PER_YEAR;
+            let r1 = call(2, 1, dt_rem);
+            let last_step = pade33_m6(RAY).unwrap();
+            let acc1 = acc0
+                .mul_div_floor(U256::from_u128(last_step), ray)
+                .unwrap();
+            let delta1 = acc1.checked_sub(U256::ONE).unwrap();
+            let expected1 = if delta1 >= max_u128 {
+                MAX_UINT128
+            } else {
+                delta1.to_u128().unwrap()
+            };
+            assert_eq!(r1.delta_borrow, expected1, "k={k} rem");
+            assert_eq!(
+                r1.delta_reserve,
+                mul_div_floor_u128(expected1, reserve_factor, WAD).unwrap(),
+                "k={k} rem reserve"
+            );
+        }
+
+        // Golden values cross-checked against the Tolk contract implementation.
+        let g1 = call(2, 1, 4 * SECONDS_PER_YEAR);
+        assert_eq!(g1.delta_borrow, 53);
+        assert_eq!(g1.delta_reserve, 5);
+        let g22 = call(2, 1, 22 * 4 * SECONDS_PER_YEAR);
+        assert_eq!(
+            g22.delta_borrow,
+            165_163_625_507_995_912_746_796_853_097_512_233_403
+        );
+        assert_eq!(
+            g22.delta_reserve,
+            16_516_362_550_799_591_274_679_685_309_751_223_340
+        );
+        let g22_rem = call(2, 1, 22 * 4 * SECONDS_PER_YEAR + SECONDS_PER_YEAR / 2);
+        assert_eq!(
+            g22_rem.delta_borrow,
+            272_308_782_520_983_119_779_548_806_095_862_238_006
+        );
+        assert_eq!(
+            g22_rem.delta_reserve,
+            27_230_878_252_098_311_977_954_880_609_586_223_800
+        );
+        let g10_rem = call(2, 1, 10 * 4 * SECONDS_PER_YEAR + SECONDS_PER_YEAR);
+        assert_eq!(g10_rem.delta_borrow, 639_843_493_545_191_324);
+        assert_eq!(g10_rem.delta_reserve, 63_984_349_354_519_132);
+
+        // k == 23 saturates immediately.
+        let r23 = call(2, 1, 23 * 4 * SECONDS_PER_YEAR);
+        assert_eq!(r23.delta_borrow, MAX_UINT128);
+        assert_eq!(
+            r23.delta_reserve,
+            mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
+        );
+
+        // Huge totalBorrow with k <= 22 saturates even before applying remainder.
+        let r_big = call(MAX_UINT128, MAX_UINT128, 4 * SECONDS_PER_YEAR);
+        assert_eq!(r_big.delta_borrow, MAX_UINT128);
+        assert_eq!(
+            r_big.delta_reserve,
+            mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
+        );
+
+        // Huge dt (u64::MAX) saturates without looping per chunk.
+        let r_huge_dt = call(2, 1, u64::MAX as u128);
+        assert_eq!(r_huge_dt.delta_borrow, MAX_UINT128);
+        assert_eq!(
+            r_huge_dt.delta_reserve,
+            mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
+        );
+    }
+
+    #[test]
+    fn irm_accrual_non_chunked_saturates_large_total_borrow() {
+        let reserve_factor = WAD / 10;
+        let r = compute_irm_accrual(
+            MAX_UINT128,
+            MAX_UINT128,
+            WAD,
+            SECONDS_PER_YEAR,
+            WAD / 2,
+            2 * WAD,
+            3 * WAD,
+            2 * WAD,
+            WAD / 5,
+            0,
+            10 * WAD,
+            0,
+            10 * WAD,
+            reserve_factor,
+        )
+        .unwrap();
+        // With dt == SECONDS_PER_YEAR, xRay == avgRate * RAY_PER_WAD; ensure this
+        // vector exercises the non-chunked `xRay <= 4*RAY` branch.
+        let x_ray = r.avg_rate_wad * RAY_PER_WAD;
+        assert!(x_ray <= MAX_EXP_INPUT_RAY);
+        assert_eq!(r.delta_borrow, MAX_UINT128);
+        assert_eq!(
+            r.delta_reserve,
+            mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
+        );
     }
 
     #[test]

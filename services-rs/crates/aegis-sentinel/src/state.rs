@@ -25,6 +25,8 @@ pub struct GovCursor {
 pub struct PoolPrevState {
     #[serde(with = "u128_serde")]
     pub s_total: u128,
+    #[serde(default, with = "u128_serde")]
+    pub s_shares: u128,
     #[serde(with = "u128_serde")]
     pub bad_debt_socialized: u128,
     pub last_epoch_id: u64,
@@ -76,6 +78,10 @@ pub struct SentinelCheckpointV1 {
     pub next_pause_op_id: u64,
     #[serde(default)]
     pub retired_sunset_pools: Vec<String>,
+    /// Persisted healthy tsTON/TON ratio used as the auto-depeg anchor.
+    /// `0` means not yet bootstrapped.
+    #[serde(default, with = "u128_serde")]
+    pub bootstrapped_lst_anchor_wad: u128,
 }
 
 fn default_next_pause_op_id() -> u64 {
@@ -96,6 +102,7 @@ impl Default for SentinelCheckpointV1 {
             alert_cooldowns: BTreeMap::new(),
             next_pause_op_id: 1,
             retired_sunset_pools: Vec::new(),
+            bootstrapped_lst_anchor_wad: 0,
         }
     }
 }
@@ -165,4 +172,50 @@ pub struct SentinelIncident {
     pub unsigned_body_boc_base64: String,
     pub cli_sign_hint: String,
     pub reasons: Vec<IncidentReason>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_checkpoint_without_s_shares_and_bootstrapped_anchor_deserializes_to_zero() {
+        let legacy = r#"{
+            "version": 1,
+            "tickCount": 7,
+            "lastRunTs": 1700000000,
+            "poolPrev": {
+                "0:aaaaaaaa": {
+                    "sTotal": "1000000",
+                    "badDebtSocialized": "0",
+                    "lastEpochId": 12,
+                    "lastEpochTs": 1700000000
+                }
+            }
+        }"#;
+        let cp: SentinelCheckpointV1 = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cp.bootstrapped_lst_anchor_wad, 0);
+        let prev = cp.pool_prev.get("0:aaaaaaaa").unwrap();
+        assert_eq!(prev.s_total, 1_000_000);
+        assert_eq!(prev.s_shares, 0);
+        assert_eq!(prev.bad_debt_socialized, 0);
+        // New fields serialize as decimal strings and round-trip.
+        let json = serde_json::to_value(&cp).unwrap();
+        assert_eq!(json["bootstrappedLstAnchorWad"], "0");
+        assert_eq!(json["poolPrev"]["0:aaaaaaaa"]["sShares"], "0");
+        let parsed: SentinelCheckpointV1 = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, cp);
+
+        // Explicit non-zero values persist and deserialize.
+        let mut with_values = cp.clone();
+        with_values.bootstrapped_lst_anchor_wad = 1_080_000_000_000_000_000;
+        with_values.pool_prev.get_mut("0:aaaaaaaa").unwrap().s_shares = 1_234;
+        let json2 = serde_json::to_value(&with_values).unwrap();
+        assert_eq!(
+            json2["bootstrappedLstAnchorWad"],
+            "1080000000000000000"
+        );
+        let parsed2: SentinelCheckpointV1 = serde_json::from_value(json2).unwrap();
+        assert_eq!(parsed2, with_values);
+    }
 }

@@ -3,9 +3,9 @@ use std::time::Instant;
 use aegis_pq::{
     chain_hash, compute_leaf_public_key, compute_msg_hash, derive_chain_sk, extract_digits,
     grind_counter, hash_node, hash_oracle_epoch_payload, hash_oracle_leaf, hash_oracle_node,
-    leaf_slot_and_offset, verify, DeviceSlotTracker, Hash32, OracleMerkleTree, OraclePriceLeaf,
-    PqError, SlotState, XmssTree, DOM_CHAIN, DOM_CHUNK, DOM_DIGEST, DOM_LEAF, DOM_MSG, DOM_NODE,
-    DOM_ORACLE, DOM_SK, WOTS_TARGET_SUM, WOTS_VERIFY_STEPS,
+    leaf_slot_and_offset, verify_with_height, DeviceSlotTracker, Hash32, OracleMerkleTree,
+    OraclePriceLeaf, PqError, SlotState, XmssTree, DOM_CHAIN, DOM_CHUNK, DOM_DIGEST, DOM_LEAF,
+    DOM_MSG, DOM_NODE, DOM_ORACLE, DOM_SK, WOTS_TARGET_SUM, WOTS_VERIFY_STEPS,
 };
 
 fn h32(fill: u8) -> Hash32 {
@@ -116,7 +116,7 @@ fn cross_language_golden_vectors_match_ts_wrappers() {
     // Tampered message must fail
     let mut bad_msg = msg_hash;
     bad_msg[0] ^= 1;
-    assert!(!verify(&sig, &bad_msg, &pk_seed, &sparse12.root()));
+    assert!(!verify_with_height(&sig, &bad_msg, &pk_seed, &sparse12.root(), 12));
 
     // Full H=2 tree (4 leaves)
     let small2 = XmssTree::new(master_seed, pk_seed, 2).expect("full H=2");

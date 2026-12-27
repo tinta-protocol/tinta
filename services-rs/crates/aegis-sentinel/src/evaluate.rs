@@ -294,33 +294,74 @@ pub fn evaluate_pool_accounting(
         ));
     }
 
-    // Sudden S_total drop (bad debt socialization) vs previous checkpoint tick.
+    // Sudden supply share-price drop (bad debt socialization) vs previous
+    // checkpoint tick. Share price is `S_total / S_shares`, so ordinary LP
+    // withdrawals that burn shares proportionally do not trigger a false
+    // positive. Legacy checkpoints without `s_shares` skip this check
+    // (`bad_debt_socialized` still catches socialized bad debt).
     if let Some(prev) = prev {
-        if prev.s_total > 0 && pool.s_total < prev.s_total {
-            let drop_bps = mul_div_floor_u128(prev.s_total - pool.s_total, 10_000, prev.s_total)
-                .unwrap_or(u128::MAX);
-            let threshold = effective_s_total_drop_bps(cfg, obs) as u128;
-            if drop_bps > threshold {
-                let mut details = BTreeMap::new();
-                details.insert("poolAddress".to_string(), json!(pool_raw));
-                details.insert("previousSTotal".to_string(), json!(prev.s_total.to_string()));
-                details.insert("newSTotal".to_string(), json!(pool.s_total.to_string()));
-                details.insert("dropBps".to_string(), json!(drop_bps.to_string()));
-                details.insert("thresholdBps".to_string(), json!(threshold.to_string()));
-                out.push(finding(
-                    format!("bad-debt-drop:{pool_raw}"),
-                    AlertKind::BadDebtDrop,
-                    AlertSeverity::Critical,
-                    format!(
-                        "Market {} sudden S_total drop: {} -> {} ({} bps > {} bps threshold)",
-                        obs.market_id, prev.s_total, pool.s_total, drop_bps, threshold
-                    ),
-                    now_ts,
-                    market_id,
-                    details,
-                    Some(obs.pool_address),
-                    true,
-                ));
+        if prev.s_shares > 0 && pool.s_shares > 0 && prev.s_total > 0 {
+            if let (Ok(prev_share_price), Ok(cur_share_price)) = (
+                mul_div_floor_u128(prev.s_total, WAD, prev.s_shares),
+                mul_div_floor_u128(pool.s_total, WAD, pool.s_shares),
+            ) {
+                if prev_share_price > 0 && cur_share_price < prev_share_price {
+                    let drop_bps = mul_div_floor_u128(
+                        prev_share_price - cur_share_price,
+                        10_000,
+                        prev_share_price,
+                    )
+                    .unwrap_or(u128::MAX);
+                    let threshold = effective_s_total_drop_bps(cfg, obs) as u128;
+                    if drop_bps > threshold {
+                        let mut details = BTreeMap::new();
+                        details.insert("poolAddress".to_string(), json!(pool_raw));
+                        details.insert(
+                            "previousSharePriceWad".to_string(),
+                            json!(prev_share_price.to_string()),
+                        );
+                        details.insert(
+                            "newSharePriceWad".to_string(),
+                            json!(cur_share_price.to_string()),
+                        );
+                        details.insert(
+                            "previousSTotal".to_string(),
+                            json!(prev.s_total.to_string()),
+                        );
+                        details.insert("newSTotal".to_string(), json!(pool.s_total.to_string()));
+                        details.insert(
+                            "previousSShares".to_string(),
+                            json!(prev.s_shares.to_string()),
+                        );
+                        details
+                            .insert("newSShares".to_string(), json!(pool.s_shares.to_string()));
+                        details.insert("dropBps".to_string(), json!(drop_bps.to_string()));
+                        details
+                            .insert("thresholdBps".to_string(), json!(threshold.to_string()));
+                        out.push(finding(
+                            format!("bad-debt-drop:{pool_raw}"),
+                            AlertKind::BadDebtDrop,
+                            AlertSeverity::Critical,
+                            format!(
+                                "Market {} sudden supply share-price drop: {} -> {} ({} bps > {} bps threshold; S_total {} -> {}, S_shares {} -> {})",
+                                obs.market_id,
+                                prev_share_price,
+                                cur_share_price,
+                                drop_bps,
+                                threshold,
+                                prev.s_total,
+                                pool.s_total,
+                                prev.s_shares,
+                                pool.s_shares
+                            ),
+                            now_ts,
+                            market_id,
+                            details,
+                            Some(obs.pool_address),
+                            true,
+                        ));
+                    }
+                }
             }
         }
         if pool.bad_debt_socialized > prev.bad_debt_socialized {
@@ -430,6 +471,45 @@ pub fn evaluate_oracle_staleness(
     out
 }
 
+/// Sanity bounds for a healthy tsTON/TON LST exchange rate.
+const LST_ANCHOR_SANITY_MIN_WAD: u128 = 900_000_000_000_000_000; // 0.90
+const LST_ANCHOR_SANITY_MAX_WAD: u128 = 1_500_000_000_000_000_000; // 1.50
+
+/// Returns the tsTON/TON ratio `tsTON * WAD / TON` when both canonical feeds
+/// are present and the ratio lies within sanity bounds `[0.90, 1.50]`.
+pub fn compute_healthy_lst_ratio(feeds: &[FeedSnapshot]) -> Option<u128> {
+    let ton = feeds.iter().find(|f| f.feed_id == 0)?.price_wad;
+    let tston = feeds.iter().find(|f| f.feed_id == 2)?.price_wad;
+    if ton == 0 || tston == 0 {
+        return None;
+    }
+    mul_div_floor_u128(tston, WAD, ton)
+        .ok()
+        .filter(|r| *r >= LST_ANCHOR_SANITY_MIN_WAD && *r <= LST_ANCHOR_SANITY_MAX_WAD)
+}
+
+/// Resolves the active Market 2 `SecurityGuards` anchor ratio
+/// (`anchor_col_price_wad / anchor_loan_price_wad`) when present and valid.
+pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u128> {
+    observations
+        .iter()
+        .find(|o| {
+            o.market_id == 2
+                && o.has_security_guards
+                && o.security_guards.anchor_col_price_wad > 0
+                && o.security_guards.anchor_loan_price_wad > 0
+        })
+        .and_then(|o| {
+            mul_div_floor_u128(
+                o.security_guards.anchor_col_price_wad,
+                WAD,
+                o.security_guards.anchor_loan_price_wad,
+            )
+            .ok()
+            .filter(|v| *v > 0)
+        })
+}
+
 /// Oracle depeg (tsTON/TON LST > max_lst_depeg_bps, USDT/USD > max_stable_depeg_bps)
 /// and epoch-to-epoch sudden price-jump detection (Moonwell-class anomaly).
 pub fn evaluate_price_anomalies(
@@ -438,6 +518,7 @@ pub fn evaluate_price_anomalies(
     current_epoch_id: Option<u64>,
     cfg: &SentinelConfig,
     observations: &[PoolObservation],
+    bootstrapped_lst_anchor_wad: u128,
     now_ts: u64,
 ) -> Vec<SentinelFinding> {
     let mut out = Vec::new();
@@ -482,49 +563,39 @@ pub fn evaluate_price_anomalies(
 
     // LST depeg: tsTON/TON ratio (feed 2 / feed 0) vs anchor.
     // Priority: Market 2 SecurityGuards anchor ratio > explicit
-    // TSTON_TON_ANCHOR config > auto-bootstrap from the first observed healthy
-    // tsTON/TON ratio within sanity bounds [0.90, 1.50] (SIM-M3).
-    let guarded_anchor = observations
-        .iter()
-        .find(|o| {
-            o.market_id == 2
-                && o.has_security_guards
-                && o.security_guards.anchor_col_price_wad > 0
-                && o.security_guards.anchor_loan_price_wad > 0
-        })
-        .and_then(|o| {
-            mul_div_floor_u128(
-                o.security_guards.anchor_col_price_wad,
-                WAD,
-                o.security_guards.anchor_loan_price_wad,
-            )
-            .ok()
-            .filter(|v| *v > 0)
-        });
-    let sanity_min = 900_000_000_000_000_000u128; // 0.90
-    let sanity_max = 1_500_000_000_000_000_000u128; // 1.50
+    // TSTON_TON_ANCHOR config > auto mode: persisted bootstrapped anchor
+    // within [0.90, 1.50] > current healthy ratio > configured fallback.
+    // The auto anchor is never overwritten from the previous tick, so a slow
+    // creeping depeg accumulates against the pinned anchor and eventually
+    // triggers instead of chasing the price down.
+    let guarded_anchor = resolve_guarded_lst_anchor(observations);
+    let sanity_min = LST_ANCHOR_SANITY_MIN_WAD;
+    let sanity_max = LST_ANCHOR_SANITY_MAX_WAD;
     let lst_anchor = if let Some(anchor) = guarded_anchor {
         anchor
     } else if !cfg.lst_anchor_auto {
         cfg.lst_anchor_ratio_wad
     } else {
         let ratio_from = |ton: u128, tston: u128| -> Option<u128> {
-            if ton == 0 {
+            if ton == 0 || tston == 0 {
                 return None;
             }
             mul_div_floor_u128(tston, WAD, ton)
                 .ok()
                 .filter(|r| *r >= sanity_min && *r <= sanity_max)
         };
-        let from_prev = match (prev_feeds.get(&0), prev_feeds.get(&2)) {
-            (Some(ton), Some(tston)) => ratio_from(ton.price_wad, tston.price_wad),
-            _ => None,
-        };
+        let from_persisted =
+            if bootstrapped_lst_anchor_wad >= sanity_min && bootstrapped_lst_anchor_wad <= sanity_max
+            {
+                Some(bootstrapped_lst_anchor_wad)
+            } else {
+                None
+            };
         let from_current = match (by_id.get(&0), by_id.get(&2)) {
             (Some(ton), Some(tston)) => ratio_from(ton.price_wad, tston.price_wad),
             _ => None,
         };
-        from_prev
+        from_persisted
             .or(from_current)
             .unwrap_or(cfg.lst_anchor_ratio_wad)
     };
@@ -793,9 +864,10 @@ mod tests {
         assert!(found.iter().all(|f| f.alert.kind != AlertKind::SolvencyBreach));
         assert!(found.iter().any(|f| f.alert.kind == AlertKind::UtilizationBreach));
 
-        // Sudden S_total drop > 5% (bad debt socialization).
+        // Sudden share-price drop > 5% (bad debt socialization).
         let prev = PoolPrevState {
             s_total: 1_000_000,
+            s_shares: 1_000_000,
             bad_debt_socialized: 0,
             last_epoch_id: 100,
             last_epoch_ts: 1_700_000_000,
@@ -851,7 +923,7 @@ mod tests {
             feed(1, WAD, 1_700_000_000),
             feed(2, WAD, 1_700_000_000),
         ];
-        assert!(evaluate_price_anomalies(&healthy, &prev, Some(100), &cfg, &observations, now).is_empty());
+        assert!(evaluate_price_anomalies(&healthy, &prev, Some(100), &cfg, &observations, 0, now).is_empty());
 
         // USDT/USD 1% depeg: 1.011 => 110 bps > 100 bps.
         let stable = vec![
@@ -859,7 +931,7 @@ mod tests {
             feed(1, 1_011_000_000_000_000_000, 1_700_000_000),
             feed(2, WAD, 1_700_000_000),
         ];
-        let found = evaluate_price_anomalies(&stable, &prev, Some(100), &cfg, &observations, now);
+        let found = evaluate_price_anomalies(&stable, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found.iter().any(|f| f.alert.kind == AlertKind::StableDepeg && f.pause_worthy));
         // 0.9% depeg below threshold: no finding.
         let stable_ok = vec![
@@ -867,7 +939,7 @@ mod tests {
             feed(1, 1_009_000_000_000_000_000, 1_700_000_000),
             feed(2, WAD, 1_700_000_000),
         ];
-        let found = evaluate_price_anomalies(&stable_ok, &prev, Some(100), &cfg, &observations, now);
+        let found = evaluate_price_anomalies(&stable_ok, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found.iter().all(|f| f.alert.kind != AlertKind::StableDepeg));
 
         // tsTON/TON LST depeg: ratio 1.03 vs anchor 1.0 => 300 bps > 200 bps.
@@ -876,7 +948,7 @@ mod tests {
             feed(1, WAD, 1_700_000_000),
             feed(2, 1_030_000_000_000_000_000, 1_700_000_000),
         ];
-        let found = evaluate_price_anomalies(&lst, &prev, Some(100), &cfg, &observations, now);
+        let found = evaluate_price_anomalies(&lst, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found.iter().any(|f| f.alert.kind == AlertKind::LstDepeg && f.pause_worthy));
         // ratio 1.015 => 150 bps <= 200 bps: no finding.
         let lst_ok = vec![
@@ -884,7 +956,7 @@ mod tests {
             feed(1, WAD, 1_700_000_000),
             feed(2, 1_015_000_000_000_000_000, 1_700_000_000),
         ];
-        let found = evaluate_price_anomalies(&lst_ok, &prev, Some(100), &cfg, &observations, now);
+        let found = evaluate_price_anomalies(&lst_ok, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found.iter().all(|f| f.alert.kind != AlertKind::LstDepeg));
     }
 
@@ -904,8 +976,11 @@ mod tests {
             feed(2, 1_080_000_000_000_000_000, 1_700_000_000),
         ];
         let found =
-            evaluate_price_anomalies(&healthy, &prev, Some(100), &cfg, &observations, now);
+            evaluate_price_anomalies(&healthy, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found.iter().all(|f| f.alert.kind != AlertKind::LstDepeg));
+        // The daemon pins this healthy ratio once, then passes it on later ticks.
+        let pinned = compute_healthy_lst_ratio(&healthy).unwrap();
+        assert_eq!(pinned, 1_080_000_000_000_000_000);
         // Subsequent sharp ratio move triggers against the bootstrapped anchor.
         let crashed = vec![
             feed(0, WAD, 1_700_000_030),
@@ -914,8 +989,15 @@ mod tests {
         ];
         let mut prev_feeds = BTreeMap::new();
         update_feed_prev(&mut prev_feeds, &healthy, Some(100), now);
-        let found_crash =
-            evaluate_price_anomalies(&crashed, &prev_feeds, Some(101), &cfg, &observations, now);
+        let found_crash = evaluate_price_anomalies(
+            &crashed,
+            &prev_feeds,
+            Some(101),
+            &cfg,
+            &observations,
+            pinned,
+            now,
+        );
         assert!(found_crash
             .iter()
             .any(|f| f.alert.kind == AlertKind::LstDepeg));
@@ -936,11 +1018,176 @@ mod tests {
             Some(100),
             &cfg,
             &obs_with_guard,
+            1_150_000_000_000_000_000,
             now,
         );
         assert!(found_guard
             .iter()
             .any(|f| f.alert.kind == AlertKind::LstDepeg));
+    }
+
+    #[test]
+    fn normal_lp_withdrawal_keeps_share_price_and_legacy_checkpoint_skips_drop_check() {
+        let dir = tempdir().unwrap();
+        let cfg = default_test_config(dir.path());
+        let now = 1_700_000_100u64;
+        let prev = PoolPrevState {
+            s_total: 1_000_000,
+            s_shares: 1_000_000,
+            bad_debt_socialized: 0,
+            last_epoch_id: 100,
+            last_epoch_ts: 1_700_000_000,
+        };
+        // 50% of LP supply withdraws: S_total and S_shares both halve, so
+        // share price stays 1.0 WAD and no BadDebtDrop is emitted.
+        let mut withdrawn = obs(0, 0x11);
+        withdrawn.pool_state.s_total = 500_000;
+        withdrawn.pool_state.s_shares = 500_000;
+        let found = evaluate_pool_accounting(&withdrawn, Some(&prev), &cfg, now);
+        assert!(
+            found.iter().all(|f| f.alert.kind != AlertKind::BadDebtDrop),
+            "{found:?}"
+        );
+        // Real bad-debt share-price drop: S_total falls 20% while shares are
+        // unchanged (share price 1.0 -> 0.8, 2000 bps > 500 bps threshold).
+        let mut bad_debt = obs(0, 0x11);
+        bad_debt.pool_state.s_total = 800_000;
+        bad_debt.pool_state.s_shares = 1_000_000;
+        let found = evaluate_pool_accounting(&bad_debt, Some(&prev), &cfg, now);
+        let finding = found
+            .iter()
+            .find(|f| f.alert.kind == AlertKind::BadDebtDrop)
+            .expect("share-price BadDebtDrop finding");
+        assert_eq!(finding.alert.severity, AlertSeverity::Critical);
+        assert!(finding.pause_worthy);
+        let details = finding.alert.details.as_ref().unwrap();
+        assert_eq!(details["previousSharePriceWad"], json!("1000000000000000000"));
+        assert_eq!(details["newSharePriceWad"], json!("800000000000000000"));
+        assert_eq!(details["previousSTotal"], json!("1000000"));
+        assert_eq!(details["newSTotal"], json!("800000"));
+        assert_eq!(details["previousSShares"], json!("1000000"));
+        assert_eq!(details["newSShares"], json!("1000000"));
+        assert_eq!(details["dropBps"], json!("2000"));
+        assert_eq!(details["thresholdBps"], json!("500"));
+        // Legacy checkpoint (s_shares == 0) skips the raw S_total drop check.
+        let legacy_prev = PoolPrevState {
+            s_total: 1_000_000,
+            s_shares: 0,
+            bad_debt_socialized: 0,
+            last_epoch_id: 100,
+            last_epoch_ts: 1_700_000_000,
+        };
+        let mut legacy_small_drop = obs(0, 0x11);
+        legacy_small_drop.pool_state.s_total = 800_000;
+        legacy_small_drop.pool_state.s_shares = 1_000_000;
+        let found = evaluate_pool_accounting(&legacy_small_drop, Some(&legacy_prev), &cfg, now);
+        assert!(found.iter().all(|f| f.alert.kind != AlertKind::BadDebtDrop));
+    }
+
+    #[test]
+    fn creeping_tston_depeg_triggers_against_pinned_anchor_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = true;
+        cfg.lst_anchor_ratio_wad = WAD;
+        let now = 1_700_000_100u64;
+        let observations = vec![obs(0, 0x11), obs(1, 0x12), obs(2, 0x13)];
+        let pinned_anchor = 1_080_000_000_000_000_000u128;
+        // Each tick tsTON/TON falls ~1.5% from the prior tick (150 bps, below
+        // the 200 bps per-tick threshold). The anchor stays pinned at 1.08.
+        let r1 = pinned_anchor * 985 / 1000;
+        let tick1 = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, r1, 1_700_000_000),
+        ];
+        let found1 = evaluate_price_anomalies(
+            &tick1,
+            &BTreeMap::new(),
+            Some(101),
+            &cfg,
+            &observations,
+            pinned_anchor,
+            now,
+        );
+        assert!(
+            found1.iter().all(|f| f.alert.kind != AlertKind::LstDepeg),
+            "{found1:?}"
+        );
+        let r2 = r1 * 985 / 1000;
+        let tick2 = vec![
+            feed(0, WAD, 1_700_000_030),
+            feed(1, WAD, 1_700_000_030),
+            feed(2, r2, 1_700_000_030),
+        ];
+        let mut prev_feeds = BTreeMap::new();
+        update_feed_prev(&mut prev_feeds, &tick1, Some(101), now);
+        let found2 = evaluate_price_anomalies(
+            &tick2,
+            &prev_feeds,
+            Some(102),
+            &cfg,
+            &observations,
+            pinned_anchor,
+            now,
+        );
+        assert!(
+            found2.iter().any(|f| f.alert.kind == AlertKind::LstDepeg),
+            "{found2:?}"
+        );
+        // If the anchor had been overwritten each tick with the previous price
+        // (r1), tick2's deviation would be only ~150 bps and would not fire.
+        let found_if_overwritten = evaluate_price_anomalies(
+            &tick2,
+            &prev_feeds,
+            Some(102),
+            &cfg,
+            &observations,
+            r1,
+            now,
+        );
+        assert!(found_if_overwritten
+            .iter()
+            .all(|f| f.alert.kind != AlertKind::LstDepeg));
+        // Out-of-sanity persisted anchors are ignored in favour of current ratio.
+        let healthy = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 1_080_000_000_000_000_000, 1_700_000_000),
+        ];
+        let found_bad_anchor = evaluate_price_anomalies(
+            &healthy,
+            &BTreeMap::new(),
+            Some(100),
+            &cfg,
+            &observations,
+            3_000_000_000_000_000_000,
+            now,
+        );
+        assert!(found_bad_anchor
+            .iter()
+            .all(|f| f.alert.kind != AlertKind::LstDepeg));
+    }
+
+    #[test]
+    fn compute_healthy_lst_ratio_requires_both_feeds_and_sanity_bounds() {
+        assert_eq!(
+            compute_healthy_lst_ratio(&[
+                feed(0, 2 * WAD, 1),
+                feed(2, 2_160_000_000_000_000_000, 1)
+            ]),
+            Some(1_080_000_000_000_000_000)
+        );
+        assert_eq!(compute_healthy_lst_ratio(&[feed(0, 2 * WAD, 1)]), None);
+        assert_eq!(compute_healthy_lst_ratio(&[feed(0, 0, 1), feed(2, WAD, 1)]), None);
+        assert_eq!(
+            compute_healthy_lst_ratio(&[feed(0, WAD, 1), feed(2, 500_000_000_000_000_000, 1)]),
+            None
+        );
+        assert_eq!(
+            compute_healthy_lst_ratio(&[feed(0, WAD, 1), feed(2, 2 * WAD, 1)]),
+            None
+        );
     }
 
     #[test]
@@ -967,7 +1214,7 @@ mod tests {
             feed(1, WAD, 1_700_000_020),
             feed(2, WAD, 1_700_000_020),
         ];
-        let found = evaluate_price_anomalies(&jumped, &prev, Some(101), &cfg, &observations, now);
+        let found = evaluate_price_anomalies(&jumped, &prev, Some(101), &cfg, &observations, 0, now);
         let jump = found
             .iter()
             .find(|f| f.alert.kind == AlertKind::PriceJump)
@@ -975,7 +1222,7 @@ mod tests {
         assert!(jump.pause_worthy);
         assert_eq!(jump.target_pool, None);
         // Same epoch (no new epoch) does not trigger epoch-to-epoch jump.
-        let found_same = evaluate_price_anomalies(&jumped, &prev, Some(100), &cfg, &observations, now);
+        let found_same = evaluate_price_anomalies(&jumped, &prev, Some(100), &cfg, &observations, 0, now);
         assert!(found_same.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
         // 10% jump below 1500 bps threshold no alert.
         let mild = vec![
@@ -983,7 +1230,7 @@ mod tests {
             feed(1, WAD, 1_700_000_020),
             feed(2, WAD, 1_700_000_020),
         ];
-        let found_mild = evaluate_price_anomalies(&mild, &prev, Some(101), &cfg, &observations, now);
+        let found_mild = evaluate_price_anomalies(&mild, &prev, Some(101), &cfg, &observations, 0, now);
         assert!(found_mild.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
         // On-chain securityGuards maxPriceJumpBps tightens threshold to 500 bps.
         let mut guarded = obs(0, 0x11);
@@ -995,6 +1242,7 @@ mod tests {
             Some(101),
             &cfg,
             &[guarded],
+            0,
             now,
         );
         assert!(found_guard.iter().any(|f| f.alert.kind == AlertKind::PriceJump));

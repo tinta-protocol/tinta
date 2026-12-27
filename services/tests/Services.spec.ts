@@ -2644,8 +2644,26 @@ describe('Atomic Checkpoint & Runtime Daemons', () => {
     );
     const feedAdapters = createOracleFeedAdapters(oracle);
     expect(feedAdapters.get(FEED_IDS.TON)!.length).toBe(4);
-    expect(feedAdapters.get(FEED_IDS.USDT)!.length).toBe(3);
-    expect(feedAdapters.get(FEED_IDS.TSTON)!.length).toBe(3);
+    expect(feedAdapters.get(FEED_IDS.USDT)!.length).toBe(5);
+    expect(feedAdapters.get(FEED_IDS.TSTON)!.length).toBe(4);
+    const feedSourceIds = (feedId: number) =>
+      feedAdapters
+        .get(feedId)!
+        .map((a) => a.sourceId)
+        .sort();
+    expect(feedSourceIds(FEED_IDS.USDT)).toEqual([
+      'binance-usdt-usd',
+      'coinbase-usdt-usd',
+      'kraken-usdt-usd',
+      'okx-usdt-usd',
+      'pyth-usdt-usd',
+    ]);
+    expect(feedSourceIds(FEED_IDS.TSTON)).toEqual([
+      'stonfi-tston-usd',
+      'tonstakers-x-binance-ton',
+      'tonstakers-x-okx-ton',
+      'tonstakers-x-pyth-ton',
+    ]);
     for (const list of feedAdapters.values()) {
       expect(new Set(list.map((a) => a.sourceId)).size).toBe(list.length);
     }
@@ -2655,7 +2673,18 @@ describe('Atomic Checkpoint & Runtime Daemons', () => {
     });
     const dedustAdapters = createOracleFeedAdapters(withDedust);
     expect(dedustAdapters.get(FEED_IDS.TON)!.length).toBe(5);
-    expect(dedustAdapters.get(FEED_IDS.TSTON)!.length).toBe(4);
+    expect(dedustAdapters.get(FEED_IDS.USDT)!.length).toBe(5);
+    expect(dedustAdapters.get(FEED_IDS.TSTON)!.length).toBe(5);
+    expect(
+      dedustAdapters
+        .get(FEED_IDS.TSTON)!
+        .map((a) => a.sourceId)
+    ).toContain('dedust-tston-x-pyth-ton');
+    expect(
+      dedustAdapters
+        .get(FEED_IDS.TON)!
+        .map((a) => a.sourceId)
+    ).toContain('dedust-ton-usd');
 
     const liquidator = loadLiquidatorDaemonConfig({});
     expect(liquidator.minMarginUsdWad).toBe(WAD);
@@ -7394,6 +7423,10 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
       'OKX_BASE_URL',
       'OKX_TON_INST_ID',
       'OKX_USDT_INST_ID',
+      'KRAKEN_BASE_URL',
+      'KRAKEN_USDT_PAIR',
+      'COINBASE_BASE_URL',
+      'COINBASE_USDT_PRODUCT_ID',
       'STONFI_BASE_URL',
       'DEDUST_BASE_URL',
       'TONSTAKERS_BASE_URL',
@@ -7462,6 +7495,7 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
       'RATE_LIMIT_BURST',
       'RATE_LIMIT_MAX_IPS',
       'TRUST_PROXY',
+      'TRUST_CLOUDFLARE_HEADER',
       'TRUSTED_PROXY_HOPS',
       'MAX_URL_LENGTH',
       'ORACLE_EPOCH_ADDRESS',
@@ -7583,7 +7617,8 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
     expect(example).toMatch(/^ORACLE_MIN_QUORUM_SIGNATURES=2$/m);
     expect(example).toMatch(/^ORACLE_CHECKPOINT_PATH=\s*$/m);
     expect(example).toMatch(/^ORACLE_BUNDLE_OUT_PATH=\s*$/m);
-    expect(example).toMatch(/^TRUST_PROXY=false$/m);
+    expect(example).toMatch(/^TRUST_PROXY=\s*$/m);
+    expect(example).toMatch(/^TRUST_CLOUDFLARE_HEADER=false$/m);
     expect(example).toMatch(/^AEGIS_PASSPHRASE=\s*$/m);
     expect(example).toMatch(/^LIQUIDATOR_SIGNER_HOOK_PATH=\s*$/m);
     // KYT safe defaults: blank vendor key/endpoint/denylist path, fail-closed.
@@ -7597,6 +7632,73 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
     expect(example).toMatch(/^KYT_CACHE_TTL_SEC=300$/m);
     expect(example).toMatch(/^KYT_TIMEOUT_MS=5000$/m);
     expect(example).toMatch(/^KYT_REQUIRE_NONEMPTY_DENYLIST=true$/m);
+  });
+
+  it('F-02/F-10 separates TRUST_CLOUDFLARE_HEADER from TRUST_PROXY and ships Kraken env defaults', () => {
+    const compose = fs.readFileSync(path.join(repoRoot, 'infra/docker-compose.yml'), 'utf8');
+    const example = fs.readFileSync(path.join(repoRoot, 'infra/.env.example'), 'utf8');
+    const caddy = fs.readFileSync(caddyPath, 'utf8');
+    const nginx = fs.readFileSync(nginxPath, 'utf8');
+
+    // Docker Compose exposes the indexer only on the internal network behind
+    // Caddy, so TRUST_PROXY defaults to true; Cloudflare header trust stays
+    // opt-in (false) unless the origin is strictly firewalled to Cloudflare.
+    expect(compose).toContain('TRUST_PROXY: "${TRUST_PROXY:-true}"');
+    expect(compose).toContain('TRUST_CLOUDFLARE_HEADER: "${TRUST_CLOUDFLARE_HEADER:-false}"');
+    expect(compose).toContain('KRAKEN_BASE_URL: "${KRAKEN_BASE_URL:-https://api.kraken.com}"');
+    expect(compose).toContain('KRAKEN_USDT_PAIR: "${KRAKEN_USDT_PAIR:-USDTUSD}"');
+    expect(compose).toContain('COINBASE_BASE_URL: "${COINBASE_BASE_URL:-https://api.exchange.coinbase.com}"');
+    expect(compose).toContain('COINBASE_USDT_PRODUCT_ID: "${COINBASE_USDT_PRODUCT_ID:-USDT-USD}"');
+
+    // Bare-metal .env.example leaves TRUST_PROXY blank (bare-metal defaults to
+    // false and Compose resolves ${TRUST_PROXY:-true} to true behind Caddy),
+    // and disables Cloudflare header trust unless explicitly enabled.
+    expect(example).toMatch(/^TRUST_PROXY=\s*$/m);
+    expect(example).toMatch(/^TRUST_CLOUDFLARE_HEADER=false$/m);
+    expect(example).toMatch(/^KRAKEN_BASE_URL=https:\/\/api\.kraken\.com$/m);
+    expect(example).toMatch(/^KRAKEN_USDT_PAIR=USDTUSD$/m);
+    expect(example).toMatch(/^COINBASE_BASE_URL=https:\/\/api\.exchange\.coinbase\.com$/m);
+    expect(example).toMatch(/^COINBASE_USDT_PRODUCT_ID=USDT-USD$/m);
+
+    // Direct proxy deployments strip client-supplied CF-Connecting-IP so it
+    // cannot be rotated to bypass per-IP rate limiting.
+    expect(caddy).toContain('header_up -CF-Connecting-IP');
+    const proxiedLocations = nginx
+      .split(/\n\s*location\s+/)
+      .slice(1)
+      .filter((block) => block.includes('proxy_pass'));
+    expect(proxiedLocations).toHaveLength(4);
+    for (const block of proxiedLocations) {
+      expect(block).toContain('proxy_set_header CF-Connecting-IP "";');
+    }
+  });
+
+  it('R2-M4 resolves blank .env.example TRUST_PROXY through docker-compose :- defaults', () => {
+    const compose = fs.readFileSync(path.join(repoRoot, 'infra/docker-compose.yml'), 'utf8');
+    const example = fs.readFileSync(path.join(repoRoot, 'infra/.env.example'), 'utf8');
+    const envVars: Record<string, string> = {};
+    for (const line of example.split(/\r?\n/)) {
+      const m = /^([A-Z0-9_]+)=(.*)$/.exec(line);
+      if (m) envVars[m[1]] = m[2].trim();
+    }
+    // Parse the actual Compose `${VAR:-default}` expression for each key and
+    // apply Docker Compose's interpolation rule: unset OR empty blank value
+    // resolves to the default, non-empty value overrides it.
+    const resolveCompose = (key: string): string => {
+      const expr = new RegExp(`^\\s*${key}: "\\$\\{${key}:-([^}]*)\\}"$`, 'm').exec(compose);
+      expect(expr).not.toBeNull();
+      const fallback = expr![1];
+      const raw = envVars[key];
+      return raw === undefined || raw === '' ? fallback : raw;
+    };
+    expect(envVars.TRUST_PROXY).toBe('');
+    expect(resolveCompose('TRUST_PROXY')).toBe('true');
+    expect(resolveCompose('TRUST_CLOUDFLARE_HEADER')).toBe('false');
+
+    // Explicit non-empty override in .env.example wins over the compose default.
+    const overridden = { ...envVars, TRUST_PROXY: 'false' };
+    const raw = overridden.TRUST_PROXY;
+    expect(raw === '' || raw === undefined ? 'true' : raw).toBe('false');
   });
 
   it('AUD2-L10 CI + sync-wasm pin and verify the exact WASM SHA-256 parity', () => {

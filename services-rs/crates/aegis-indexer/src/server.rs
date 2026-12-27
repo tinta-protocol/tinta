@@ -338,6 +338,7 @@ pub struct IndexerServerState {
     pub rate_limiter: Arc<RateLimiter>,
     pub metrics: Arc<Metrics>,
     pub trust_proxy: bool,
+    pub trust_cloudflare_header: bool,
     pub trusted_proxy_hops: usize,
     pub max_url_length: usize,
     pub kyt: Arc<KytGateway>,
@@ -364,6 +365,7 @@ impl IndexerServerState {
             rate_limiter,
             metrics: Arc::new(Metrics::new()),
             trust_proxy,
+            trust_cloudflare_header: false,
             trusted_proxy_hops: trusted_proxy_hops.max(1),
             max_url_length,
             kyt: Arc::new(KytGateway::offline_empty()),
@@ -377,6 +379,14 @@ impl IndexerServerState {
             require_fresh_oracle: false,
             ohlcv: None,
         }
+    }
+
+    /// Opts into trusting `CF-Connecting-IP` (in addition to `TRUST_PROXY`).
+    /// Defaults to false so direct reverse-proxy deployments ignore client-
+    /// supplied Cloudflare headers.
+    pub fn with_trust_cloudflare_header(mut self, trust: bool) -> Self {
+        self.trust_cloudflare_header = trust;
+        self
     }
 
     /// Installs the configured KYT gateway (built from `KytConfig` + HTTP
@@ -525,15 +535,24 @@ fn parse_cf_connecting_ip(req: &Request) -> Option<IpAddr> {
     raw.parse::<IpAddr>().ok()
 }
 
-fn client_ip(req: &Request, trust_proxy: bool, trusted_proxy_hops: usize) -> IpAddr {
+fn client_ip(
+    req: &Request,
+    trust_proxy: bool,
+    trust_cloudflare_header: bool,
+    trusted_proxy_hops: usize,
+) -> IpAddr {
     // NEVER trust CF-Connecting-IP / X-Forwarded-For / X-Real-IP unless the
     // operator explicitly enabled TRUST_PROXY (the proxy must overwrite/strip
     // client headers).
     if trust_proxy {
-        // Cloudflare -> Caddy/Nginx deployments: prefer a valid single
-        // CF-Connecting-IP (set by Cloudflare, overwritten at the edge).
-        if let Some(ip) = parse_cf_connecting_ip(req) {
-            return ip;
+        // Cloudflare -> Caddy/Nginx deployments must ALSO opt into
+        // CF-Connecting-IP trust separately (`TRUST_CLOUDFLARE_HEADER=true`);
+        // direct proxy deployments strip the client-supplied header and must
+        // not let a rotating CF-Connecting-IP bypass rate limiting.
+        if trust_cloudflare_header {
+            if let Some(ip) = parse_cf_connecting_ip(req) {
+                return ip;
+            }
         }
         let mut xff_values = req.headers().get_all("x-forwarded-for").iter();
         let first_value = xff_values.next();
@@ -635,7 +654,12 @@ async fn hardening_middleware(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let ip = client_ip(&req, app.trust_proxy, app.trusted_proxy_hops);
+        let ip = client_ip(
+            &req,
+            app.trust_proxy,
+            app.trust_cloudflare_header,
+            app.trusted_proxy_hops,
+        );
         let decision = app.rate_limiter.allow(ip, now_secs);
         if !decision.allowed {
             app.metrics
@@ -2219,6 +2243,7 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(1.0, burst, max_ips).unwrap()),
             metrics: state.metrics.clone(),
             trust_proxy,
+            trust_cloudflare_header: false,
             trusted_proxy_hops: state.trusted_proxy_hops.max(trusted_proxy_hops),
             max_url_length: state.max_url_length,
             kyt: state.kyt.clone(),
@@ -3993,20 +4018,19 @@ mod tests {
             .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
     }
 
-    fn app_with_proxy_trust(trust_proxy: bool) -> (Router, Arc<IndexerServerState>) {
+    fn app_with_proxy_trust(
+        trust_proxy: bool,
+        trust_cloudflare_header: bool,
+    ) -> (Router, Arc<IndexerServerState>) {
         let state = create_default_indexer_state(1_700_000_000);
         let shared = Arc::new(RwLock::new(state));
         let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
         // Extreme low refill rate makes bucket reuse deterministic in tests.
         let limiter = Arc::new(RateLimiter::new(0.001, 1.0, 32).unwrap());
-        let app_state = Arc::new(IndexerServerState::new(
-            shared,
-            cors,
-            limiter,
-            trust_proxy,
-            1,
-            MAX_URL_LENGTH,
-        ));
+        let app_state = Arc::new(
+            IndexerServerState::new(shared, cors, limiter, trust_proxy, 1, MAX_URL_LENGTH)
+                .with_trust_cloudflare_header(trust_cloudflare_header),
+        );
         (build_router(app_state.clone()), app_state)
     }
 
@@ -4031,7 +4055,7 @@ mod tests {
 
     #[tokio::test]
     async fn cloudflare_connecting_ip_rate_limit_chain_with_trust_proxy_toggle() {
-        let (app, state) = app_with_proxy_trust(true);
+        let (app, state) = app_with_proxy_trust(true, true);
         let cf = "CF-Connecting-IP";
         // Valid CF-Connecting-IP wins over XFF and identifies the bucket.
         assert_eq!(
@@ -4152,7 +4176,7 @@ mod tests {
 
         // TRUST_PROXY=false ignores CF-Connecting-IP completely: rotating it
         // cannot create new buckets (all requests share ConnectInfo peer).
-        let (untrusted, untrusted_state) = app_with_proxy_trust(false);
+        let (untrusted, untrusted_state) = app_with_proxy_trust(false, false);
         assert_eq!(
             markets_request_with_headers(&untrusted, &[(cf, "203.0.113.1")], None).await,
             StatusCode::OK
@@ -4162,6 +4186,69 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(untrusted_state.rate_limiter.bucket_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn trust_proxy_true_without_cloudflare_trust_ignores_spoofed_cf_header() {
+        let (app, state) = app_with_proxy_trust(true, false);
+        let cf = "CF-Connecting-IP";
+        // Rotating spoofed CF-Connecting-IP headers must not bypass rate
+        // limiting: only the rightmost X-Forwarded-For hop keys the bucket.
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.1"),
+                    ("X-Forwarded-For", "198.51.100.10"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(
+                &app,
+                &[
+                    (cf, "203.0.113.2"),
+                    ("X-Forwarded-For", "198.51.100.10"),
+                ],
+                None
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(state.rate_limiter.bucket_count(), 1);
+
+        // Without XFF, rotating CF-Connecting-IP falls back to the shared
+        // ConnectInfo peer bucket.
+        let peer = SocketAddr::from(([198, 51, 100, 71], 40000));
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "203.0.113.3")], Some(peer)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "203.0.113.4")], Some(peer)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(state.rate_limiter.bucket_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn trust_proxy_false_ignores_cf_header_even_when_cloudflare_trust_enabled() {
+        let (app, state) = app_with_proxy_trust(false, true);
+        let cf = "CF-Connecting-IP";
+        // TRUST_PROXY=false must ignore CF-Connecting-IP even when
+        // TRUST_CLOUDFLARE_HEADER=true; rotating it cannot create buckets.
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "203.0.113.21")], None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            markets_request_with_headers(&app, &[(cf, "203.0.113.22")], None).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(state.rate_limiter.bucket_count(), 1);
     }
 
     fn server_registry_with_sunset(

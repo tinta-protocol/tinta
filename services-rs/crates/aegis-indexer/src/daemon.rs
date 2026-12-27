@@ -95,6 +95,7 @@ pub struct IndexerConfig {
     pub rate_limit_burst: f64,
     pub rate_limit_max_ips: usize,
     pub trust_proxy: bool,
+    pub trust_cloudflare_header: bool,
     pub trusted_proxy_hops: usize,
     pub max_url_length: usize,
     pub oracle_epoch_address: Option<TonAddress>,
@@ -395,6 +396,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
     let rate_limit_max_ips =
         parse_u64_env(env, "RATE_LIMIT_MAX_IPS", 10_000, 1, 1_000_000)? as usize;
     let trust_proxy = parse_boolean_env(env, "TRUST_PROXY", false)?;
+    let trust_cloudflare_header = parse_boolean_env(env, "TRUST_CLOUDFLARE_HEADER", false)?;
     let trusted_proxy_hops = parse_u64_env(env, "TRUSTED_PROXY_HOPS", 1, 1, 32)? as usize;
     let max_url_length =
         parse_u64_env(env, "MAX_URL_LENGTH", MAX_URL_LENGTH as u64, 64, 8192)? as usize;
@@ -542,6 +544,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         rate_limit_burst,
         rate_limit_max_ips,
         trust_proxy,
+        trust_cloudflare_header,
         trusted_proxy_hops,
         max_url_length,
         oracle_epoch_address,
@@ -2392,6 +2395,7 @@ impl IndexerDaemon {
             self.config.trusted_proxy_hops,
             self.config.max_url_length,
         )
+        .with_trust_cloudflare_header(self.config.trust_cloudflare_header)
         .with_kyt(self.kyt.clone())
         .with_oracle_proofs(self.oracle_proofs.clone())
         .with_live_health(self.ticks_completed.clone(), self.ready.clone())
@@ -2875,6 +2879,7 @@ mod tests {
             rate_limit_burst: 60.0,
             rate_limit_max_ips: 10_000,
             trust_proxy: false,
+            trust_cloudflare_header: false,
             trusted_proxy_hops: 1,
             max_url_length: MAX_URL_LENGTH,
             oracle_epoch_address: None,
@@ -3070,6 +3075,7 @@ mod tests {
         assert_eq!(cfg.rate_limit_burst, 10.0);
         assert_eq!(cfg.rate_limit_max_ips, 100);
         assert!(cfg.trust_proxy);
+        assert!(!cfg.trust_cloudflare_header);
         assert!(cfg.pool_addresses.is_some());
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("secret-indexer-key"));
@@ -3110,6 +3116,47 @@ mod tests {
             "true".to_string(),
         );
         assert!(load_indexer_config(&strict_json).unwrap().health_require_fresh_oracle);
+    }
+
+    #[test]
+    fn blank_trust_proxy_env_defaults_to_false() {
+        // R2-M4: infra/.env.example ships `TRUST_PROXY=` (blank) so bare-metal
+        // indexer resolves blank to the fail-closed default and Docker Compose
+        // `${TRUST_PROXY:-true}` resolves blank to true behind Caddy.
+        let mut env = EnvMap::new();
+        env.insert("TRUST_PROXY".to_string(), String::new());
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(!cfg.trust_proxy);
+        // Explicit values still override in either direction.
+        env.insert("TRUST_PROXY".to_string(), "true".to_string());
+        assert!(load_indexer_config(&env).unwrap().trust_proxy);
+        env.insert("TRUST_PROXY".to_string(), "false".to_string());
+        assert!(!load_indexer_config(&env).unwrap().trust_proxy);
+    }
+
+    #[test]
+    fn trust_cloudflare_header_env_defaults_false_and_parses_true() {
+        let default_cfg = load_indexer_config(&EnvMap::new()).unwrap();
+        assert!(!default_cfg.trust_cloudflare_header);
+
+        let mut env = EnvMap::new();
+        env.insert("TRUST_CLOUDFLARE_HEADER".to_string(), "true".to_string());
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.trust_cloudflare_header);
+
+        // Daemon server state mirrors the config flag into the server.
+        let dir = tempdir().unwrap();
+        let mut daemon_config = base_config(dir.path());
+        daemon_config.trust_proxy = true;
+        daemon_config.trust_cloudflare_header = true;
+        let daemon = IndexerDaemon::new(daemon_config, None, None).unwrap();
+        let server_state = daemon.server_state();
+        assert!(server_state.trust_proxy);
+        assert!(server_state.trust_cloudflare_header);
+
+        let default_daemon_config = base_config(dir.path());
+        let default_daemon = IndexerDaemon::new(default_daemon_config, None, None).unwrap();
+        assert!(!default_daemon.server_state().trust_cloudflare_header);
     }
 
     #[test]

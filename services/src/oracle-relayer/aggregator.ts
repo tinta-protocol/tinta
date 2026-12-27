@@ -16,6 +16,10 @@ export interface AggregatorOptions {
   gammaOracleWad?: bigint; // per-second expansion rate
   alphaWad?: bigint; // band multiplier (2.0 for bw, 1.0 for liq)
   minSources?: number;
+  /** Optional minimum surviving inliers after outlier filtering
+   * (defaults to minSources). Allows e.g. 3 fresh quotes with 2 agreeing
+   * inliers after rejecting one Byzantine outlier. */
+  minInlierSources?: number;
 }
 
 export interface AggregatedFeed {
@@ -31,6 +35,9 @@ export interface AggregatedFeed {
   pDebtHighWad: bigint;
   relativeSpreadWad: bigint;
 }
+
+export const DEFAULT_SIGMA_FLOOR_WAD = 1_000_000_000_000_000n; // 10 bps
+export const DEFAULT_OUTLIER_K = 3n;
 
 export function muldiv(x: bigint, y: bigint, z: bigint): bigint {
   return (x * y) / z;
@@ -131,8 +138,8 @@ export function aggregateFeed(
   }
   const maxAgeSec = opts.maxAgeSec ?? 60;
   const futureSkewSec = opts.futureSkewSec ?? 5;
-  const sigmaFloorWad = opts.sigmaFloorWad ?? 1_000_000_000_000_000n; // 10 bps
-  const outlierK = opts.outlierK ?? 3n;
+  const sigmaFloorWad = opts.sigmaFloorWad ?? DEFAULT_SIGMA_FLOOR_WAD;
+  const outlierK = opts.outlierK ?? DEFAULT_OUTLIER_K;
   const gammaOracleWad = opts.gammaOracleWad ?? 250_000_000_000_000n;
   const alphaWad = opts.alphaWad ?? 1_000_000_000_000_000_000n;
   // H-8: require at least 3 independent sources by default (quorum hardening).
@@ -149,6 +156,16 @@ export function aggregateFeed(
     minSources < 1
   ) {
     throw new Error(`Feed ${feedId}: invalid aggregator bounds`);
+  }
+  const minInlierSources = opts.minInlierSources ?? minSources;
+  if (
+    !Number.isInteger(minInlierSources) ||
+    minInlierSources < 1 ||
+    minInlierSources > minSources
+  ) {
+    throw new Error(
+      `Feed ${feedId}: minInlierSources must be in 1..=${minSources}`
+    );
   }
 
   const rejectedSources: string[] = [];
@@ -194,32 +211,60 @@ export function aggregateFeed(
   // 1.4826 * MAD in exact integer math
   const sigmaMadWad = (14826n * madRaw) / 10000n;
   const sigmaFloorAbs = muldiv(rawMedian, sigmaFloorWad, WAD);
-  // H-8: MAD over exactly 2 quotes is self-referential and can never reject a
-  // divergence, so 2-source setups fall back to the configured sigma floor and
-  // reject any pair whose spread exceeds the outlier band. The outlier gate is
-  // enforced regardless of `fresh.length` (never skipped for 2 sources).
-  const outlierScale =
-    fresh.length === 2 ? sigmaFloorAbs : bigintMax(sigmaMadWad, sigmaFloorAbs);
-  const outlierThreshold = outlierK * outlierScale;
-
+  // H-8/R2-M1: MAD over exactly 2 quotes is self-referential and can never
+  // reject a divergence, so 2-source setups use only the configured sigma
+  // floor and reject any pair whose spread exceeds outlierK * pairFloorAbs.
+  // Reported sigmas are deliberately NOT consulted: an inflated/adversarial
+  // sigmaWad (e.g. >= price) must never widen the accepted pair spread.
   const inliers: PriceQuote[] = [];
-  for (const q of fresh) {
-    if (bigintAbs(q.priceWad - rawMedian) > outlierThreshold) {
-      rejectedSources.push(q.sourceId);
+  if (fresh.length === 2) {
+    const [p0, p1] = fresh;
+    const diff = bigintAbs(p0.priceWad - p1.priceWad);
+    const pairMedian = bigintMedian([p0.priceWad, p1.priceWad]);
+    const pairFloorAbs = muldiv(pairMedian, sigmaFloorWad, WAD);
+    if (diff > outlierK * pairFloorAbs) {
+      rejectedSources.push(p0.sourceId);
+      rejectedSources.push(p1.sourceId);
     } else {
-      inliers.push(q);
+      inliers.push(p0, p1);
+    }
+    if (inliers.length < 2) {
+      throw new Error(
+        `Feed ${feedId}: 2-source price divergence exceeds max spread (${inliers.length} inliers)`
+      );
+    }
+  } else {
+    const outlierScale = bigintMax(sigmaMadWad, sigmaFloorAbs);
+    const outlierThreshold = outlierK * outlierScale;
+    for (const q of fresh) {
+      if (bigintAbs(q.priceWad - rawMedian) > outlierThreshold) {
+        rejectedSources.push(q.sourceId);
+      } else {
+        inliers.push(q);
+      }
     }
   }
 
-  if (fresh.length === 2 && inliers.length < 2) {
-    throw new Error(
-      `Feed ${feedId}: 2-source price divergence exceeds max spread (${inliers.length} inliers)`
-    );
+  // When MAD outlier rejection leaves exactly 2 inliers out of >= 3 fresh
+  // quotes (permitted only when minInlierSources <= 2), re-run the strict
+  // 2-source pair-divergence gate on those survivors, using the sigma floor
+  // only (never unbounded reported sigmas).
+  if (fresh.length >= 3 && inliers.length === 2) {
+    const [p0, p1] = inliers;
+    const diff = bigintAbs(p0.priceWad - p1.priceWad);
+    const pairMedian = bigintMedian([p0.priceWad, p1.priceWad]);
+    const pairFloorAbs = muldiv(pairMedian, sigmaFloorWad, WAD);
+    const threshold = outlierK * pairFloorAbs;
+    if (diff > threshold) {
+      rejectedSources.push(p0.sourceId);
+      rejectedSources.push(p1.sourceId);
+      inliers.length = 0;
+    }
   }
 
-  if (inliers.length < minSources) {
+  if (inliers.length < minInlierSources) {
     throw new Error(
-      `Feed ${feedId}: insufficient inlier quotes after outlier filtering (${inliers.length} < ${minSources})`
+      `Feed ${feedId}: insufficient inlier quotes after outlier filtering (${inliers.length} < ${minInlierSources})`
     );
   }
   const active = inliers;

@@ -109,6 +109,43 @@ describe('TVM v12 Math, Pade33_m6, Bounded Adaptive IRM & Exact-to-Target-HF', (
       expect(dRes).toBeLessThanOrEqual(dBorrow);
     }
 
+    // 3b. IRM chunked >4*RAY path: O(log k) powRay, saturation at k>=23, and rem > 0.
+    const SECONDS_PER_YEAR = 31_557_600n;
+    const MAX_UINT128 = (1n << 128n) - 1n;
+    const irmArgs = (totalSupply: bigint, totalBorrow: bigint, dtSec: bigint) => [
+      totalSupply,
+      totalBorrow,
+      WAD,
+      dtSec,
+      WAD / 2n,
+      2n * WAD,
+      3n * WAD,
+      2n * WAD,
+      WAD / 5n,
+      0n,
+      10n * WAD,
+      0n,
+      10n * WAD,
+      WAD / 10n,
+    ];
+    const k1 = await m.getIrm(irmArgs(2n, 1n, 4n * SECONDS_PER_YEAR));
+    expect(k1[3]).toBe(53n);
+    expect(k1[4]).toBe(5n);
+    const k22 = await m.getIrm(irmArgs(2n, 1n, 22n * 4n * SECONDS_PER_YEAR));
+    expect(k22[3]).toBe(165163625507995912746796853097512233403n);
+    expect(k22[4]).toBe(16516362550799591274679685309751223340n);
+    const k22Rem = await m.getIrm(
+      irmArgs(2n, 1n, 22n * 4n * SECONDS_PER_YEAR + SECONDS_PER_YEAR / 2n)
+    );
+    expect(k22Rem[3]).toBe(272308782520983119779548806095862238006n);
+    expect(k22Rem[4]).toBe(27230878252098311977954880609586223800n);
+    const k10Rem = await m.getIrm(irmArgs(2n, 1n, 10n * 4n * SECONDS_PER_YEAR + SECONDS_PER_YEAR));
+    expect(k10Rem[3]).toBe(639843493545191324n);
+    expect(k10Rem[4]).toBe(63984349354519132n);
+    const k23 = await m.getIrm(irmArgs(2n, 1n, 23n * 4n * SECONDS_PER_YEAR));
+    expect(k23[3]).toBe(MAX_UINT128);
+    expect(k23[4]).toBe(MAX_UINT128 / 10n);
+
     // 4. Exact-to-target-HF check across all 3 markets
     for (const cfg of ALL_MARKETS) {
       const debtVal = 1000n * WAD;

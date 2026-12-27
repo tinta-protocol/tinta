@@ -266,6 +266,7 @@ fun onInternalMessage(in: InMessage) {
         if ((forwardTonAmount as int) > 0) {
             val fwdFee = in.originalForwardFee as int;
             remaining -= ((forwardTonAmount as int) + fwdFee);
+            assert(remaining >= 0) throw ERR_INSUFFICIENT_GAS;
 
             var notifBody = beginCell()
                 .storeUint(OP_JETTON_TRANSFER_NOTIFICATION, 32)

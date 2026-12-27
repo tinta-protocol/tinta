@@ -81,8 +81,9 @@ fun assertBasechain(a: address) {
     assert(wc == 0 && h != 0) throw ERR_INVALID_PARAM;
 }
 
-// Preserve all pre-existing TON above MIN_STORAGE_RESERVE; return only the
-// remaining inbound value with mode 64 (never sweep pre-funded balance).
+// Preserve all pre-existing TON above MIN_STORAGE_RESERVE; reserve it first so
+// mode 128 (carry all balance) returns only the remaining inbound value
+// (never sweeps pre-funded balance).
 @inline
 fun reservePreFundedAndReturnExcess(inValue: coins, sender: address) {
     val origBal = contract.getOriginalBalance() as int;
@@ -96,7 +97,7 @@ fun reservePreFundedAndReturnExcess(inValue: coins, sender: address) {
         value: 0,
         dest: sender,
     });
-    excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+    excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
 }
 
 fun onExternalMessage(inMsg: slice) {

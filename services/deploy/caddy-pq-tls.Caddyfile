@@ -34,12 +34,17 @@
 	# Legacy /markets, /positions/* and /alerts remain for the opt-in ts-ref profile.
 	# /metrics is intentionally NOT exposed publicly: Prometheus scrapes
 	# http://127.0.0.1:8080/metrics locally on the VPS.
+	# Direct Caddy deployments strip CF-Connecting-IP to prevent rate-limit
+	# spoofing. Cloudflare-fronted deployments that firewall the origin strictly
+	# to Cloudflare IP ranges may remove `header_up -CF-Connecting-IP` and set
+	# TRUST_CLOUDFLARE_HEADER=true on the indexer.
 	@api path /api/v1/* /health /livez /markets /positions/* /alerts
 	handle @api {
 		header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 		header X-Robots-Tag "noindex, nofollow"
 		reverse_proxy {$AEGIS_INDEXER_UPSTREAM:127.0.0.1:8080} {
 			header_up X-Forwarded-For {client_ip}
+			header_up -CF-Connecting-IP
 			header_down -Content-Security-Policy
 		}
 	}

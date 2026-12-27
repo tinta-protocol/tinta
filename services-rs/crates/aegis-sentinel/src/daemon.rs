@@ -35,9 +35,9 @@ use crate::config::{
     load_sentinel_config, PriceMode, SentinelConfig, MAX_MARKET_COUNT,
 };
 use crate::evaluate::{
-    evaluate_oracle_staleness, evaluate_pool_accounting, evaluate_price_anomalies,
-    evaluate_wton_backing, monitoring_degraded_finding, update_feed_prev, PoolObservation,
-    SentinelFinding,
+    compute_healthy_lst_ratio, evaluate_oracle_staleness, evaluate_pool_accounting,
+    evaluate_price_anomalies, evaluate_wton_backing, monitoring_degraded_finding,
+    resolve_guarded_lst_anchor, update_feed_prev, PoolObservation, SentinelFinding,
 };
 use crate::gov::{fetch_gov_delay_sec, poll_gov_transactions};
 use crate::prices::{
@@ -337,6 +337,7 @@ impl SentinelDaemon {
                         pool_raw,
                         PoolPrevState {
                             s_total: obs.pool_state.s_total,
+                            s_shares: obs.pool_state.s_shares,
                             bad_debt_socialized: obs.pool_state.bad_debt_socialized,
                             last_epoch_id: obs.oracle_state.epoch_id,
                             last_epoch_ts: obs.oracle_state.epoch_ts,
@@ -405,9 +406,38 @@ impl SentinelDaemon {
                     current_epoch,
                     &self.config,
                     &observations,
+                    prev.bootstrapped_lst_anchor_wad,
                     now,
                 ));
                 update_feed_prev(&mut next.feed_prev, &feeds, current_epoch, now);
+                // Pin the auto LST anchor once from the first healthy observed
+                // ratio; never overwrite it on subsequent ticks (R2-M2/L5):
+                // - Prefer an active Market 2 SecurityGuards anchor so the
+                //   persisted anchor can never be poisoned by off-guard feeds.
+                // - Otherwise only pin from feeds when ALL 3 canonical feeds
+                //   are present and those feeds are fresh at `now`.
+                if self.config.lst_anchor_auto && next.bootstrapped_lst_anchor_wad == 0 {
+                    if let Some(guard_anchor) = resolve_guarded_lst_anchor(&observations) {
+                        next.bootstrapped_lst_anchor_wad = guard_anchor;
+                    } else if missing.is_empty() {
+                        let feed_is_fresh = |feed_id: u16| {
+                            feeds
+                                .iter()
+                                .find(|f| f.feed_id == feed_id)
+                                .map(|f| {
+                                    f.sample_ts > 0
+                                        && now.saturating_sub(f.sample_ts as u64)
+                                            <= self.config.max_oracle_age_sec
+                                })
+                                .unwrap_or(false)
+                        };
+                        if feed_is_fresh(0) && feed_is_fresh(2) {
+                            if let Some(healthy_ratio) = compute_healthy_lst_ratio(&feeds) {
+                                next.bootstrapped_lst_anchor_wad = healthy_ratio;
+                            }
+                        }
+                    }
+                }
             }
             Ok(_) => {
                 let message = "Price feed provider returned no snapshots — depeg/price-jump monitoring degraded".to_string();
@@ -2012,5 +2042,292 @@ mod tests {
             "unexpected message: {}",
             degraded.message
         );
+    }
+
+    #[tokio::test]
+    async fn f11_persists_s_shares_and_pins_bootstrapped_lst_anchor_once() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.lst_anchor_auto = true;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+
+        struct MutablePrices {
+            feeds: Mutex<Vec<FeedSnapshot>>,
+        }
+        #[async_trait]
+        impl SentinelPriceProvider for MutablePrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                Ok(self.feeds.lock().unwrap().clone())
+            }
+        }
+
+        let pinned = 1_080_000_000_000_000_000u128;
+        let prices = Arc::new(MutablePrices {
+            feeds: Mutex::new(feeds(WAD, WAD, pinned, 1_700_000_000)),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(r1.findings.is_empty(), "{:?}", r1.findings);
+        let cp1 = daemon.state().unwrap().clone();
+        assert_eq!(cp1.bootstrapped_lst_anchor_wad, pinned);
+        let prev = cp1.pool_prev.get(&pool.to_raw_string()).unwrap();
+        assert_eq!(prev.s_shares, 1_000_000);
+        assert_eq!(prev.s_total, 1_000_000);
+        // Persisted checkpoint includes both new fields.
+        let saved = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.bootstrapped_lst_anchor_wad, pinned);
+        assert_eq!(
+            saved
+                .pool_prev
+                .get(&pool.to_raw_string())
+                .unwrap()
+                .s_shares,
+            1_000_000
+        );
+
+        // Slow creeping depeg (-1.5%) does not overwrite the pinned anchor and
+        // eventually triggers LstDepeg once cumulative deviation exceeds 200 bps.
+        let r1_tick = pinned * 985 / 1000;
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, r1_tick, 1_700_000_030);
+        let r2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+        assert!(r2.findings.iter().all(|a| a.kind != AlertKind::LstDepeg));
+        let cp2 = daemon.state().unwrap().clone();
+        assert_eq!(cp2.bootstrapped_lst_anchor_wad, pinned);
+
+        let r2_tick = r1_tick * 985 / 1000;
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, r2_tick, 1_700_000_060);
+        let r3 = daemon.run_tick(Some(1_700_000_070)).await.unwrap();
+        assert!(r3
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::LstDepeg && a.severity == AlertSeverity::Critical));
+        assert_eq!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            pinned
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_m2_l5_auto_anchor_prefers_market2_guard_and_is_not_poisoned_by_feeds() {
+        struct MutablePrices {
+            feeds: Mutex<Vec<FeedSnapshot>>,
+        }
+        #[async_trait]
+        impl SentinelPriceProvider for MutablePrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                Ok(self.feeds.lock().unwrap().clone())
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool0 = addr(0x11);
+        let pool1 = addr(0x12);
+        let pool2 = addr(0x13);
+        cfg.pool_addresses[0] = Some(pool0);
+        cfg.pool_addresses[1] = Some(pool1);
+        cfg.pool_addresses[2] = Some(pool2);
+        cfg.lst_anchor_auto = true;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool0, PoolMock::default());
+        transport.set_pool(
+            pool1,
+            PoolMock {
+                market_id: 1,
+                ..PoolMock::default()
+            },
+        );
+        transport.set_pool(
+            pool2,
+            PoolMock {
+                market_id: 2,
+                guards: Some(vec![
+                    StackValue::int(0),
+                    StackValue::int(5_400_000_000_000_000_000), // anchorColPrice (5.40)
+                    StackValue::int(5_000_000_000_000_000_000), // anchorLoanPrice (5.00)
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                ]),
+                ..PoolMock::default()
+            },
+        );
+        let guard_anchor = 1_080_000_000_000_000_000u128;
+        let off_guard_ratio = 1_150_000_000_000_000_000u128;
+        let prices = Arc::new(MutablePrices {
+            feeds: Mutex::new(feeds(WAD, WAD, off_guard_ratio, 1_700_000_000)),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
+        // Tick 1: Market 2 guard anchor is 1.08 while feeds print 1.15. The
+        // bootstrapped anchor must pin the guard (1.08), NEVER the raw feed.
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(
+            r1.findings
+                .iter()
+                .any(|a| a.kind == AlertKind::LstDepeg),
+            "{:?}",
+            r1.findings
+        );
+        assert_eq!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            guard_anchor
+        );
+        assert_ne!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            off_guard_ratio
+        );
+
+        // Tick 2: Market 2 pool observation is missing; feeds remain 1.15.
+        // The pinned guard anchor 1.08 must still trigger LstDepeg.
+        transport.pools.lock().unwrap().remove(&pool2.to_raw_string());
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, off_guard_ratio, 1_700_000_030);
+        let r2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+        assert!(
+            r2.findings
+                .iter()
+                .any(|a| a.kind == AlertKind::LstDepeg),
+            "{:?}",
+            r2.findings
+        );
+        assert_eq!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            guard_anchor
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_m2_auto_anchor_does_not_pin_from_partial_or_stale_feeds() {
+        // Partial feeds: missing canonical feed 1 -> no pin.
+        {
+            let dir = tempdir().unwrap();
+            let mut cfg = default_test_config(dir.path());
+            let pool = addr(0x11);
+            cfg.pool_addresses[0] = Some(pool);
+            let transport = Arc::new(SentinelMockTransport::new());
+            transport.set_pool(pool, PoolMock::default());
+            let partial = vec![
+                FeedSnapshot {
+                    feed_id: 0,
+                    price_wad: WAD,
+                    sigma0_wad: 0,
+                    sample_ts: 1_700_000_000,
+                },
+                FeedSnapshot {
+                    feed_id: 2,
+                    price_wad: 1_080_000_000_000_000_000,
+                    sigma0_wad: 0,
+                    sample_ts: 1_700_000_000,
+                },
+            ];
+            let mut daemon = SentinelDaemon::new(
+                cfg,
+                transport,
+                Arc::new(StaticPriceProvider::new(partial)),
+                None,
+            )
+            .unwrap();
+            daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+            assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, 0);
+        }
+        // Stale feed 0: all 3 canonical feeds present but feed 0 is older than
+        // max_oracle_age_sec -> no pin.
+        {
+            let dir = tempdir().unwrap();
+            let mut cfg = default_test_config(dir.path());
+            let pool = addr(0x11);
+            cfg.pool_addresses[0] = Some(pool);
+            let transport = Arc::new(SentinelMockTransport::new());
+            transport.set_pool(pool, PoolMock::default());
+            let now = 1_700_000_000u64 + cfg.max_oracle_age_sec + 10;
+            let mut stale = feeds(WAD, WAD, 1_080_000_000_000_000_000, 1_700_000_000);
+            stale[0].sample_ts = (now - cfg.max_oracle_age_sec - 10) as u32;
+            stale[1].sample_ts = (now - 1) as u32;
+            stale[2].sample_ts = (now - 1) as u32;
+            let mut daemon = SentinelDaemon::new(
+                cfg,
+                transport,
+                Arc::new(StaticPriceProvider::new(stale)),
+                None,
+            )
+            .unwrap();
+            daemon.run_tick(Some(now)).await.unwrap();
+            assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, 0);
+        }
+        // Stale feed 2: feed 0 and feed 1 fresh, feed 2 older than max age -> no pin.
+        {
+            let dir = tempdir().unwrap();
+            let mut cfg = default_test_config(dir.path());
+            let pool = addr(0x11);
+            cfg.pool_addresses[0] = Some(pool);
+            let transport = Arc::new(SentinelMockTransport::new());
+            transport.set_pool(pool, PoolMock::default());
+            let now = 1_700_000_000u64 + cfg.max_oracle_age_sec + 10;
+            let mut stale = feeds(WAD, WAD, 1_080_000_000_000_000_000, 1_700_000_000);
+            stale[0].sample_ts = (now - 1) as u32;
+            stale[1].sample_ts = (now - 1) as u32;
+            stale[2].sample_ts = (now - cfg.max_oracle_age_sec - 10) as u32;
+            let mut daemon = SentinelDaemon::new(
+                cfg,
+                transport,
+                Arc::new(StaticPriceProvider::new(stale)),
+                None,
+            )
+            .unwrap();
+            daemon.run_tick(Some(now)).await.unwrap();
+            assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_l5_provider_failure_tick_preserves_pinned_auto_anchor() {
+        enum ProviderState {
+            Ready(Vec<FeedSnapshot>),
+            Failed,
+        }
+        struct SwitchablePrices {
+            state: Mutex<ProviderState>,
+        }
+        #[async_trait]
+        impl SentinelPriceProvider for SwitchablePrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                match &*self.state.lock().unwrap() {
+                    ProviderState::Ready(feeds) => Ok(feeds.clone()),
+                    ProviderState::Failed => Err(CoreError::RpcTransport(
+                        "price provider outage".to_string(),
+                    )),
+                }
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        let pinned = 1_080_000_000_000_000_000u128;
+        let provider = Arc::new(SwitchablePrices {
+            state: Mutex::new(ProviderState::Ready(feeds(
+                WAD,
+                WAD,
+                pinned,
+                1_700_000_000,
+            ))),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg, transport, provider.clone(), None).unwrap();
+        daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, pinned);
+        *provider.state.lock().unwrap() = ProviderState::Failed;
+        let report = daemon.run_tick(Some(1_700_000_020)).await.unwrap();
+        assert!(report.findings.iter().any(|a| a.kind == AlertKind::MonitoringDegraded
+            && a.key == "monitoring-degraded:price-provider"));
+        assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, pinned);
     }
 }

@@ -15,6 +15,7 @@ const VIRTUAL_SHARES: int   = 1000000;                      // 10^6
 const VIRTUAL_ASSETS: int   = 1;
 const RAY_PER_WAD: int      = 1000000000;                   // 10^9
 const MAX_EXP_INPUT_RAY: int = 4000000000000000000000000000; // 4 * RAY
+const STEP_4_RAY: int        = 54598150033273397717982283319; // exact pade33M6(MAX_EXP_INPUT_RAY)
 const MAX_UINT128: int       = 340282366920938463463374607431768211455; // 2^128 - 1
 
 @inline
@@ -128,12 +129,30 @@ fun expNegRay(xRay: int): int {
     var remaining = xRay;
     var res = RAY;
     while (remaining > MAX_EXP_INPUT_RAY) {
-        val pos = pade33M6(MAX_EXP_INPUT_RAY);
-        res = mulDivFloor(res, RAY, pos);
+        res = mulDivFloor(res, RAY, STEP_4_RAY);
         remaining -= MAX_EXP_INPUT_RAY;
     }
     val pos = pade33M6(remaining);
     return mulDivFloor(res, RAY, pos);
+}
+
+// RAY-scaled exponentiation: floor(baseRay^exp / RAY^(exp-1)) via binary exponentiation.
+// Quotients stay <= STEP_4_RAY^22 / RAY^21 < 2^217; mulDivFloor uses a 513-bit intermediate.
+@inline
+fun powRay(baseRay: int, exp: int): int {
+    var result = RAY;
+    var base = baseRay;
+    var e = exp;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = mulDivFloor(result, base, RAY);
+        }
+        e = e >> 1;
+        if (e > 0) {
+            base = mulDivFloor(base, base, RAY);
+        }
+    }
+    return result;
 }
 
 // ============================================================
@@ -217,25 +236,35 @@ fun computeIrmAccrual(
     if (dtSec > 0 && totalBorrow > 0) {
         val xRay = mulDivFloor(avgRate * RAY_PER_WAD, dtSec, SECONDS_PER_YEAR);
         // Cap single-step compounding chunk to <= 4*RAY to stay strictly inside Pade33_m6 domain
-        var factorRay = RAY;
         if (xRay <= MAX_EXP_INPUT_RAY) {
-            factorRay = pade33M6(xRay);
+            val factorRay = pade33M6(xRay);
+            deltaBorrow = minInt(mulDivFloor(totalBorrow, factorRay - RAY, RAY), MAX_UINT128);
+            deltaReserve = mulDivFloor(deltaBorrow, reserveFactorWad, WAD);
         } else {
-            var rem = xRay;
-            var acc = totalBorrow;
-            while (rem > MAX_EXP_INPUT_RAY) {
-                val step = pade33M6(MAX_EXP_INPUT_RAY);
-                acc = mulDivFloor(acc, step, RAY);
-                rem -= MAX_EXP_INPUT_RAY;
+            val k = xRay / MAX_EXP_INPUT_RAY;
+            val rem = xRay - k * MAX_EXP_INPUT_RAY;
+            // STEP_4_RAY^23 / RAY^22 > e^92 > 2^128, so any k >= 23 saturates for totalBorrow >= 1.
+            if (k >= 23) {
+                deltaBorrow = MAX_UINT128;
+                deltaReserve = mulDivFloor(deltaBorrow, reserveFactorWad, WAD);
+                return (newRStar, avgRate, instRate, deltaBorrow, deltaReserve);
             }
-            val lastStep = pade33M6(rem);
-            acc = mulDivFloor(acc, lastStep, RAY);
-            deltaBorrow = acc - totalBorrow;
+            val factorRay = powRay(STEP_4_RAY, k);
+            val acc0 = mulDivFloor(totalBorrow, factorRay, RAY);
+            val delta0 = acc0 - totalBorrow;
+            if (delta0 >= MAX_UINT128) {
+                deltaBorrow = MAX_UINT128;
+                deltaReserve = mulDivFloor(deltaBorrow, reserveFactorWad, WAD);
+                return (newRStar, avgRate, instRate, deltaBorrow, deltaReserve);
+            }
+            var acc = acc0;
+            if (rem > 0) {
+                acc = mulDivFloor(acc, pade33M6(rem), RAY);
+            }
+            deltaBorrow = minInt(acc - totalBorrow, MAX_UINT128);
             deltaReserve = mulDivFloor(deltaBorrow, reserveFactorWad, WAD);
             return (newRStar, avgRate, instRate, deltaBorrow, deltaReserve);
         }
-        deltaBorrow = mulDivFloor(totalBorrow, factorRay - RAY, RAY);
-        deltaReserve = mulDivFloor(deltaBorrow, reserveFactorWad, WAD);
     }
 
     return (newRStar, avgRate, instRate, deltaBorrow, deltaReserve);

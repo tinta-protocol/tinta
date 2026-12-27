@@ -6,21 +6,40 @@
  *
  * Run: node dist/runtime/oracleDaemon.js
  */
-import { FEED_IDS } from '../config/markets';
-import { AggregatedFeed, aggregateFeed } from '../oracle-relayer/aggregator';
+import { FEED_IDS, WAD } from '../config/markets';
+import {
+  AggregatedFeed,
+  aggregateFeed,
+  bigintMedian,
+  DEFAULT_OUTLIER_K,
+  DEFAULT_SIGMA_FLOOR_WAD,
+  muldiv,
+  PriceQuote,
+} from '../oracle-relayer/aggregator';
 import { buildEpochBundle } from '../oracle-relayer/epochBuilder';
 import {
   collectQuotes,
   createBinanceAdapter,
+  createCoinbaseAdapter,
   createDeDustSpotAdapter,
+  createKrakenAdapter,
   createOkxAdapter,
   createProductPriceAdapter,
   createPythHermesAdapter,
   createStonFiSpotAdapter,
   createTonstakersAdapter,
+  DEFAULT_COINBASE_BASE_URL,
+  DEFAULT_COINBASE_USDT_PRODUCT_ID,
+  DEFAULT_KRAKEN_USDT_PAIR,
   DEFAULT_PYTH_PRICE_IDS,
   FetchLike,
+  isInvertedUsdtSymbol,
+  isUsdcQuotedInstId,
+  isUsdtQuotedInstId,
+  isUsdtQuotedSymbol,
+  normalizeCoinbaseProductId,
   PriceSourceAdapter,
+  QuoteCurrency,
 } from '../oracle-relayer/priceSources';
 import { assertOracleEpochTimestampBounds } from '../ton/tonRpc';
 import { CheckpointStore } from './checkpoint';
@@ -71,6 +90,10 @@ export interface OracleDaemonConfig {
   okxBaseUrl: string;
   okxTonInstId: string;
   okxUsdtInstId: string;
+  krakenBaseUrl: string;
+  krakenUsdtPair: string;
+  coinbaseBaseUrl: string;
+  coinbaseUsdtProductId: string;
   stonfiBaseUrl: string;
   stonfiTonAsset: string;
   stonfiUsdtAsset: string;
@@ -192,6 +215,18 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
   );
   const dedustTonUsdtPoolRaw = env.DEDUST_TON_USDT_POOL?.trim();
   const dedustTstonTonPoolRaw = env.DEDUST_TSTON_TON_POOL?.trim();
+  const coinbaseUsdtProductIdRaw = optionalEnv(
+    env,
+    'COINBASE_USDT_PRODUCT_ID',
+    DEFAULT_COINBASE_USDT_PRODUCT_ID
+  );
+  let coinbaseUsdtProductId: string;
+  try {
+    coinbaseUsdtProductId = normalizeCoinbaseProductId(coinbaseUsdtProductIdRaw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Environment variable COINBASE_USDT_PRODUCT_ID: ${msg}`);
+  }
 
   validateAlertEnv(env);
 
@@ -216,6 +251,10 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
     okxBaseUrl: parseUrlEnv(env, 'OKX_BASE_URL', 'https://www.okx.com'),
     okxTonInstId: optionalEnv(env, 'OKX_TON_INST_ID', 'GRAM-USDT'),
     okxUsdtInstId: optionalEnv(env, 'OKX_USDT_INST_ID', 'USDT-USDC'),
+    krakenBaseUrl: parseUrlEnv(env, 'KRAKEN_BASE_URL', 'https://api.kraken.com'),
+    krakenUsdtPair: optionalEnv(env, 'KRAKEN_USDT_PAIR', DEFAULT_KRAKEN_USDT_PAIR),
+    coinbaseBaseUrl: parseUrlEnv(env, 'COINBASE_BASE_URL', DEFAULT_COINBASE_BASE_URL),
+    coinbaseUsdtProductId,
     stonfiBaseUrl: parseUrlEnv(env, 'STONFI_BASE_URL', 'https://api.ston.fi'),
     stonfiTonAsset,
     stonfiUsdtAsset,
@@ -238,8 +277,9 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
 /**
  * Builds the production 3-feed adapter map:
  *   feed 0 TON/USD:   Pyth, Binance, OKX, STON.fi (+ optional DeDust)
- *   feed 1 USDT/USD:  Pyth, Binance USDC/USDT, OKX USDT/USDC
- *   feed 2 tsTON/USD: Tonstakers × TON/USD sources, STON.fi tsTON/USDT
+ *   feed 1 USDT/USD:  Pyth, Binance USDC/USDT, OKX USDT/USDC, Kraken USDT/USD,
+ *                     Coinbase USDT-USD (3 true-USD anchors + 2 USDC crosses)
+ *   feed 2 tsTON/USD: Tonstakers × TON/USD sources, STON.fi tsTON/USDT (+ optional DeDust)
  */
 export function createOracleFeedAdapters(
   config: OracleDaemonConfig,
@@ -265,12 +305,14 @@ export function createOracleFeedAdapters(
     sourceId: 'binance-ton-usd',
     symbol: config.binanceTonSymbol,
     baseUrl: config.binanceBaseUrl,
+    quoteCurrency: isUsdtQuotedSymbol(config.binanceTonSymbol) ? 'USDT' : 'USD',
   });
   const okxTon = createOkxAdapter({
     ...common,
     sourceId: 'okx-ton-usd',
     instId: config.okxTonInstId,
     baseUrl: config.okxBaseUrl,
+    quoteCurrency: isUsdtQuotedInstId(config.okxTonInstId) ? 'USDT' : 'USD',
   });
   const stonfiTon = createStonFiSpotAdapter({
     ...common,
@@ -280,6 +322,7 @@ export function createOracleFeedAdapters(
     baseDecimals: 9,
     quoteDecimals: 6,
     baseUrl: config.stonfiBaseUrl,
+    quoteCurrency: 'USDT',
   });
 
   const tonAdapters: PriceSourceAdapter[] = [pythTon, binanceTon, okxTon, stonfiTon];
@@ -294,6 +337,7 @@ export function createOracleFeedAdapters(
         quoteDecimals: 6,
         poolAddress: config.dedustTonUsdtPool,
         baseUrl: config.dedustBaseUrl,
+        quoteCurrency: 'USDT',
       })
     );
   }
@@ -311,12 +355,27 @@ export function createOracleFeedAdapters(
       sourceId: 'binance-usdt-usd',
       symbol: config.binanceUsdtSymbol,
       baseUrl: config.binanceBaseUrl,
+      invert: isInvertedUsdtSymbol(config.binanceUsdtSymbol),
+      quoteCurrency: isInvertedUsdtSymbol(config.binanceUsdtSymbol) ? 'USDC' : 'USD',
     }),
     createOkxAdapter({
       ...common,
       sourceId: 'okx-usdt-usd',
       instId: config.okxUsdtInstId,
       baseUrl: config.okxBaseUrl,
+      quoteCurrency: isUsdcQuotedInstId(config.okxUsdtInstId) ? 'USDC' : 'USD',
+    }),
+    createKrakenAdapter({
+      ...common,
+      sourceId: 'kraken-usdt-usd',
+      pair: config.krakenUsdtPair,
+      baseUrl: config.krakenBaseUrl,
+    }),
+    createCoinbaseAdapter({
+      ...common,
+      sourceId: 'coinbase-usdt-usd',
+      productId: config.coinbaseUsdtProductId,
+      baseUrl: config.coinbaseBaseUrl,
     }),
   ];
 
@@ -350,6 +409,15 @@ export function createOracleFeedAdapters(
       baseDecimals: 9,
       quoteDecimals: 6,
       baseUrl: config.stonfiBaseUrl,
+      quoteCurrency: 'USDT',
+    }),
+    createProductPriceAdapter({
+      sourceId: 'tonstakers-x-okx-ton',
+      first: tonstakers,
+      second: okxTon,
+      nowFn: opts.nowFn,
+      maxAgeSec: config.maxSourceAgeSec,
+      futureSkewSec: config.futureSkewSec,
     }),
   ];
   if (config.dedustTstonTonPool) {
@@ -380,6 +448,126 @@ export function createOracleFeedAdapters(
     [FEED_IDS.USDT, usdtAdapters],
     [FEED_IDS.TSTON, tstonAdapters],
   ]);
+}
+
+function absDiffBigint(a: bigint, b: bigint): bigint {
+  return a >= b ? a - b : b - a;
+}
+
+/**
+ * Collapses correlated USDC-cross quotes on the USDT/USD feed into a single
+ * composite vote whenever >= 1 true-USD anchor is present, the true-USD
+ * anchors agree, and ALL USDC crosses diverge from them (the signature of a
+ * USDC depeg). With 1 true-USD anchor left online and 2 diverging USDC
+ * crosses, collapsing to 1 composite vote causes the feed to fail closed
+ * instead of letting correlated USDC crosses outvote the lone USD anchor.
+ * Must only be invoked on FEED_IDS.USDT before aggregateFeed.
+ */
+export function collapseCorrelatedUsdcCrosses(
+  quotes: PriceQuote[],
+  adapters: PriceSourceAdapter[],
+  sigmaFloorWad: bigint,
+  outlierK: bigint
+): PriceQuote[] {
+  const currencies = new Map<string, QuoteCurrency>(
+    adapters.map((a) => [a.sourceId, a.quoteCurrency ?? 'USD'] as const)
+  );
+  const currencyOf = (q: PriceQuote): QuoteCurrency => currencies.get(q.sourceId) ?? 'USD';
+  const usdPrices = quotes.filter((q) => currencyOf(q) === 'USD').map((q) => q.priceWad);
+  const usdcQuotes = quotes.filter((q) => currencyOf(q) === 'USDC');
+  if (usdPrices.length === 0 || usdcQuotes.length < 2) return quotes;
+  const usdMedian = bigintMedian(usdPrices);
+  let usdMin = usdPrices[0];
+  let usdMax = usdPrices[0];
+  for (const p of usdPrices) {
+    if (p < usdMin) usdMin = p;
+    if (p > usdMax) usdMax = p;
+  }
+  const usdSpread = usdMax - usdMin;
+  const usdFloorAbs = muldiv(usdMedian, sigmaFloorWad, WAD);
+  const usdTol = outlierK * usdFloorAbs;
+  if (usdSpread > usdTol) return quotes;
+  const allCrossesDiverge = usdcQuotes.every(
+    (q) => absDiffBigint(q.priceWad, usdMedian) > usdTol
+  );
+  if (!allCrossesDiverge) return quotes;
+  const compositePrice = bigintMedian(usdcQuotes.map((q) => q.priceWad));
+  const compositeSigma = usdcQuotes.reduce(
+    (max, q) => (q.sigmaWad > max ? q.sigmaWad : max),
+    usdcQuotes[0].sigmaWad
+  );
+  const compositeTs = usdcQuotes.reduce(
+    (min, q) => Math.min(min, q.sampleTs),
+    usdcQuotes[0].sampleTs
+  );
+  const composite: PriceQuote = {
+    sourceId: 'usdc-cross-composite',
+    priceWad: compositePrice,
+    sigmaWad: compositeSigma,
+    sampleTs: compositeTs,
+  };
+  const out: PriceQuote[] = [];
+  let inserted = false;
+  for (const q of quotes) {
+    if (currencyOf(q) === 'USDC') {
+      if (!inserted) {
+        out.push(composite);
+        inserted = true;
+      }
+    } else {
+      out.push(q);
+    }
+  }
+  return out;
+}
+
+const MAX_U128 = (1n << 128n) - 1n;
+
+export function normalizeUsdtQuotedQuotes(
+  feedId: number,
+  adapters: PriceSourceAdapter[],
+  quotes: PriceQuote[],
+  usdtAgg: AggregatedFeed,
+  logger: DaemonLogger
+): PriceQuote[] {
+  const currencies = new Map(
+    adapters.map((a) => [a.sourceId, a.quoteCurrency ?? 'USD'] as const)
+  );
+  const out: PriceQuote[] = [];
+  for (const q of quotes) {
+    if (currencies.get(q.sourceId) !== 'USDT') {
+      out.push(q);
+      continue;
+    }
+    try {
+      const priceWad = muldiv(q.priceWad, usdtAgg.medianPriceWad, WAD);
+      if (priceWad <= 0n) {
+        logger.warn(
+          `[aegis-oracle] feed ${feedId} source ${q.sourceId} dropped: USDT-normalized price is zero`
+        );
+        continue;
+      }
+      // R2-L6: propagate both quote uncertainty scaled by the USDT/USD
+      // reference and the reference's own sigma contribution (product rule,
+      // matching createProductPriceAdapter), clamped to uint128.
+      const sigmaPrice = muldiv(q.sigmaWad, usdtAgg.medianPriceWad, WAD);
+      const sigmaRef = muldiv(q.priceWad, usdtAgg.sigma0Wad, WAD);
+      let sigmaWad = sigmaPrice + sigmaRef;
+      if (sigmaWad > MAX_U128) sigmaWad = MAX_U128;
+      out.push({
+        ...q,
+        priceWad,
+        sigmaWad,
+        sampleTs: Math.min(q.sampleTs, usdtAgg.sampleTs),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        `[aegis-oracle] feed ${feedId} source ${q.sourceId} dropped: USDT normalization failed: ${msg}`
+      );
+    }
+  }
+  return out;
 }
 
 // ============================================================
@@ -501,26 +689,58 @@ export class OracleDaemon {
       maxFutureSkewSec: this.config.futureSkewSec,
     });
 
+    const minSources = this.config.minSources;
+    const minInlierSources = Math.min(minSources, Math.max(2, minSources - 1));
     const aggregated: AggregatedFeed[] = [];
-    for (const feedId of [FEED_IDS.TON, FEED_IDS.USDT, FEED_IDS.TSTON]) {
+    let usdtAgg: AggregatedFeed | null = null;
+    // Aggregate USDT/USD first so TON/USD and tsTON/USD quotes sourced in
+    // USDT can be normalized to USD before aggregation (F-09).
+    for (const feedId of [FEED_IDS.USDT, FEED_IDS.TON, FEED_IDS.TSTON]) {
       const adapters = this.adapters.get(feedId) ?? [];
       if (adapters.length === 0) {
         throw new Error(`OracleDaemon: no adapters configured for feed ${feedId}`);
       }
-      const { quotes, failures } = await collectQuotes(adapters);
+      const { quotes: collectedQuotes, failures } = await collectQuotes(adapters);
       for (const f of failures) {
         this.logger.warn(
           `[aegis-oracle] feed ${feedId} source ${f.sourceId} rejected: ${f.error}`
+        );
+      }
+      let quotes = collectedQuotes;
+      if (feedId === FEED_IDS.USDT) {
+        quotes = collapseCorrelatedUsdcCrosses(
+          quotes,
+          adapters,
+          DEFAULT_SIGMA_FLOOR_WAD,
+          DEFAULT_OUTLIER_K
+        );
+      } else {
+        if (!usdtAgg) {
+          throw new Error('OracleDaemon: USDT/USD reference aggregate unavailable');
+        }
+        quotes = normalizeUsdtQuotedQuotes(
+          feedId,
+          adapters,
+          quotes,
+          usdtAgg,
+          this.logger
         );
       }
       const agg = aggregateFeed(feedId, quotes, {
         nowTs: now,
         maxAgeSec: this.config.maxSourceAgeSec,
         futureSkewSec: this.config.futureSkewSec,
-        minSources: this.config.minSources,
+        sigmaFloorWad: DEFAULT_SIGMA_FLOOR_WAD,
+        outlierK: DEFAULT_OUTLIER_K,
+        minSources,
+        minInlierSources,
       });
+      if (feedId === FEED_IDS.USDT) {
+        usdtAgg = agg;
+      }
       aggregated.push(agg);
     }
+    aggregated.sort((a, b) => a.feedId - b.feedId);
 
     // Optional extra feeds (>= 3) are best-effort: a degraded optional feed is
     // skipped so canonical markets 0..2 keep full fail-closed quorum. Discover
@@ -577,7 +797,8 @@ export class OracleDaemon {
               nowTs: now,
               maxAgeSec: this.config.maxSourceAgeSec,
               futureSkewSec: this.config.futureSkewSec,
-              minSources: this.config.minSources,
+              minSources,
+              minInlierSources,
             });
             if (!timedOut) {
               completedOptional.set(feedId, agg);

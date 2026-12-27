@@ -25,15 +25,26 @@ pub const MIN_OP_GAS_ORACLE_BASE: u128 = 60_000_000;
 /// On-chain `MIN_OP_GAS_WOTS_PER_SIG` floor (0.06 TON per verified WOTS+C-256
 /// leaf) for `OP_ORACLE_UPDATE_EPOCH` (`contracts/common/opcodes.tolk`).
 pub const MIN_OP_GAS_WOTS_PER_SIG: u128 = 60_000_000;
+/// On-chain `POOL_PUSH_GAS` (0.025 TON per registered/inline pool push) for
+/// `OP_ORACLE_UPDATE_EPOCH` (`contracts/contracts/oracle_epoch.tolk`).
+pub const ORACLE_POOL_PUSH_GAS: u128 = 25_000_000;
 pub const MAX_QUORUM_SIGS: usize = 32;
 pub const MAX_INLINE_POOLS: usize = 32;
 pub const MAX_COINS: u128 = (1u128 << 120) - 1;
 
 /// Minimum on-chain TON value for `OP_ORACLE_UPDATE_EPOCH` carrying
-/// `sig_count` WOTS signatures: `60m + sigCount * 60m` (matching Tolk).
+/// `sig_count` WOTS signatures (excluding per-pool pushes): `60m + sigCount * 60m`.
 pub fn min_oracle_update_gas(sig_count: usize) -> u128 {
     MIN_OP_GAS_ORACLE_BASE
         .saturating_add(MIN_OP_GAS_WOTS_PER_SIG.saturating_mul(sig_count as u128))
+}
+
+/// Exact minimum on-chain TON value for `OP_ORACLE_UPDATE_EPOCH` carrying
+/// `sig_count` WOTS signatures and pushing to `pool_push_count` (registered +
+/// inline) pools: `60m + sigCount * 60m + poolPushCount * 25m` (matching Tolk).
+pub fn min_oracle_update_gas_with_pools(sig_count: usize, pool_push_count: usize) -> u128 {
+    min_oracle_update_gas(sig_count)
+        .saturating_add(ORACLE_POOL_PUSH_GAS.saturating_mul(pool_push_count as u128))
 }
 
 #[derive(Clone, Debug)]

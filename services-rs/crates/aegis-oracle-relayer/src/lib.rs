@@ -27,20 +27,26 @@ use aegis_core::keystore::{
     load_keystore, load_passphrase_file, sign_with_message_fields, signature_json_to_wots,
     MessageFields, SecretVec, SignatureJson,
 };
+use aegis_core::math::WAD;
 use aegis_core::oracle::aggregator::{
     aggregate_feed, verify_canonical_feed_coverage, verify_feed_coverage, AggregatedFeed,
-    AggregatorOptions, CANONICAL_FEED_IDS, FEED_ID_TON, FEED_ID_TSTON, FEED_ID_USDT,
+    AggregatorOptions, PriceQuote, CANONICAL_FEED_IDS, FEED_ID_TON, FEED_ID_TSTON, FEED_ID_USDT,
 };
 use aegis_core::oracle::sources::{
-    collect_quotes, system_now_sec, AdapterOptions, BinanceAdapter, BinancePriceField,
-    DeDustAssetRef, DeDustSpotAdapter, OkxAdapter, PriceSourceAdapter, ProductPriceAdapter,
-    PythHermesAdapter, StonFiSpotAdapter, TonstakersAdapter, DEFAULT_PYTH_TON_PRICE_ID,
-    DEFAULT_PYTH_USDT_PRICE_ID,
+    collapse_correlated_usdc_crosses, collect_quotes, is_inverted_usdt_symbol,
+    is_usdc_quoted_inst_id, is_usdt_quoted_inst_id, is_usdt_quoted_symbol,
+    normalize_coinbase_product_id, system_now_sec, AdapterOptions, BinanceAdapter,
+    BinancePriceField, CoinbaseAdapter, DeDustAssetRef, DeDustSpotAdapter, KrakenAdapter,
+    OkxAdapter, PriceSourceAdapter, ProductPriceAdapter, PythHermesAdapter, QuoteCurrency,
+    StonFiSpotAdapter, TonstakersAdapter, DEFAULT_COINBASE_BASE_URL,
+    DEFAULT_COINBASE_USDT_PRODUCT_ID, DEFAULT_PYTH_TON_PRICE_ID, DEFAULT_PYTH_USDT_PRICE_ID,
 };
+use aegis_core::u256::mul_div_floor_u128;
 use aegis_core::ton::payloads::{
     assert_oracle_epoch_timestamp_bounds, build_oracle_update_epoch,
     compute_oracle_epoch_payload_hash_with_inline_pools, min_oracle_update_gas,
-    pack_address_list_cell, OracleEpochUpdateParams, QuorumSigEntry,
+    min_oracle_update_gas_with_pools, pack_address_list_cell, OracleEpochUpdateParams,
+    QuorumSigEntry, ORACLE_POOL_PUSH_GAS,
 };
 use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
 use aegis_core::ton::rpc::{
@@ -55,28 +61,54 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_TON_ASSET: &str = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
 pub const DEFAULT_USDT_ASSET: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
 pub const DEFAULT_TSTON_ASSET: &str = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
-/// Default TON value forwarded with `OP_ORACLE_UPDATE_EPOCH` (0.30 TON):
-/// covers the on-chain floor for up to 3 WOTS signatures plus a safety margin.
-pub const DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO: u128 = 300_000_000;
+/// Default TON value forwarded with `OP_ORACLE_UPDATE_EPOCH` (0.40 TON):
+/// covers the on-chain floor for up to 3 WOTS signatures (3-of-5 quorum) plus
+/// canonical registered/inline pool pushes (`25m` each) and a safety margin.
+/// Unused value above reserve + fees is refunded on-chain via mode 128|2.
+pub const DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO: u128 = 400_000_000;
 /// Additional gas/value margin added on top of the exact on-chain floor
-/// `MIN_OP_GAS_ORACLE_BASE + sigCount * MIN_OP_GAS_WOTS_PER_SIG`.
+/// `MIN_OP_GAS_ORACLE_BASE + sigCount * MIN_OP_GAS_WOTS_PER_SIG + poolPushCount * POOL_PUSH_GAS`.
 pub const ORACLE_FORWARD_GAS_MARGIN_NANO: u128 = 30_000_000;
+/// Canonical registered pool count on `OracleEpochVerifier` (Markets 0..2).
+pub const DEFAULT_REGISTERED_POOL_COUNT: usize = 3;
 
-/// Exact on-chain gas floor plus safety margin required for an oracle epoch
-/// update carrying `sig_count` WOTS signatures.
+/// Exact on-chain gas floor (0 extra pool pushes) plus safety margin required
+/// for an oracle epoch update carrying `sig_count` WOTS signatures.
 pub fn oracle_forward_required_nano(sig_count: usize) -> u128 {
     min_oracle_update_gas(sig_count).saturating_add(ORACLE_FORWARD_GAS_MARGIN_NANO)
 }
 
-/// Rejects an oracle broadcast value below the on-chain gas floor + margin.
+/// Exact on-chain gas floor plus safety margin required for an oracle epoch
+/// update carrying `sig_count` WOTS signatures and pushing to `pool_push_count`
+/// (registered + inline) pools.
+pub fn oracle_forward_required_nano_with_pools(sig_count: usize, pool_push_count: usize) -> u128 {
+    min_oracle_update_gas_with_pools(sig_count, pool_push_count)
+        .saturating_add(ORACLE_FORWARD_GAS_MARGIN_NANO)
+}
+
+/// Rejects an oracle broadcast value below the on-chain gas floor + margin
+/// (signature verification only; use `validate_oracle_forward_value_with_pools`
+/// when pool pushes are active).
 pub fn validate_oracle_forward_value(forward_ton_amount: u128, sig_count: usize) -> CoreResult<()> {
-    let required = oracle_forward_required_nano(sig_count);
+    validate_oracle_forward_value_with_pools(forward_ton_amount, sig_count, 0)
+}
+
+/// Rejects an oracle broadcast value below the full on-chain gas floor + margin
+/// including `pool_push_count * POOL_PUSH_GAS` (`25m` nanoTON per pushed pool).
+pub fn validate_oracle_forward_value_with_pools(
+    forward_ton_amount: u128,
+    sig_count: usize,
+    pool_push_count: usize,
+) -> CoreResult<()> {
+    let required = oracle_forward_required_nano_with_pools(sig_count, pool_push_count);
     if forward_ton_amount < required {
         return Err(CoreError::Config(format!(
-            "oracle broadcast value_nano {} is below gas floor {} nanoTON for {} signature(s) (MIN_OP_GAS_ORACLE_BASE=60000000 + sigCount*MIN_OP_GAS_WOTS_PER_SIG=60000000 + margin={} )",
+            "oracle broadcast value_nano {} is below gas floor {} nanoTON for {} signature(s) and {} pool push(es) (MIN_OP_GAS_ORACLE_BASE=60000000 + sigCount*60000000 + poolPushCount*{} + margin={})",
             forward_ton_amount,
             required,
             sig_count,
+            pool_push_count,
+            ORACLE_POOL_PUSH_GAS,
             ORACLE_FORWARD_GAS_MARGIN_NANO
         )));
     }
@@ -111,6 +143,10 @@ pub struct OracleRelayerConfig {
     pub okx_base_url: String,
     pub okx_ton_inst_id: String,
     pub okx_usdt_inst_id: String,
+    pub kraken_base_url: String,
+    pub kraken_usdt_pair: String,
+    pub coinbase_base_url: String,
+    pub coinbase_usdt_product_id: String,
     pub stonfi_base_url: String,
     pub stonfi_ton_asset: String,
     pub stonfi_usdt_asset: String,
@@ -750,7 +786,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
     let forward_ton_amount = parse_ton_to_nano_env(
         env,
         "ORACLE_FORWARD_TON_AMOUNT_TON",
-        "0.30",
+        "0.40",
     )?;
 
     let mut inline_pools = Vec::new();
@@ -792,7 +828,11 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
     } else if let Some(hook) = &oracle_signer_hook_path {
         validate_signer_hook_file(hook, "ORACLE_SIGNER_HOOK_PATH")?;
     }
-    validate_oracle_forward_value(forward_ton_amount, min_quorum_signatures)?;
+    validate_oracle_forward_value_with_pools(
+        forward_ton_amount,
+        min_quorum_signatures,
+        DEFAULT_REGISTERED_POOL_COUNT.saturating_add(inline_pools.len()),
+    )?;
 
     aegis_core::alerts::validate_alert_env(env)?;
 
@@ -843,6 +883,30 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "USDT-USDC".to_string()),
+        kraken_base_url: parse_url_env(
+            env,
+            "KRAKEN_BASE_URL",
+            Some("https://api.kraken.com"),
+            true,
+        )?,
+        kraken_usdt_pair: env
+            .get("KRAKEN_USDT_PAIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "USDTUSD".to_string()),
+        coinbase_base_url: parse_url_env(
+            env,
+            "COINBASE_BASE_URL",
+            Some(DEFAULT_COINBASE_BASE_URL),
+            true,
+        )?,
+        coinbase_usdt_product_id: normalize_coinbase_product_id(
+            env.get("COINBASE_USDT_PRODUCT_ID")
+                .map(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_COINBASE_USDT_PRODUCT_ID),
+        )
+        .map_err(|e| CoreError::Config(format!("COINBASE_USDT_PRODUCT_ID: {e}")))?,
         stonfi_base_url: parse_url_env(env, "STONFI_BASE_URL", Some("https://api.ston.fi"), true)?,
         stonfi_ton_asset,
         stonfi_usdt_asset,
@@ -905,8 +969,9 @@ fn common_opts(
 
 /// Builds the production 3-feed adapter map:
 /// feed 0 TON/USD: Pyth, Binance, OKX, STON.fi (+ optional DeDust)
-/// feed 1 USDT/USD: Pyth, Binance USDC/USDT, OKX USDT/USDC
-/// feed 2 tsTON/USD: Tonstakers × TON/USD sources, STON.fi tsTON/USDT
+/// feed 1 USDT/USD: Pyth, Binance USDC/USDT, OKX USDT/USDC, Kraken USDT/USD,
+///   Coinbase USDT-USD (3 independent true-USD anchors + 2 USDC crosses)
+/// feed 2 tsTON/USD: Tonstakers × TON/USD sources, STON.fi tsTON/USDT (+ optional DeDust)
 pub fn create_oracle_feed_adapters(
     config: &OracleRelayerConfig,
     http: Arc<dyn HttpTransport>,
@@ -919,47 +984,72 @@ pub fn create_oracle_feed_adapters(
         Some(&config.pyth_base_url),
         config.pyth_api_key.clone(),
     )?);
-    let binance_ton: Arc<dyn PriceSourceAdapter> = Arc::new(BinanceAdapter::new(
-        http.clone(),
-        common_opts("binance-ton-usd", config, now_ts),
-        &config.binance_ton_symbol,
-        Some(&config.binance_base_url),
-        BinancePriceField::LastPrice,
-    )?);
-    let okx_ton: Arc<dyn PriceSourceAdapter> = Arc::new(OkxAdapter::new(
-        http.clone(),
-        common_opts("okx-ton-usd", config, now_ts),
-        &config.okx_ton_inst_id,
-        Some(&config.okx_base_url),
-    )?);
-    let stonfi_ton: Arc<dyn PriceSourceAdapter> = Arc::new(StonFiSpotAdapter::new(
-        http.clone(),
-        common_opts("stonfi-ton-usd", config, now_ts),
-        &config.stonfi_ton_asset,
-        &config.stonfi_usdt_asset,
-        9,
-        6,
-        None,
-        Some(&config.stonfi_base_url),
-    )?);
-
-    let mut ton_adapters: Vec<Arc<dyn PriceSourceAdapter>> =
-        vec![pyth_ton.clone(), binance_ton.clone(), okx_ton, stonfi_ton];
-    if let Some(pool) = &config.dedust_ton_usdt_pool {
-        ton_adapters.push(Arc::new(DeDustSpotAdapter::new(
+    let binance_ton: Arc<dyn PriceSourceAdapter> = Arc::new(
+        BinanceAdapter::new(
             http.clone(),
-            common_opts("dedust-ton-usd", config, now_ts),
-            DeDustAssetRef::Native,
-            DeDustAssetRef::Jetton {
-                address: config.stonfi_usdt_asset.clone(),
-            },
+            common_opts("binance-ton-usd", config, now_ts),
+            &config.binance_ton_symbol,
+            Some(&config.binance_base_url),
+            BinancePriceField::LastPrice,
+        )?
+        .with_quote_currency(if is_usdt_quoted_symbol(&config.binance_ton_symbol) {
+            QuoteCurrency::Usdt
+        } else {
+            QuoteCurrency::Usd
+        }),
+    );
+    let okx_ton: Arc<dyn PriceSourceAdapter> = Arc::new(
+        OkxAdapter::new(
+            http.clone(),
+            common_opts("okx-ton-usd", config, now_ts),
+            &config.okx_ton_inst_id,
+            Some(&config.okx_base_url),
+        )?
+        .with_quote_currency(if is_usdt_quoted_inst_id(&config.okx_ton_inst_id) {
+            QuoteCurrency::Usdt
+        } else {
+            QuoteCurrency::Usd
+        }),
+    );
+    let stonfi_ton: Arc<dyn PriceSourceAdapter> = Arc::new(
+        StonFiSpotAdapter::new(
+            http.clone(),
+            common_opts("stonfi-ton-usd", config, now_ts),
+            &config.stonfi_ton_asset,
+            &config.stonfi_usdt_asset,
             9,
             6,
-            Some(pool),
-            Some(&config.dedust_base_url),
-        )?));
+            None,
+            Some(&config.stonfi_base_url),
+        )?
+        .with_quote_currency(QuoteCurrency::Usdt),
+    );
+
+    let mut ton_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
+        pyth_ton.clone(),
+        binance_ton.clone(),
+        okx_ton.clone(),
+        stonfi_ton,
+    ];
+    if let Some(pool) = &config.dedust_ton_usdt_pool {
+        ton_adapters.push(Arc::new(
+            DeDustSpotAdapter::new(
+                http.clone(),
+                common_opts("dedust-ton-usd", config, now_ts),
+                DeDustAssetRef::Native,
+                DeDustAssetRef::Jetton {
+                    address: config.stonfi_usdt_asset.clone(),
+                },
+                9,
+                6,
+                Some(pool),
+                Some(&config.dedust_base_url),
+            )?
+            .with_quote_currency(QuoteCurrency::Usdt),
+        ));
     }
 
+    let binance_usdt_inverted = is_inverted_usdt_symbol(&config.binance_usdt_symbol);
     let usdt_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
         Arc::new(PythHermesAdapter::new(
             http.clone(),
@@ -968,18 +1058,45 @@ pub fn create_oracle_feed_adapters(
             Some(&config.pyth_base_url),
             config.pyth_api_key.clone(),
         )?),
-        Arc::new(BinanceAdapter::new(
+        Arc::new(
+            BinanceAdapter::new(
+                http.clone(),
+                common_opts("binance-usdt-usd", config, now_ts),
+                &config.binance_usdt_symbol,
+                Some(&config.binance_base_url),
+                BinancePriceField::LastPrice,
+            )?
+            .with_invert(binance_usdt_inverted)
+            .with_quote_currency(if binance_usdt_inverted {
+                QuoteCurrency::Usdc
+            } else {
+                QuoteCurrency::Usd
+            }),
+        ),
+        Arc::new(
+            OkxAdapter::new(
+                http.clone(),
+                common_opts("okx-usdt-usd", config, now_ts),
+                &config.okx_usdt_inst_id,
+                Some(&config.okx_base_url),
+            )?
+            .with_quote_currency(if is_usdc_quoted_inst_id(&config.okx_usdt_inst_id) {
+                QuoteCurrency::Usdc
+            } else {
+                QuoteCurrency::Usd
+            }),
+        ),
+        Arc::new(KrakenAdapter::new(
             http.clone(),
-            common_opts("binance-usdt-usd", config, now_ts),
-            &config.binance_usdt_symbol,
-            Some(&config.binance_base_url),
-            BinancePriceField::LastPrice,
+            common_opts("kraken-usdt-usd", config, now_ts),
+            &config.kraken_usdt_pair,
+            Some(&config.kraken_base_url),
         )?),
-        Arc::new(OkxAdapter::new(
+        Arc::new(CoinbaseAdapter::new(
             http.clone(),
-            common_opts("okx-usdt-usd", config, now_ts),
-            &config.okx_usdt_inst_id,
-            Some(&config.okx_base_url),
+            common_opts("coinbase-usdt-usd", config, now_ts),
+            &config.coinbase_usdt_product_id,
+            Some(&config.coinbase_base_url),
         )?),
     ];
 
@@ -998,18 +1115,27 @@ pub fn create_oracle_feed_adapters(
         Arc::new(ProductPriceAdapter::new(
             "tonstakers-x-binance-ton",
             tonstakers.clone(),
-            binance_ton.clone(),
+            binance_ton,
             common_opts("tonstakers-x-binance-ton", config, now_ts),
         )?),
-        Arc::new(StonFiSpotAdapter::new(
-            http.clone(),
-            common_opts("stonfi-tston-usd", config, now_ts),
-            &config.stonfi_tston_asset,
-            &config.stonfi_usdt_asset,
-            9,
-            6,
-            None,
-            Some(&config.stonfi_base_url),
+        Arc::new(
+            StonFiSpotAdapter::new(
+                http.clone(),
+                common_opts("stonfi-tston-usd", config, now_ts),
+                &config.stonfi_tston_asset,
+                &config.stonfi_usdt_asset,
+                9,
+                6,
+                None,
+                Some(&config.stonfi_base_url),
+            )?
+            .with_quote_currency(QuoteCurrency::Usdt),
+        ),
+        Arc::new(ProductPriceAdapter::new(
+            "tonstakers-x-okx-ton",
+            tonstakers.clone(),
+            okx_ton,
+            common_opts("tonstakers-x-okx-ton", config, now_ts),
         )?),
     ];
     if let Some(pool) = &config.dedust_tston_ton_pool {
@@ -1038,6 +1164,95 @@ pub fn create_oracle_feed_adapters(
     map.insert(FEED_ID_USDT, usdt_adapters);
     map.insert(FEED_ID_TSTON, tston_adapters);
     Ok(map)
+}
+
+fn adapter_currency_map(
+    adapters: &[Arc<dyn PriceSourceAdapter>],
+) -> HashMap<String, QuoteCurrency> {
+    adapters
+        .iter()
+        .map(|a| (a.source_id().to_string(), a.quote_currency()))
+        .collect()
+}
+
+fn normalize_usdt_quoted_quotes(
+    feed_id: u16,
+    adapters: &[Arc<dyn PriceSourceAdapter>],
+    quotes: Vec<PriceQuote>,
+    usdt_agg: &AggregatedFeed,
+) -> Vec<PriceQuote> {
+    let currencies = adapter_currency_map(adapters);
+    let mut out = Vec::with_capacity(quotes.len());
+    for q in quotes {
+        let currency = currencies
+            .get(&q.source_id)
+            .copied()
+            .unwrap_or(QuoteCurrency::Usd);
+        if currency != QuoteCurrency::Usdt {
+            out.push(q);
+            continue;
+        }
+        let price_wad = match mul_div_floor_u128(q.price_wad, usdt_agg.median_price_wad, WAD) {
+            Ok(v) if v > 0 => v,
+            Ok(_) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!(
+                        "feed {feed_id} source {} dropped: USDT-normalized price is zero",
+                        q.source_id
+                    ),
+                );
+                continue;
+            }
+            Err(err) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!(
+                        "feed {feed_id} source {} dropped: USDT price normalization failed: {err}",
+                        q.source_id
+                    ),
+                );
+                continue;
+            }
+        };
+        // R2-L6: propagate both quote uncertainty scaled by the USDT/USD
+        // reference and the reference's own sigma contribution (product rule,
+        // matching ProductPriceAdapter).
+        let sigma_price = match mul_div_floor_u128(q.sigma_wad, usdt_agg.median_price_wad, WAD) {
+            Ok(v) => v,
+            Err(err) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!(
+                        "feed {feed_id} source {} dropped: USDT sigma normalization failed: {err}",
+                        q.source_id
+                    ),
+                );
+                continue;
+            }
+        };
+        let sigma_ref = match mul_div_floor_u128(q.price_wad, usdt_agg.sigma0_wad, WAD) {
+            Ok(v) => v,
+            Err(err) => {
+                log_warn(
+                    "aegis-oracle",
+                    &format!(
+                        "feed {feed_id} source {} dropped: USDT reference sigma normalization failed: {err}",
+                        q.source_id
+                    ),
+                );
+                continue;
+            }
+        };
+        let sigma_wad = sigma_price.saturating_add(sigma_ref);
+        out.push(PriceQuote {
+            source_id: q.source_id,
+            price_wad,
+            sigma_wad,
+            sample_ts: q.sample_ts.min(usdt_agg.sample_ts),
+        });
+    }
+    out
 }
 
 // ============================================================================
@@ -1796,7 +2011,11 @@ impl ToncenterEpochBroadcaster {
                 "oracle epoch address must be Basechain (wc=0)".to_string(),
             ));
         }
-        validate_oracle_forward_value(forward_ton_amount, 1)?;
+        validate_oracle_forward_value_with_pools(
+            forward_ton_amount,
+            1,
+            DEFAULT_REGISTERED_POOL_COUNT,
+        )?;
         Ok(Self {
             transport,
             oracle_epoch_address,
@@ -1812,7 +2031,11 @@ impl ToncenterEpochBroadcaster {
                 "ORACLE_MIN_QUORUM_SIGNATURES must be in [1, 32]".to_string(),
             ));
         }
-        validate_oracle_forward_value(self.forward_ton_amount, min_quorum)?;
+        validate_oracle_forward_value_with_pools(
+            self.forward_ton_amount,
+            min_quorum,
+            DEFAULT_REGISTERED_POOL_COUNT,
+        )?;
         self.min_quorum = min_quorum;
         Ok(self)
     }
@@ -1833,12 +2056,16 @@ impl EpochBroadcaster for ToncenterEpochBroadcaster {
                 self.min_quorum
             )));
         }
-        validate_oracle_forward_value(self.forward_ton_amount, submission.sigs.len())
-            .map_err(|err| {
-                CoreError::Protocol(format!(
-                    "oracle broadcast rejected before sendBoc: {err}"
-                ))
-            })?;
+        validate_oracle_forward_value_with_pools(
+            self.forward_ton_amount,
+            submission.sigs.len(),
+            DEFAULT_REGISTERED_POOL_COUNT.saturating_add(submission.inline_pools.len()),
+        )
+        .map_err(|err| {
+            CoreError::Protocol(format!(
+                "oracle broadcast rejected before sendBoc: {err}"
+            ))
+        })?;
         let params = OracleEpochUpdateParams {
             op_id: submission.epoch_id,
             new_epoch: submission.epoch_id,
@@ -2075,8 +2302,18 @@ impl OracleDaemon {
             self.config.future_skew_sec,
         )?;
 
+        let min_inlier_sources = Some(
+            self.config
+                .min_sources
+                .saturating_sub(1)
+                .max(2)
+                .min(self.config.min_sources),
+        );
         let mut aggregated: Vec<AggregatedFeed> = Vec::with_capacity(CANONICAL_FEED_IDS.len());
-        for feed_id in CANONICAL_FEED_IDS {
+        let mut usdt_agg: Option<AggregatedFeed> = None;
+        // Aggregate USDT/USD first so TON/USD and tsTON/USD quotes sourced in
+        // USDT can be normalized to USD before aggregation (F-09).
+        for feed_id in [FEED_ID_USDT, FEED_ID_TON, FEED_ID_TSTON] {
             let adapters = self.adapters.get(&feed_id).cloned().unwrap_or_default();
             if adapters.is_empty() {
                 return Err(CoreError::config(format!(
@@ -2098,11 +2335,29 @@ impl OracleDaemon {
                 max_age_sec: self.config.max_source_age_sec,
                 future_skew_sec: self.config.future_skew_sec,
                 min_sources: self.config.min_sources,
+                min_inlier_sources,
                 ..AggregatorOptions::default()
             };
-            let agg = aggregate_feed(feed_id, &collection.quotes, &opts)?;
+            let normalized_quotes = if feed_id == FEED_ID_USDT {
+                collapse_correlated_usdc_crosses(
+                    collection.quotes,
+                    &adapters,
+                    opts.sigma_floor_wad,
+                    opts.outlier_k,
+                )
+            } else {
+                let usdt = usdt_agg.as_ref().ok_or_else(|| {
+                    CoreError::invalid("USDT/USD reference aggregate unavailable")
+                })?;
+                normalize_usdt_quoted_quotes(feed_id, &adapters, collection.quotes, usdt)
+            };
+            let agg = aggregate_feed(feed_id, &normalized_quotes, &opts)?;
+            if feed_id == FEED_ID_USDT {
+                usdt_agg = Some(agg.clone());
+            }
             aggregated.push(agg);
         }
+        aggregated.sort_by_key(|f| f.feed_id);
 
         // Optional extra feeds (>= 3) are best-effort: degraded optional
         // feeds are skipped so canonical markets 0..2 keep fail-closed quorum.
@@ -2132,6 +2387,7 @@ impl OracleDaemon {
                 max_age_sec: self.config.max_source_age_sec,
                 future_skew_sec: self.config.future_skew_sec,
                 min_sources: self.config.min_sources,
+                min_inlier_sources,
                 ..AggregatorOptions::default()
             };
             join_set.spawn(async move {
@@ -2290,9 +2546,10 @@ impl OracleDaemon {
                     self.config.min_quorum_signatures
                 )));
             }
-            validate_oracle_forward_value(
+            validate_oracle_forward_value_with_pools(
                 self.config.forward_ton_amount,
                 unique_signer_count,
+                DEFAULT_REGISTERED_POOL_COUNT.saturating_add(self.config.inline_pools.len()),
             )?;
         }
 
@@ -2958,6 +3215,190 @@ mod tests {
         }
     }
 
+    struct CurrencyFixedAdapter {
+        id: String,
+        price: u128,
+        sigma: u128,
+        ts: u32,
+        currency: QuoteCurrency,
+    }
+
+    #[async_trait]
+    impl PriceSourceAdapter for CurrencyFixedAdapter {
+        fn source_id(&self) -> &str {
+            &self.id
+        }
+        fn quote_currency(&self) -> QuoteCurrency {
+            self.currency
+        }
+        async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+            Ok(PriceQuote {
+                source_id: self.id.clone(),
+                price_wad: self.price,
+                sigma_wad: self.sigma,
+                sample_ts: self.ts,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cycle_normalizes_usdt_quoted_quotes_with_usdt_aggregate() {
+        use aegis_core::math::WAD;
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let usdt_ts = 1_700_000_000u32;
+        let quote_ts = 1_700_000_005u32;
+        let mk = |id: &str, price: u128, ts: u32, currency: QuoteCurrency| {
+            Arc::new(CurrencyFixedAdapter {
+                id: id.to_string(),
+                price,
+                sigma: 0,
+                ts,
+                currency,
+            }) as Arc<dyn PriceSourceAdapter>
+        };
+        let mut adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
+        let usdt_price = 900_000_000_000_000_000u128; // USDT/USD = 0.90
+        adapters.insert(
+            FEED_ID_USDT,
+            vec![
+                mk("u-a", usdt_price, usdt_ts, QuoteCurrency::Usd),
+                mk("u-b", usdt_price, usdt_ts, QuoteCurrency::Usd),
+                mk("u-c", usdt_price, usdt_ts, QuoteCurrency::Usd),
+            ],
+        );
+        // 10 USDT * 0.90 = 9 USD, matching the USD-quoted source at 9.
+        adapters.insert(
+            FEED_ID_TON,
+            vec![
+                mk("ton-usd", 9 * WAD, quote_ts, QuoteCurrency::Usd),
+                mk("ton-usdt-a", 10 * WAD, quote_ts, QuoteCurrency::Usdt),
+                mk("ton-usdt-b", 10 * WAD, quote_ts, QuoteCurrency::Usdt),
+            ],
+        );
+        // 30 USDT * 0.90 = 27 USD, matching the USD-quoted source at 27.
+        adapters.insert(
+            FEED_ID_TSTON,
+            vec![
+                mk("tston-usd", 27 * WAD, quote_ts, QuoteCurrency::Usd),
+                mk("tston-usdt-a", 30 * WAD, quote_ts, QuoteCurrency::Usdt),
+                mk("tston-usdt-b", 30 * WAD, quote_ts, QuoteCurrency::Usdt),
+            ],
+        );
+        let mut daemon = OracleDaemon::new(config, adapters, None, Arc::new(NoopBroadcaster));
+        let cp = daemon.run_cycle(Some(1_700_000_010)).await.unwrap();
+        assert_eq!(cp.feeds.len(), 3);
+        assert_eq!(
+            cp.feeds.iter().map(|f| f.feed_id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let feed = |id: u16| cp.feeds.iter().find(|f| f.feed_id == id).unwrap();
+        assert_eq!(feed(FEED_ID_USDT).median_price_wad, usdt_price);
+        let ton = feed(FEED_ID_TON);
+        assert_eq!(ton.median_price_wad, 9 * WAD);
+        assert_eq!(ton.sample_ts, usdt_ts);
+        assert!(ton.sigma0_wad > 0);
+        let tston = feed(FEED_ID_TSTON);
+        assert_eq!(tston.median_price_wad, 27 * WAD);
+        assert_eq!(tston.sample_ts, usdt_ts);
+        assert!(tston.sigma0_wad > 0);
+    }
+
+    #[tokio::test]
+    async fn normalize_usdt_quoted_quotes_propagates_reference_sigma_uncertainty() {
+        use aegis_core::oracle::aggregator::{aggregate_feed, AggregatorOptions};
+        use aegis_core::u256::mul_div_floor_u128;
+        let adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![Arc::new(CurrencyFixedAdapter {
+            id: "ton-usdt".to_string(),
+            price: 0,
+            sigma: 0,
+            ts: 0,
+            currency: QuoteCurrency::Usdt,
+        })];
+        let ts = 100u32;
+        let usdt_quotes = vec![
+            PriceQuote {
+                source_id: "u-a".to_string(),
+                price_wad: 900_000_000_000_000_000,
+                sigma_wad: 1_000_000_000_000_000,
+                sample_ts: ts,
+            },
+            PriceQuote {
+                source_id: "u-b".to_string(),
+                price_wad: 900_000_000_000_000_000,
+                sigma_wad: 1_000_000_000_000_000,
+                sample_ts: ts,
+            },
+            PriceQuote {
+                source_id: "u-c".to_string(),
+                price_wad: 900_000_000_000_000_000,
+                sigma_wad: 1_000_000_000_000_000,
+                sample_ts: ts,
+            },
+        ];
+        let usdt_agg = aggregate_feed(
+            FEED_ID_USDT,
+            &usdt_quotes,
+            &AggregatorOptions {
+                now_ts: ts as u64,
+                ..AggregatorOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(usdt_agg.sigma0_wad > 0);
+        let quotes = vec![PriceQuote {
+            source_id: "ton-usdt".to_string(),
+            price_wad: 10 * WAD,
+            sigma_wad: 0,
+            sample_ts: ts + 2,
+        }];
+        let normalized =
+            normalize_usdt_quoted_quotes(FEED_ID_TON, &adapters, quotes, &usdt_agg);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].price_wad, 9 * WAD);
+        let expected_sigma = mul_div_floor_u128(10 * WAD, usdt_agg.sigma0_wad, WAD).unwrap();
+        assert!(expected_sigma > 0);
+        assert_eq!(normalized[0].sigma_wad, expected_sigma);
+        assert_eq!(normalized[0].sample_ts, ts);
+    }
+
+    #[tokio::test]
+    async fn run_cycle_allows_two_inliers_after_one_outlier_rejected() {
+        use aegis_core::math::WAD;
+        let dir = tempdir().unwrap();
+        let mut config = base_config(dir.path());
+        config.min_sources = 3;
+        let mk = |id: &str, price: u128| {
+            Arc::new(FixedAdapter {
+                id: id.to_string(),
+                price,
+                sigma: 0,
+                ts: 1_700_000_000,
+            }) as Arc<dyn PriceSourceAdapter>
+        };
+        let mut adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
+        // Agreeing pair + one wildly divergent outlier: MAD rejects the
+        // outlier, leaving 2 agreeing inliers (min_inlier_sources=2).
+        adapters.insert(
+            FEED_ID_USDT,
+            vec![mk("u-a", WAD), mk("u-b", WAD), mk("u-c", 50 * WAD)],
+        );
+        adapters.insert(
+            FEED_ID_TON,
+            vec![mk("t-a", 2 * WAD), mk("t-b", 2 * WAD), mk("t-c", 100 * WAD)],
+        );
+        adapters.insert(
+            FEED_ID_TSTON,
+            vec![mk("s-a", 3 * WAD), mk("s-b", 3 * WAD), mk("s-c", 150 * WAD)],
+        );
+        let mut daemon = OracleDaemon::new(config, adapters, None, Arc::new(NoopBroadcaster));
+        let cp = daemon.run_cycle(Some(1_700_000_010)).await.unwrap();
+        for f in &cp.feeds {
+            assert_eq!(f.used_sources, 2);
+            assert_eq!(f.rejected_sources.len(), 1);
+        }
+    }
+
     fn fixed_adapters(ts: u32) -> HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> {
         let mut map: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
         let mk = |prefix: &str, price: u128, sigma: u128| -> Vec<Arc<dyn PriceSourceAdapter>> {
@@ -3019,6 +3460,10 @@ mod tests {
             okx_base_url: "https://www.okx.com".to_string(),
             okx_ton_inst_id: "GRAM-USDT".to_string(),
             okx_usdt_inst_id: "USDT-USDC".to_string(),
+            kraken_base_url: "https://api.kraken.com".to_string(),
+            kraken_usdt_pair: "USDTUSD".to_string(),
+            coinbase_base_url: "https://api.exchange.coinbase.com".to_string(),
+            coinbase_usdt_product_id: "USDT-USD".to_string(),
             stonfi_base_url: "https://api.ston.fi".to_string(),
             stonfi_ton_asset: DEFAULT_TON_ASSET.to_string(),
             stonfi_usdt_asset: DEFAULT_USDT_ASSET.to_string(),
@@ -3355,6 +3800,8 @@ mod tests {
         assert_eq!(cfg_default.start_epoch_id, 1);
         assert_eq!(cfg_default.binance_ton_symbol, "GRAMUSDT");
         assert_eq!(cfg_default.okx_ton_inst_id, "GRAM-USDT");
+        assert_eq!(cfg_default.kraken_base_url, "https://api.kraken.com");
+        assert_eq!(cfg_default.kraken_usdt_pair, "USDTUSD");
         assert!(cfg_default.extra_feed_ids.is_empty());
         // Optional extra feed ids config parsing + validation.
         let mut extra_env = EnvMap::new();
@@ -3433,21 +3880,58 @@ mod tests {
         );
         assert_eq!(
             ids(1),
-            vec!["pyth-usdt-usd", "binance-usdt-usd", "okx-usdt-usd"]
+            vec![
+                "pyth-usdt-usd",
+                "binance-usdt-usd",
+                "okx-usdt-usd",
+                "kraken-usdt-usd",
+                "coinbase-usdt-usd"
+            ]
         );
         assert_eq!(
             ids(2),
             vec![
                 "tonstakers-x-pyth-ton",
                 "tonstakers-x-binance-ton",
-                "stonfi-tston-usd"
+                "stonfi-tston-usd",
+                "tonstakers-x-okx-ton"
             ]
         );
+        let currencies = |feed: u16| -> HashMap<String, QuoteCurrency> {
+            map.get(&feed)
+                .unwrap()
+                .iter()
+                .map(|a| (a.source_id().to_string(), a.quote_currency()))
+                .collect()
+        };
+        assert_eq!(currencies(0)["pyth-ton-usd"], QuoteCurrency::Usd);
+        assert_eq!(currencies(0)["binance-ton-usd"], QuoteCurrency::Usdt);
+        assert_eq!(currencies(0)["okx-ton-usd"], QuoteCurrency::Usdt);
+        assert_eq!(currencies(0)["stonfi-ton-usd"], QuoteCurrency::Usdt);
+        assert_eq!(currencies(1)["pyth-usdt-usd"], QuoteCurrency::Usd);
+        assert_eq!(currencies(1)["kraken-usdt-usd"], QuoteCurrency::Usd);
+        assert_eq!(currencies(1)["coinbase-usdt-usd"], QuoteCurrency::Usd);
+        assert_eq!(currencies(1)["binance-usdt-usd"], QuoteCurrency::Usdc);
+        assert_eq!(currencies(1)["okx-usdt-usd"], QuoteCurrency::Usdc);
+        assert_eq!(
+            currencies(2)["tonstakers-x-pyth-ton"],
+            QuoteCurrency::Usd
+        );
+        assert_eq!(
+            currencies(2)["tonstakers-x-binance-ton"],
+            QuoteCurrency::Usdt
+        );
+        assert_eq!(
+            currencies(2)["tonstakers-x-okx-ton"],
+            QuoteCurrency::Usdt
+        );
+        assert_eq!(currencies(2)["stonfi-tston-usd"], QuoteCurrency::Usdt);
         cfg.dedust_ton_usdt_pool = Some(DEFAULT_TON_ASSET.to_string());
         cfg.dedust_tston_ton_pool = Some(DEFAULT_TON_ASSET.to_string());
         let map2 = create_oracle_feed_adapters(&cfg, http, None).unwrap();
         assert_eq!(map2.get(&0).unwrap().len(), 5);
-        assert_eq!(map2.get(&2).unwrap().len(), 4);
+        assert_eq!(map2.get(&1).unwrap().len(), 5);
+        assert_eq!(map2.get(&2).unwrap().len(), 5);
     }
 
     #[test]
@@ -4621,32 +5105,59 @@ mod tests {
 
     #[test]
     fn gas_floor_constants_match_tolk_and_scale_per_signature() {
-        // Tolk: MIN_OP_GAS_ORACLE_BASE=60m + sigCount*MIN_OP_GAS_WOTS_PER_SIG=60m.
+        // Tolk: MIN_OP_GAS_ORACLE_BASE=60m + sigCount*60m + poolPushCount*25m (+30m margin).
         assert_eq!(oracle_forward_required_nano(1), 150_000_000);
         assert_eq!(oracle_forward_required_nano(2), 210_000_000);
         assert_eq!(oracle_forward_required_nano(3), 270_000_000);
         assert_eq!(oracle_forward_required_nano(4), 330_000_000);
+        assert_eq!(oracle_forward_required_nano_with_pools(1, 3), 225_000_000);
+        assert_eq!(oracle_forward_required_nano_with_pools(2, 3), 285_000_000);
+        assert_eq!(oracle_forward_required_nano_with_pools(3, 3), 345_000_000);
+        assert_eq!(oracle_forward_required_nano_with_pools(4, 3), 405_000_000);
         assert!(validate_oracle_forward_value(149_999_999, 1).is_err());
         assert!(validate_oracle_forward_value(150_000_000, 1).is_ok());
-        assert!(validate_oracle_forward_value(209_999_999, 2).is_err());
-        assert!(validate_oracle_forward_value(210_000_000, 2).is_ok());
-        assert!(validate_oracle_forward_value(300_000_000, 3).is_ok());
-        assert!(validate_oracle_forward_value(300_000_000, 4).is_err());
+        assert!(validate_oracle_forward_value_with_pools(344_999_999, 3, 3).is_err());
+        assert!(validate_oracle_forward_value_with_pools(345_000_000, 3, 3).is_ok());
+        assert!(validate_oracle_forward_value_with_pools(400_000_000, 3, 3).is_ok());
+        assert!(validate_oracle_forward_value_with_pools(400_000_000, 4, 3).is_err());
 
-        // Config default is 0.30 TON, and low / under-scaled values fail config validation.
+        // Config default is 0.40 TON (covers 3-of-5 + 3 canonical pools), and
+        // under-scaled values fail config validation.
         let default = load_oracle_relayer_config(&EnvMap::new()).unwrap();
-        assert_eq!(default.forward_ton_amount, 300_000_000);
+        assert_eq!(default.forward_ton_amount, 400_000_000);
         let mut low = EnvMap::new();
         low.insert("ORACLE_FORWARD_TON_AMOUNT_TON".to_string(), "0.05".to_string());
         let err = load_oracle_relayer_config(&low).unwrap_err();
         assert!(err.to_string().contains("gas floor"), "{err}");
-        // 0.30 TON is sufficient for min_quorum=2 but rejected when min_quorum=4.
+        // Production 3-of-5 quorum + 3 canonical pools succeeds at default 0.40 TON
+        // and rejects old 0.30 TON default (< 345m required).
+        let mut three_of_five = EnvMap::new();
+        three_of_five.insert("ORACLE_MIN_QUORUM_SIGNATURES".to_string(), "3".to_string());
+        assert!(load_oracle_relayer_config(&three_of_five).is_ok());
+        three_of_five.insert("ORACLE_FORWARD_TON_AMOUNT_TON".to_string(), "0.30".to_string());
+        assert!(load_oracle_relayer_config(&three_of_five).is_err());
+        // 0.40 TON is rejected when min_quorum=4 + 3 canonical pools (needs 405m).
         let mut four = EnvMap::new();
         four.insert("ORACLE_MIN_QUORUM_SIGNATURES".to_string(), "4".to_string());
         let err = load_oracle_relayer_config(&four).unwrap_err();
         assert!(err.to_string().contains("gas floor"), "{err}");
-        four.insert("ORACLE_FORWARD_TON_AMOUNT_TON".to_string(), "0.33".to_string());
+        four.insert("ORACLE_FORWARD_TON_AMOUNT_TON".to_string(), "0.41".to_string());
         assert!(load_oracle_relayer_config(&four).is_ok());
+        // Adding 3 inline pools alongside 3 registered pools increases the floor to 420m for 3 sigs.
+        let mut with_inline = EnvMap::new();
+        with_inline.insert("ORACLE_MIN_QUORUM_SIGNATURES".to_string(), "3".to_string());
+        with_inline.insert(
+            "ORACLE_INLINE_POOLS".to_string(),
+            format!(
+                "{},{},{}",
+                TonAddress::new(0, [0x41; 32]).to_raw_string(),
+                TonAddress::new(0, [0x42; 32]).to_raw_string(),
+                TonAddress::new(0, [0x43; 32]).to_raw_string(),
+            ),
+        );
+        assert!(load_oracle_relayer_config(&with_inline).is_err());
+        with_inline.insert("ORACLE_FORWARD_TON_AMOUNT_TON".to_string(), "0.42".to_string());
+        assert!(load_oracle_relayer_config(&with_inline).is_ok());
     }
 
     #[tokio::test]
@@ -4656,17 +5167,17 @@ mod tests {
         let transport = Arc::new(RecordingSendTransport {
             sent: Mutex::new(Vec::new()),
         });
-        // Constructor rejects below 1-signature floor + margin.
+        // Constructor rejects below 1-signature + 3 canonical pools floor + margin (225m).
         let err = ToncenterEpochBroadcaster::new(
             transport.clone(),
             oracle,
             Arc::new(BareBodySigner),
-            oracle_forward_required_nano(1) - 1,
+            oracle_forward_required_nano_with_pools(1, DEFAULT_REGISTERED_POOL_COUNT) - 1,
         )
         .err()
         .expect("below gas floor must fail");
         assert!(err.to_string().contains("gas floor"), "{err}");
-        // Someone configured for 1 sig cannot lower-with_min_quorum for 2.
+        // Someone configured for 1 sig cannot raise min_quorum to 2 without more gas.
         let broadcaster = ToncenterEpochBroadcaster::new(
             transport.clone(),
             oracle,
@@ -4675,12 +5186,13 @@ mod tests {
                 wrong_body: false,
                 wrong_dest: None,
             }),
-            oracle_forward_required_nano(1),
+            oracle_forward_required_nano_with_pools(1, DEFAULT_REGISTERED_POOL_COUNT),
         )
         .unwrap();
         assert!(broadcaster.with_min_quorum(2).is_err());
 
-        // 300m supports 3 signatures at broadcast time but rejects 4 before sendBoc.
+        // 400m supports 3 signatures + 3 registered + 1 inline pool (370m) at broadcast time
+        // but rejects 4 signatures (430m) before sendBoc.
         let broadcaster = ToncenterEpochBroadcaster::new(
             transport.clone(),
             oracle,
@@ -5015,5 +5527,303 @@ mod tests {
         let mut non_live = env;
         non_live.remove("RPC_ENDPOINT");
         assert!(load_oracle_relayer_config(&non_live).is_ok());
+    }
+
+    #[derive(Clone, Copy)]
+    struct RelayerOracleScenario {
+        usdt_usd: &'static str,
+        usdc_usdt: &'static str,
+        pyth_usdt_price: &'static str,
+        pyth_ton_price: &'static str,
+        ton_usdt: &'static str,
+        tston_ton: &'static str,
+        ton_pool_usdt_reserve: &'static str,
+        tston_pool_usdt_reserve: &'static str,
+        expected_usdt_wad: u128,
+        okx_usdt_usd: &'static str,
+        offline_source: Option<&'static str>,
+    }
+
+    struct RelayerOracleMockHttp {
+        now_ts: u64,
+        scenario: RelayerOracleScenario,
+        requests: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for RelayerOracleMockHttp {
+        async fn send(
+            &self,
+            request: aegis_core::http::HttpRequest,
+        ) -> CoreResult<aegis_core::http::HttpResponse> {
+            self.requests.lock().unwrap().push(request.url.clone());
+            let url = request.url.as_str();
+            let s = &self.scenario;
+            if s.offline_source == Some("kraken") && url.contains("api.kraken.com") {
+                return Err(CoreError::Http("kraken offline".to_string()));
+            }
+            let body = if url.contains("hermes.pyth.network") {
+                let is_ton = url.contains(DEFAULT_PYTH_TON_PRICE_ID);
+                let id = if is_ton {
+                    DEFAULT_PYTH_TON_PRICE_ID
+                } else {
+                    DEFAULT_PYTH_USDT_PRICE_ID
+                };
+                serde_json::json!({
+                    "parsed": [{
+                        "id": id.trim_start_matches("0x"),
+                        "price": {
+                            "price": if is_ton { s.pyth_ton_price } else { s.pyth_usdt_price },
+                            "conf": "100000",
+                            "expo": -8,
+                            "publish_time": self.now_ts - 1,
+                        }
+                    }]
+                })
+            } else if url.contains("api.binance.com") {
+                let is_ton = url.contains("GRAMUSDT");
+                serde_json::json!({
+                    "symbol": if is_ton { "GRAMUSDT" } else { "USDCUSDT" },
+                    "lastPrice": if is_ton { s.ton_usdt } else { s.usdc_usdt },
+                    "closeTime": (self.now_ts - 2) * 1000,
+                })
+            } else if url.contains("www.okx.com") {
+                let is_ton = url.contains("GRAM");
+                serde_json::json!({
+                    "code": "0",
+                    "data": [{
+                        "instId": if is_ton { "GRAM-USDT" } else { "USDT-USDC" },
+                        "last": if is_ton { s.ton_usdt } else { s.okx_usdt_usd },
+                        "ts": ((self.now_ts - 3) * 1000).to_string(),
+                    }]
+                })
+            } else if url.contains("api.kraken.com") {
+                serde_json::json!({
+                    "error": [],
+                    "result": { "USDTZUSD": { "c": [s.usdt_usd, s.usdt_usd] } }
+                })
+            } else if url.contains("api.exchange.coinbase.com/products/USDT-USD/ticker") {
+                serde_json::json!({
+                    "price": s.usdt_usd,
+                    "time": "2023-11-14T22:13:28Z",
+                })
+            } else if url.contains("api.tonstakers.com") {
+                serde_json::json!({
+                    "status": 0,
+                    "data": {
+                        "staking_data": { "tsTONPrice": s.tston_ton },
+                        "fetched_at": { "staking_data": self.now_ts - 4 },
+                    }
+                })
+            } else if url.contains("api.ston.fi") {
+                let is_tston = url.contains("EQC98");
+                serde_json::json!({
+                    "pool_list": [{
+                        "address": if is_tston { "tston-pool" } else { "ton-pool" },
+                        "is_locked": false,
+                        "deprecated": false,
+                        "token0_address": DEFAULT_USDT_ASSET,
+                        "token1_address": if is_tston { DEFAULT_TSTON_ASSET } else { DEFAULT_TON_ASSET },
+                        "reserve0": if is_tston { s.tston_pool_usdt_reserve } else { s.ton_pool_usdt_reserve },
+                        "reserve1": "1000000000000",
+                        "timestamp": self.now_ts - 5,
+                    }]
+                })
+            } else {
+                return Err(CoreError::Http(format!("unexpected URL {url}")));
+            };
+            Ok(aegis_core::http::HttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cycle_inverts_usdc_usdt_at_0_2_and_10_percent_depegs_and_normalizes_usdt_quotes()
+    {
+        let scenarios = [
+            RelayerOracleScenario {
+                usdt_usd: "0.998",
+                usdc_usdt: "1.002004",
+                pyth_usdt_price: "99800000",
+                pyth_ton_price: "500000000",
+                ton_usdt: "5.010020",
+                tston_ton: "1.08",
+                ton_pool_usdt_reserve: "5010020000",
+                tston_pool_usdt_reserve: "5410820000",
+                expected_usdt_wad: 998_000_000_000_000_000u128,
+                okx_usdt_usd: "0.998",
+                offline_source: None,
+            },
+            RelayerOracleScenario {
+                usdt_usd: "0.900",
+                usdc_usdt: "1.111111",
+                pyth_usdt_price: "90000000",
+                pyth_ton_price: "500000000",
+                ton_usdt: "5.5556",
+                tston_ton: "1.08",
+                ton_pool_usdt_reserve: "5555555556",
+                tston_pool_usdt_reserve: "6000000000",
+                expected_usdt_wad: 900_000_000_000_000_000u128,
+                okx_usdt_usd: "0.900",
+                offline_source: None,
+            },
+        ];
+        for scenario in scenarios {
+            let dir = tempdir().unwrap();
+            let cfg = base_config(dir.path());
+            let now_ts = 1_700_000_010u64;
+            let http = Arc::new(RelayerOracleMockHttp {
+                now_ts,
+                scenario,
+                requests: Mutex::new(Vec::new()),
+            });
+            let adapters =
+                create_oracle_feed_adapters(&cfg, http.clone(), Some(now_ts)).unwrap();
+
+            // F-08: production Binance USDCUSDT adapter inverts 1.002004 -> ~0.998
+            // and 1.111111 -> ~0.900 without producing zero/stalling.
+            let binance_usdt = adapters
+                .get(&FEED_ID_USDT)
+                .unwrap()
+                .iter()
+                .find(|a| a.source_id() == "binance-usdt-usd")
+                .unwrap()
+                .clone();
+            let quote = binance_usdt.fetch_quote().await.unwrap();
+            assert!(
+                quote.price_wad.abs_diff(scenario.expected_usdt_wad)
+                    <= 1_000_000_000_000_000u128,
+                "binance-usdt-usd inversion mismatch: {} vs {}",
+                quote.price_wad,
+                scenario.expected_usdt_wad
+            );
+
+            // Full relayer cycle produces and persists an epoch (no stall) and
+            // normalizes USDT-quoted TON/tsTON sources against the USDT/USD
+            // aggregate (F-09).
+            let mut daemon =
+                OracleDaemon::new(cfg.clone(), adapters, None, Arc::new(NoopBroadcaster));
+            let cp = daemon.run_cycle(Some(now_ts)).await.unwrap();
+            assert_eq!(cp.cycle_count, 1);
+            assert_eq!(cp.last_epoch_id, 1);
+            assert_eq!(cp.feeds.len(), 3);
+            let feed = |id: u16| cp.feeds.iter().find(|f| f.feed_id == id).unwrap();
+            let usdt = feed(FEED_ID_USDT);
+            assert_eq!(usdt.used_sources, 5);
+            assert!(usdt.rejected_sources.is_empty());
+            assert!(
+                usdt.median_price_wad
+                    .abs_diff(scenario.expected_usdt_wad)
+                    <= 1_000_000_000_000_000u128,
+                "USDT aggregate mismatch: {}",
+                usdt.median_price_wad
+            );
+
+            if scenario.usdt_usd == "0.900" {
+                // TON = $5.00 USD = 5.5556 USDT must aggregate at ~$5.00,
+                // NOT ~$5.55.
+                let ton = feed(FEED_ID_TON);
+                assert_eq!(ton.used_sources, 4);
+                assert!(ton.rejected_sources.is_empty());
+                assert!(
+                    ton.median_price_wad.abs_diff(5 * WAD) <= 100_000_000_000_000u128,
+                    "TON/USD not normalized: {}",
+                    ton.median_price_wad
+                );
+                assert!(ton.median_price_wad < 5_100_000_000_000_000_000u128);
+
+                // tsTON = 1.08 TON = $5.40 USD = $6.00 USDT must aggregate at
+                // ~$5.40, NOT ~$6.00.
+                let tston = feed(FEED_ID_TSTON);
+                assert_eq!(tston.used_sources, 4);
+                assert!(tston.rejected_sources.is_empty());
+                assert!(
+                    tston
+                        .median_price_wad
+                        .abs_diff(5_400_000_000_000_000_000u128)
+                        <= 100_000_000_000_000u128,
+                    "tsTON/USD not normalized: {}",
+                    tston.median_price_wad
+                );
+                assert!(tston.median_price_wad < 5_500_000_000_000_000_000u128);
+            }
+
+            let bundle = cp
+                .last_unsigned_bundle
+                .as_ref()
+                .expect("epoch bundle published");
+            assert_eq!(bundle.leaves.len(), 3);
+            let saved = CheckpointStore::<OracleCheckpointV1>::new(&cfg.checkpoint_path)
+                .load()
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.cycle_count, 1);
+            assert_eq!(saved.last_epoch_id, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cycle_collapses_correlated_usdc_crosses_during_usdc_depeg() {
+        let scenario = RelayerOracleScenario {
+            usdt_usd: "1.000",
+            usdc_usdt: "0.870",
+            pyth_usdt_price: "100000000",
+            pyth_ton_price: "500000000",
+            ton_usdt: "5.00",
+            tston_ton: "1.08",
+            ton_pool_usdt_reserve: "5000000000",
+            tston_pool_usdt_reserve: "5400000000",
+            expected_usdt_wad: 1_000_000_000_000_000_000u128,
+            okx_usdt_usd: "1.149425",
+            offline_source: None,
+        };
+        for offline in [None, Some("kraken")] {
+            let mut s = scenario;
+            s.offline_source = offline;
+            let dir = tempdir().unwrap();
+            let cfg = base_config(dir.path());
+            let now_ts = 1_700_000_010u64;
+            let http = Arc::new(RelayerOracleMockHttp {
+                now_ts,
+                scenario: s,
+                requests: Mutex::new(Vec::new()),
+            });
+            let adapters =
+                create_oracle_feed_adapters(&cfg, http, Some(now_ts)).unwrap();
+            let mut daemon =
+                OracleDaemon::new(cfg, adapters, None, Arc::new(NoopBroadcaster));
+            let cp = daemon.run_cycle(Some(now_ts)).await.unwrap();
+            let feed = |id: u16| cp.feeds.iter().find(|f| f.feed_id == id).unwrap();
+            let usdt = feed(FEED_ID_USDT);
+            assert_eq!(usdt.median_price_wad, WAD, "offline={offline:?}");
+            if offline.is_none() {
+                assert_eq!(usdt.used_sources, 3);
+            } else {
+                assert_eq!(usdt.used_sources, 2);
+                assert_eq!(
+                    usdt.rejected_sources,
+                    vec!["usdc-cross-composite".to_string()]
+                );
+            }
+            // TON = $5.00, tsTON = $5.40 with no USDC-cross skew / false depeg.
+            let ton = feed(FEED_ID_TON);
+            assert!(
+                ton.median_price_wad.abs_diff(5 * WAD) <= 100_000_000_000_000u128,
+                "offline={offline:?} TON/USD={}",
+                ton.median_price_wad
+            );
+            let tston = feed(FEED_ID_TSTON);
+            assert!(
+                tston
+                    .median_price_wad
+                    .abs_diff(5_400_000_000_000_000_000u128)
+                    <= 100_000_000_000_000u128,
+                "offline={offline:?} tsTON/USD={}",
+                tston.median_price_wad
+            );
+        }
     }
 }

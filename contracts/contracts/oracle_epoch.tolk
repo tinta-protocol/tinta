@@ -74,6 +74,18 @@ fun computeOracleEpochInlinePayloadHash(
     );
 }
 
+// Preserve all pre-existing contract TON above MIN_STORAGE_RESERVE so
+// SEND_MODE_CARRY_ALL_BALANCE can only forward value originating from the current inbound message.
+@inline
+fun reservePreFunded(inValue: coins) {
+    val origBal = contract.getOriginalBalance() as int;
+    val inVal = inValue as int;
+    val preBal = origBal > inVal ? (origBal - inVal) : 0;
+    val minRes = MIN_STORAGE_RESERVE as int;
+    val reserveAmt = preBal > minRes ? preBal : minRes;
+    reserveGramsOnBalance(reserveAmt as coins, RESERVE_MODE_AT_MOST);
+}
+
 @inline
 fun pushEpochToPool(poolAddr: address, opId: uint64, epochId: uint64, epochTs: uint32, epochPriceRoot: uint256) {
     val body = beginCell()
@@ -89,7 +101,7 @@ fun pushEpochToPool(poolAddr: address, opId: uint64, epochId: uint64, epochTs: u
         dest: poolAddr,
         body,
     });
-    msg.send(SEND_MODE_REGULAR);
+    msg.send(SEND_MODE_REGULAR | SEND_MODE_BOUNCE_ON_ACTION_FAIL);
 }
 
 fun onExternalMessage(inMsg: slice) {
@@ -136,11 +148,10 @@ fun onInternalMessage(in: InMessage) {
         var gasView = body;
         gasView.skipBits(64 + 32 + 256);
         val sigCount = gasView.loadUint(8) as int;
-        if (sigCount <= 32) {
-            assert(
-                (in.valueCoins as int) >= (MIN_OP_GAS_ORACLE_BASE as int) + sigCount * (MIN_OP_GAS_WOTS_PER_SIG as int)
-            ) throw ERR_INSUFFICIENT_GAS;
-        }
+        assert(sigCount <= 32) throw ERR_INVALID_PARAM;
+        assert(
+            (in.valueCoins as int) >= (MIN_OP_GAS_ORACLE_BASE as int) + sigCount * (MIN_OP_GAS_WOTS_PER_SIG as int)
+        ) throw ERR_INSUFFICIENT_GAS;
     }
 
     var st = OracleStorage.load();
@@ -227,6 +238,12 @@ fun onInternalMessage(in: InMessage) {
             countEntry = st.pools.iterateNext(countEntry);
         }
         assert(registeredCount + inlineCount <= 32) throw ERR_INVALID_PARAM;
+        assert(
+            (in.valueCoins as int)
+                >= (MIN_OP_GAS_ORACLE_BASE as int)
+                    + (sigCount as int) * (MIN_OP_GAS_WOTS_PER_SIG as int)
+                    + (registeredCount + inlineCount) * (POOL_PUSH_GAS as int)
+        ) throw ERR_INSUFFICIENT_GAS;
 
         // Commit new epoch state and consumed signer leaves BEFORE sending any outbound messages
         st.epochId = newEpoch;
@@ -234,7 +251,7 @@ fun onInternalMessage(in: InMessage) {
         st.epochPriceRoot = epochPriceRoot;
         st.save();
 
-        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        reservePreFunded(in.valueCoins);
 
         // Push verified epoch root to all registered pools
         var entry = st.pools.findFirst();
@@ -265,7 +282,7 @@ fun onInternalMessage(in: InMessage) {
             value: 0,
             dest: in.senderAddress,
         });
-        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 
@@ -334,13 +351,13 @@ fun onInternalMessage(in: InMessage) {
             throw ERR_INVALID_PARAM;
         }
 
-        reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_AT_MOST);
+        reservePreFunded(in.valueCoins);
         val excess = createMessage({
             bounce: BounceMode.NoBounce,
             value: 0,
             dest: in.senderAddress,
         });
-        excess.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+        excess.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 

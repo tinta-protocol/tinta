@@ -42,6 +42,10 @@ pub struct AggregatorOptions {
     pub gamma_oracle_wad: u128,
     pub alpha_wad: u128,
     pub min_sources: usize,
+    /// Optional minimum number of surviving inliers after outlier filtering
+    /// (defaults to `min_sources`). Allows e.g. 3 fresh quotes with 2 agreeing
+    /// inliers after rejecting one Byzantine outlier.
+    pub min_inlier_sources: Option<usize>,
 }
 
 impl AggregatorOptions {
@@ -64,6 +68,7 @@ impl Default for AggregatorOptions {
             gamma_oracle_wad: 250_000_000_000_000, // R-6: 0.00025 WAD/s per-second expansion
             alpha_wad: WAD,
             min_sources: 3, // H-8 hardened default
+            min_inlier_sources: None,
         }
     }
 }
@@ -141,6 +146,13 @@ pub fn aggregate_feed(
             "Feed {feed_id}: minSources must be in 1..=32"
         )));
     }
+    let min_inliers = opts.min_inlier_sources.unwrap_or(opts.min_sources);
+    if min_inliers == 0 || min_inliers > opts.min_sources {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: minInlierSources must be in 1..={}",
+            opts.min_sources
+        )));
+    }
     if opts.outlier_k == 0 {
         return Err(CoreError::invalid(format!(
             "Feed {feed_id}: outlierK must be > 0"
@@ -204,16 +216,15 @@ pub fn aggregate_feed(
             }
         }
     } else if fresh.len() == 2 {
-        // H-8: strict 2-source spread rejection. With two samples MAD cannot
-        // identify which quote is Byzantine, so reject both when divergence
-        // exceeds outlier_k * max(sigmaFloor, sigmaMad, reported sigmas).
+        // H-8/R2-M1: strict 2-source spread rejection. With two samples MAD
+        // cannot identify which quote is Byzantine, so reject both when
+        // divergence exceeds outlier_k * pair_floor_abs. Reported sigmas are
+        // deliberately NOT consulted here: an inflated/adversarial sigma_wad
+        // (e.g. >= price) must never widen the accepted pair spread.
         let diff = abs_diff(fresh[0].price_wad, fresh[1].price_wad);
-        let max_reported_sigma = fresh[0].sigma_wad.max(fresh[1].sigma_wad);
-        // Do not derive the scale from the two-sample MAD (it is proportional
-        // to the divergence itself and can never reject); use the configured
-        // sigma floor and the reported sigmas.
-        let scale = sigma_floor_abs.max(max_reported_sigma);
-        let threshold = scale_outlier_k(opts.outlier_k, scale);
+        let pair_median = bigint_median(&[fresh[0].price_wad, fresh[1].price_wad])?;
+        let pair_floor_abs = mul_div_floor_u128(pair_median, opts.sigma_floor_wad, WAD)?;
+        let threshold = scale_outlier_k(opts.outlier_k, pair_floor_abs);
         if diff > threshold {
             rejected_sources.push(fresh[0].source_id.clone());
             rejected_sources.push(fresh[1].source_id.clone());
@@ -224,11 +235,30 @@ pub fn aggregate_feed(
         inliers.extend(fresh.iter().cloned());
     }
 
-    if inliers.len() < opts.min_sources {
+    // When MAD outlier rejection leaves exactly 2 inliers out of >= 3 fresh
+    // quotes (permitted only when min_inlier_sources <= 2), re-run the strict
+    // 2-source pair-divergence gate on those survivors so a pair that only
+    // survived because the tighter 3-source MAD gate rejected the third quote
+    // can never pass with an unbounded spread.
+    if fresh.len() >= 3 && inliers.len() == 2 {
+        let diff = abs_diff(inliers[0].price_wad, inliers[1].price_wad);
+        let pair_median = bigint_median(&[inliers[0].price_wad, inliers[1].price_wad])?;
+        let pair_floor_abs = mul_div_floor_u128(pair_median, opts.sigma_floor_wad, WAD)?;
+        // R2-M1: cap at the configured sigma floor only. Unbounded reported
+        // sigma_wad (e.g. >= price) must not widen the pair-divergence gate.
+        let threshold = scale_outlier_k(opts.outlier_k, pair_floor_abs);
+        if diff > threshold {
+            rejected_sources.push(inliers[0].source_id.clone());
+            rejected_sources.push(inliers[1].source_id.clone());
+            inliers.clear();
+        }
+    }
+
+    if inliers.len() < min_inliers {
         return Err(CoreError::invalid(format!(
             "Feed {feed_id}: insufficient inlier quotes after outlier filtering ({} < {})",
             inliers.len(),
-            opts.min_sources
+            min_inliers
         )));
     }
     let active = inliers;
@@ -418,6 +448,107 @@ mod tests {
         assert_eq!(agg.used_sources, 2);
         assert_eq!(agg.rejected_sources, vec!["okx".to_string()]);
         assert_eq!(agg.median_price_wad, (2 * WAD + 2_001 * WAD / 1000) / 2);
+    }
+
+    #[test]
+    fn min_inlier_sources_split_enforces_pair_divergence_after_mad_filtering() {
+        let o = |sigma_floor_wad: u128, min_inlier_sources: Option<usize>| AggregatorOptions {
+            now_ts: 100,
+            sigma_floor_wad,
+            min_inlier_sources,
+            ..AggregatorOptions::default()
+        };
+        // Default minInlierSources = minSources=3: 3 fresh with 1 outlier leaves
+        // 2 inliers and fails quorum.
+        let quotes = vec![
+            q("a", 2 * WAD, 0, 100),
+            q("b", 2 * WAD + 1_000_000_000_000_000, 0, 100),
+            q("evil", 100 * WAD, 0, 100),
+        ];
+        let err = aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, None)).unwrap_err();
+        assert!(err.to_string().contains("(2 < 3)"), "{err}");
+        // Explicit min_inlier_sources=2 allows the agreeing pair.
+        let agg = aggregate_feed(
+            0,
+            &quotes,
+            &o(1_000_000_000_000_000, Some(2)),
+        )
+        .unwrap();
+        assert_eq!(agg.used_sources, 2);
+        assert_eq!(agg.rejected_sources, vec!["evil".to_string()]);
+
+        // With a tiny sigma floor, two surviving inliers whose spread exceeds
+        // the strict 2-source pair threshold must both be rejected even though
+        // each passed the looser 3-source MAD gate.
+        let divergent = vec![
+            q("a", 5 * WAD, 0, 100),
+            q("b", 5 * WAD + 1_000_000_000_000_000, 0, 100),
+            q("evil", 100 * WAD, 0, 100),
+        ];
+        let err = aggregate_feed(
+            0,
+            &divergent,
+            &o(10_000_000_000_000, Some(2)),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient inlier quotes after outlier filtering (0 < 2)"),
+            "{err}"
+        );
+        // Invalid min_inlier_sources bounds fail cleanly.
+        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, Some(0))).is_err());
+        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, Some(4))).is_err());
+    }
+
+    #[test]
+    fn inflated_reported_sigma_does_not_widen_pair_divergence_gates() {
+        // R2-M1: 2 fresh quotes with sigma_wad >= price_wad (Pyth 7.0 with
+        // sigma 3.0 vs Binance 5.0). The pair gate uses only the configured
+        // sigma floor, so the 2.0 spread must reject both quotes.
+        let two = vec![
+            q("pyth", 7 * WAD, 3 * WAD, 100),
+            q("binance", 5 * WAD, 0, 100),
+        ];
+        let err = aggregate_feed(0, &two, &opts(100, 2)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient inlier quotes after outlier filtering (0 < 2)"),
+            "{err}"
+        );
+
+        // 3 fresh quotes where MAD rejects OKX 100.0 and leaves the
+        // adversarial pair Pyth 7.0 (sigma 3.0) vs Binance 5.0 (sigma 0).
+        // The post-MAD 2-inlier gate must also reject the pair.
+        let three = vec![
+            q("pyth", 7 * WAD, 3 * WAD, 100),
+            q("binance", 5 * WAD, 0, 100),
+            q("okx", 100 * WAD, 0, 100),
+        ];
+        let o = AggregatorOptions {
+            now_ts: 100,
+            min_inlier_sources: Some(2),
+            ..AggregatorOptions::default()
+        };
+        let err = aggregate_feed(0, &three, &o).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient inlier quotes after outlier filtering (0 < 2)"),
+            "{err}"
+        );
+        // Even with minInlierSources=1, the adversarial pair must be rejected
+        // (leaving zero inliers) rather than accepted at an unbounded spread.
+        let o_one = AggregatorOptions {
+            now_ts: 100,
+            min_inlier_sources: Some(1),
+            ..AggregatorOptions::default()
+        };
+        let err = aggregate_feed(0, &three, &o_one).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient inlier quotes after outlier filtering (0 < 1)"),
+            "{err}"
+        );
     }
 
     #[test]

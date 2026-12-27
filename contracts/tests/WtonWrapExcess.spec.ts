@@ -207,7 +207,7 @@ describe('WtonMaster wrap excess retention, prefund preservation, and bounce rec
       );
       expect(masterExcess.length).toBe(1);
       expect(masterExcess[0].inMessage.info.value.coins as bigint).toBeGreaterThan(
-        attach - mintAmount - 40_000_000n
+        attach - mintAmount - 50_000_000n
       );
       expect(masterExcess[0].inMessage.info.value.coins as bigint).toBeLessThanOrEqual(
         attach - mintAmount

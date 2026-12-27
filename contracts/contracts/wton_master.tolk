@@ -12,8 +12,8 @@ import "common/opcodes"
 //   - NO SETCODE, NO admin drain, NO unbacked mint, NO prefunded sweep
 // ============================================================
 
-const WTON_INTERNAL_TRANSFER_GAS: coins = 30000000; // 0.03 TON sent master -> wallet
-const WTON_WRAP_GAS_RESERVE: coins      = 40000000; // 0.04 TON explicit wrap gas/forward reserve
+const WTON_INTERNAL_TRANSFER_GAS: coins = 40000000; // 0.04 TON sent master -> wallet
+const WTON_WRAP_GAS_RESERVE: coins      = 50000000; // 0.05 TON explicit wrap gas/forward reserve
 const WTON_BURN_FEE_RESERVE: coins      = 5000000;  // 0.005 TON outbound fee/action buffer
 
 struct WtonMasterStorage {
@@ -243,7 +243,7 @@ fun onInternalMessage(in: InMessage) {
     }
 
     if (op == OP_JETTON_BURN_NOTIFICATION) {
-        val _queryId = body.loadUint(64);
+        val queryId = body.loadUint(64) as uint64;
         val amount = body.loadCoins() as int;
         val senderAddr = body.loadAddress();
         val responseDest = body.loadAddress();
@@ -265,11 +265,15 @@ fun onInternalMessage(in: InMessage) {
         st.totalSupply = newTotal;
         st.save();
 
-        // Strictly protect remaining 1:1 backing + storage reserve (no pre-funded TON sweep).
+        // Strictly protect remaining 1:1 backing + storage reserve AND preserve prior prefund.
         val requiredBacking = (newTotal as int) + (MIN_STORAGE_RESERVE as int);
         val bal = contract.getOriginalBalance() as int;
+        val inVal = in.valueCoins as int;
         assert(bal >= requiredBacking + amount) throw ERR_INSUFFICIENT_LIQUIDITY;
-        reserveToncoinsOnBalance(requiredBacking as coins, RESERVE_MODE_EXACT_AMOUNT);
+        val preBal = bal > inVal ? (bal - inVal) : 0;
+        val preBalAfterUnlock = preBal > amount ? (preBal - amount) : 0;
+        val reserveAmt = max(preBalAfterUnlock, requiredBacking);
+        reserveToncoinsOnBalance(reserveAmt as coins, RESERVE_MODE_EXACT_AMOUNT);
 
         val unlockMsg = createMessage({
             bounce: BounceMode.NoBounce,
@@ -278,9 +282,19 @@ fun onInternalMessage(in: InMessage) {
             body: beginCell().endCell(),
         });
         // Keep exact delivery when fee headroom exists; otherwise deduct the fee
-        // from the unlocked value so backing + full MIN_STORAGE_RESERVE still hold.
-        if (bal >= requiredBacking + amount + (WTON_BURN_FEE_RESERVE as int)) {
+        // from the unlocked value so backing + prefund + MIN_STORAGE_RESERVE still hold.
+        if (bal >= reserveAmt + amount + (WTON_BURN_FEE_RESERVE as int)) {
             unlockMsg.send(SEND_MODE_PAY_FEES_SEPARATELY);
+            val excessesMsg = createMessage({
+                bounce: BounceMode.NoBounce,
+                value: 0,
+                dest: responseDest,
+                body: beginCell()
+                    .storeUint(OP_JETTON_EXCESSES, 32)
+                    .storeUint(queryId, 64)
+                    .endCell(),
+            });
+            excessesMsg.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         } else {
             unlockMsg.send(0);
         }

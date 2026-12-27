@@ -1276,7 +1276,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
 
     // Plain wrap: 10 TON -> exact 1:1 wTON, backing invariant
     const wrapAmt = 10n * pow10(9);
-    await wtonMaster.sendWrap(supplier.getSender(), wrapAmt + 40_000_000n, {
+    await wtonMaster.sendWrap(supplier.getSender(), wrapAmt + 50_000_000n, {
       queryId: opCounter++,
       recipient: supplier.address,
       mintAmount: wrapAmt,
@@ -1312,7 +1312,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     const oneClickSupplyOp = opCounter++;
     await wtonMaster.sendWrap(
       supplier.getSender(),
-      supplyAmt + supplyForward + 40_000_000n,
+      supplyAmt + supplyForward + 50_000_000n,
       {
         queryId: oneClickSupplyOp,
         recipient: pool.address,
@@ -1406,7 +1406,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     const repayAmt = 3n * pow10(9);
     const repayForward = 150_000_000n;
     const oneClickRepayOp = opCounter++;
-    await wtonMaster.sendWrap(alice.getSender(), repayAmt + repayForward + 40_000_000n, {
+    await wtonMaster.sendWrap(alice.getSender(), repayAmt + repayForward + 50_000_000n, {
       queryId: oneClickRepayOp,
       recipient: pool.address,
       mintAmount: repayAmt,
@@ -1513,12 +1513,12 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     await wtonMaster.sendDeploy(deployer.getSender(), 100_000_000n);
     const aliceWalletAddr = deriveWtonWalletAddress(alice.address, wtonMaster.address, walletCode);
     const bobWalletAddr = deriveWtonWalletAddress(bob.address, wtonMaster.address, walletCode);
-    await wtonMaster.sendWrap(alice.getSender(), 10n * pow10(9) + 40_000_000n, {
+    await wtonMaster.sendWrap(alice.getSender(), 10n * pow10(9) + 50_000_000n, {
       queryId: 1n,
       recipient: alice.address,
       mintAmount: 10n * pow10(9),
     });
-    await wtonMaster.sendWrap(bob.getSender(), 1n * pow10(9) + 40_000_000n, {
+    await wtonMaster.sendWrap(bob.getSender(), 1n * pow10(9) + 50_000_000n, {
       queryId: 2n,
       recipient: bob.address,
       mintAmount: 1n * pow10(9),
@@ -1589,7 +1589,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
 
     // ---- Mint bounce recovery ----
     const wrapAmt = 5n * pow10(9);
-    await wtonMaster.sendWrap(deployer.getSender(), wrapAmt + 40_000_000n, {
+    await wtonMaster.sendWrap(deployer.getSender(), wrapAmt + 50_000_000n, {
       queryId: 1n,
       recipient: user.address,
       mintAmount: wrapAmt,
@@ -1634,7 +1634,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
       )
     );
     await wtonMaster2.sendDeploy(deployer.getSender(), 100_000_000n);
-    await wtonMaster2.sendWrap(deployer.getSender(), wrapAmt + 40_000_000n, {
+    await wtonMaster2.sendWrap(deployer.getSender(), wrapAmt + 50_000_000n, {
       queryId: 2n,
       recipient: user.address,
       mintAmount: wrapAmt,
@@ -1714,7 +1714,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
       deepPayload = beginCell().storeRef(deepPayload).endCell();
     }
     const mint3 = 5n * pow10(9);
-    const rejectedWrap = await wtonMaster3.sendWrap(deployer.getSender(), mint3 + 40_000_000n, {
+    const rejectedWrap = await wtonMaster3.sendWrap(deployer.getSender(), mint3 + 50_000_000n, {
       queryId: 3n,
       recipient: user.address,
       mintAmount: mint3,
@@ -1725,7 +1725,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     );
     expect((await wtonMaster3.getJettonData()).totalSupply).toBe(0n);
     const boundedPayload = beginCell().storeUint(1, 8).storeUint(2, 8).endCell();
-    const okWrap = await wtonMaster3.sendWrap(deployer.getSender(), mint3 + 150_000_000n + 40_000_000n, {
+    const okWrap = await wtonMaster3.sendWrap(deployer.getSender(), mint3 + 150_000_000n + 50_000_000n, {
       queryId: 4n,
       recipient: user.address,
       mintAmount: mint3,
@@ -1891,7 +1891,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     // --- Part A: OP_WTON_WRAP (empty, small/inline cell, ref cell with nested ref) ---
     {
       const amt = 1n * pow10(9);
-      const wrapEmpty = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+      const wrapEmpty = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 50_000_000n, {
         queryId: 101n,
         recipient: bob.address,
         mintAmount: amt,
@@ -1905,7 +1905,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     }
     {
       const amt = 1n * pow10(9);
-      const wrapInline = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+      const wrapInline = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 50_000_000n, {
         queryId: 102n,
         recipient: bob.address,
         mintAmount: amt,
@@ -1921,7 +1921,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     }
     {
       const amt = 1n * pow10(9);
-      const wrapRef = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 40_000_000n, {
+      const wrapRef = await master.sendWrap(alice.getSender(), amt + 50_000_000n + 50_000_000n, {
         queryId: 103n,
         recipient: bob.address,
         mintAmount: amt,
@@ -1937,7 +1937,7 @@ describe('Production Completion: Jetton v2, Guarded Caps/Sunset, wTON, Deploy Ma
     }
 
     // --- Part B: OP_JETTON_TRANSFER (empty, inline, ref) ---
-    await master.sendWrap(alice.getSender(), 10n * pow10(9) + 40_000_000n, {
+    await master.sendWrap(alice.getSender(), 10n * pow10(9) + 50_000_000n, {
       queryId: 200n,
       recipient: alice.address,
       mintAmount: 10n * pow10(9),

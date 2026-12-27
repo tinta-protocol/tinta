@@ -1,6 +1,7 @@
-//! Live HTTPS price source adapters (Pyth Hermes, Binance, OKX, STON.fi,
-//! DeDust, Tonstakers) with injectable HTTP transport, strict timeouts,
-//! strict schema validation and zero hardcoded peg fallbacks (I-23).
+//! Live HTTPS price source adapters (Pyth Hermes, Binance, OKX, Kraken,
+//! Coinbase, STON.fi, DeDust, Tonstakers) with injectable HTTP transport,
+//! strict timeouts, strict schema validation and zero hardcoded peg fallbacks
+//! (I-23).
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -126,9 +127,55 @@ impl AdapterOptions {
     }
 }
 
+/// Currency in which an adapter's quote price is denominated.
+///
+/// `Usdt` quotes must be normalized by the canonical USDT/USD aggregate before
+/// being aggregated into USD-denominated feeds (TON/USD, tsTON/USD). `Usdc`
+/// marks proxy quotes on the USDT/USD feed derived from a USDC cross (e.g.
+/// inverted `USDCUSDT` or `USDT-USDC`) so a USDC depeg cannot masquerade as a
+/// USDT depeg when correlated crosses are collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteCurrency {
+    Usd,
+    Usdt,
+    Usdc,
+}
+
+/// Returns true when `symbol` is a USDT-quoted pair (ends with `USDT`).
+pub fn is_usdt_quoted_symbol(symbol: &str) -> bool {
+    symbol.trim().to_ascii_uppercase().ends_with("USDT")
+}
+
+/// Returns true when `symbol` is an inverted USDT pair such as `USDCUSDT`
+/// that must be inverted to obtain USDT/USD (but not `USDTUSDC`).
+pub fn is_inverted_usdt_symbol(symbol: &str) -> bool {
+    let s = symbol.trim().to_ascii_uppercase();
+    s.ends_with("USDT") && !s.starts_with("USDT")
+}
+
+/// Returns true when `inst_id` is a USDT-quoted OKX instrument (ends `-USDT`).
+pub fn is_usdt_quoted_inst_id(inst_id: &str) -> bool {
+    inst_id
+        .trim()
+        .to_ascii_uppercase()
+        .ends_with("-USDT")
+}
+
+/// Returns true when `inst_id` is an OKX instrument quoted in USDC
+/// (ends `-USDC`), e.g. `USDT-USDC`.
+pub fn is_usdc_quoted_inst_id(inst_id: &str) -> bool {
+    inst_id
+        .trim()
+        .to_ascii_uppercase()
+        .ends_with("-USDC")
+}
+
 #[async_trait]
 pub trait PriceSourceAdapter: Send + Sync {
     fn source_id(&self) -> &str;
+    fn quote_currency(&self) -> QuoteCurrency {
+        QuoteCurrency::Usd
+    }
     async fn fetch_quote(&self) -> CoreResult<PriceQuote>;
 }
 
@@ -736,6 +783,8 @@ pub struct BinanceAdapter {
     symbol: String,
     base_url: String,
     price_field: BinancePriceField,
+    invert: bool,
+    quote_currency: QuoteCurrency,
 }
 
 impl BinanceAdapter {
@@ -766,7 +815,21 @@ impl BinanceAdapter {
             symbol,
             base_url,
             price_field,
+            invert: false,
+            quote_currency: QuoteCurrency::Usd,
         })
+    }
+
+    /// Inverts the parsed price (`WAD^2 / raw`) for pairs such as `USDCUSDT`
+    /// that price USDT rather than a USD asset.
+    pub fn with_invert(mut self, invert: bool) -> Self {
+        self.invert = invert;
+        self
+    }
+
+    pub fn with_quote_currency(mut self, quote_currency: QuoteCurrency) -> Self {
+        self.quote_currency = quote_currency;
+        self
     }
 }
 
@@ -774,6 +837,10 @@ impl BinanceAdapter {
 impl PriceSourceAdapter for BinanceAdapter {
     fn source_id(&self) -> &str {
         &self.opts.source_id
+    }
+
+    fn quote_currency(&self) -> QuoteCurrency {
+        self.quote_currency
     }
 
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
@@ -796,7 +863,23 @@ impl PriceSourceAdapter for BinanceAdapter {
         let raw_price = obj
             .get(self.price_field.as_str())
             .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing price field")))?;
-        let price_wad = parse_positive_decimal_to_wad(raw_price, &source_id)?;
+        let raw_price_wad = parse_positive_decimal_to_wad(raw_price, &source_id)?;
+        let price_wad = if self.invert {
+            if raw_price_wad == 0 {
+                return Err(CoreError::invalid(format!(
+                    "{source_id}: raw price is zero"
+                )));
+            }
+            let inverted = mul_div_floor_u128(WAD, WAD, raw_price_wad)?;
+            if inverted == 0 {
+                return Err(CoreError::invalid(format!(
+                    "{source_id}: inverted price is zero"
+                )));
+            }
+            inverted
+        } else {
+            raw_price_wad
+        };
         let close_time = obj
             .get("closeTime")
             .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing closeTime")))?;
@@ -814,6 +897,7 @@ pub struct OkxAdapter {
     opts: AdapterOptions,
     inst_id: String,
     base_url: String,
+    quote_currency: QuoteCurrency,
 }
 
 impl OkxAdapter {
@@ -843,7 +927,13 @@ impl OkxAdapter {
             opts,
             inst_id,
             base_url,
+            quote_currency: QuoteCurrency::Usd,
         })
+    }
+
+    pub fn with_quote_currency(mut self, quote_currency: QuoteCurrency) -> Self {
+        self.quote_currency = quote_currency;
+        self
     }
 }
 
@@ -851,6 +941,10 @@ impl OkxAdapter {
 impl PriceSourceAdapter for OkxAdapter {
     fn source_id(&self) -> &str {
         &self.opts.source_id
+    }
+
+    fn quote_currency(&self) -> QuoteCurrency {
+        self.quote_currency
     }
 
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
@@ -1028,6 +1122,7 @@ pub struct StonFiSpotAdapter {
     pool_address: Option<String>,
     allow_stableswap: bool,
     base_url: String,
+    quote_currency: QuoteCurrency,
 }
 
 impl StonFiSpotAdapter {
@@ -1066,6 +1161,7 @@ impl StonFiSpotAdapter {
                 .filter(|s| !s.is_empty()),
             allow_stableswap: false,
             base_url,
+            quote_currency: QuoteCurrency::Usd,
         })
     }
 
@@ -1081,12 +1177,21 @@ impl StonFiSpotAdapter {
     pub fn with_allow_stable_swap(self, allow: bool) -> Self {
         self.with_allow_stableswap(allow)
     }
+
+    pub fn with_quote_currency(mut self, quote_currency: QuoteCurrency) -> Self {
+        self.quote_currency = quote_currency;
+        self
+    }
 }
 
 #[async_trait]
 impl PriceSourceAdapter for StonFiSpotAdapter {
     fn source_id(&self) -> &str {
         &self.opts.source_id
+    }
+
+    fn quote_currency(&self) -> QuoteCurrency {
+        self.quote_currency
     }
 
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
@@ -1224,6 +1329,7 @@ pub struct DeDustSpotAdapter {
     pool_address: Option<String>,
     base_url: String,
     catalog_host: String,
+    quote_currency: QuoteCurrency,
 }
 
 impl DeDustSpotAdapter {
@@ -1283,7 +1389,13 @@ impl DeDustSpotAdapter {
             pool_address: pool_address.map(|s| s.trim().to_string()),
             base_url,
             catalog_host,
+            quote_currency: QuoteCurrency::Usd,
         })
+    }
+
+    pub fn with_quote_currency(mut self, quote_currency: QuoteCurrency) -> Self {
+        self.quote_currency = quote_currency;
+        self
     }
 }
 
@@ -1291,6 +1403,10 @@ impl DeDustSpotAdapter {
 impl PriceSourceAdapter for DeDustSpotAdapter {
     fn source_id(&self) -> &str {
         &self.opts.source_id
+    }
+
+    fn quote_currency(&self) -> QuoteCurrency {
+        self.quote_currency
     }
 
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
@@ -1482,6 +1598,281 @@ impl PriceSourceAdapter for TonstakersAdapter {
 }
 
 // ============================================================================
+// Kraken public ticker
+// ============================================================================
+
+pub struct KrakenAdapter {
+    http: Arc<dyn HttpTransport>,
+    opts: AdapterOptions,
+    pair: String,
+    base_url: String,
+}
+
+impl KrakenAdapter {
+    pub fn new(
+        http: Arc<dyn HttpTransport>,
+        opts: AdapterOptions,
+        pair: &str,
+        base_url: Option<&str>,
+    ) -> CoreResult<Self> {
+        opts.validate()?;
+        let pair = pair.trim().to_ascii_uppercase();
+        if pair.len() < 4
+            || pair.len() > 24
+            || !pair
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            return Err(CoreError::Config("Invalid Kraken pair".to_string()));
+        }
+        let base_url = validate_base_url(
+            base_url.unwrap_or("https://api.kraken.com"),
+            "KRAKEN_BASE_URL",
+        )?;
+        Ok(Self {
+            http,
+            opts,
+            pair,
+            base_url,
+        })
+    }
+}
+
+#[async_trait]
+impl PriceSourceAdapter for KrakenAdapter {
+    fn source_id(&self) -> &str {
+        &self.opts.source_id
+    }
+
+    async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+        let source_id = self.opts.source_id.clone();
+        let url = format!(
+            "{}/0/public/Ticker?pair={}",
+            self.base_url,
+            utf8_percent_encode(&self.pair, NON_ALPHANUMERIC)
+        );
+        let json = fetch_json(&self.http, &url, &self.opts, Vec::new(), None).await?;
+        let obj = is_record(&json)
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: malformed ticker payload")))?;
+        let error_items = obj
+            .get("error")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing or malformed error")))?;
+        if !error_items.is_empty() {
+            let detail = error_items
+                .iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CoreError::invalid(format!(
+                "{source_id}: Kraken error {detail}"
+            )));
+        }
+        let result = obj
+            .get("result")
+            .and_then(is_record)
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: empty ticker result")))?;
+        let exact = result
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&self.pair))
+            .map(|(_, v)| v);
+        let single = if result.len() == 1 {
+            result.values().next()
+        } else {
+            None
+        };
+        let entry = exact.or(single).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "{source_id}: ambiguous or missing Kraken ticker result"
+            ))
+        })?;
+        let ticker = entry.as_object().ok_or_else(|| {
+            CoreError::invalid(format!("{source_id}: malformed Kraken ticker entry"))
+        })?;
+        let close = ticker
+            .get("c")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing c[0] close price")))?;
+        let price_wad = parse_positive_decimal_to_wad(close, &format!("{source_id}.c[0]"))?;
+        // Kraken's Ticker payload carries no timestamp; pin sample time to the
+        // observation clock (mirroring STON.fi / DeDust spot adapters).
+        let sample_ts = self.opts.resolve_now_u32()?;
+        finalize_quote(&source_id, price_wad, 0, sample_ts, &self.opts)
+    }
+}
+
+// ============================================================================
+// Coinbase public Exchange Ticker (true-USD anchor for USDT/USD)
+// ============================================================================
+
+pub const DEFAULT_COINBASE_BASE_URL: &str = "https://api.exchange.coinbase.com";
+pub const DEFAULT_COINBASE_USDT_PRODUCT_ID: &str = "USDT-USD";
+
+/// Validates and normalizes a Coinbase product id (`BASE-QUOTE`, e.g.
+/// `USDT-USD`) against `^[A-Z0-9]{2,12}-[A-Z0-9]{2,12}$`.
+pub fn normalize_coinbase_product_id(raw: &str) -> CoreResult<String> {
+    let product = raw.trim().to_ascii_uppercase();
+    let parts: Vec<&str> = product.split('-').collect();
+    let valid = parts.len() == 2
+        && parts.iter().all(|p| {
+            (2..=12).contains(&p.len())
+                && p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        });
+    if !valid {
+        return Err(CoreError::Config(
+            "Invalid Coinbase productId (expected BASE-QUOTE, e.g. USDT-USD)".to_string(),
+        ));
+    }
+    Ok(product)
+}
+
+fn parse_fixed_digits(bytes: &[u8], field: &str) -> CoreResult<u64> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::invalid(format!(
+            "{field}: malformed RFC3339 UTC timestamp"
+        )));
+    }
+    let mut value = 0u64;
+    for b in bytes {
+        value = value * 10 + (b - b'0') as u64;
+    }
+    Ok(value)
+}
+
+/// Strict zero-dependency UTC RFC3339 parser accepting
+/// `YYYY-MM-DDTHH:MM:SS(.fraction)?Z` and returning Unix seconds.
+pub fn parse_rfc3339_utc_sec(raw: &Value, field: &str) -> CoreResult<u32> {
+    let s = raw.as_str().ok_or_else(|| {
+        CoreError::invalid(format!("{field}: expected RFC3339 UTC timestamp string"))
+    })?;
+    let b = s.trim().as_bytes();
+    let malformed = || CoreError::invalid(format!("{field}: malformed RFC3339 UTC timestamp"));
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[b.len() - 1] != b'Z'
+    {
+        return Err(malformed());
+    }
+    if b.len() > 20
+        && (b[19] != b'.'
+            || b.len() < 22
+            || !b[20..b.len() - 1].iter().all(|c| c.is_ascii_digit()))
+    {
+        return Err(malformed());
+    }
+    let year = parse_fixed_digits(&b[0..4], field)?;
+    let month = parse_fixed_digits(&b[5..7], field)?;
+    let day = parse_fixed_digits(&b[8..10], field)?;
+    let hour = parse_fixed_digits(&b[11..13], field)?;
+    let minute = parse_fixed_digits(&b[14..16], field)?;
+    let second = parse_fixed_digits(&b[17..19], field)?;
+    if year == 0
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err(malformed());
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day == 0 || day > days_in_month[(month - 1) as usize] {
+        return Err(malformed());
+    }
+    // Howard Hinnant days_from_civil (days since 1970-01-01).
+    let year_i = year as i64;
+    let y = if month <= 2 { year_i - 1 } else { year_i };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + hour as i64 * 3_600
+        + minute as i64 * 60
+        + second as i64;
+    if !(0..=u32::MAX as i64).contains(&secs) {
+        return Err(CoreError::invalid(format!(
+            "{field}: timestamp out of range"
+        )));
+    }
+    Ok(secs as u32)
+}
+
+pub struct CoinbaseAdapter {
+    http: Arc<dyn HttpTransport>,
+    opts: AdapterOptions,
+    product_id: String,
+    base_url: String,
+}
+
+impl CoinbaseAdapter {
+    pub fn new(
+        http: Arc<dyn HttpTransport>,
+        opts: AdapterOptions,
+        product_id: &str,
+        base_url: Option<&str>,
+    ) -> CoreResult<Self> {
+        opts.validate()?;
+        let product_id = normalize_coinbase_product_id(product_id)?;
+        let base_url = validate_base_url(
+            base_url.unwrap_or(DEFAULT_COINBASE_BASE_URL),
+            "COINBASE_BASE_URL",
+        )?;
+        Ok(Self {
+            http,
+            opts,
+            product_id,
+            base_url,
+        })
+    }
+}
+
+#[async_trait]
+impl PriceSourceAdapter for CoinbaseAdapter {
+    fn source_id(&self) -> &str {
+        &self.opts.source_id
+    }
+
+    async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+        let source_id = self.opts.source_id.clone();
+        let url = format!("{}/products/{}/ticker", self.base_url, self.product_id);
+        let json = fetch_json(&self.http, &url, &self.opts, Vec::new(), None).await?;
+        let obj = is_record(&json)
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: malformed ticker payload")))?;
+        let raw_price = obj
+            .get("price")
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing price")))?;
+        let price_wad = parse_positive_decimal_to_wad(raw_price, &format!("{source_id}.price"))?;
+        let sample_ts = match obj.get("time") {
+            Some(raw_time) => parse_rfc3339_utc_sec(raw_time, &format!("{source_id}.time"))?,
+            None => self.opts.resolve_now_u32()?,
+        };
+        finalize_quote(&source_id, price_wad, 0, sample_ts, &self.opts)
+    }
+}
+
+// ============================================================================
 // Product adapter + multi-source collection
 // ============================================================================
 
@@ -1517,6 +1908,20 @@ impl PriceSourceAdapter for ProductPriceAdapter {
         &self.source_id
     }
 
+    fn quote_currency(&self) -> QuoteCurrency {
+        if self.first.quote_currency() == QuoteCurrency::Usdt
+            || self.second.quote_currency() == QuoteCurrency::Usdt
+        {
+            QuoteCurrency::Usdt
+        } else if self.first.quote_currency() == QuoteCurrency::Usdc
+            || self.second.quote_currency() == QuoteCurrency::Usdc
+        {
+            QuoteCurrency::Usdc
+        } else {
+            QuoteCurrency::Usd
+        }
+    }
+
     async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
         let (a, b) = tokio::join!(self.first.fetch_quote(), self.second.fetch_quote());
         let a = a?;
@@ -1534,6 +1939,110 @@ impl PriceSourceAdapter for ProductPriceAdapter {
         let sample_ts = a.sample_ts.min(b.sample_ts);
         finalize_quote(&self.source_id, price_wad, sigma_wad, sample_ts, &self.opts)
     }
+}
+
+fn median_u128(values: &[u128]) -> Option<u128> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() >> 1;
+    if sorted.len() & 1 == 1 {
+        Some(sorted[mid])
+    } else {
+        let a = sorted[mid - 1];
+        let b = sorted[mid];
+        Some(a + (b - a) / 2)
+    }
+}
+
+/// Collapses correlated USDC-cross quotes on the USDT/USD feed into a single
+/// composite vote whenever >= 1 true-USD anchor is present, the true-USD
+/// anchors agree, and ALL USDC crosses diverge from them (the signature of a
+/// USDC depeg). With 1 true-USD anchor left online and 2 diverging USDC
+/// crosses, collapsing to 1 composite vote causes the feed to fail closed
+/// instead of letting correlated USDC crosses outvote the lone USD anchor.
+///
+/// Must only be invoked on `FEED_ID_USDT` before `aggregate_feed`.
+pub fn collapse_correlated_usdc_crosses(
+    quotes: Vec<PriceQuote>,
+    adapters: &[Arc<dyn PriceSourceAdapter>],
+    sigma_floor_wad: u128,
+    outlier_k: u128,
+) -> Vec<PriceQuote> {
+    let currencies: std::collections::HashMap<String, QuoteCurrency> = adapters
+        .iter()
+        .map(|a| (a.source_id().to_string(), a.quote_currency()))
+        .collect();
+    let currency_of = |q: &PriceQuote| {
+        currencies
+            .get(&q.source_id)
+            .copied()
+            .unwrap_or(QuoteCurrency::Usd)
+    };
+    let usd_prices: Vec<u128> = quotes
+        .iter()
+        .filter(|q| currency_of(q) == QuoteCurrency::Usd)
+        .map(|q| q.price_wad)
+        .collect();
+    let usdc_quotes: Vec<&PriceQuote> = quotes
+        .iter()
+        .filter(|q| currency_of(q) == QuoteCurrency::Usdc)
+        .collect();
+    if usd_prices.is_empty() || usdc_quotes.len() < 2 {
+        return quotes;
+    }
+    let Some(usd_median) = median_u128(&usd_prices) else {
+        return quotes;
+    };
+    let usd_min = *usd_prices.iter().min().unwrap_or(&usd_median);
+    let usd_max = *usd_prices.iter().max().unwrap_or(&usd_median);
+    let usd_spread = usd_max.saturating_sub(usd_min);
+    let Ok(usd_floor_abs) = mul_div_floor_u128(usd_median, sigma_floor_wad, WAD) else {
+        return quotes;
+    };
+    let usd_tol = outlier_k.saturating_mul(usd_floor_abs);
+    if usd_spread > usd_tol {
+        // True-USD anchors disagree (e.g. a Byzantine true-USD source): leave
+        // every quote intact so MAD outlier rejection can arbitrate.
+        return quotes;
+    }
+    let all_crosses_diverge = usdc_quotes
+        .iter()
+        .all(|q| q.price_wad.abs_diff(usd_median) > usd_tol);
+    if !all_crosses_diverge {
+        return quotes;
+    }
+    let usdc_prices: Vec<u128> = usdc_quotes.iter().map(|q| q.price_wad).collect();
+    let Some(composite_price) = median_u128(&usdc_prices) else {
+        return quotes;
+    };
+    let composite_sigma = usdc_quotes.iter().map(|q| q.sigma_wad).max().unwrap_or(0);
+    let composite_ts = usdc_quotes
+        .iter()
+        .map(|q| q.sample_ts)
+        .min()
+        .unwrap_or(0);
+    let composite = PriceQuote {
+        source_id: "usdc-cross-composite".to_string(),
+        price_wad: composite_price,
+        sigma_wad: composite_sigma,
+        sample_ts: composite_ts,
+    };
+    let mut out: Vec<PriceQuote> = Vec::with_capacity(quotes.len());
+    let mut inserted = false;
+    for q in quotes {
+        if currency_of(&q) == QuoteCurrency::Usdc {
+            if !inserted {
+                out.push(composite.clone());
+                inserted = true;
+            }
+        } else {
+            out.push(q);
+        }
+    }
+    out
 }
 
 pub async fn collect_quotes(adapters: &[Arc<dyn PriceSourceAdapter>]) -> QuoteCollection {
@@ -2322,6 +2831,445 @@ mod tests {
         let req = http.last_request();
         assert!(req.dedust_pools_catalog);
         assert_eq!(req.max_response_bytes, 1024);
+    }
+
+    #[test]
+    fn usdt_symbol_helpers_classify_inversion_and_quote_currency() {
+        assert!(is_inverted_usdt_symbol("USDCUSDT"));
+        assert!(is_inverted_usdt_symbol("  usdcusdt "));
+        assert!(!is_inverted_usdt_symbol("USDTUSDC"));
+        assert!(!is_inverted_usdt_symbol("USDTUSD"));
+        assert!(!is_inverted_usdt_symbol("TONUSD"));
+        assert!(is_usdt_quoted_symbol("GRAMUSDT"));
+        assert!(is_usdt_quoted_symbol("usdcusdt"));
+        assert!(!is_usdt_quoted_symbol("TONUSD"));
+        assert!(is_usdt_quoted_inst_id("GRAM-USDT"));
+        assert!(!is_usdt_quoted_inst_id("USDT-USDC"));
+    }
+
+    #[tokio::test]
+    async fn binance_adapter_inverts_prices_and_carries_quote_currency() {
+        let http = Arc::new(MockHttp::default());
+        http.push_json(
+            200,
+            serde_json::json!({
+                "symbol": "USDCUSDT",
+                "lastPrice": "2.0",
+                "closeTime": 1700000000000u64
+            }),
+        );
+        let adapter = BinanceAdapter::new(
+            http.clone(),
+            opts("binance-usdt-usd", 1_700_000_010),
+            "USDCUSDT",
+            None,
+            BinancePriceField::LastPrice,
+        )
+        .unwrap()
+        .with_invert(true)
+        .with_quote_currency(QuoteCurrency::Usdt);
+        assert_eq!(adapter.quote_currency(), QuoteCurrency::Usdt);
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 500_000_000_000_000_000);
+        // Tiny inverted result (WAD^2 / raw floors to zero) is rejected.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "symbol": "USDCUSDT",
+                "lastPrice": "2000000000000000000",
+                "closeTime": 1700000000000u64
+            }),
+        );
+        let err = adapter.fetch_quote().await.unwrap_err();
+        assert!(err.to_string().contains("inverted price is zero"), "{err}");
+        // Non-inverted default keeps the raw price and defaults to USD quote.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "symbol": "USDCUSDT",
+                "lastPrice": "2.0",
+                "closeTime": 1700000000000u64
+            }),
+        );
+        let plain = BinanceAdapter::new(
+            http.clone(),
+            opts("binance-usdt-usd", 1_700_000_010),
+            "USDCUSDT",
+            None,
+            BinancePriceField::LastPrice,
+        )
+        .unwrap();
+        assert_eq!(plain.quote_currency(), QuoteCurrency::Usd);
+        assert_eq!(
+            plain.fetch_quote().await.unwrap().price_wad,
+            2_000_000_000_000_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn adapters_default_to_usd_quote_and_product_propagates_any_usdt_leg() {
+        let http = Arc::new(MockHttp::default());
+        let okx = OkxAdapter::new(
+            http.clone(),
+            opts("okx", 1_700_000_010),
+            "TON-USDT",
+            None,
+        )
+        .unwrap();
+        assert_eq!(okx.quote_currency(), QuoteCurrency::Usd);
+        let okx_usdt = OkxAdapter::new(
+            http.clone(),
+            opts("okx", 1_700_000_010),
+            "TON-USDT",
+            None,
+        )
+        .unwrap()
+        .with_quote_currency(QuoteCurrency::Usdt);
+        assert_eq!(okx_usdt.quote_currency(), QuoteCurrency::Usdt);
+
+        struct FixedCurrency(QuoteCurrency);
+        #[async_trait]
+        impl PriceSourceAdapter for FixedCurrency {
+            fn source_id(&self) -> &str {
+                "fixed"
+            }
+            fn quote_currency(&self) -> QuoteCurrency {
+                self.0
+            }
+            async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+                Ok(PriceQuote {
+                    source_id: "fixed".to_string(),
+                    price_wad: WAD,
+                    sigma_wad: 0,
+                    sample_ts: 1_700_000_000,
+                })
+            }
+        }
+        let mk = |currency: QuoteCurrency| -> Arc<dyn PriceSourceAdapter> {
+            Arc::new(FixedCurrency(currency))
+        };
+        let usd_leg = mk(QuoteCurrency::Usd);
+        let usdt_leg = mk(QuoteCurrency::Usdt);
+        let p_uu = ProductPriceAdapter::new(
+            "p-uu",
+            usd_leg.clone(),
+            usd_leg.clone(),
+            opts("p-uu", 1_700_000_010),
+        )
+        .unwrap();
+        assert_eq!(p_uu.quote_currency(), QuoteCurrency::Usd);
+        let p_tu = ProductPriceAdapter::new(
+            "p-tu",
+            usdt_leg.clone(),
+            usd_leg.clone(),
+            opts("p-tu", 1_700_000_010),
+        )
+        .unwrap();
+        assert_eq!(p_tu.quote_currency(), QuoteCurrency::Usdt);
+        let p_ut = ProductPriceAdapter::new(
+            "p-ut",
+            usd_leg,
+            usdt_leg,
+            opts("p-ut", 1_700_000_010),
+        )
+        .unwrap();
+        assert_eq!(p_ut.quote_currency(), QuoteCurrency::Usdt);
+    }
+
+    #[tokio::test]
+    async fn kraken_adapter_parses_exact_and_canonical_single_result_keys() {
+        let http = Arc::new(MockHttp::default());
+        http.push_json(
+            200,
+            serde_json::json!({
+                "error": [],
+                "result": {
+                    "USDTUSD": {"c": ["1.0002", "1.0001"]}
+                }
+            }),
+        );
+        let adapter = KrakenAdapter::new(
+            http.clone(),
+            opts("kraken-usdt-usd", 1_700_000_010),
+            "usdtusd",
+            None,
+        )
+        .unwrap();
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 1_000_200_000_000_000_000);
+        assert_eq!(q.sample_ts, 1_700_000_010);
+        assert_eq!(
+            http.last_request().url,
+            "https://api.kraken.com/0/public/Ticker?pair=USDTUSD"
+        );
+        // Kraken may return the canonical key (e.g. USDTZUSD) with one entry.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "error": [],
+                "result": {
+                    "USDTZUSD": {"c": ["0.9998", "0.9999"]}
+                }
+            }),
+        );
+        let q2 = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q2.price_wad, 999_800_000_000_000_000);
+        // Non-empty error array rejected.
+        http.push_json(
+            200,
+            serde_json::json!({"error": ["EGeneral:Invalid arguments"], "result": {}}),
+        );
+        assert!(adapter.fetch_quote().await.is_err());
+        // Missing / non-array error rejected.
+        http.push_json(200, serde_json::json!({"result": {}}));
+        assert!(adapter.fetch_quote().await.is_err());
+        http.push_json(200, serde_json::json!({"error": "oops", "result": {}}));
+        assert!(adapter.fetch_quote().await.is_err());
+        // Ambiguous result without an exact key is rejected; empty rejected.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "error": [],
+                "result": {
+                    "XXBTZUSD": {"c": ["1"]},
+                    "USDTZUSD": {"c": ["1"]}
+                }
+            }),
+        );
+        assert!(adapter.fetch_quote().await.is_err());
+        http.push_json(200, serde_json::json!({"error": [], "result": {}}));
+        assert!(adapter.fetch_quote().await.is_err());
+        // Missing / malformed c[0] rejected.
+        http.push_json(
+            200,
+            serde_json::json!({"error": [], "result": {"USDTUSD": {"c": []}}}),
+        );
+        assert!(adapter.fetch_quote().await.is_err());
+        // HTTPS base URL and pair validation.
+        assert!(KrakenAdapter::new(
+            http.clone(),
+            opts("kraken-usdt-usd", 1_700_000_010),
+            "USDTUSD",
+            Some("http://api.kraken.com"),
+        )
+        .is_err());
+        assert!(KrakenAdapter::new(
+            http,
+            opts("kraken-usdt-usd", 1_700_000_010),
+            "usdt/usd",
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rfc3339_utc_parser_is_strict_and_handles_fractional_seconds() {
+        assert_eq!(
+            parse_rfc3339_utc_sec(
+                &Value::String("2023-11-14T22:13:30Z".to_string()),
+                "t"
+            )
+            .unwrap(),
+            1_700_000_010
+        );
+        assert_eq!(
+            parse_rfc3339_utc_sec(
+                &Value::String("2023-11-14T22:13:30.123456Z".to_string()),
+                "t"
+            )
+            .unwrap(),
+            1_700_000_010
+        );
+        assert_eq!(
+            parse_rfc3339_utc_sec(&Value::String("2024-02-29T00:00:00Z".to_string()), "t")
+                .unwrap(),
+            1_709_164_800
+        );
+        for bad in [
+            "2023-02-29T00:00:00Z",
+            "2023-13-01T00:00:00Z",
+            "2023-11-14T24:00:00Z",
+            "2023-11-14T22:13:30",
+            "2023-11-14T22:13:30+00:00",
+            "2023-11-14T22:13:30.Z",
+            "0000-01-01T00:00:00Z",
+            "not-a-date",
+            "",
+        ] {
+            assert!(
+                parse_rfc3339_utc_sec(&Value::String(bad.to_string()), "t").is_err(),
+                "expected reject for {bad:?}"
+            );
+        }
+        assert!(parse_rfc3339_utc_sec(&Value::Number(1_700_000_010u64.into()), "t").is_err());
+    }
+
+    #[tokio::test]
+    async fn coinbase_adapter_parses_price_time_and_validates_config() {
+        let http = Arc::new(MockHttp::default());
+        http.push_json(
+            200,
+            serde_json::json!({
+                "price": "1.0002",
+                "bid": "1.0001",
+                "time": "2023-11-14T22:13:28Z"
+            }),
+        );
+        let adapter = CoinbaseAdapter::new(
+            http.clone(),
+            opts("coinbase-usdt-usd", 1_700_000_010),
+            "usdt-usd",
+            None,
+        )
+        .unwrap();
+        assert_eq!(adapter.quote_currency(), QuoteCurrency::Usd);
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 1_000_200_000_000_000_000);
+        assert_eq!(q.sample_ts, 1_700_000_008);
+        assert_eq!(q.sigma_wad, 0);
+        assert_eq!(
+            http.last_request().url,
+            "https://api.exchange.coinbase.com/products/USDT-USD/ticker"
+        );
+        // Missing time falls back to the observation clock.
+        http.push_json(200, serde_json::json!({"price": "1.0"}));
+        assert_eq!(adapter.fetch_quote().await.unwrap().sample_ts, 1_700_000_010);
+        // Malformed present time and malformed/zero prices are rejected.
+        http.push_json(200, serde_json::json!({"price": "1.0", "time": "bad"}));
+        assert!(adapter.fetch_quote().await.is_err());
+        http.push_json(
+            200,
+            serde_json::json!({"price": "0", "time": "2023-11-14T22:13:28Z"}),
+        );
+        assert!(adapter.fetch_quote().await.is_err());
+        http.push_json(200, serde_json::json!({"time": "2023-11-14T22:13:28Z"}));
+        assert!(adapter.fetch_quote().await.is_err());
+        // Invalid product ids and non-HTTPS / query-injected base URLs rejected.
+        assert!(CoinbaseAdapter::new(http.clone(), opts("x", 1), "USDTUSD", None).is_err());
+        assert!(
+            CoinbaseAdapter::new(http.clone(), opts("x", 1), "USDT-USD-EXTRA", None).is_err()
+        );
+        assert!(CoinbaseAdapter::new(
+            http.clone(),
+            opts("x", 1),
+            "USDT-USD",
+            Some("http://api.exchange.coinbase.com")
+        )
+        .is_err());
+        assert!(CoinbaseAdapter::new(
+            http,
+            opts("x", 1),
+            "USDT-USD",
+            Some("https://api.exchange.coinbase.com?x=1")
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn collapse_correlated_usdc_crosses_collapses_only_on_depeg_signature() {
+        struct CurrencyAdapter {
+            id: String,
+            currency: QuoteCurrency,
+        }
+        #[async_trait]
+        impl PriceSourceAdapter for CurrencyAdapter {
+            fn source_id(&self) -> &str {
+                &self.id
+            }
+            fn quote_currency(&self) -> QuoteCurrency {
+                self.currency
+            }
+            async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+                Err(CoreError::invalid("unused"))
+            }
+        }
+        let mk_adapter = |id: &str, currency: QuoteCurrency| -> Arc<dyn PriceSourceAdapter> {
+            Arc::new(CurrencyAdapter {
+                id: id.to_string(),
+                currency,
+            })
+        };
+        let adapters = vec![
+            mk_adapter("pyth", QuoteCurrency::Usd),
+            mk_adapter("kraken", QuoteCurrency::Usd),
+            mk_adapter("coinbase", QuoteCurrency::Usd),
+            mk_adapter("binance", QuoteCurrency::Usdc),
+            mk_adapter("okx", QuoteCurrency::Usdc),
+        ];
+        let mk = |id: &str, price: u128, sigma: u128, ts: u32| PriceQuote {
+            source_id: id.to_string(),
+            price_wad: price,
+            sigma_wad: sigma,
+            sample_ts: ts,
+        };
+        let floor = 1_000_000_000_000_000u128;
+        // USDC depeg to $0.87: true-USD anchors at 1.00, USDC crosses at 1.149.
+        let depeg = vec![
+            mk("pyth", WAD, 0, 100),
+            mk("kraken", WAD, 0, 99),
+            mk("coinbase", WAD, 0, 98),
+            mk("binance", 1_149_000_000_000_000_000, 10, 97),
+            mk("okx", 1_149_000_000_000_000_000, 20, 96),
+        ];
+        let out = collapse_correlated_usdc_crosses(depeg, &adapters, floor, 3);
+        assert_eq!(out.len(), 4);
+        let comp = out
+            .iter()
+            .find(|q| q.source_id == "usdc-cross-composite")
+            .unwrap();
+        assert_eq!(comp.price_wad, 1_149_000_000_000_000_000);
+        assert_eq!(comp.sigma_wad, 20);
+        assert_eq!(comp.sample_ts, 96);
+        assert!(out
+            .iter()
+            .all(|q| q.source_id != "binance" && q.source_id != "okx"));
+        // Normal market (all agree) -> no collapse, all 5 pass through.
+        let normal = vec![
+            mk("pyth", WAD, 0, 100),
+            mk("kraken", WAD, 0, 100),
+            mk("coinbase", WAD, 0, 100),
+            mk("binance", WAD, 0, 100),
+            mk("okx", WAD, 0, 100),
+        ];
+        assert_eq!(
+            collapse_correlated_usdc_crosses(normal, &adapters, floor, 3).len(),
+            5
+        );
+        // Byzantine true-USD anchor (1.50) -> usd_spread > usd_tol -> no collapse.
+        let byzantine = vec![
+            mk("pyth", WAD, 0, 100),
+            mk("kraken", 1_500_000_000_000_000_000, 0, 99),
+            mk("coinbase", WAD, 0, 98),
+            mk("binance", WAD, 0, 97),
+            mk("okx", WAD, 0, 96),
+        ];
+        assert_eq!(
+            collapse_correlated_usdc_crosses(byzantine, &adapters, floor, 3).len(),
+            5
+        );
+        // MEDIUM-1: lone true-USD anchor + 2 diverging USDC crosses during a USDC
+        // depeg must collapse to 2 quotes (1 USD + 1 composite) so aggregation
+        // fails closed rather than letting correlated USDC crosses outvote USD.
+        let lone_usd_depeg = vec![
+            mk("pyth", WAD, 0, 100),
+            mk("binance", 1_149_000_000_000_000_000, 10, 97),
+            mk("okx", 1_149_000_000_000_000_000, 20, 96),
+        ];
+        let collapsed_lone = collapse_correlated_usdc_crosses(lone_usd_depeg, &adapters, floor, 3);
+        assert_eq!(collapsed_lone.len(), 2);
+        assert!(collapsed_lone
+            .iter()
+            .any(|q| q.source_id == "usdc-cross-composite"));
+        // Real USDT depeg with 1 true-USD anchor + 2 agreeing USDC crosses: no collapse (stays 3).
+        let lone_usd_real_usdt_depeg = vec![
+            mk("pyth", 900_000_000_000_000_000, 0, 100),
+            mk("binance", 900_000_000_000_000_000, 0, 97),
+            mk("okx", 900_000_000_000_000_000, 0, 96),
+        ];
+        assert_eq!(
+            collapse_correlated_usdc_crosses(lone_usd_real_usdt_depeg, &adapters, floor, 3).len(),
+            3
+        );
     }
 
     #[test]

@@ -1329,11 +1329,12 @@ pub fn verify_with_height(
     if sig.leaf_idx >= (1u32 << expected_height) {
         return false;
     }
-    verify(sig, msg_hash, pk_seed, expected_root)
+    verify_unchecked(sig, msg_hash, pk_seed, expected_root)
 }
 
-/// Verifies a `WotsSignature` against `msg_hash`, `pk_seed`, and `expected_root`.
-pub fn verify(
+/// Verifies a `WotsSignature` against `msg_hash`, `pk_seed`, and `expected_root`
+/// without height / leaf-index bounds checks.
+pub(crate) fn verify_unchecked(
     sig: &WotsSignature,
     msg_hash: &Hash32,
     pk_seed: &Hash32,
@@ -1369,6 +1370,19 @@ pub fn verify(
         idx >>= 1;
     }
     &node == expected_root
+}
+
+/// Verifies a `WotsSignature` against `msg_hash`, `pk_seed`, and `expected_root`.
+#[deprecated(
+    note = "Use verify_with_height() or XmssTree::verify() to enforce Merkle height and leaf index bounds"
+)]
+pub fn verify(
+    sig: &WotsSignature,
+    msg_hash: &Hash32,
+    pk_seed: &Hash32,
+    expected_root: &Hash32,
+) -> bool {
+    verify_unchecked(sig, msg_hash, pk_seed, expected_root)
 }
 
 enum TreeStorage {

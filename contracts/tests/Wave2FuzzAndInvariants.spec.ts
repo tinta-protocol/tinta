@@ -1228,7 +1228,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       }
       // Mint via a direct wrap to user0 so downstream burn/bounce ops are executable.
       const amount = minAmount + 2n * pow10(9);
-      await master.sendWrap(user0.getSender(), amount + 40_000_000n, {
+      await master.sendWrap(user0.getSender(), amount + 50_000_000n, {
         queryId: freshQuery(),
         recipient: user0.address,
         mintAmount: amount,
@@ -1242,7 +1242,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const user = users[idx];
       const beforeTotal = (await master.getJettonData()).totalSupply;
       const beforeBal = await getWtonWalletBalance(idx);
-      const res = await master.sendWrap(user.getSender(), amount + 40_000_000n + extra, {
+      const res = await master.sendWrap(user.getSender(), amount + 50_000_000n + extra, {
         queryId: freshQuery(),
         recipient: user.address,
         mintAmount: amount,
@@ -1267,7 +1267,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const beforeBal = await getWtonWalletBalance(idx);
       const res = await master.sendWrap(
         user.getSender(),
-        amount + forwardTon + 40_000_000n + BigInt(rng.int(0, 20)) * 1_000_000n,
+        amount + forwardTon + 50_000_000n + BigInt(rng.int(0, 20)) * 1_000_000n,
         {
           queryId: qid,
           recipient: user.address,
@@ -1310,7 +1310,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
       const beforeBal = await getWtonWalletBalance(idx);
       const res = await master.sendWrap(
         users[idx].getSender(),
-        amount + 40_000_000n,
+        amount + 50_000_000n,
         {
           queryId: freshQuery(),
           recipient: users[idx].address,
@@ -1342,7 +1342,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
         });
         expected = ErrorCodes.ERR_ZERO_AMOUNT;
       } else {
-        // Unbacked / insufficient gas: value below mint + 0.04 TON wrap reserve.
+        // Unbacked / insufficient gas: value below mint + 0.05 TON wrap reserve.
         res = await master.sendWrap(users[idx].getSender(), 200_000_000n, {
           queryId: freshQuery(),
           recipient: users[idx].address,
@@ -1524,7 +1524,7 @@ describe('Wave 2 Deterministic Seeded Fuzz & Invariant Stress Suite', () => {
         bc,
         users[idx].address,
         master.address,
-        amount + 40_000_000n,
+        amount + 50_000_000n,
         wrapBody
       );
       expect(txExitCode(firstTx)).toBe(0);

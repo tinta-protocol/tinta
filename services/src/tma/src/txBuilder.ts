@@ -66,8 +66,8 @@ export const TX_GAS = {
   JETTON_FORWARD_TON: 150_000_000n,
   JETTON_TOTAL_ATTACHED_TON: 250_000_000n,
   USER_OP_ATTACHED_TON: 400_000_000n,
-  WTON_WRAP_GAS_RESERVE: 40_000_000n,
-  WTON_INTERNAL_TRANSFER_GAS: 30_000_000n,
+  WTON_WRAP_GAS_RESERVE: 50_000_000n,
+  WTON_INTERNAL_TRANSFER_GAS: 40_000_000n,
   CLAIM_REFUND_ATTACHED_TON: 150_000_000n,
   CLAIM_REFUND_GAS_FLOOR: 90_000_000n,
 } as const;
@@ -1717,8 +1717,8 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
     payloadHash = Uint8Array.from(body.hash());
     payloadHashHex = bytesToHexLower(payloadHash);
     // wton_master.tolk requires in.valueCoins >= mint + forward + WTON_WRAP_GAS_RESERVE
-    // (40M); the 30M WTON_INTERNAL_TRANSFER_GAS + forward fee are paid from that
-    // reserve (outValue = forward + 30M), leaving a 10M margin at the master.
+    // (50M); the 40M WTON_INTERNAL_TRANSFER_GAS + forward fee are paid from that
+    // reserve (outValue = forward + 40M), leaving a 10M margin at the master.
     const safeWrapGas =
       forwardTonAmount + TX_GAS.WTON_WRAP_GAS_RESERVE;
     attachedOverride = mintAmount + safeWrapGas;
