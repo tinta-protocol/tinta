@@ -44,17 +44,17 @@ Tinta Protocol is a lending protocol designed for TON's asynchronous execution m
 
 ## Public Testnet Deployment
 
-Deployment `#78b` on TON Testnet (`networkId = -3`, released 2026-12-25). `OracleEpochVerifier` and Markets 0/1/2 are live at **Epoch 2** (`epochTs = 1798231094`, oracle root `21c89e63c37f8a9b257e160ad47f89723479c9456dc58b692faa474b6a85d9a4`).
+Deployment `#6d5c073` on TON Testnet (`networkId = -3`, released 2026-12-27). `OracleEpochVerifier` and Markets 0/1/2 are live at **Epoch 1** (`epochTs = 1798390237`, oracle root `0e1455c1f2307ce5a97947e0be242f2d93c5ba225252cd903fb7ef74241e91bf`).
 
 | Contract / Market | Friendly address | Raw address (`wc:hex`) |
 | :--- | :--- | :--- |
-| `ProtocolRegistry` | `EQA7CvRf8LRduJlEIiEPR_hqny6lH8IUHdOJn3rmL_Z8ON8_` | `0:3b0af45ff0b45db8994422210f47f86a9f2ea51fc2141dd3899f7ae62ff67c38` |
-| `GuardianTimelock` | `EQAu8xMWDnrtFlAan3A1ZYDg2tLa_6Lrskkd6etjbhmqMtRi` | `0:2ef313160e7aed16501a9f70356580e0dad2daffa2ebb2491de9eb636e19aa32` |
-| `OracleEpochVerifier` | `EQCxef1wkZXYu7w3KJb0sGX2OPx8QJW7gQXm2116KuCUOfYO` | `0:b179fd709195d8bbbc372896f4b065f638fc7c4095bb8105e6db5d7a2ae09439` |
-| `WtonMaster` | `EQAZuW4PUegiqLE9vClcTOnUe9U2HZt0lPftCxblFu1AQyE1` | `0:19b96e0f51e822a8b13dbc295c4ce9d47bd5361d9b7494f7ed0b16e516ed4043` |
-| Market 0 (`TON/USDT`, displayed as `GRAM/USDT`) | `EQDt6Qtg74FSxUQ2-ABx283UVpFy_GsSMVKVv4CGfGsEeD_Y` | `0:ede90b60ef8152c54436f80071dbcdd4569172fc6b12315295bf80867c6b0478` |
-| Market 1 (`tsTON/USDT`) | `EQBXrMK0sTy0fmJ5jPCALupd9X68k0MoK9dbuoBPwtYCH04A` | `0:57acc2b4b13cb47e62798cf0802eea5df57ebc9343282bd75bba804fc2d6021f` |
-| Market 2 (`tsTON/TON`, displayed as `tsTON/GRAM`) | `EQCoNWA4Vs8gusasX36_Q6i9Uz5eCnk-Yu3CGPsNs6UXs9w2` | `0:a835603856cf20bac6ac5f7ebf43a8bd533e5e0a793e62edc218fb0db3a517b3` |
+| `ProtocolRegistry` | `EQBnm3T7RZQ458iL6un5ooK2k6mxtl1QljTwV3bOOB3tOBjE` | `0:679b74fb459438e7c88beae9f9a282b693a9b1b65d509634f05776ce381ded38` |
+| `GuardianTimelock` | `EQBw6qJQm9s98g5zCwh15CtD5dTu2whHIiv-DXW7FhJUELPZ` | `0:70eaa2509bdb3df20e730b0875e42b43e5d4eedb0847222bfe0d75bb16125410` |
+| `OracleEpochVerifier` | `EQDgDwI5RB0Dg0Zk_flNtaW94efjalZ7B3SXstSSjwk768gS` | `0:e00f0239441d03834664fdf94db5a5bde1e7e36a567b077497b2d4928f093beb` |
+| `WtonMaster` | `EQA2Ua31d7_R3Aff0ahaXPNoUKnC2lokF8_1MdjKhtNDj6My` | `0:3651adf577bfd1dc07dfd1a85a5cf36850a9c2da5a2417cff531d8ca86d3438f` |
+| Market 0 (`TON/USDT`, displayed as `GRAM/USDT`) | `EQC__qoWfHy6SnvWKmwgYz6jLEP4QYCQ8KtcwAnoxP7pTv0n` | `0:bffeaa167c7cba4a7bd62a6c20633ea32c43f8418090f0ab5cc009e8c4fee94e` |
+| Market 1 (`tsTON/USDT`) | `EQAfHcIvY6RpdljcjoeeHYuspKia0XppiXyeZzz2bxmKWg8H` | `0:1f1dc22f63a4697658dc8e879e1d8baca4a89ad17a69897c9e673cf66f198a5a` |
+| Market 2 (`tsTON/TON`, displayed as `tsTON/GRAM`) | `EQDHA8Jyd3M9ib3aFTdkWM5Xgd98wOejUVvq-ymj98LUYFUf` | `0:c703c27277733d89bdda15376458ce5781df7cc0e7a3515beafb29a3f7c2d460` |
 
 Live endpoints: Web App <https://app-tinta.inf-dev.org/>, Website <https://tinta.inf-dev.org/>, indexer API `https://app-tinta.inf-dev.org/api/v1/`.
 
