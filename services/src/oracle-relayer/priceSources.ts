@@ -93,13 +93,16 @@ export function isUsdtQuotedSymbol(symbol: string): boolean {
   return symbol.trim().toUpperCase().endsWith('USDT');
 }
 
+const INVERTED_USDT_STABLE_BASES = new Set(['USDC', 'FDUSD', 'TUSD', 'DAI', 'USDP']);
+
 /**
- * Returns true when `symbol` is an inverted USDT pair such as `USDCUSDT`
- * that must be inverted to obtain USDT/USD (but not `USDTUSDC`).
+ * Returns true when `symbol` is an allowlisted stablecoin-quoted inverted USDT
+ * pair (e.g. `USDCUSDT`, `FDUSDUSDT`, `TUSDUSDT`, `DAIUSDT`, `USDPUSDT`) that
+ * must be inverted to obtain USDT/USD.
  */
 export function isInvertedUsdtSymbol(symbol: string): boolean {
   const s = symbol.trim().toUpperCase();
-  return s.endsWith('USDT') && !s.startsWith('USDT');
+  return s.endsWith('USDT') && INVERTED_USDT_STABLE_BASES.has(s.slice(0, -4));
 }
 
 /** Returns true when `instId` is a USDT-quoted OKX instrument (ends `-USDT`). */

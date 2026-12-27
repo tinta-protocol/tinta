@@ -8942,7 +8942,8 @@ describe('SIM E2E remediation regressions', () => {
     expect(claim.requiresPqSignature).toBe(false);
     expect(claim.userPositionAddress).toBeNull();
     expect(claim.destinationAddress?.equals(poolAddr)).toBe(true);
-    expect(claim.attachedTonNano).toBeGreaterThanOrEqual(90_000_000n);
+    expect(claim.attachedTonNano).toBeGreaterThanOrEqual(120_000_000n);
+    expect(claim.gasFloorNano).toBe(120_000_000n);
     const s = Cell.fromBoc(Buffer.from(claim.bocHex, 'hex'))[0]!.beginParse();
     expect(s.loadUint(32)).toBe(0xae300001);
     expect(s.loadUintBig(64)).toBe(77n);

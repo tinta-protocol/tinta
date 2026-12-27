@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="./docs/assets/badge-license.svg" alt="license: MIT" /></a>
   <a href="https://app-tinta.inf-dev.org/"><img src="./docs/assets/badge-status.svg" alt="status: public testnet · pre-audit" /></a>
   <a href="./formal/"><img src="./docs/assets/badge-proofs.svg" alt="Lean 4: 199 theorems · 0 sorry" /></a>
-  <a href="#quick-start--verification"><img src="./docs/assets/badge-tests.svg" alt="tests: 999 passing" /></a>
+  <a href="#quick-start--verification"><img src="./docs/assets/badge-tests.svg" alt="tests: 1006 passing" /></a>
   <img src="./docs/assets/badge-audit.svg" alt="external audit: none completed" />
 </p>
 
@@ -116,7 +116,7 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env.example config 
 docker compose -f infra/docker-compose.yml --profile ts-ref --env-file infra/.env.example config --quiet
 ```
 
-> **Verified test inventory:** **199** Lean 4 theorem/lemma declarations (0 `sorry`), **16** contract suites / **118** tests, **19** crypto-rs, **26** cli-rs, **9** wasm-rs, **402** services-rs (6 crates), and **425** TypeScript services/TMA tests (6 Jest suites) — **999 executable tests** total.
+> **Verified test inventory:** **199** Lean 4 theorem/lemma declarations (0 `sorry`), **16** contract suites / **123** tests, **19** crypto-rs, **26** cli-rs, **9** wasm-rs, **404** services-rs (6 crates), and **425** TypeScript services/TMA tests (6 Jest suites) — **1006 executable tests** total.
 
 > **Mainnet readiness note:** Independent external human security audit, air-gapped key ceremony, live mainnet USDT Jetton v2 derivation verification, KMS/HSM signer integration, bug bounty, guarded TVL caps, and legal/KYC/BaaS onboarding remain mandatory pre-mainnet gates.
 

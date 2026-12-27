@@ -252,6 +252,14 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
     it('classifies inverted and USDT-quoted symbols', () => {
       expect(isInvertedUsdtSymbol('USDCUSDT')).toBe(true);
       expect(isInvertedUsdtSymbol('  usdcusdt ')).toBe(true);
+      expect(isInvertedUsdtSymbol('FDUSDUSDT')).toBe(true);
+      expect(isInvertedUsdtSymbol('TUSDUSDT')).toBe(true);
+      expect(isInvertedUsdtSymbol('DAIUSDT')).toBe(true);
+      expect(isInvertedUsdtSymbol('USDPUSDT')).toBe(true);
+      expect(isInvertedUsdtSymbol('TONUSDT')).toBe(false);
+      expect(isInvertedUsdtSymbol('BTCUSDT')).toBe(false);
+      expect(isInvertedUsdtSymbol('XXXUSDT')).toBe(false);
+      expect(isInvertedUsdtSymbol('USDT')).toBe(false);
       expect(isInvertedUsdtSymbol('USDTUSDC')).toBe(false);
       expect(isInvertedUsdtSymbol('USDTUSD')).toBe(false);
       expect(isInvertedUsdtSymbol('TONUSD')).toBe(false);

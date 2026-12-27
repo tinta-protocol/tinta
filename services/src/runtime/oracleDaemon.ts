@@ -356,7 +356,8 @@ export function createOracleFeedAdapters(
       symbol: config.binanceUsdtSymbol,
       baseUrl: config.binanceBaseUrl,
       invert: isInvertedUsdtSymbol(config.binanceUsdtSymbol),
-      quoteCurrency: isInvertedUsdtSymbol(config.binanceUsdtSymbol) ? 'USDC' : 'USD',
+      quoteCurrency:
+        config.binanceUsdtSymbol.trim().toUpperCase() === 'USDCUSDT' ? 'USDC' : 'USD',
     }),
     createOkxAdapter({
       ...common,

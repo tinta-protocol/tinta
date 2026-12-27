@@ -1067,11 +1067,17 @@ pub fn create_oracle_feed_adapters(
                 BinancePriceField::LastPrice,
             )?
             .with_invert(binance_usdt_inverted)
-            .with_quote_currency(if binance_usdt_inverted {
-                QuoteCurrency::Usdc
-            } else {
-                QuoteCurrency::Usd
-            }),
+            .with_quote_currency(
+                if config
+                    .binance_usdt_symbol
+                    .trim()
+                    .eq_ignore_ascii_case("USDCUSDT")
+                {
+                    QuoteCurrency::Usdc
+                } else {
+                    QuoteCurrency::Usd
+                },
+            ),
         ),
         Arc::new(
             OkxAdapter::new(

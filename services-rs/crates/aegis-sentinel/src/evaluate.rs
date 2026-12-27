@@ -562,18 +562,16 @@ pub fn evaluate_price_anomalies(
     }
 
     // LST depeg: tsTON/TON ratio (feed 2 / feed 0) vs anchor.
-    // Priority: Market 2 SecurityGuards anchor ratio > explicit
-    // TSTON_TON_ANCHOR config > auto mode: persisted bootstrapped anchor
-    // within [0.90, 1.50] > current healthy ratio > configured fallback.
-    // The auto anchor is never overwritten from the previous tick, so a slow
-    // creeping depeg accumulates against the pinned anchor and eventually
-    // triggers instead of chasing the price down.
-    let guarded_anchor = resolve_guarded_lst_anchor(observations);
+    // Priority:
+    // 1. Explicit operator TSTON_TON_ANCHOR (!cfg.lst_anchor_auto) — never overridden
+    //    by sliding on-chain SecurityGuards anchors (F-13).
+    // 2. Auto mode: already-pinned bootstrapped_lst_anchor_wad within [0.90, 1.50]
+    //    (immutable across ticks so creeping depegs accumulate against it).
+    // 3. Initial bootstrap only (when persisted anchor is 0 / out of sanity bounds):
+    //    Market 2 SecurityGuards anchor ratio > current healthy feed ratio > fallback.
     let sanity_min = LST_ANCHOR_SANITY_MIN_WAD;
     let sanity_max = LST_ANCHOR_SANITY_MAX_WAD;
-    let lst_anchor = if let Some(anchor) = guarded_anchor {
-        anchor
-    } else if !cfg.lst_anchor_auto {
+    let lst_anchor = if !cfg.lst_anchor_auto {
         cfg.lst_anchor_ratio_wad
     } else {
         let ratio_from = |ton: u128, tston: u128| -> Option<u128> {
@@ -591,11 +589,13 @@ pub fn evaluate_price_anomalies(
             } else {
                 None
             };
+        let guarded_anchor = resolve_guarded_lst_anchor(observations);
         let from_current = match (by_id.get(&0), by_id.get(&2)) {
             (Some(ton), Some(tston)) => ratio_from(ton.price_wad, tston.price_wad),
             _ => None,
         };
         from_persisted
+            .or(guarded_anchor)
             .or(from_current)
             .unwrap_or(cfg.lst_anchor_ratio_wad)
     };
@@ -1001,7 +1001,8 @@ mod tests {
         assert!(found_crash
             .iter()
             .any(|f| f.alert.kind == AlertKind::LstDepeg));
-        // Market 2 SecurityGuards anchors take precedence over auto bootstrap.
+        // Market 2 SecurityGuards anchors take precedence over raw feeds during
+        // initial bootstrap (when bootstrapped_lst_anchor_wad == 0).
         let mut guarded_m2 = obs(2, 0x13);
         guarded_m2.has_security_guards = true;
         guarded_m2.security_guards.anchor_col_price_wad = 5_400_000_000_000_000_000;
@@ -1018,12 +1019,78 @@ mod tests {
             Some(100),
             &cfg,
             &obs_with_guard,
-            1_150_000_000_000_000_000,
+            0,
             now,
         );
         assert!(found_guard
             .iter()
             .any(|f| f.alert.kind == AlertKind::LstDepeg));
+    }
+
+    #[test]
+    fn f13_sliding_security_guards_do_not_override_pinned_or_explicit_lst_anchor() {
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_100u64;
+        let prev = BTreeMap::new();
+        let mut sliding_m2 = obs(2, 0x13);
+        sliding_m2.has_security_guards = true;
+        sliding_m2.security_guards.anchor_col_price_wad = 5_239_000_000_000_000_000; // 1.0478 * 5
+        sliding_m2.security_guards.anchor_loan_price_wad = 5_000_000_000_000_000_000;
+        let obs_sliding = vec![obs(0, 0x11), obs(1, 0x12), sliding_m2];
+        let slipped_feeds = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 1_047_800_000_000_000_000, 1_700_000_000),
+        ];
+
+        // Auto mode with pinned bootstrapped_lst_anchor_wad (1.08): sliding
+        // Market 2 guard anchor (1.0478) must NOT mask the ~298 bps depeg.
+        let mut auto_cfg = default_test_config(dir.path());
+        auto_cfg.lst_anchor_auto = true;
+        let found_auto = evaluate_price_anomalies(
+            &slipped_feeds,
+            &prev,
+            Some(101),
+            &auto_cfg,
+            &obs_sliding,
+            1_080_000_000_000_000_000,
+            now,
+        );
+        assert!(
+            found_auto.iter().any(|f| f.alert.kind == AlertKind::LstDepeg),
+            "{found_auto:?}"
+        );
+
+        // Explicit TSTON_TON_ANCHOR (!cfg.lst_anchor_auto, 1.08): sliding
+        // Market 2 guard anchor (1.04) must NOT override operator config.
+        let mut explicit_cfg = default_test_config(dir.path());
+        explicit_cfg.lst_anchor_auto = false;
+        explicit_cfg.lst_anchor_ratio_wad = 1_080_000_000_000_000_000;
+        let mut explicit_sliding_m2 = obs(2, 0x13);
+        explicit_sliding_m2.has_security_guards = true;
+        explicit_sliding_m2.security_guards.anchor_col_price_wad = 5_200_000_000_000_000_000; // 1.04 * 5
+        explicit_sliding_m2.security_guards.anchor_loan_price_wad = 5_000_000_000_000_000_000;
+        let obs_explicit = vec![obs(0, 0x11), obs(1, 0x12), explicit_sliding_m2];
+        let explicit_feeds = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 1_040_000_000_000_000_000, 1_700_000_000),
+        ];
+        let found_explicit = evaluate_price_anomalies(
+            &explicit_feeds,
+            &prev,
+            Some(101),
+            &explicit_cfg,
+            &obs_explicit,
+            0,
+            now,
+        );
+        assert!(
+            found_explicit
+                .iter()
+                .any(|f| f.alert.kind == AlertKind::LstDepeg),
+            "{found_explicit:?}"
+        );
     }
 
     #[test]

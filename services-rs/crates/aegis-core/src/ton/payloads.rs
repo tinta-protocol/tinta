@@ -16,9 +16,9 @@ pub const SUBOP_LIQUIDATE: u8 = 0x04;
 /// On-chain `MIN_OP_GAS_LIQ` floor (0.15 TON) required for direct liquidation
 /// seize jetton transfers and the pool liquidation notification path.
 pub const MIN_OP_GAS_LIQ: u128 = 150_000_000;
-/// On-chain `MIN_OP_GAS_CLAIM` ingress floor (0.09 TON) for
+/// On-chain `MIN_OP_GAS_CLAIM` ingress floor (0.12 TON) for
 /// `OP_POOL_CLAIM_REFUND` (`contracts/common/opcodes.tolk`).
-pub const MIN_OP_GAS_CLAIM: u128 = 90_000_000;
+pub const MIN_OP_GAS_CLAIM: u128 = 120_000_000;
 /// On-chain `MIN_OP_GAS_ORACLE_BASE` floor (0.06 TON) for
 /// `OP_ORACLE_UPDATE_EPOCH` (`contracts/common/opcodes.tolk`).
 pub const MIN_OP_GAS_ORACLE_BASE: u128 = 60_000_000;

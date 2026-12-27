@@ -2330,4 +2330,90 @@ mod tests {
             && a.key == "monitoring-degraded:price-provider"));
         assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, pinned);
     }
+
+    #[tokio::test]
+    async fn f13_creeping_depeg_with_sliding_market2_security_guards_triggers_lst_depeg() {
+        struct MutablePrices {
+            feeds: Mutex<Vec<FeedSnapshot>>,
+        }
+        #[async_trait]
+        impl SentinelPriceProvider for MutablePrices {
+            async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+                Ok(self.feeds.lock().unwrap().clone())
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool0 = addr(0x11);
+        let pool1 = addr(0x12);
+        let pool2 = addr(0x13);
+        cfg.pool_addresses[0] = Some(pool0);
+        cfg.pool_addresses[1] = Some(pool1);
+        cfg.pool_addresses[2] = Some(pool2);
+        cfg.lst_anchor_auto = true;
+        let make_m2 = |anchor_ratio_wad: u128| PoolMock {
+            market_id: 2,
+            guards: Some(vec![
+                StackValue::int(0),
+                StackValue::int(anchor_ratio_wad * 5),
+                StackValue::int(WAD * 5),
+                StackValue::int(0),
+                StackValue::int(0),
+                StackValue::int(0),
+            ]),
+            ..PoolMock::default()
+        };
+        let r0 = 1_080_000_000_000_000_000u128; // 1.0800
+        let r1 = r0 * 985 / 1000; // 1.0638 (-1.5%)
+        let r2 = r1 * 985 / 1000; // 1.047843 (-1.5% again, ~298 bps below 1.08)
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool0, PoolMock::default());
+        transport.set_pool(
+            pool1,
+            PoolMock {
+                market_id: 1,
+                ..PoolMock::default()
+            },
+        );
+        transport.set_pool(pool2, make_m2(r0));
+        let prices = Arc::new(MutablePrices {
+            feeds: Mutex::new(feeds(WAD, WAD, r0, 1_700_000_000)),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg, transport.clone(), prices.clone(), None).unwrap();
+
+        // Tick 1: healthy 1.08 -> pinned at 1.08, no depeg alert.
+        let rep1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(
+            rep1.findings.iter().all(|a| a.kind != AlertKind::LstDepeg),
+            "{:?}",
+            rep1.findings
+        );
+        assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, r0);
+
+        // Tick 2: feeds and on-chain guard anchor both slide -1.5% to 1.0638.
+        transport.set_pool(pool2, make_m2(r1));
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, r1, 1_700_000_030);
+        let rep2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+        assert!(
+            rep2.findings.iter().all(|a| a.kind != AlertKind::LstDepeg),
+            "{:?}",
+            rep2.findings
+        );
+        assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, r0);
+
+        // Tick 3: feeds and on-chain guard anchor both slide -1.5% again to ~1.0478.
+        // Pinned anchor (1.08) must override sliding guard and fire Critical LstDepeg.
+        transport.set_pool(pool2, make_m2(r2));
+        *prices.feeds.lock().unwrap() = feeds(WAD, WAD, r2, 1_700_000_060);
+        let rep3 = daemon.run_tick(Some(1_700_000_070)).await.unwrap();
+        assert!(
+            rep3.findings
+                .iter()
+                .any(|a| a.kind == AlertKind::LstDepeg && a.severity == AlertSeverity::Critical),
+            "{:?}",
+            rep3.findings
+        );
+        assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, r0);
+    }
 }

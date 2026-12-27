@@ -1415,7 +1415,8 @@ fun onBouncedMessage(in: InMessageBounced) {
             if (ae.isCol || (extra.skimSeq as int) == (ae.createdSkimSeq as int)) {
                 addRefund(mutate aux, mutate extra, ae.isCol, ae.ownerHash, ae.amount as int);
             } else {
-                val rCut = minInt(ledgers.rReserve as int, ae.amount as int);
+                val cashAvail = maxInt(0, (ledgers.sTotal as int) + (ledgers.rReserve as int) - (ledgers.bTotal as int));
+                val rCut = minInt(minInt(ledgers.rReserve as int, cashAvail), ae.amount as int);
                 if (rCut > 0) {
                     ledgers.rReserve = ((ledgers.rReserve as int) - rCut) as uint128;
                     addRefund(mutate aux, mutate extra, false, ae.ownerHash, rCut);
@@ -1530,7 +1531,9 @@ fun handleWithdrawReserve(
         ledgers.bTotal as int,
         extra.reserveWithdrawnCumulative as int
     );
-    assert(amount <= withdrawable) throw ERR_INSUFFICIENT_LIQUIDITY;
+    val cashAvail = maxInt(0, (ledgers.sTotal as int) + (ledgers.rReserve as int) - (ledgers.bTotal as int));
+    val effectiveWithdrawable = minInt(withdrawable, cashAvail);
+    assert(amount <= effectiveWithdrawable) throw ERR_INSUFFICIENT_LIQUIDITY;
     ledgers.rReserve = ((ledgers.rReserve as int) - amount) as uint128;
     extra.reserveWithdrawnCumulative = clampUint128(
         (extra.reserveWithdrawnCumulative as int) + amount
@@ -1828,34 +1831,25 @@ fun onInternalMessage(in: InMessage) {
         assert(q.ownerHash == ownerHash) throw ERR_UNAUTHORIZED;
         if (q.kind == ESCROW_KIND_SUPPLY_BOUNCE) {
             // Credit-bounce quarantine: ledger totals were preserved at bounce time.
+            // Both refund and forfeit (toRefund == false) require symmetric share + asset
+            // unwinding so sShares/cShares can never be burned without reducing sTotal/cTotal
+            // (prevents LP share-price jumps or sTotal > 0 with sShares == 0).
             if (q.isCol) {
+                assert((q.amount as int) <= (ledgers.cTotal as int) && (q.shares as int) <= (extra.cShares as int))
+                    throw ERR_INSUFFICIENT_LIQUIDITY;
+                ledgers.cTotal = ((ledgers.cTotal as int) - (q.amount as int)) as uint128;
+                extra.cShares = ((extra.cShares as int) - (q.shares as int)) as uint128;
                 if (toRefund) {
-                    assert((q.amount as int) <= (ledgers.cTotal as int) && (q.shares as int) <= (extra.cShares as int))
-                        throw ERR_INSUFFICIENT_LIQUIDITY;
-                    ledgers.cTotal = ((ledgers.cTotal as int) - (q.amount as int)) as uint128;
-                    extra.cShares = ((extra.cShares as int) - (q.shares as int)) as uint128;
                     addRefund(mutate aux, mutate extra, true, q.recipientHash, q.amount as int);
-                } else {
-                    assert((q.shares as int) <= (extra.cShares as int)) throw ERR_OVERFLOW_GUARD;
-                    extra.cShares = ((extra.cShares as int) - (q.shares as int)) as uint128;
-                    if ((q.amount as int) <= (ledgers.cTotal as int)) {
-                        ledgers.cTotal = ((ledgers.cTotal as int) - (q.amount as int)) as uint128;
-                    }
                 }
             } else {
                 val available = (ledgers.sTotal as int) - (ledgers.bTotal as int);
+                assert((q.amount as int) <= available && (q.shares as int) <= (ledgers.sShares as int))
+                    throw ERR_INSUFFICIENT_LIQUIDITY;
+                ledgers.sTotal = ((ledgers.sTotal as int) - (q.amount as int)) as uint128;
+                ledgers.sShares = ((ledgers.sShares as int) - (q.shares as int)) as uint128;
                 if (toRefund) {
-                    assert((q.amount as int) <= available && (q.shares as int) <= (ledgers.sShares as int))
-                        throw ERR_INSUFFICIENT_LIQUIDITY;
-                    ledgers.sTotal = ((ledgers.sTotal as int) - (q.amount as int)) as uint128;
-                    ledgers.sShares = ((ledgers.sShares as int) - (q.shares as int)) as uint128;
                     addRefund(mutate aux, mutate extra, false, q.recipientHash, q.amount as int);
-                } else {
-                    assert((q.shares as int) <= (ledgers.sShares as int)) throw ERR_OVERFLOW_GUARD;
-                    ledgers.sShares = ((ledgers.sShares as int) - (q.shares as int)) as uint128;
-                    if ((q.amount as int) <= available) {
-                        ledgers.sTotal = ((ledgers.sTotal as int) - (q.amount as int)) as uint128;
-                    }
                 }
             }
             sGrp.ledgers = ledgers.toCell();
@@ -1989,7 +1983,8 @@ fun onInternalMessage(in: InMessage) {
         if (fromRecent || entry.isCol || (extra.skimSeq as int) == (entry.createdSkimSeq as int)) {
             addRefund(mutate aux, mutate extra, entry.isCol, entry.ownerHash, entry.amount as int);
         } else {
-            val rCut = minInt(ledgers.rReserve as int, entry.amount as int);
+            val cashAvail = maxInt(0, (ledgers.sTotal as int) + (ledgers.rReserve as int) - (ledgers.bTotal as int));
+            val rCut = minInt(minInt(ledgers.rReserve as int, cashAvail), entry.amount as int);
             assert(rCut > 0) throw ERR_INSUFFICIENT_LIQUIDITY;
             ledgers.rReserve = ((ledgers.rReserve as int) - rCut) as uint128;
             addRefund(mutate aux, mutate extra, false, entry.ownerHash, rCut);
@@ -2008,7 +2003,7 @@ fun onInternalMessage(in: InMessage) {
     // --------------------------------------------------------
     if (op == OP_POOL_CLAIM_REFUND) {
         assert(jettons.walletsLocked) throw ERR_UNAUTHORIZED;
-        assert(in.valueCoins >= JETTON_TRANSFER_GAS + 10000000) throw ERR_INSUFFICIENT_GAS;
+        assert(in.valueCoins >= MIN_OP_GAS_CLAIM) throw ERR_INSUFFICIENT_GAS;
         val isCol = body.loadBool();
         val (sWc, sHash) = parseStdAddress(in.senderAddress);
         assert(sWc == myWc) throw ERR_UNAUTHORIZED;
@@ -2056,7 +2051,7 @@ fun onInternalMessage(in: InMessage) {
             value: 0,
             dest: in.senderAddress,
         });
-        excessMsg.send(SEND_MODE_CARRY_ALL_BALANCE);
+        excessMsg.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         return;
     }
 
@@ -2440,13 +2435,13 @@ fun onInternalMessage(in: InMessage) {
                 return;
             }
 
-            aux.processedOps.set(opKey, 1);
-            aux.processedCount = ((aux.processedCount as int) + 1) as uint32;
             if (esc.escrowLiq.exists(opKey)) {
                 addRefund(mutate aux, mutate extra, isColWallet, fromHash, amount);
                 saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
                 return;
             }
+            aux.processedOps.set(opKey, 1);
+            aux.processedCount = ((aux.processedCount as int) + 1) as uint32;
             esc.escrowLiq.set(opKey, EscrowLiqEntry {
                 payerHash: fromHash,
                 targetOwnerHash: targetHash,
@@ -3428,9 +3423,11 @@ get fun getWithdrawableReserve(): (int, int) {
     val sGrp = st.state.load();
     val l = sGrp.ledgers.load();
     val extra = sGrp.extraLedgers.load();
-    return calcReserveCushion(
+    val (withdrawable, minCushion) = calcReserveCushion(
         l.rReserve as int,
         l.bTotal as int,
         extra.reserveWithdrawnCumulative as int
     );
+    val cashAvail = maxInt(0, (l.sTotal as int) + (l.rReserve as int) - (l.bTotal as int));
+    return (minInt(withdrawable, cashAvail), minCushion);
 }

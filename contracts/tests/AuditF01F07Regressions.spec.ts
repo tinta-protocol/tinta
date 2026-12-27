@@ -1790,7 +1790,7 @@ describe('Wave 2 Audit Regressions — F-01, F-03, F-04, F-05, F-06, F-07', () =
       const treasury = await bc.treasury('f7a-treasury');
 
       const market = MARKET_TON_USDT;
-      const sTotal = 1_000_000_000n;
+      const sTotal = 1_100_000_000n;
       const bTotal = 1_000_000_000n;
       const rStarWad = 100_000_000_000_000_000n;
       const data = buildPoolDataWithLedgers({
@@ -2200,6 +2200,641 @@ describe('Wave 2 Audit Regressions — F-01, F-03, F-04, F-05, F-06, F-07', () =
       expect(bouncedTx).toBeDefined();
       const bouncedValue = (bouncedTx!.inMessage!.info as any).value.coins as bigint;
       expect(bouncedValue).toBeGreaterThan(0n);
+    });
+  });
+
+  // ----------------------------------------------------------
+  // F-12, F-14 & F-15 regressions
+  // ----------------------------------------------------------
+  describe('F-12, F-14 & F-15 isolated_pool cash-available cap, claim gas floor, and quarantine symmetry', () => {
+    const inlineSliceValue = {
+      serialize: (src: Cell, builder: any) => {
+        builder.storeSlice(src.beginParse());
+      },
+      parse: (src: any) => beginCell().storeSlice(src).endCell(),
+    };
+
+    function buildPoolDataWithExtraAndAux(params: {
+      market: MarketConfig;
+      guardianAddr: Address;
+      oracleAddr: Address;
+      deployerAddr: Address;
+      userPosCode: Cell;
+      lastAccrualTs: number;
+      rStarWad: bigint;
+      sTotal: bigint;
+      bTotal: bigint;
+      rReserve: bigint;
+      accountedLExtra?: bigint;
+      skimSeq?: number;
+      settledArchive?: Array<{
+        tag: bigint;
+        isCol: boolean;
+        ownerHash: bigint;
+        amount: bigint;
+        settledAt: number;
+        escrowKey: bigint;
+        createdSkimSeq: number;
+      }>;
+      refundL?: Array<{ ownerHash: bigint; amount: bigint }>;
+    }): Cell {
+      const base = buildPoolDataWithLedgers({
+        market: params.market,
+        guardianAddr: params.guardianAddr,
+        oracleAddr: params.oracleAddr,
+        deployerAddr: params.deployerAddr,
+        userPosCode: params.userPosCode,
+        lastAccrualTs: params.lastAccrualTs,
+        rStarWad: params.rStarWad,
+        sTotal: params.sTotal,
+        bTotal: params.bTotal,
+        rReserve: params.rReserve,
+      });
+      const root = base.beginParse();
+      const marketId = root.loadUint(16);
+      const paused = root.loadBit();
+      const halted = root.loadBit();
+      const stateRef = root.loadRef();
+      const configRef = root.loadRef();
+      const escrowsRef = root.loadRef();
+      const auxRef = root.loadRef();
+
+      const ss = stateRef.beginParse();
+      const ledgersRef = ss.loadRef();
+      ss.loadRef(); // drop default extraLedgers
+      const dynRef = ss.loadRef();
+
+      const archDict = Dictionary.empty(Dictionary.Keys.BigUint(64), inlineSliceValue);
+      for (const e of params.settledArchive ?? []) {
+        archDict.set(
+          e.tag,
+          beginCell()
+            .storeUint(e.tag, 64)
+            .storeBit(e.isCol)
+            .storeUint(e.ownerHash, 256)
+            .storeUint(e.amount, 128)
+            .storeUint(e.settledAt, 32)
+            .storeUint(e.escrowKey, 256)
+            .storeUint(e.createdSkimSeq, 32)
+            .endCell()
+        );
+      }
+      const extraLedgers = beginCell()
+        .storeUint(0n, 128) // cShares
+        .storeUint(params.accountedLExtra ?? 0n, 128)
+        .storeUint(0n, 128) // accountedCExtra
+        .storeUint(params.skimSeq ?? 0, 32)
+        .storeUint(0n, 128) // badDebtPauseBaseline
+        .storeUint(0n, 128) // reserveWithdrawnCumulative
+        .storeBit(false) // recentSettled
+        .storeDict(params.settledArchive && params.settledArchive.length > 0 ? archDict : null)
+        .endCell();
+      const state = beginCell()
+        .storeRef(ledgersRef)
+        .storeRef(extraLedgers)
+        .storeRef(dynRef)
+        .endCell();
+
+      let aux = auxRef;
+      if (params.refundL && params.refundL.length > 0) {
+        const refundLDict = Dictionary.empty(
+          Dictionary.Keys.BigUint(256),
+          Dictionary.Values.BigUint(128)
+        );
+        for (const r of params.refundL) {
+          refundLDict.set(r.ownerHash, r.amount);
+        }
+        aux = beginCell()
+          .storeDict(refundLDict)
+          .storeBit(false) // refundC
+          .storeBit(false) // processedOps
+          .storeUint(0, 32) // processedCount
+          .storeUint(1n, 64) // nextTransferTag
+          .storeBit(false) // transferTags
+          .endCell();
+      }
+
+      return beginCell()
+        .storeUint(marketId, 16)
+        .storeBit(paused)
+        .storeBit(halted)
+        .storeRef(state)
+        .storeRef(configRef)
+        .storeRef(escrowsRef)
+        .storeRef(aux)
+        .endCell();
+    }
+
+    async function deployPool(
+      bc: Blockchain,
+      deployer: Treasury,
+      data: Cell,
+      opts?: { loanMaster?: Address; colMaster?: Address; walletCode?: Cell }
+    ) {
+      const init = { code: codes.pool, data };
+      const poolAddr = contractAddress(0, init);
+      const pool = bc.openContract(new IsolatedPool(poolAddr, init));
+      await pool.sendDeploy(deployer.getSender(), 300_000_000n);
+      const loanMaster = opts?.loanMaster ?? new Address(0, Buffer.alloc(32, 0x11));
+      const colMaster = opts?.colMaster ?? new Address(0, Buffer.alloc(32, 0x22));
+      const walletCode = opts?.walletCode ?? codes.wtonWallet;
+      const loanJW = deriveJettonWalletAddress({
+        owner: pool.address,
+        master: loanMaster,
+        walletCode,
+        hasSilentBounceFlag: true,
+        layout: 0,
+      });
+      const colJW = deriveJettonWalletAddress({
+        owner: pool.address,
+        master: colMaster,
+        walletCode,
+        hasSilentBounceFlag: true,
+        layout: 0,
+      });
+      await pool.sendSetJettonWallets(deployer.getSender(), 50_000_000n, {
+        opId: 1n,
+        loanJettonWallet: loanJW,
+        colJettonWallet: colJW,
+        derivation: packJettonDerivation({
+          loanJettonMaster: loanMaster,
+          colJettonMaster: colMaster,
+          loanWalletCode: walletCode,
+          colWalletCode: walletCode,
+          hasSilentBounceFlag: true,
+          layout: 0,
+        }),
+      });
+      return pool;
+    }
+
+    it('F-12a: 100% utilization accrued virtual reserve cannot be withdrawn or drain another user refundL', async () => {
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('f12a-deployer');
+      const guardian = await bc.treasury('f12a-guardian');
+      const oracle = await bc.treasury('f12a-oracle');
+      const treasury = await bc.treasury('f12a-treasury');
+      const alice = await bc.treasury('f12a-alice');
+      const aliceHash = addrHashBigInt(alice.address);
+      const aliceRefund = 50_000_000n;
+
+      const sTotal = 1_000_000_000n;
+      const bTotal = 1_000_000_000n;
+      const rStarWad = 100_000_000_000_000_000n;
+      const data = buildPoolDataWithExtraAndAux({
+        market: MARKET_TON_USDT,
+        guardianAddr: guardian.address,
+        oracleAddr: oracle.address,
+        deployerAddr: deployer.address,
+        userPosCode: codes.govTarget,
+        lastAccrualTs: BASE_NOW,
+        rStarWad,
+        sTotal,
+        bTotal,
+        rReserve: 0n,
+        accountedLExtra: aliceRefund,
+        refundL: [{ ownerHash: aliceHash, amount: aliceRefund }],
+      });
+      const pool = await deployPool(bc, deployer, data);
+
+      const dt = 365n * 86400n;
+      bc.now = BASE_NOW + Number(dt);
+      const expected = computeIrmAccrualRef(
+        sTotal,
+        bTotal,
+        rStarWad,
+        dt,
+        MARKET_TON_USDT.uStarWad,
+        MARKET_TON_USDT.kDWad,
+        MARKET_TON_USDT.kUWad,
+        MARKET_TON_USDT.kPWad,
+        MARKET_TON_USDT.dzMaxWad,
+        MARKET_TON_USDT.rStarMinWad,
+        MARKET_TON_USDT.rStarMaxWad,
+        MARKET_TON_USDT.rMinWad,
+        MARKET_TON_USDT.rMaxWad,
+        MARKET_TON_USDT.reserveFactorWad
+      );
+      expect(expected.deltaReserve).toBeGreaterThan(1_000_000n);
+
+      const res = await pool.sendWithdrawReserve(
+        guardian.getSender(),
+        50_000_000n,
+        10n,
+        treasury.address,
+        1n
+      );
+      expect(
+        exitCodeOf(findTx(res.transactions, pool.address, Opcodes.POOL_WITHDRAW_RESERVE)!)
+      ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+      expect((await pool.getPoolState()).rReserve).toBe(0n);
+      expect((await pool.getRefundBalances(aliceHash)).refundL).toBe(aliceRefund);
+      expect((await pool.getRefundBalances(addrHashBigInt(treasury.address))).refundL).toBe(0n);
+
+      // Also verify getWithdrawableReserve caps a pre-accrued zero-cash pool at 0.
+      const zeroCashData = buildPoolDataWithExtraAndAux({
+        market: MARKET_TON_USDT,
+        guardianAddr: guardian.address,
+        oracleAddr: oracle.address,
+        deployerAddr: deployer.address,
+        userPosCode: codes.govTarget,
+        lastAccrualTs: bc.now,
+        rStarWad,
+        sTotal: 1_000_000_000n,
+        bTotal: 1_100_000_000n,
+        rReserve: 100_000_000n,
+      });
+      const zeroCashPool = await deployPool(bc, deployer, zeroCashData);
+      expect(await zeroCashPool.getWithdrawableReserve()).toEqual({
+        withdrawable: 0n,
+        minCushion: 20_000_000n,
+      });
+    });
+
+    it('F-12b: caps reserve withdrawal at real cashAvail when cushion allows more', async () => {
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('f12b-deployer');
+      const guardian = await bc.treasury('f12b-guardian');
+      const oracle = await bc.treasury('f12b-oracle');
+      const treasury = await bc.treasury('f12b-treasury');
+
+      // cashAvail = 1_000_000_000 + 100_000_000 - 1_090_000_000 = 10_000_000 (< 80_000_000 cushion withdrawable).
+      const data = buildPoolDataWithExtraAndAux({
+        market: MARKET_TON_USDT,
+        guardianAddr: guardian.address,
+        oracleAddr: oracle.address,
+        deployerAddr: deployer.address,
+        userPosCode: codes.govTarget,
+        lastAccrualTs: BASE_NOW,
+        rStarWad: 100_000_000_000_000_000n,
+        sTotal: 1_000_000_000n,
+        bTotal: 1_090_000_000n,
+        rReserve: 100_000_000n,
+      });
+      const pool = await deployPool(bc, deployer, data);
+      expect(await pool.getWithdrawableReserve()).toEqual({
+        withdrawable: 10_000_000n,
+        minCushion: 20_000_000n,
+      });
+
+      const over = await pool.sendWithdrawReserve(
+        guardian.getSender(),
+        50_000_000n,
+        20n,
+        treasury.address,
+        10_000_001n
+      );
+      expect(
+        exitCodeOf(findTx(over.transactions, pool.address, Opcodes.POOL_WITHDRAW_RESERVE)!)
+      ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+
+      const exact = await pool.sendWithdrawReserve(
+        guardian.getSender(),
+        50_000_000n,
+        21n,
+        treasury.address,
+        10_000_000n
+      );
+      expect(
+        exitCodeOf(findTx(exact.transactions, pool.address, Opcodes.POOL_WITHDRAW_RESERVE)!)
+      ).toBe(0);
+      const stAfter = await pool.getPoolState();
+      expect(stAfter.sTotal + stAfter.rReserve - stAfter.bTotal).toBe(0n);
+      expect(stAfter.rReserve).toBe(90_000_000n);
+      expect(await pool.getWithdrawableReserve()).toEqual({
+        withdrawable: 0n,
+        minCushion: 20_000_000n,
+      });
+    });
+
+    it('F-12c: OP_POOL_RECOVER_SILENT_BOUNCE post-SKIM caps rCut by cashAvail and retains residual', async () => {
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('f12c-deployer');
+      const guardian = await bc.treasury('f12c-guardian');
+      const oracle = await bc.treasury('f12c-oracle');
+      const alice = await bc.treasury('f12c-alice');
+      const aliceHash = addrHashBigInt(alice.address);
+      const tag = 42n;
+
+      // Case (i): cashAvail = 0 -> must revert ERR_INSUFFICIENT_LIQUIDITY and keep archive entry.
+      const zeroPool = await deployPool(
+        bc,
+        deployer,
+        buildPoolDataWithExtraAndAux({
+          market: MARKET_TON_USDT,
+          guardianAddr: guardian.address,
+          oracleAddr: oracle.address,
+          deployerAddr: deployer.address,
+          userPosCode: codes.govTarget,
+          lastAccrualTs: BASE_NOW,
+          rStarWad: 100_000_000_000_000_000n,
+          sTotal: 1_000_000_000n,
+          bTotal: 1_100_000_000n,
+          rReserve: 100_000_000n,
+          skimSeq: 1,
+          settledArchive: [
+            {
+              tag,
+              isCol: false,
+              ownerHash: aliceHash,
+              amount: 50_000_000n,
+              settledAt: BASE_NOW,
+              escrowKey: 0x55n,
+              createdSkimSeq: 0,
+            },
+          ],
+        })
+      );
+      const revZero = await zeroPool.sendRecoverSilentBounce(
+        guardian.getSender(),
+        50_000_000n,
+        30n,
+        tag
+      );
+      expect(
+        exitCodeOf(
+          findTx(revZero.transactions, zeroPool.address, Opcodes.POOL_RECOVER_SILENT_BOUNCE)!
+        )
+      ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+      expect((await zeroPool.getRefundBalances(aliceHash)).refundL).toBe(0n);
+
+      // Case (ii): cashAvail = 20_000_000 < 50_000_000 -> credits 20M, retains 30M residual.
+      const partialPool = await deployPool(
+        bc,
+        deployer,
+        buildPoolDataWithExtraAndAux({
+          market: MARKET_TON_USDT,
+          guardianAddr: guardian.address,
+          oracleAddr: oracle.address,
+          deployerAddr: deployer.address,
+          userPosCode: codes.govTarget,
+          lastAccrualTs: BASE_NOW,
+          rStarWad: 100_000_000_000_000_000n,
+          sTotal: 1_000_000_000n,
+          bTotal: 1_080_000_000n,
+          rReserve: 100_000_000n,
+          skimSeq: 1,
+          settledArchive: [
+            {
+              tag,
+              isCol: false,
+              ownerHash: aliceHash,
+              amount: 50_000_000n,
+              settledAt: BASE_NOW,
+              escrowKey: 0x55n,
+              createdSkimSeq: 0,
+            },
+          ],
+        })
+      );
+      const partialRes = await partialPool.sendRecoverSilentBounce(
+        guardian.getSender(),
+        50_000_000n,
+        31n,
+        tag
+      );
+      expect(
+        exitCodeOf(
+          findTx(partialRes.transactions, partialPool.address, Opcodes.POOL_RECOVER_SILENT_BOUNCE)!
+        )
+      ).toBe(0);
+      expect((await partialPool.getRefundBalances(aliceHash)).refundL).toBe(20_000_000n);
+      const stAfter = await partialPool.getPoolState();
+      expect(stAfter.rReserve).toBe(80_000_000n);
+      expect(stAfter.sTotal + stAfter.rReserve - stAfter.bTotal).toBe(0n);
+
+      // Second recovery with residual 30M still archived and cashAvail == 0 reverts with ERR_INSUFFICIENT_LIQUIDITY.
+      const secondRes = await partialPool.sendRecoverSilentBounce(
+        guardian.getSender(),
+        50_000_000n,
+        32n,
+        tag
+      );
+      expect(
+        exitCodeOf(
+          findTx(secondRes.transactions, partialPool.address, Opcodes.POOL_RECOVER_SILENT_BOUNCE)!
+        )
+      ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+      expect((await partialPool.getRefundBalances(aliceHash)).refundL).toBe(20_000_000n);
+    });
+
+    it('F-14: OP_POOL_CLAIM_REFUND enforces 0.12 TON floor and succeeds at exact floor without exit 37', async () => {
+      const { MockJettonMaster, MockJettonWallet, deriveMockJettonWalletAddress } = await import(
+        '../wrappers/MockJetton'
+      );
+      const [jettonMasterCode, jettonWalletCode] = await Promise.all([
+        compileTolk('contracts/test/mock_jetton_master.tolk'),
+        compileTolk('contracts/test/mock_jetton_wallet.tolk'),
+      ]);
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('f14-deployer');
+      const guardian = await bc.treasury('f14-guardian');
+      const oracle = await bc.treasury('f14-oracle');
+      const alice = await bc.treasury('f14-alice');
+      const aliceHash = addrHashBigInt(alice.address);
+      const refundAmt = 50_000_000n;
+
+      const loanMaster = bc.openContract(
+        MockJettonMaster.createFromConfig(
+          {
+            admin: deployer.address,
+            content: beginCell().storeStringTail('USDT').endCell(),
+            walletCode: jettonWalletCode,
+          },
+          jettonMasterCode
+        )
+      );
+      const colMaster = bc.openContract(
+        MockJettonMaster.createFromConfig(
+          {
+            admin: deployer.address,
+            content: beginCell().storeStringTail('TON').endCell(),
+            walletCode: jettonWalletCode,
+          },
+          jettonMasterCode
+        )
+      );
+      await loanMaster.sendDeploy(deployer.getSender(), 200_000_000n);
+      await colMaster.sendDeploy(deployer.getSender(), 200_000_000n);
+
+      const data = buildPoolDataWithExtraAndAux({
+        market: MARKET_TON_USDT,
+        guardianAddr: guardian.address,
+        oracleAddr: oracle.address,
+        deployerAddr: deployer.address,
+        userPosCode: codes.govTarget,
+        lastAccrualTs: BASE_NOW,
+        rStarWad: 100_000_000_000_000_000n,
+        sTotal: 1_000_000_000n,
+        bTotal: 0n,
+        rReserve: 0n,
+        accountedLExtra: refundAmt,
+        refundL: [{ ownerHash: aliceHash, amount: refundAmt }],
+      });
+      const pool = await deployPool(bc, deployer, data, {
+        loanMaster: loanMaster.address,
+        colMaster: colMaster.address,
+        walletCode: jettonWalletCode,
+      });
+
+      await loanMaster.sendMint(deployer.getSender(), 120_000_000n, {
+        queryId: 1n,
+        toAddress: pool.address,
+        jettonAmount: refundAmt,
+      });
+      await loanMaster.sendMint(deployer.getSender(), 120_000_000n, {
+        queryId: 2n,
+        toAddress: alice.address,
+        jettonAmount: 1n,
+      });
+
+      for (const [opId, value] of [
+        [40n, 90_000_000n],
+        [41n, 119_999_999n],
+      ] as const) {
+        const res = await pool.sendClaimRefund(alice.getSender(), value, opId, false);
+        const tx = findTx(res.transactions, pool.address, Opcodes.POOL_CLAIM_REFUND);
+        expect(tx).toBeDefined();
+        expect(exitCodeOf(tx!)).toBe(ErrorCodes.ERR_INSUFFICIENT_GAS);
+        expect((await pool.getRefundBalances(aliceHash)).refundL).toBe(refundAmt);
+      }
+
+      const aliceLoanJW = bc.openContract(
+        MockJettonWallet.createFromAddress(
+          deriveMockJettonWalletAddress(alice.address, loanMaster.address, jettonWalletCode)
+        )
+      );
+      const balBefore = (await aliceLoanJW.getWalletData()).balance;
+      const ok = await pool.sendClaimRefund(alice.getSender(), 120_000_000n, 42n, false);
+      const claimTx = findTx(ok.transactions, pool.address, Opcodes.POOL_CLAIM_REFUND);
+      expect(claimTx).toBeDefined();
+      expect(exitCodeOf(claimTx!)).toBe(0);
+      expect(claimTx!.description.actionPhase?.success).toBe(true);
+      expect(claimTx!.description.actionPhase?.resultCode).toBe(0);
+      expect((await pool.getRefundBalances(aliceHash)).refundL).toBe(0n);
+      expect((await aliceLoanJW.getWalletData()).balance - balBefore).toBe(refundAmt);
+    });
+
+    it('F-15: OP_POOL_RECONCILE_QUARANTINE forfeit (toRefund=false) on ESCROW_KIND_SUPPLY_BOUNCE unwinds symmetrically or reverts when illiquid', async () => {
+      const bc = await Blockchain.create();
+      bc.now = BASE_NOW;
+      const deployer = await bc.treasury('f15-deployer');
+      const guardian = await bc.treasury('f15-guardian');
+      const oracle = await bc.treasury('f15-oracle');
+      const alice = await bc.treasury('f15-alice');
+      const aliceHash = addrHashBigInt(alice.address);
+      const targetOpId = 777n;
+      const qAmt = 500_000_000n;
+      const qShares = 500_000_000n;
+
+      const buildWithQuarantine = (bTotal: bigint): Cell => {
+        const base = buildPoolDataWithLedgers({
+          market: MARKET_TON_USDT,
+          guardianAddr: guardian.address,
+          oracleAddr: oracle.address,
+          deployerAddr: deployer.address,
+          userPosCode: codes.govTarget,
+          lastAccrualTs: BASE_NOW,
+          rStarWad: 100_000_000_000_000_000n,
+          sTotal: 1_000_000_000n,
+          sShares: 1_000_000_000n,
+          bTotal,
+          rReserve: 0n,
+        });
+        const root = base.beginParse();
+        const marketId = root.loadUint(16);
+        const paused = root.loadBit();
+        const halted = root.loadBit();
+        const stateRef = root.loadRef();
+        const configRef = root.loadRef();
+        root.loadRef(); // drop default escrows
+        const auxRef = root.loadRef();
+
+        const keyBuf = createHash('sha256')
+          .update(
+            beginCell().storeUint(aliceHash, 256).storeUint(targetOpId, 64).endCell().beginParse().loadBuffer(40)
+          )
+          .digest();
+        const qKey = BigInt('0x' + keyBuf.toString('hex'));
+        const qDict = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Cell());
+        qDict.set(
+          qKey,
+          beginCell()
+            .storeBit(false) // isCol
+            .storeUint(aliceHash, 256) // ownerHash
+            .storeUint(aliceHash, 256) // recipientHash
+            .storeUint(qAmt, 128) // amount
+            .storeUint(qShares, 128) // shares
+            .storeUint(0n, 128) // debtShares
+            .storeUint(7, 8) // ESCROW_KIND_SUPPLY_BOUNCE
+            .storeBit(false) // posCommitted
+            .storeUint(0, 8) // jwState
+            .storeUint(BASE_NOW, 32) // createdAt
+            .storeUint(targetOpId, 64) // opId
+            .endCell()
+        );
+        const escrows = beginCell()
+          .storeBit(false) // escrowIn
+          .storeBit(false) // escrowOut
+          .storeBit(false) // escrowLiq
+          .storeDict(qDict) // quarantine
+          .endCell();
+
+        return beginCell()
+          .storeUint(marketId, 16)
+          .storeBit(paused)
+          .storeBit(halted)
+          .storeRef(stateRef)
+          .storeRef(configRef)
+          .storeRef(escrows)
+          .storeRef(auxRef)
+          .endCell();
+      };
+
+      // Case (i): illiquid (available = 200M < 500M) -> must revert ERR_INSUFFICIENT_LIQUIDITY.
+      const illiquidPool = await deployPool(bc, deployer, buildWithQuarantine(800_000_000n));
+      const bad = await illiquidPool.sendReconcileQuarantine(
+        guardian.getSender(),
+        50_000_000n,
+        90n,
+        targetOpId,
+        aliceHash,
+        false
+      );
+      expect(
+        exitCodeOf(
+          findTx(bad.transactions, illiquidPool.address, Opcodes.POOL_RECONCILE_QUARANTINE)!
+        )
+      ).toBe(ErrorCodes.ERR_INSUFFICIENT_LIQUIDITY);
+      const stBad = await illiquidPool.getPoolState();
+      expect(stBad.sTotal).toBe(1_000_000_000n);
+      expect(stBad.sShares).toBe(1_000_000_000n);
+      expect((await illiquidPool.getEscrowCounts()).quarantine).toBe(1);
+
+      // Case (ii): liquid (available = 800M >= 500M) -> symmetrically unwinds both sTotal and sShares.
+      const liquidPool = await deployPool(bc, deployer, buildWithQuarantine(200_000_000n));
+      const ok = await liquidPool.sendReconcileQuarantine(
+        guardian.getSender(),
+        50_000_000n,
+        91n,
+        targetOpId,
+        aliceHash,
+        false
+      );
+      expect(
+        exitCodeOf(
+          findTx(ok.transactions, liquidPool.address, Opcodes.POOL_RECONCILE_QUARANTINE)!
+        )
+      ).toBe(0);
+      const stOk = await liquidPool.getPoolState();
+      expect(stOk.sTotal).toBe(500_000_000n);
+      expect(stOk.sShares).toBe(500_000_000n);
+      expect((await liquidPool.getRefundBalances(aliceHash)).refundL).toBe(0n);
+      expect((await liquidPool.getEscrowCounts()).quarantine).toBe(0);
     });
   });
 });

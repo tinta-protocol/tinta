@@ -146,11 +146,16 @@ pub fn is_usdt_quoted_symbol(symbol: &str) -> bool {
     symbol.trim().to_ascii_uppercase().ends_with("USDT")
 }
 
-/// Returns true when `symbol` is an inverted USDT pair such as `USDCUSDT`
-/// that must be inverted to obtain USDT/USD (but not `USDTUSDC`).
+/// Stablecoin bases accepted for inverted `*USDT` pairs (e.g. `USDCUSDT`).
+const INVERTED_USDT_STABLE_BASES: &[&str] = &["USDC", "FDUSD", "TUSD", "DAI", "USDP"];
+
+/// Returns true when `symbol` is an allowlisted stablecoin-quoted inverted
+/// USDT pair (e.g. `USDCUSDT`, `FDUSDUSDT`, `TUSDUSDT`, `DAIUSDT`,
+/// `USDPUSDT`) that must be inverted to obtain USDT/USD.
 pub fn is_inverted_usdt_symbol(symbol: &str) -> bool {
     let s = symbol.trim().to_ascii_uppercase();
-    s.ends_with("USDT") && !s.starts_with("USDT")
+    s.strip_suffix("USDT")
+        .is_some_and(|base| INVERTED_USDT_STABLE_BASES.contains(&base))
 }
 
 /// Returns true when `inst_id` is a USDT-quoted OKX instrument (ends `-USDT`).
@@ -2837,6 +2842,14 @@ mod tests {
     fn usdt_symbol_helpers_classify_inversion_and_quote_currency() {
         assert!(is_inverted_usdt_symbol("USDCUSDT"));
         assert!(is_inverted_usdt_symbol("  usdcusdt "));
+        assert!(is_inverted_usdt_symbol("FDUSDUSDT"));
+        assert!(is_inverted_usdt_symbol("TUSDUSDT"));
+        assert!(is_inverted_usdt_symbol("DAIUSDT"));
+        assert!(is_inverted_usdt_symbol("USDPUSDT"));
+        assert!(!is_inverted_usdt_symbol("TONUSDT"));
+        assert!(!is_inverted_usdt_symbol("BTCUSDT"));
+        assert!(!is_inverted_usdt_symbol("XXXUSDT"));
+        assert!(!is_inverted_usdt_symbol("USDT"));
         assert!(!is_inverted_usdt_symbol("USDTUSDC"));
         assert!(!is_inverted_usdt_symbol("USDTUSD"));
         assert!(!is_inverted_usdt_symbol("TONUSD"));

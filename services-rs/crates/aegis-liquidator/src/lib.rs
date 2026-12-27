@@ -66,11 +66,11 @@ pub const MAX_LOCAL_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MIN_LIQUIDATOR_FORWARD_TON_NANO: u128 = 200_000_000;
 /// Default `LIQUIDATOR_FORWARD_TON_AMOUNT_TON` (0.25 TON).
 pub const DEFAULT_LIQUIDATOR_FORWARD_TON_NANO: u128 = 250_000_000;
-/// On-chain `MIN_OP_GAS_CLAIM` (0.09 TON) + 0.03 TON margin for
+/// On-chain `MIN_OP_GAS_CLAIM` (0.12 TON) + 0.03 TON margin for
 /// `OP_POOL_CLAIM_REFUND` message value.
 pub const MIN_REFUND_CLAIM_VALUE_NANO: u128 = MIN_OP_GAS_CLAIM + 30_000_000;
-/// Default direct refund-claim message value (0.12 TON).
-pub const DEFAULT_REFUND_CLAIM_VALUE_NANO: u128 = 120_000_000;
+/// Default direct refund-claim message value (0.15 TON).
+pub const DEFAULT_REFUND_CLAIM_VALUE_NANO: u128 = 150_000_000;
 /// Extra wallet TON fee margin reserved for external-in message fees.
 pub const LIQUIDATOR_WALLET_FEE_MARGIN_NANO: u128 = 50_000_000;
 /// Per-pool refund sweep cooldown after an attempt (seconds).
@@ -6049,8 +6049,8 @@ mod tests {
     async fn m3_refund_claim_value_floor_and_signer_json_include_value_nano() {
         assert!(validate_refund_claim_value_nano(MIN_REFUND_CLAIM_VALUE_NANO - 1).is_err());
         assert!(validate_refund_claim_value_nano(MIN_REFUND_CLAIM_VALUE_NANO).is_ok());
-        assert_eq!(MIN_REFUND_CLAIM_VALUE_NANO, 120_000_000);
-        assert_eq!(DEFAULT_REFUND_CLAIM_VALUE_NANO, 120_000_000);
+        assert_eq!(MIN_REFUND_CLAIM_VALUE_NANO, 150_000_000);
+        assert_eq!(DEFAULT_REFUND_CLAIM_VALUE_NANO, 150_000_000);
 
         let transport = Arc::new(RefundSweepTransport::new(0, 0, Some(1_000_000_000)));
         let signer = Arc::new(RefundRecordingSigner {
@@ -6106,7 +6106,7 @@ mod tests {
             let payload: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&stdin_path).unwrap()).unwrap();
             assert_eq!(payload["action"], "OP_POOL_CLAIM_REFUND");
-            assert_eq!(payload["valueNano"], "120000000");
+            assert_eq!(payload["valueNano"], "150000000");
             let mut bad = req;
             bad.value_nano = MIN_REFUND_CLAIM_VALUE_NANO - 1;
             let err = signer.sign_claim_refund(&bad).await.unwrap_err();
@@ -6182,11 +6182,11 @@ mod tests {
         let pool = TonAddress::new(0, [0x11; 32]);
         let jw = TonAddress::new(0, [0x61; 32]);
         let wallet = TonAddress::new(0, [0x51; 32]);
-        // Required = min reserve 0.50 + 2 * refund value 0.12 + fee margin 0.05 = 0.79 TON.
+        // Required = min reserve 0.50 + 2 * refund value 0.15 + fee margin 0.05 = 0.85 TON.
         let two_sided_required = 500_000_000u128
             + 2 * DEFAULT_REFUND_CLAIM_VALUE_NANO
             + LIQUIDATOR_WALLET_FEE_MARGIN_NANO;
-        assert_eq!(two_sided_required, 790_000_000);
+        assert_eq!(two_sided_required, 850_000_000);
         let transport = Arc::new(RefundSweepTransport::new(
             2_000,
             500,
@@ -6209,7 +6209,7 @@ mod tests {
         .unwrap()
         .with_min_gas_reserve_nano(500_000_000)
         .with_refund_sweep_policy(10, 100);
-        // 0.70 TON covered the old single-claim budget (0.67 TON) but must
+        // 0.70 TON covers the single-claim budget (0.70 TON) but must
         // NOT allow broadcasting two claims that would breach the reserve.
         *transport.balance.lock().unwrap() = Some(700_000_000);
         assert_eq!(broadcaster.sweep_refunds(3_000).await.unwrap(), 0);
