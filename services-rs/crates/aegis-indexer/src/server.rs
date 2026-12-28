@@ -27,11 +27,16 @@ use aegis_core::address::canonicalize_basechain;
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::kyt::{KytFailMode, KytGateway};
 use aegis_core::oracle::sources::system_now_sec;
+use aegis_core::ton::rpc::TonTransportTelemetry;
 use aegis_ohlcv::Timeframe;
 
 use crate::ohlcv::OhlcvRuntime;
 use crate::state::{
     IndexerState, MarketHistoryPoint, OracleProofTelemetry, UserPositionRecord,
+};
+use crate::ton_gateway::{
+    CacheMetricsSnapshot, GatewayError, GatewayErrorKind, TonReadGateway, WalletMasterQuery,
+    MARKET_ACTIVITY_DEFAULT_LIMIT, MARKET_ACTIVITY_FETCH_LIMIT,
 };
 
 pub const CSP_HEADER: &str =
@@ -209,7 +214,11 @@ impl RateLimiter {
     }
 
     pub fn bucket_count(&self) -> usize {
-        self.inner.lock().unwrap().buckets.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buckets
+            .len()
     }
 
     pub fn allow(&self, ip: IpAddr, now_secs: f64) -> RateLimitDecision {
@@ -220,7 +229,7 @@ impl RateLimiter {
                 remaining: 0,
             };
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let stale_after = (self.burst / self.rate_per_sec).max(60.0) * 2.0;
         // R-H2: prune idle buckets periodically instead of running an O(N)
         // retain() scan on every request.
@@ -235,32 +244,26 @@ impl RateLimiter {
             inner.allow_since_sweep = 0;
             inner.last_sweep_secs = now_secs;
         }
-        if !inner.buckets.contains_key(&ip) {
-            if inner.buckets.len() >= self.max_ips {
-                // Evict the least recently seen IP before inserting.
-                if let Some(oldest_ip) = inner
-                    .buckets
-                    .iter()
-                    .min_by(|a, b| {
-                        a.1.last_seen
-                            .partial_cmp(&b.1.last_seen)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(k, _)| *k)
-                {
-                    inner.buckets.remove(&oldest_ip);
-                }
+        if !inner.buckets.contains_key(&ip) && inner.buckets.len() >= self.max_ips {
+            // Evict the least recently seen IP before inserting.
+            if let Some(oldest_ip) = inner
+                .buckets
+                .iter()
+                .min_by(|a, b| {
+                    a.1.last_seen
+                        .partial_cmp(&b.1.last_seen)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(k, _)| *k)
+            {
+                inner.buckets.remove(&oldest_ip);
             }
-            inner.buckets.insert(
-                ip,
-                Bucket {
-                    tokens: self.burst,
-                    last_refill: now_secs,
-                    last_seen: now_secs,
-                },
-            );
         }
-        let bucket = inner.buckets.get_mut(&ip).expect("bucket inserted");
+        let bucket = inner.buckets.entry(ip).or_insert(Bucket {
+            tokens: self.burst,
+            last_refill: now_secs,
+            last_seen: now_secs,
+        });
         let elapsed = (now_secs - bucket.last_refill).max(0.0);
         bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
         bucket.last_refill = now_secs;
@@ -348,6 +351,8 @@ pub struct IndexerServerState {
     pub epoch_max_age_sec: u64,
     pub require_fresh_oracle: bool,
     pub ohlcv: Option<Arc<OhlcvRuntime>>,
+    pub ton_telemetry: Option<Arc<TonTransportTelemetry>>,
+    pub ton_gateway: Option<Arc<TonReadGateway>>,
 }
 
 impl IndexerServerState {
@@ -378,6 +383,8 @@ impl IndexerServerState {
             epoch_max_age_sec: 120,
             require_fresh_oracle: false,
             ohlcv: None,
+            ton_telemetry: None,
+            ton_gateway: None,
         }
     }
 
@@ -424,6 +431,24 @@ impl IndexerServerState {
     /// Attaches the OHLCV runtime used by `/api/v1/ohlcv/:market_id`.
     pub fn with_ohlcv(mut self, ohlcv: impl Into<Option<Arc<OhlcvRuntime>>>) -> Self {
         self.ohlcv = ohlcv.into();
+        self
+    }
+
+    /// Attaches shared TON RPC transport telemetry for `/health` and `/metrics`.
+    pub fn with_ton_telemetry(
+        mut self,
+        telemetry: impl Into<Option<Arc<TonTransportTelemetry>>>,
+    ) -> Self {
+        self.ton_telemetry = telemetry.into();
+        self
+    }
+
+    /// Attaches the cached singleflight TON read-only gateway.
+    pub fn with_ton_gateway(
+        mut self,
+        gateway: impl Into<Option<Arc<TonReadGateway>>>,
+    ) -> Self {
+        self.ton_gateway = gateway.into();
         self
     }
 }
@@ -789,6 +814,10 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
     let kyt_gates_readiness = kyt_enabled && kyt_fail_closed && !kyt_ready;
     let oracle_gates_readiness = app.require_fresh_oracle && !oracle_fresh;
     let ready = base_ready && !kyt_gates_readiness && !oracle_gates_readiness;
+    let ton_transport_snapshot = app
+        .ton_telemetry
+        .as_ref()
+        .map(|telemetry| telemetry.snapshot());
 
     let mut degraded_reasons: Vec<&str> = Vec::new();
     if !app.ready.load(Ordering::SeqCst) {
@@ -807,6 +836,16 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
             "oracle_stale"
         });
     }
+    if let Some(snap) = &ton_transport_snapshot {
+        if snap.source == "adnl"
+            && snap
+                .lite_pool
+                .as_ref()
+                .is_some_and(|pool| pool.healthy_nodes == 0)
+        {
+            degraded_reasons.push("ton_adnl_no_healthy_nodes");
+        }
+    }
     let degraded = !degraded_reasons.is_empty();
     // API-H-01: readiness endpoint returns 503 until a tick completes (and
     // while required KYT/oracle readiness gates fail) so Docker/LB readiness
@@ -816,28 +855,33 @@ async fn health_handler(State(app): State<Arc<IndexerServerState>>) -> Response 
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    json_response(
-        status,
-        json!({
-            "status": if ready { "ok" } else { "degraded" },
-            "ready": ready,
-            "degraded": degraded,
-            "degradedReasons": degraded_reasons,
-            "oracleFresh": oracle_fresh,
-            "oracleAgeSec": oracle_age_sec,
-            "ticksCompleted": ticks_completed,
-            "uptimeSec": app.metrics.uptime_sec(),
-            "pqTlsRecommended": "X25519MLKEM768",
-            "marketsCount": markets_count,
-            "epochId": epoch_id,
-            "epochTs": epoch_ts,
-            "epochRootHex": epoch_root_hex,
-            "kytEnabled": kyt_enabled,
-            "kytProvider": app.kyt.provider_name(),
-            "kytDenylistEntries": app.kyt.denylist_entry_count(),
-            "kytReady": kyt_ready
-        }),
-    )
+    let mut payload = json!({
+        "status": if ready { "ok" } else { "degraded" },
+        "ready": ready,
+        "degraded": degraded,
+        "degradedReasons": degraded_reasons,
+        "oracleFresh": oracle_fresh,
+        "oracleAgeSec": oracle_age_sec,
+        "ticksCompleted": ticks_completed,
+        "uptimeSec": app.metrics.uptime_sec(),
+        "pqTlsRecommended": "X25519MLKEM768",
+        "marketsCount": markets_count,
+        "epochId": epoch_id,
+        "epochTs": epoch_ts,
+        "epochRootHex": epoch_root_hex,
+        "kytEnabled": kyt_enabled,
+        "kytProvider": app.kyt.provider_name(),
+        "kytDenylistEntries": app.kyt.denylist_entry_count(),
+        "kytReady": kyt_ready
+    });
+    if let Some(snap) = &ton_transport_snapshot {
+        if let Some(obj) = payload.as_object_mut() {
+            if let Ok(value) = serde_json::to_value(snap) {
+                obj.insert("tonTransport".to_string(), value);
+            }
+        }
+    }
+    json_response(status, payload)
 }
 
 async fn livez_handler() -> Response {
@@ -850,7 +894,7 @@ async fn metrics_handler(State(app): State<Arc<IndexerServerState>>) -> Response
         let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         (state.markets.len(), state.epoch_id.parse::<u64>().unwrap_or(0))
     };
-    let body = format!(
+    let mut body = format!(
         "# HELP aegis_indexer_requests_total Total HTTP requests handled\n\
          # TYPE aegis_indexer_requests_total counter\n\
          aegis_indexer_requests_total {}\n\
@@ -876,6 +920,95 @@ async fn metrics_handler(State(app): State<Arc<IndexerServerState>>) -> Response
         markets_count,
         epoch_id,
     );
+    if let Some(telemetry) = &app.ton_telemetry {
+        let snap = telemetry.snapshot();
+        body.push_str(&format!(
+            "# HELP aegis_indexer_ton_transport_adnl_ok_total Total successful ADNL TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_adnl_ok_total counter\n\
+             aegis_indexer_ton_transport_adnl_ok_total {}\n\
+             # HELP aegis_indexer_ton_transport_adnl_err_total Total failed ADNL TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_adnl_err_total counter\n\
+             aegis_indexer_ton_transport_adnl_err_total {}\n\
+             # HELP aegis_indexer_ton_transport_http_fallback_ok_total Total successful HTTP fallback TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_http_fallback_ok_total counter\n\
+             aegis_indexer_ton_transport_http_fallback_ok_total {}\n\
+             # HELP aegis_indexer_ton_transport_http_fallback_err_total Total failed HTTP fallback TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_http_fallback_err_total counter\n\
+             aegis_indexer_ton_transport_http_fallback_err_total {}\n\
+             # HELP aegis_indexer_ton_transport_http_primary_ok_total Total successful primary HTTP TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_http_primary_ok_total counter\n\
+             aegis_indexer_ton_transport_http_primary_ok_total {}\n\
+             # HELP aegis_indexer_ton_transport_http_primary_err_total Total failed primary HTTP TON RPC calls\n\
+             # TYPE aegis_indexer_ton_transport_http_primary_err_total counter\n\
+             aegis_indexer_ton_transport_http_primary_err_total {}\n",
+            snap.adnl_ok,
+            snap.adnl_err,
+            snap.http_fallback_ok,
+            snap.http_fallback_err,
+            snap.http_primary_ok,
+            snap.http_primary_err,
+        ));
+        if let Some(pool) = snap.lite_pool {
+            body.push_str(&format!(
+                "# HELP aegis_indexer_ton_adnl_nodes_configured Configured ADNL liteserver nodes\n\
+                 # TYPE aegis_indexer_ton_adnl_nodes_configured gauge\n\
+                 aegis_indexer_ton_adnl_nodes_configured {}\n\
+                 # HELP aegis_indexer_ton_adnl_nodes_connected Connected ADNL liteserver nodes\n\
+                 # TYPE aegis_indexer_ton_adnl_nodes_connected gauge\n\
+                 aegis_indexer_ton_adnl_nodes_connected {}\n\
+                 # HELP aegis_indexer_ton_adnl_nodes_healthy Healthy ADNL liteserver nodes\n\
+                 # TYPE aegis_indexer_ton_adnl_nodes_healthy gauge\n\
+                 aegis_indexer_ton_adnl_nodes_healthy {}\n\
+                 # HELP aegis_indexer_ton_adnl_nodes_cooldown Cooldown ADNL liteserver nodes\n\
+                 # TYPE aegis_indexer_ton_adnl_nodes_cooldown gauge\n\
+                 aegis_indexer_ton_adnl_nodes_cooldown {}\n",
+                pool.total_nodes,
+                pool.connected_nodes,
+                pool.healthy_nodes,
+                pool.cooldown_nodes,
+            ));
+        }
+    }
+    if let Some(gateway) = &app.ton_gateway {
+        let snap = gateway.metrics_snapshot();
+        // Static compile-time cache labels only; never attacker-controlled.
+        let per_cache = [
+            ("pq_state", snap.pq_state),
+            ("wallet_balances", snap.wallet_balances),
+            ("jetton_wallet_addr", snap.jetton_wallet_addr),
+            ("market_activity", snap.market_activity),
+        ];
+        let metric_families: [(&str, &str, fn(&CacheMetricsSnapshot) -> u64); 4] = [
+            ("cache_hits", "Total TON gateway cache hits", |m| m.cache_hits),
+            (
+                "cache_misses",
+                "Total TON gateway cache misses",
+                |m| m.cache_misses,
+            ),
+            (
+                "coalesced_waits",
+                "Total TON gateway singleflight coalesced waits",
+                |m| m.coalesced_waits,
+            ),
+            (
+                "upstream_errors",
+                "Total TON gateway upstream errors",
+                |m| m.upstream_errors,
+            ),
+        ];
+        for (metric, help, value_of) in metric_families {
+            body.push_str(&format!(
+                "# HELP aegis_indexer_ton_gateway_{metric}_total {help}\n\
+                 # TYPE aegis_indexer_ton_gateway_{metric}_total counter\n"
+            ));
+            for (cache, metrics) in &per_cache {
+                body.push_str(&format!(
+                    "aegis_indexer_ton_gateway_{metric}_total{{cache=\"{cache}\"}} {}\n",
+                    value_of(metrics)
+                ));
+            }
+        }
+    }
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1790,6 +1923,184 @@ async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request)
     resp
 }
 
+fn gateway_error_response(err: GatewayError) -> Response {
+    match err.kind() {
+        GatewayErrorKind::BadRequest => error_json(StatusCode::BAD_REQUEST, err.message()),
+        GatewayErrorKind::NotFound => error_json(StatusCode::NOT_FOUND, err.message()),
+        GatewayErrorKind::Upstream => error_json(StatusCode::BAD_GATEWAY, "ton_upstream_error"),
+        GatewayErrorKind::Overloaded => {
+            error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_overloaded")
+        }
+    }
+}
+
+fn parse_pq_state_query(raw_query: &str) -> Result<bool, &'static str> {
+    if raw_query.is_empty() {
+        return Ok(false);
+    }
+    let mut fresh = false;
+    let mut seen_fresh = false;
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key).ok_or("invalid_query")?;
+        if key != "fresh" || seen_fresh {
+            return Err("invalid_query");
+        }
+        seen_fresh = true;
+        let value = decode_query_component(raw_value).ok_or("invalid_fresh")?;
+        fresh = match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => return Err("invalid_fresh"),
+        };
+    }
+    Ok(fresh)
+}
+
+fn parse_wallet_balances_query(raw_query: &str) -> Result<WalletMasterQuery, &'static str> {
+    let mut query = WalletMasterQuery::default();
+    if raw_query.is_empty() {
+        return Ok(query);
+    }
+    let mut seen_keys: Vec<String> = Vec::new();
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key).ok_or("invalid_query")?;
+        if !matches!(
+            key.as_str(),
+            "usdtMaster" | "tstonMaster" | "stonMaster" | "fresh"
+        ) {
+            return Err("invalid_query");
+        }
+        if seen_keys.iter().any(|existing| existing == &key) {
+            return Err("invalid_query");
+        }
+        seen_keys.push(key.clone());
+        if key == "fresh" {
+            let value = decode_query_component(raw_value).ok_or("invalid_fresh")?;
+            query.fresh = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err("invalid_fresh"),
+            };
+            continue;
+        }
+        let value = decode_query_component(raw_value).ok_or("invalid_query")?;
+        let trimmed = value.trim();
+        let opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        match key.as_str() {
+            "usdtMaster" => query.usdt_master = opt,
+            "tstonMaster" => query.tston_master = opt,
+            "stonMaster" => query.ston_master = opt,
+            _ => return Err("invalid_query"),
+        }
+    }
+    Ok(query)
+}
+
+fn parse_market_activity_query(raw_query: &str) -> Result<usize, &'static str> {
+    if raw_query.is_empty() {
+        return Ok(MARKET_ACTIVITY_DEFAULT_LIMIT);
+    }
+    let mut seen_limit = false;
+    let mut limit = MARKET_ACTIVITY_DEFAULT_LIMIT;
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key).ok_or("invalid_query")?;
+        if key != "limit" || seen_limit {
+            return Err("invalid_query");
+        }
+        seen_limit = true;
+        let value = decode_query_component(raw_value).ok_or("invalid_limit")?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid_limit");
+        }
+        let parsed = trimmed.parse::<usize>().map_err(|_| "invalid_limit")?;
+        if !(1..=MARKET_ACTIVITY_FETCH_LIMIT).contains(&parsed) {
+            return Err("invalid_limit");
+        }
+        limit = parsed;
+    }
+    Ok(limit)
+}
+
+async fn ton_pq_state_handler(
+    State(app): State<Arc<IndexerServerState>>,
+    req: Request,
+) -> Response {
+    let address = match decode_path_param(req.uri(), "/api/v1/ton/pq-state/", "") {
+        Some(address) => address,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_address"),
+    };
+    let fresh = match parse_pq_state_query(req.uri().query().unwrap_or("")) {
+        Ok(v) => v,
+        Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
+    };
+    let Some(gateway) = app.ton_gateway.as_ref() else {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
+    };
+    match gateway.get_pq_state(&address, fresh).await {
+        Ok(payload) => json_response(StatusCode::OK, payload),
+        Err(err) => gateway_error_response(err),
+    }
+}
+
+async fn wallet_balances_handler(
+    State(app): State<Arc<IndexerServerState>>,
+    req: Request,
+) -> Response {
+    let address = match decode_path_param(req.uri(), "/api/v1/wallet/", "/balances") {
+        Some(address) => address,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_address"),
+    };
+    let query_masters = match parse_wallet_balances_query(req.uri().query().unwrap_or("")) {
+        Ok(q) => q,
+        Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
+    };
+    let Some(gateway) = app.ton_gateway.as_ref() else {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
+    };
+    match gateway.get_wallet_balances(&address, query_masters).await {
+        Ok(payload) => json_response(StatusCode::OK, payload),
+        Err(err) => gateway_error_response(err),
+    }
+}
+
+async fn market_activity_handler(
+    State(app): State<Arc<IndexerServerState>>,
+    req: Request,
+) -> Response {
+    let raw_id = match decode_path_param(req.uri(), "/api/v1/markets/", "/activity") {
+        Some(id) => id,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let market_id = match parse_market_id(&raw_id) {
+        Some(v) => v,
+        None => return error_json(StatusCode::BAD_REQUEST, "invalid_market_id"),
+    };
+    let limit = match parse_market_activity_query(req.uri().query().unwrap_or("")) {
+        Ok(l) => l,
+        Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
+    };
+    let Some(gateway) = app.ton_gateway.as_ref() else {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
+    };
+    match gateway.get_market_activity(market_id, limit).await {
+        Ok(payload) => json_response(StatusCode::OK, payload),
+        Err(err) => gateway_error_response(err),
+    }
+}
+
 async fn not_found_handler() -> Response {
     error_json(StatusCode::NOT_FOUND, "not_found")
 }
@@ -1804,10 +2115,13 @@ pub fn build_router(state: Arc<IndexerServerState>) -> Router {
         .route("/api/v1/markets/:id", get(market_handler))
         .route("/api/v1/markets/:id/positions", get(market_positions_handler))
         .route("/api/v1/markets/:id/history", get(market_history_handler))
+        .route("/api/v1/markets/:id/activity", get(market_activity_handler))
         .route("/api/v1/positions/:owner", get(position_handler))
         .route("/api/v1/oracle/proof/:marketId", get(oracle_proof_handler))
         .route("/api/v1/kyt/screen/:address", get(kyt_screen_handler))
         .route("/api/v1/ohlcv/:market_id", get(ohlcv_handler))
+        .route("/api/v1/ton/pq-state/:address", get(ton_pq_state_handler))
+        .route("/api/v1/wallet/:address/balances", get(wallet_balances_handler))
         .fallback(not_found_handler)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1822,7 +2136,10 @@ mod tests {
     use super::*;
     use crate::state::{create_default_indexer_state, UserAccountRecord};
     use aegis_ohlcv::{pool_by_market_id, DecodedSwap, IngestOutcome, OhlcvAggregator};
-    use crate::ohlcv::{OhlcvRuntime, OhlcvRuntimeConfig, TONCENTER_BASE_URL};
+    use crate::ohlcv::{
+        OhlcvRuntime, OhlcvRuntimeConfig, OhlcvSyncSource, TONCENTER_BASE_URL,
+        DEFAULT_ADNL_MAX_CONNECTIONS, DEFAULT_ADNL_TIMEOUT_MS,
+    };
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
@@ -2253,6 +2570,8 @@ mod tests {
             epoch_max_age_sec: state.epoch_max_age_sec,
             require_fresh_oracle: state.require_fresh_oracle,
             ohlcv: state.ohlcv.clone(),
+            ton_telemetry: state.ton_telemetry.clone(),
+            ton_gateway: state.ton_gateway.clone(),
         });
         (build_router(new_state.clone()), new_state)
     }
@@ -4439,6 +4758,10 @@ mod tests {
             seed_history: false,
             toncenter_base_url: TONCENTER_BASE_URL.to_string(),
             toncenter_api_key: None,
+            sync_source: OhlcvSyncSource::Adnl,
+            liteserver_config_path: None,
+            adnl_max_connections: DEFAULT_ADNL_MAX_CONNECTIONS,
+            adnl_timeout_ms: DEFAULT_ADNL_TIMEOUT_MS,
         }))
     }
 
@@ -4804,5 +5127,641 @@ mod tests {
                 serde_json::from_str(&body_string(resp).await).unwrap();
             assert_eq!(body, serde_json::json!({"error": "invalid_query"}), "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_surface_ton_telemetry_when_attached_and_omit_when_none() {
+        use aegis_core::ton::lite::{GlobalConfig, LiteClientPool, LiteClientPoolConfig, TonNetwork};
+        use aegis_core::ton::rpc::{TonRpcSource, TransportEndpointKind};
+
+        let make_router = |telemetry: Option<Arc<TonTransportTelemetry>>| {
+            let shared = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+            let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+            let limiter = Arc::new(RateLimiter::new(100.0, 100.0, 100).unwrap());
+            let app_state = Arc::new(
+                IndexerServerState::new(shared, cors, limiter, true, 1, MAX_URL_LENGTH)
+                    .with_kyt(ready_kyt_gateway())
+                    .with_ton_telemetry(telemetry),
+            );
+            build_router(app_state)
+        };
+
+        // Omitted cleanly when None.
+        let app_none = make_router(None);
+        let (status, health_none) = get_json(&app_none, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(health_none.get("tonTransport").is_none());
+        let metrics_none = body_string(send_test_request(&app_none, Method::GET, "/metrics", &[]).await).await;
+        assert!(!metrics_none.contains("aegis_indexer_ton_transport_"));
+        assert!(!metrics_none.contains("aegis_indexer_ton_adnl_nodes_"));
+
+        // HTTP-only telemetry (no lite_pool): exports counters, omits pool gauges.
+        let http_tel = Arc::new(TonTransportTelemetry::new(
+            TonRpcSource::Http,
+            TonNetwork::Testnet,
+            None,
+        ));
+        http_tel.record_success(TransportEndpointKind::Http, false);
+        http_tel.record_success(TransportEndpointKind::Http, false);
+        http_tel.record_error(TransportEndpointKind::Http, false);
+        http_tel.record_success(TransportEndpointKind::Http, true);
+        http_tel.record_error(TransportEndpointKind::Http, true);
+        let app_http = make_router(Some(http_tel));
+        let (status, health_http) = get_json(&app_http, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health_http["tonTransport"]["source"], "http");
+        assert_eq!(health_http["tonTransport"]["network"], "testnet");
+        assert_eq!(health_http["tonTransport"]["http_primary_ok"], 2);
+        assert_eq!(health_http["tonTransport"]["http_primary_err"], 1);
+        assert_eq!(health_http["tonTransport"]["http_fallback_ok"], 1);
+        assert_eq!(health_http["tonTransport"]["http_fallback_err"], 1);
+        assert!(health_http["tonTransport"]["lite_pool"].is_null());
+        let metrics_http = body_string(send_test_request(&app_http, Method::GET, "/metrics", &[]).await).await;
+        for line in [
+            "aegis_indexer_ton_transport_adnl_ok_total 0",
+            "aegis_indexer_ton_transport_adnl_err_total 0",
+            "aegis_indexer_ton_transport_http_fallback_ok_total 1",
+            "aegis_indexer_ton_transport_http_fallback_err_total 1",
+            "aegis_indexer_ton_transport_http_primary_ok_total 2",
+            "aegis_indexer_ton_transport_http_primary_err_total 1",
+        ] {
+            assert!(metrics_http.contains(line), "missing {line:?} in:\n{metrics_http}");
+        }
+        assert!(!metrics_http.contains("aegis_indexer_ton_adnl_nodes_"));
+
+        // Tandem telemetry with LiteClientPool: exports counters and pool gauges.
+        let pool = Arc::new(
+            LiteClientPool::new(
+                GlobalConfig::default_mainnet(),
+                LiteClientPoolConfig::default(),
+            )
+            .unwrap(),
+        );
+        let tandem_tel = Arc::new(TonTransportTelemetry::new(
+            TonRpcSource::AdnlWithHttpFallback,
+            TonNetwork::Mainnet,
+            Some(pool.clone()),
+        ));
+        tandem_tel.record_success(TransportEndpointKind::Adnl, false);
+        tandem_tel.record_success(TransportEndpointKind::Adnl, false);
+        tandem_tel.record_success(TransportEndpointKind::Adnl, false);
+        tandem_tel.record_error(TransportEndpointKind::Adnl, false);
+        let app_tandem = make_router(Some(tandem_tel));
+        let (status, health_tandem) = get_json(&app_tandem, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health_tandem["tonTransport"]["source"], "adnl_with_http_fallback");
+        assert_eq!(health_tandem["tonTransport"]["network"], "mainnet");
+        assert_eq!(health_tandem["tonTransport"]["adnl_ok"], 3);
+        assert_eq!(health_tandem["tonTransport"]["adnl_err"], 1);
+        assert_eq!(health_tandem["tonTransport"]["lite_pool"]["total_nodes"], 18);
+        let metrics_tandem = body_string(send_test_request(&app_tandem, Method::GET, "/metrics", &[]).await).await;
+        for line in [
+            "aegis_indexer_ton_transport_adnl_ok_total 3",
+            "aegis_indexer_ton_transport_adnl_err_total 1",
+            "aegis_indexer_ton_adnl_nodes_configured 18",
+            "aegis_indexer_ton_adnl_nodes_connected 0",
+            "aegis_indexer_ton_adnl_nodes_healthy 18",
+            "aegis_indexer_ton_adnl_nodes_cooldown 0",
+        ] {
+            assert!(metrics_tandem.contains(line), "missing {line:?} in:\n{metrics_tandem}");
+        }
+        assert!(
+            !metrics_tandem.contains("aegis_indexer_ton_adnl_nodes_total"),
+            "ADNL node gauge must not use a _total suffix:\n{metrics_tandem}"
+        );
+        pool.close_all();
+    }
+
+    struct GatewayRouterMock {
+        pq_result: std::sync::Mutex<CoreResult<aegis_core::ton::stack::GetMethodResult>>,
+        balance_result: std::sync::Mutex<CoreResult<Option<u128>>>,
+        txs_result: std::sync::Mutex<CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl aegis_core::ton::rpc::TonRpcTransport for GatewayRouterMock {
+        async fn run_get_method(
+            &self,
+            _address: &aegis_core::address::TonAddress,
+            method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            match method {
+                "getPqState" => self.pq_result.lock().unwrap().clone(),
+                _ => Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: -13,
+                    stack: Vec::new(),
+                    gas_used: None,
+                }),
+            }
+        }
+        async fn send_boc(
+            &self,
+            _boc: &[u8],
+        ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Err(CoreError::RpcTransport("read-only".to_string()))
+        }
+        async fn get_address_balance(
+            &self,
+            _address: &aegis_core::address::TonAddress,
+        ) -> CoreResult<Option<u128>> {
+            self.balance_result.lock().unwrap().clone()
+        }
+        async fn get_latest_transactions(
+            &self,
+            _address: &aegis_core::address::TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.txs_result.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn ton_gateway_routes_and_metrics_integrate_with_router() {
+        use aegis_core::address::TonAddress;
+        use aegis_core::ton::lite::TonNetwork;
+        use aegis_core::ton::stack::{GetMethodResult, StackValue, TonInt};
+        use aegis_core::u256::U256;
+
+        let addr = TonAddress::new(0, [0x42; 32]).to_raw_string();
+        let pool = TonAddress::new(0, [0x12; 32]);
+
+        // 503 when gateway is absent.
+        let (app_none, _) = test_app(vec!["https://app.example.com"], 100.0, 100);
+        for uri in [
+            format!("/api/v1/ton/pq-state/{addr}"),
+            format!("/api/v1/wallet/{addr}/balances"),
+            "/api/v1/markets/0/activity".to_string(),
+        ] {
+            let resp = app_none
+                .clone()
+                .oneshot(HttpRequest::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "uri {uri}");
+            let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body["error"], "ton_gateway_unavailable");
+        }
+        let metrics_none = body_string(
+            app_none
+                .oneshot(HttpRequest::builder().uri("/metrics").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!metrics_none.contains("aegis_indexer_ton_gateway_"));
+
+        // Build router with mock gateway.
+        let mock = Arc::new(GatewayRouterMock {
+            pq_result: std::sync::Mutex::new(Ok(GetMethodResult {
+                exit_code: 0,
+                stack: vec![
+                    StackValue::Int(TonInt::from_u256(U256::from_u64(0x99))),
+                    StackValue::Int(TonInt::from_u256(U256::from_u64(0x88))),
+                    StackValue::int_u64(12),
+                    StackValue::int_i64(-239),
+                    StackValue::Int(TonInt::from_u256(U256::ZERO)),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                    StackValue::int_u64(0),
+                ],
+                gas_used: None,
+            })),
+            balance_result: std::sync::Mutex::new(Ok(Some(3_000_000_000))),
+            txs_result: std::sync::Mutex::new(Ok(Vec::new())),
+        });
+        let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+        let mut pools = std::collections::BTreeMap::new();
+        pools.insert(0u16, pool);
+        let gw = Arc::new(
+            TonReadGateway::new(mock.clone(), TonNetwork::Mainnet, state.clone())
+                .with_pool_addresses(pools),
+        );
+        let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+        let limiter = Arc::new(RateLimiter::new(100.0, 100.0, 100).unwrap());
+        let app_state = Arc::new(
+            IndexerServerState::new(state, cors, limiter, true, 1, MAX_URL_LENGTH)
+                .with_kyt(ready_kyt_gateway())
+                .with_ton_gateway(gw),
+        );
+        let app = build_router(app_state);
+
+        // 200 pq-state
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/ton/pq-state/{addr}?fresh=0"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["initialized"], true);
+
+        // 200 wallet balances (including ?fresh=1 alongside master params)
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/wallet/{addr}/balances"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["ton"], 3.0);
+        for uri in [
+            format!("/api/v1/wallet/{addr}/balances?fresh=1"),
+            format!(
+                "/api/v1/wallet/{addr}/balances?fresh=1&usdtMaster={}",
+                crate::ton_gateway::MAINNET_USDT_MASTER
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(HttpRequest::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri {uri}");
+        }
+        for (uri, expected_error) in [
+            (
+                format!("/api/v1/wallet/{addr}/balances?foo=bar"),
+                "invalid_query",
+            ),
+            (
+                format!("/api/v1/wallet/{addr}/balances?fresh=maybe"),
+                "invalid_fresh",
+            ),
+            (
+                format!("/api/v1/wallet/{addr}/balances?fresh=1&fresh=0"),
+                "invalid_query",
+            ),
+            (
+                format!("/api/v1/ton/pq-state/{addr}?foo=bar"),
+                "invalid_query",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(HttpRequest::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri {uri}");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body["error"], expected_error, "uri {uri}");
+        }
+
+        // 200 market activity
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/markets/0/activity?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 400 bad masterchain address & bad limit
+        let mc = format!("-1:{}", "00".repeat(32));
+        for uri in [
+            format!("/api/v1/ton/pq-state/{mc}"),
+            format!("/api/v1/wallet/{addr}/balances?usdtMaster={}", TonAddress::new(0, [0xfe; 32]).to_raw_string()),
+            "/api/v1/markets/0/activity?limit=129".to_string(),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(HttpRequest::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri {uri}");
+        }
+
+        // 404 unknown market activity
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/markets/99/activity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 502 redacted upstream error
+        *mock.pq_result.lock().unwrap() = Err(CoreError::RpcTransport("secret-api-key-leak".to_string()));
+        let err_addr = TonAddress::new(0, [0x43; 32]).to_raw_string();
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/ton/pq-state/{err_addr}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = body_string(resp).await;
+        assert!(body.contains("ton_upstream_error"));
+        assert!(!body.contains("secret-api-key-leak"));
+
+        // 502 on non-zero getPqState exit code (fail-closed, never 200).
+        *mock.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -13,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        let exit_addr = TonAddress::new(0, [0x44; 32]).to_raw_string();
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/ton/pq-state/{exit_addr}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "ton_upstream_error");
+
+        // /metrics exports one labeled family per gateway cache counter with
+        // no unlabeled aggregate duplicate samples.
+        let metrics = body_string(
+            app.oneshot(HttpRequest::builder().uri("/metrics").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        for metric in [
+            "cache_hits",
+            "cache_misses",
+            "coalesced_waits",
+            "upstream_errors",
+        ] {
+            let family = format!("aegis_indexer_ton_gateway_{metric}_total");
+            for header in [
+                format!("# HELP {family} "),
+                format!("# TYPE {family} counter"),
+            ] {
+                assert!(
+                    metrics.contains(&header),
+                    "missing {header:?} in:\n{metrics}"
+                );
+            }
+            let unlabeled = format!("{family} ");
+            assert!(
+                !metrics.lines().any(|line| line.starts_with(&unlabeled)),
+                "unlabeled aggregate duplicate {family} line emitted:\n{metrics}"
+            );
+        }
+        for cache in [
+            "pq_state",
+            "wallet_balances",
+            "jetton_wallet_addr",
+            "market_activity",
+        ] {
+            for metric in [
+                "cache_hits",
+                "cache_misses",
+                "coalesced_waits",
+                "upstream_errors",
+            ] {
+                let needle = format!(
+                    "aegis_indexer_ton_gateway_{metric}_total{{cache=\"{cache}\"}}"
+                );
+                assert!(metrics.contains(&needle), "missing {needle} in:\n{metrics}");
+            }
+        }
+        assert!(
+            !metrics.contains("aegis_indexer_ton_adnl_nodes_total"),
+            "ADNL node gauge must use the _configured name:\n{metrics}"
+        );
+    }
+
+    struct BlockingPqTransport {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl aegis_core::ton::rpc::TonRpcTransport for BlockingPqTransport {
+        async fn run_get_method(
+            &self,
+            _address: &aegis_core::address::TonAddress,
+            method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            if method == "getPqState" {
+                self.started.notify_one();
+                let permit = self
+                    .release
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::RpcTransport("release closed".to_string()))?;
+                permit.forget();
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        aegis_core::ton::stack::StackValue::Int(
+                            aegis_core::ton::stack::TonInt::from_u256(
+                                aegis_core::u256::U256::from_u64(0x99),
+                            ),
+                        ),
+                        aegis_core::ton::stack::StackValue::Int(
+                            aegis_core::ton::stack::TonInt::from_u256(
+                                aegis_core::u256::U256::from_u64(0x88),
+                            ),
+                        ),
+                        aegis_core::ton::stack::StackValue::int_u64(12),
+                        aegis_core::ton::stack::StackValue::int_i64(-239),
+                        aegis_core::ton::stack::StackValue::Int(
+                            aegis_core::ton::stack::TonInt::from_u256(aegis_core::u256::U256::ZERO),
+                        ),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                        aegis_core::ton::stack::StackValue::int_u64(0),
+                    ],
+                    gas_used: None,
+                })
+            } else {
+                Ok(aegis_core::ton::stack::GetMethodResult {
+                    exit_code: -13,
+                    stack: Vec::new(),
+                    gas_used: None,
+                })
+            }
+        }
+
+        async fn send_boc(
+            &self,
+            _boc: &[u8],
+        ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Err(CoreError::RpcTransport("read-only".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn ton_gateway_overload_route_returns_fast_503_and_recovers() {
+        use aegis_core::address::TonAddress;
+        use aegis_core::ton::lite::TonNetwork;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let transport = Arc::new(BlockingPqTransport {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+        let gw = Arc::new(TonReadGateway::with_test_limits(
+            transport,
+            TonNetwork::Mainnet,
+            state.clone(),
+            1,
+            4,
+        ));
+        let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+        let limiter = Arc::new(RateLimiter::new(100.0, 100.0, 100).unwrap());
+        let app_state = Arc::new(
+            IndexerServerState::new(state, cors, limiter, true, 1, MAX_URL_LENGTH)
+                .with_kyt(ready_kyt_gateway())
+                .with_ton_gateway(gw),
+        );
+        let app = build_router(app_state);
+        let addr1 = TonAddress::new(0, [0x51; 32]).to_raw_string();
+        let addr2 = TonAddress::new(0, [0x52; 32]).to_raw_string();
+        let addr3 = TonAddress::new(0, [0x53; 32]).to_raw_string();
+
+        let app1 = app.clone();
+        let first_uri = format!("/api/v1/ton/pq-state/{addr1}");
+        let first = tokio::spawn(async move {
+            app1.oneshot(
+                HttpRequest::builder()
+                    .uri(first_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        started.notified().await;
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/ton/pq-state/{addr2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "ton_gateway_overloaded");
+
+        // Release the saturating request; the semaphore recovers immediately.
+        release.add_permits(2);
+        let first_resp = first.await.unwrap();
+        assert_eq!(first_resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/v1/ton/pq-state/{addr3}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_reports_ton_adnl_no_healthy_nodes_only_for_adnl_source() {
+        use aegis_core::ton::lite::{
+            GlobalConfig, LiteClientPool, LiteClientPoolConfig, LiteServerEndpoint, TonNetwork,
+        };
+        use aegis_core::ton::rpc::TonRpcSource;
+        use std::net::Ipv4Addr;
+
+        let mut pool_cfg = LiteClientPoolConfig::default();
+        pool_cfg.mc_info_quorum = 1;
+        pool_cfg.max_failover_attempts = 1;
+        pool_cfg.connect_timeout_ms = 100;
+        pool_cfg.handshake_timeout_ms = 100;
+        pool_cfg.query_timeout_ms = 100;
+        let pubkey_vec = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode("n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=")
+                .unwrap()
+        };
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(&pubkey_vec);
+        let endpoint = LiteServerEndpoint {
+            ip: Ipv4Addr::new(127, 0, 0, 1),
+            port: 1,
+            pubkey,
+        };
+        let pool = Arc::new(
+            LiteClientPool::new(GlobalConfig::from_endpoints(vec![endpoint]), pool_cfg).unwrap(),
+        );
+        let _ = pool.get_masterchain_info().await;
+        assert_eq!(pool.health_snapshot().healthy_nodes, 0);
+
+        let make_router = |source: TonRpcSource| {
+            let shared = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+            let cors = Arc::new(CorsConfig::new(vec!["https://app.example.com"], true).unwrap());
+            let limiter = Arc::new(RateLimiter::new(100.0, 100.0, 100).unwrap());
+            let telemetry = Arc::new(TonTransportTelemetry::new(
+                source,
+                TonNetwork::Mainnet,
+                Some(pool.clone()),
+            ));
+            let app_state = Arc::new(
+                IndexerServerState::new(shared, cors, limiter, true, 1, MAX_URL_LENGTH)
+                    .with_kyt(ready_kyt_gateway())
+                    .with_ton_telemetry(telemetry),
+            );
+            build_router(app_state)
+        };
+
+        let adnl_app = make_router(TonRpcSource::Adnl);
+        let (status, health) = get_json(&adnl_app, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        let reasons = health["degradedReasons"].as_array().unwrap();
+        assert!(
+            reasons.iter().any(|v| v == "ton_adnl_no_healthy_nodes"),
+            "missing degraded reason: {health}"
+        );
+
+        let tandem_app = make_router(TonRpcSource::AdnlWithHttpFallback);
+        let (_, health) = get_json(&tandem_app, "/health").await;
+        let reasons = health["degradedReasons"].as_array().unwrap();
+        assert!(!reasons.iter().any(|v| v == "ton_adnl_no_healthy_nodes"));
+        pool.close_all();
     }
 }

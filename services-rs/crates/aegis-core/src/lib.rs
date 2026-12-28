@@ -66,10 +66,22 @@ pub use ton::payloads::{
     MIN_OP_GAS_ORACLE_BASE, MIN_OP_GAS_WOTS_PER_SIG, OP_JETTON_TRANSFER, OP_ORACLE_UPDATE_EPOCH,
     OP_POOL_CLAIM_REFUND, OP_WTON_WRAP, ORACLE_POOL_PUSH_GAS, SUBOP_LIQUIDATE,
 };
-pub use ton::rpc::{
-    AegisTonRpc, TonMessage, TonRpcTransport, TonTransaction, ToncenterApiVersion, ToncenterConfig,
-    ToncenterTransport, MAX_TRANSACTIONS_PAGE_SIZE,
+pub use ton::lite::{
+    GlobalConfig, LiteClientPool, LiteClientPoolConfig, LiteClientTrait, LitePoolHealth,
+    LiteTxResult, TonNetwork, DEFAULT_TESTNET_GLOBAL_CONFIG_JSON, MAX_LITE_MESSAGE_BOC_BYTES,
 };
+pub use ton::rpc::{
+    build_ton_rpc_stack, parse_daemon_rpc_env, parse_rpc_fallback_endpoints_env,
+    parse_ton_rpc_source_env, parse_ton_rpc_stack_config, resolve_ton_network_env,
+    rpc_fallback_api_key, AdnlTonRpcTransport, AegisTonRpc, BuiltTonRpcStack,
+    FailoverTonRpcTransport, LitePoolHealthSnapshot, ParsedDaemonRpcEnv, TonMessage,
+    TonRpcSource, TonRpcStackConfig, TonRpcTransport, TonTransaction, TonTransportSnapshot,
+    TonTransportTelemetry, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+    TransportEndpointKind, DEFAULT_TON_ADNL_MAX_CONNECTIONS, DEFAULT_TON_ADNL_TIMEOUT_MS,
+    MAX_TON_ADNL_MAX_CONNECTIONS, MAX_TON_ADNL_TIMEOUT_MS, MAX_TRANSACTIONS_PAGE_SIZE,
+    MIN_TON_ADNL_MAX_CONNECTIONS, MIN_TON_ADNL_TIMEOUT_MS,
+};
+pub use ton::stack::{decode_vm_stack, encode_vm_stack, parse_tvm_method_id, tvm_method_id};
 pub use ton::registry::{
     build_gov_instant_pause_body, build_gov_instant_pause_proposal,
     build_gov_instant_pause_unsigned_body, build_gov_pause_preimage_cell,

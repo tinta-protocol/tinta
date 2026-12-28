@@ -19,12 +19,51 @@ import {
   type PqPassphraseInput,
 } from '../pqKeystore';
 import {
+  expectedTonNetworkId,
   fetchOnchainPqState,
   type OnchainNetwork,
   type OnchainPqStateResult,
 } from './onchainHistory';
 
 export { PqOnchainReconciliationError };
+
+/** Upper bound on concurrent getPqState checks across deployed positions. */
+export const MAX_CONCURRENT_PQ_CHECKS = 4;
+
+const DEFAULT_PQ_CHECK_TIMEOUT_MS = 6_000;
+const MAX_PQ_CHECK_TIMEOUT_MS = 30_000;
+
+function resolvePqCheckTimeoutMs(timeoutMs: number | undefined): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.min(MAX_PQ_CHECK_TIMEOUT_MS, timeoutMs);
+  }
+  return DEFAULT_PQ_CHECK_TIMEOUT_MS;
+}
+
+/**
+ * Runs `worker` over `items` with at most `limit` concurrent tasks while
+ * preserving input order in the returned array.
+ */
+async function mapWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  if (items.length === 0) return results;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
 
 export interface DeployedPositionRef {
   positionAddress?: string | null;
@@ -58,6 +97,7 @@ export interface ReconcileKeystoreForPositionParams {
   mode: string;
   network?: OnchainNetwork;
   positionAddress: string;
+  indexerBaseUrl?: string | null;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -99,6 +139,7 @@ export async function reconcileKeystoreForOnchainPosition(
   const onchain = await fetchOnchainPqState({
     network,
     positionAddress: address,
+    ...(params.indexerBaseUrl !== undefined ? { indexerBaseUrl: params.indexerBaseUrl } : {}),
     ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
     ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
   });
@@ -112,6 +153,7 @@ export async function reconcileKeystoreForOnchainPosition(
     expectedKeystore: params.expectedKeystore,
     passphrase: params.passphrase,
     onchainState: onchain,
+    expectedNetworkId: expectedTonNetworkId(network),
   });
   return {
     keystore: reconciled.keystore,
@@ -127,7 +169,13 @@ export interface ReconcileAcrossPositionsParams {
   mode: string;
   network?: OnchainNetwork;
   positions: ReadonlyArray<DeployedPositionRef>;
+  indexerBaseUrl?: string | null;
   fetchImpl?: typeof fetch;
+  /**
+   * Total budget for all position checks (shared absolute deadline across
+   * bounded-concurrency workers).
+   */
+  timeoutMs?: number;
   /**
    * When true, a getPqState fetch failure for any deployed position fails the
    * whole operation (fail closed, e.g. after restoring a deployed key).
@@ -162,6 +210,7 @@ export async function reconcileKeystoreAcrossOnchainPositions(
   }
   const network: OnchainNetwork =
     params.network ?? (params.mode === 'testnet' ? 'testnet' : 'mainnet');
+  const expectedNetworkId = expectedTonNetworkId(network);
   const seen = new Set<string>();
   const addresses: string[] = [];
   for (const pos of params.positions ?? []) {
@@ -173,12 +222,24 @@ export async function reconcileKeystoreAcrossOnchainPositions(
     seen.add(key);
     addresses.push(addr);
   }
-  for (const address of addresses) {
-    const onchain = await fetchOnchainPqState({
-      network,
-      positionAddress: address,
-      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
-    });
+  const deadlineMs = Date.now() + resolvePqCheckTimeoutMs(params.timeoutMs);
+  const onchainStates = await mapWithConcurrencyLimit(
+    addresses,
+    MAX_CONCURRENT_PQ_CHECKS,
+    async (address): Promise<OnchainPqStateResult | null> => {
+      const remainingMs = Math.max(0, deadlineMs - Date.now());
+      if (remainingMs <= 0) return null;
+      return fetchOnchainPqState({
+        network,
+        positionAddress: address,
+        ...(params.indexerBaseUrl !== undefined ? { indexerBaseUrl: params.indexerBaseUrl } : {}),
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        timeoutMs: remainingMs,
+      });
+    }
+  );
+  for (let index = 0; index < addresses.length; index += 1) {
+    const onchain = onchainStates[index];
     if (!onchain) {
       if (params.requireComplete) {
         throw new PqOnchainReconciliationError(
@@ -200,6 +261,7 @@ export async function reconcileKeystoreAcrossOnchainPositions(
       expectedKeystore: keystore,
       passphrase: params.passphrase,
       onchainState: onchain,
+      expectedNetworkId,
     });
     if (reconciled.updated) {
       updated = true;
@@ -215,13 +277,24 @@ export interface PrecheckRestoredKeystoreParams {
   mode: string;
   network?: OnchainNetwork;
   positions: ReadonlyArray<DeployedPositionRef>;
+  indexerBaseUrl?: string | null;
   fetchImpl?: typeof fetch;
+  /**
+   * Total budget for all position checks (shared absolute deadline across
+   * bounded-concurrency workers).
+   */
+  timeoutMs?: number;
 }
 
 export interface PrecheckRestoredKeystoreResult {
   trailsOnchain: boolean;
   checked: number;
   matchingPositions: number;
+  /**
+   * True when no on-chain position could be checked (zero usable positions or
+   * demo mode), so the result carries no on-chain verification guarantee.
+   */
+  verificationPending?: boolean;
 }
 
 /**
@@ -245,19 +318,37 @@ export async function precheckRestoredKeystoreAgainstOnchain(
     addresses.push(addr);
   }
   if (params.mode === 'demo' || addresses.length === 0) {
-    return { trailsOnchain: false, checked: 0, matchingPositions: 0 };
+    return {
+      trailsOnchain: false,
+      checked: 0,
+      matchingPositions: 0,
+      verificationPending: true,
+    };
   }
   const network: OnchainNetwork =
     params.network ?? (params.mode === 'testnet' ? 'testnet' : 'mainnet');
+  const expectedNetworkId = expectedTonNetworkId(network);
+  const deadlineMs = Date.now() + resolvePqCheckTimeoutMs(params.timeoutMs);
+  const onchainStates = await mapWithConcurrencyLimit(
+    addresses,
+    MAX_CONCURRENT_PQ_CHECKS,
+    async (address): Promise<OnchainPqStateResult | null> => {
+      const remainingMs = Math.max(0, deadlineMs - Date.now());
+      if (remainingMs <= 0) return null;
+      return fetchOnchainPqState({
+        network,
+        positionAddress: address,
+        ...(params.indexerBaseUrl !== undefined ? { indexerBaseUrl: params.indexerBaseUrl } : {}),
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        timeoutMs: remainingMs,
+      });
+    }
+  );
   let trailsOnchain = false;
   let checked = 0;
   let matchingPositions = 0;
-  for (const address of addresses) {
-    const onchain = await fetchOnchainPqState({
-      network,
-      positionAddress: address,
-      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
-    });
+  for (let index = 0; index < addresses.length; index += 1) {
+    const onchain = onchainStates[index];
     if (!onchain) {
       throw new PqOnchainReconciliationError(
         'On-chain getPqState is unavailable for a deployed position; refusing to trust the restored keystore without reconciliation'
@@ -268,10 +359,14 @@ export async function precheckRestoredKeystoreAgainstOnchain(
     const chainRoot = normalizeRootHex(onchain.xmssRootHex);
     if (chainRoot !== params.keystore.public.root_hex) continue;
     matchingPositions += 1;
-    const reconciled = reconcileAegisPqPublicWithOnchain(params.keystore.public, onchain);
+    const reconciled = reconcileAegisPqPublicWithOnchain(
+      params.keystore.public,
+      onchain,
+      expectedNetworkId
+    );
     if (JSON.stringify(reconciled.slots) !== JSON.stringify(params.keystore.public.slots)) {
       trailsOnchain = true;
     }
   }
-  return { trailsOnchain, checked, matchingPositions };
+  return { trailsOnchain, checked, matchingPositions, verificationPending: false };
 }

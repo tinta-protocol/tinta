@@ -410,14 +410,60 @@ fn read_json_file_capped<T: serde::de::DeserializeOwned>(
     path: &Path,
     max_bytes: usize,
 ) -> CoreResult<Option<T>> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(CoreError::Io(e.to_string())),
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CoreError::Io(format!(
+                    "refusing symlink checkpoint path {}",
+                    path.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::Io(err.to_string())),
+        };
+        let meta = file.metadata().map_err(|err| {
+            CoreError::Io(format!(
+                "failed to stat checkpoint {}: {err}",
+                path.display()
+            ))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(CoreError::Io(format!(
+                "checkpoint path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        same_file_and_not_symlink(path, &file)?;
+        file
     };
-    // Post-open fstat dev/ino verification matches `keystore.rs` and closes
-    // the check-then-open symlink TOCTOU window.
-    same_file_and_not_symlink(path, &file)?;
+    #[cfg(not(unix))]
+    let file = match fs::File::open(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to stat checkpoint {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            same_file_and_not_symlink(path, &file)?;
+            file
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::Io(err.to_string())),
+    };
     if file.metadata()?.len() > max_bytes as u64 {
         return Err(CoreError::Json(format!(
             "Checkpoint JSON at {} exceeds max size {} bytes",
@@ -825,4 +871,30 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_read_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("state.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should execute");
+        assert!(status.success(), "mkfifo failed");
+        let started = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_path = fifo.clone();
+        std::thread::spawn(move || {
+            let store = CheckpointStore::<TestCheckpoint>::new(fifo_path);
+            let _ = tx.send(store.load());
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("FIFO open must not block");
+        assert!(result.is_err(), "FIFO checkpoint path must be rejected");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "FIFO rejection must complete in < 1s"
+        );
+    }
 }

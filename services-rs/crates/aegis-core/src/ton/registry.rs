@@ -20,10 +20,11 @@ use sha2::{Digest, Sha256};
 use crate::address::{Hash32, TonAddress};
 use crate::daemon::log_warn;
 use crate::error::{CoreError, CoreResult};
+use crate::ton::boc_proof::{CellType, ProofCell};
 use crate::ton::cell::{Cell, CellBuilder};
 use crate::ton::payloads::{pack_quorum_sig_list_cell, QuorumSigEntry};
 use crate::ton::rpc::TonRpcTransport;
-use crate::ton::stack::{StackValue, TonInt};
+use crate::ton::stack::{validate_ordinary_or_library_subtree, StackValue, TonInt};
 use crate::u256::U256;
 
 // ============================================================================
@@ -137,7 +138,10 @@ pub struct JettonData {
     pub mintable: bool,
     pub admin_addr: Option<TonAddress>,
     pub content: Cell,
-    pub wallet_code: Cell,
+    pub wallet_code: Option<Cell>,
+    pub wallet_code_boc: Vec<u8>,
+    pub wallet_code_hash: Hash32,
+    pub wallet_code_is_library: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +336,13 @@ impl<'a> RegistryCursor<'a> {
         match v {
             StackValue::Cell(boc) | StackValue::Slice(boc) => {
                 let roots = Cell::from_boc(boc)?;
+                if roots.len() != 1 {
+                    return Err(CoreError::Protocol(format!(
+                        "TON getter {}: cell BOC must contain exactly 1 root, got {}",
+                        self.name,
+                        roots.len()
+                    )));
+                }
                 roots.into_iter().next().ok_or_else(|| {
                     CoreError::Protocol(format!("TON getter {}: empty cell", self.name))
                 })
@@ -342,6 +353,58 @@ impl<'a> RegistryCursor<'a> {
                 self.pos - 1
             ))),
         }
+    }
+
+    fn wallet_code(&mut self) -> CoreResult<(Option<Cell>, Vec<u8>, Hash32, bool)> {
+        let v = self.next()?;
+        let boc = match v {
+            StackValue::Cell(boc) | StackValue::Slice(boc) => boc,
+            other => {
+                return Err(CoreError::Protocol(format!(
+                    "TON getter {}: expected cell at item {}, got {other:?}",
+                    self.name,
+                    self.pos - 1
+                )));
+            }
+        };
+        let roots = ProofCell::from_boc(boc)?;
+        if roots.len() != 1 {
+            return Err(CoreError::Protocol(format!(
+                "TON getter {}: wallet_code BOC must contain exactly 1 root, got {}",
+                self.name,
+                roots.len()
+            )));
+        }
+        let root = &roots[0];
+        let mut cell_budget = 0usize;
+        let has_library = validate_ordinary_or_library_subtree(
+            root,
+            &format!("TON getter {} wallet_code", self.name),
+            &mut cell_budget,
+        )?;
+        let wallet_code_hash = root.hash(0);
+        let wallet_code_is_library = root.cell_type() == CellType::Library;
+        let wallet_code = if has_library {
+            None
+        } else {
+            let mut ordinary_roots = Cell::from_boc(boc)?;
+            if ordinary_roots.len() != 1 {
+                return Err(CoreError::Protocol(format!(
+                    "TON getter {}: wallet_code ordinary BOC must contain exactly 1 root, got {}",
+                    self.name,
+                    ordinary_roots.len()
+                )));
+            }
+            Some(ordinary_roots.pop().ok_or_else(|| {
+                CoreError::Protocol(format!("TON getter {}: empty wallet_code cell", self.name))
+            })?)
+        };
+        Ok((
+            wallet_code,
+            boc.to_vec(),
+            wallet_code_hash,
+            wallet_code_is_library,
+        ))
     }
 
     fn finish(self) -> CoreResult<()> {
@@ -373,6 +436,12 @@ fn decode_address_value(
         }
         StackValue::Slice(boc) | StackValue::Cell(boc) => {
             let roots = Cell::from_boc(boc)?;
+            if roots.len() != 1 {
+                return Err(CoreError::Protocol(format!(
+                    "TON getter {getter}: address BOC must contain exactly 1 root, got {}",
+                    roots.len()
+                )));
+            }
             let cell = roots.first().ok_or_else(|| {
                 CoreError::Protocol(format!("TON getter {getter}: empty address cell"))
             })?;
@@ -475,15 +544,23 @@ pub fn decode_security_guards(stack: &[StackValue]) -> CoreResult<SecurityGuards
 /// `adminAddr` may be `addr_none` (immutable), otherwise must be Basechain.
 pub fn decode_jetton_data(stack: &[StackValue]) -> CoreResult<JettonData> {
     let mut r = RegistryCursor::new("get_jetton_data", stack);
-    let data = JettonData {
-        total_supply: r.u128()?,
-        mintable: r.mintable()?,
-        admin_addr: r.optional_address()?,
-        content: r.cell()?,
-        wallet_code: r.cell()?,
-    };
+    let total_supply = r.u128()?;
+    let mintable = r.mintable()?;
+    let admin_addr = r.optional_address()?;
+    let content = r.cell()?;
+    let (wallet_code, wallet_code_boc, wallet_code_hash, wallet_code_is_library) =
+        r.wallet_code()?;
     r.finish()?;
-    Ok(data)
+    Ok(JettonData {
+        total_supply,
+        mintable,
+        admin_addr,
+        content,
+        wallet_code,
+        wallet_code_boc,
+        wallet_code_hash,
+        wallet_code_is_library,
+    })
 }
 
 // ============================================================================
@@ -1067,7 +1144,10 @@ mod tests {
         assert!(data.mintable);
         assert_eq!(data.admin_addr, Some(admin));
         assert_eq!(data.content, content);
-        assert_eq!(data.wallet_code, wallet);
+        assert_eq!(data.wallet_code.as_ref(), Some(&wallet));
+        assert_eq!(data.wallet_code_boc, wallet.to_boc());
+        assert_eq!(data.wallet_code_hash, wallet.hash());
+        assert!(!data.wallet_code_is_library);
         // addr_none admin accepted (immutable jetton).
         let data2 = decode_jetton_data(&[
             StackValue::int(0),
@@ -1089,6 +1169,135 @@ mod tests {
             StackValue::Cell(wallet.to_boc()),
         ])
         .is_err());
+    }
+
+    fn build_raw_boc_for_test(cells: &[(u8, u8, &[u8], &[usize])]) -> Vec<u8> {
+        build_raw_boc_for_test_with_roots(cells, &[0])
+    }
+
+    fn build_raw_boc_for_test_with_roots(
+        cells: &[(u8, u8, &[u8], &[usize])],
+        roots: &[usize],
+    ) -> Vec<u8> {
+        let mut total_cell_size = 0usize;
+        for &(_, _, data, refs) in cells {
+            total_cell_size += 2 + data.len() + refs.len();
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xb5ee_9c72u32.to_be_bytes());
+        out.push(0x41); // crc32c=1, size_bytes=1
+        out.push(0x01); // offset_bytes=1
+        out.push(cells.len() as u8);
+        out.push(roots.len() as u8);
+        out.push(0); // absent
+        out.push(total_cell_size as u8);
+        for &root in roots {
+            out.push(root as u8);
+        }
+        for &(d1, d2, data, refs) in cells {
+            out.push(d1);
+            out.push(d2);
+            out.extend_from_slice(data);
+            for &r in refs {
+                out.push(r as u8);
+            }
+        }
+        let crc = crate::ton::cell::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn multi_root_boc_rejected_by_registry_decoders() {
+        let multi_root_boc = build_raw_boc_for_test_with_roots(
+            &[(0x00, 0x00, &[], &[]), (0x00, 0x00, &[], &[])],
+            &[0, 1],
+        );
+        let err = decode_registry_info(&[
+            StackValue::int(2),
+            StackValue::int(1),
+            StackValue::Slice(multi_root_boc.clone()),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("exactly 1 root")),
+            "expected multi-root address rejection, got {err:?}"
+        );
+
+        let wallet = CellBuilder::new()
+            .store_uint_u64(2, 8)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = decode_jetton_data(&[
+            StackValue::int(1),
+            StackValue::bool(true),
+            StackValue::Slice(addr_none_boc()),
+            StackValue::Cell(multi_root_boc),
+            StackValue::Cell(wallet.to_boc()),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("exactly 1 root")),
+            "expected multi-root cell rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn jetton_data_accepts_library_wallet_code_and_rejects_pruned_branch() {
+        let content = CellBuilder::new().store_uint_u64(7, 8).unwrap().build().unwrap();
+        let mut lib_data = vec![0x02u8];
+        lib_data.extend_from_slice(&[0x42; 32]);
+        let lib_boc = build_raw_boc_for_test(&[(0x08, 66, &lib_data, &[])]);
+        let expected_lib_hash = ProofCell::from_boc(&lib_boc).unwrap()[0].hash(0);
+
+        let data = decode_jetton_data(&[
+            StackValue::int(1_234_567),
+            StackValue::bool(true),
+            StackValue::Slice(addr_none_boc()),
+            StackValue::Cell(content.to_boc()),
+            StackValue::Cell(lib_boc.clone()),
+        ])
+        .unwrap();
+        assert!(data.wallet_code.is_none());
+        assert!(data.wallet_code_is_library);
+        assert_eq!(data.wallet_code_hash, expected_lib_hash);
+        assert!(!data.wallet_code_boc.is_empty());
+        assert_eq!(data.wallet_code_boc, lib_boc);
+
+        // Ordinary root referencing a Library child keeps wallet_code=None and is_library=false.
+        let parent_boc = build_raw_boc_for_test(&[
+            (0x01, 2, &[0xab], &[1]),
+            (0x08, 66, &lib_data, &[]),
+        ]);
+        let expected_parent_hash = ProofCell::from_boc(&parent_boc).unwrap()[0].hash(0);
+        let parent_data = decode_jetton_data(&[
+            StackValue::int(1),
+            StackValue::bool(false),
+            StackValue::Slice(addr_none_boc()),
+            StackValue::Cell(content.to_boc()),
+            StackValue::Cell(parent_boc.clone()),
+        ])
+        .unwrap();
+        assert!(parent_data.wallet_code.is_none());
+        assert!(!parent_data.wallet_code_is_library);
+        assert_eq!(parent_data.wallet_code_hash, expected_parent_hash);
+        assert_eq!(parent_data.wallet_code_boc, parent_boc);
+
+        // PrunedBranch wallet_code must be rejected with CoreError::Protocol.
+        let mut pruned_data = vec![1u8, 1u8];
+        pruned_data.extend_from_slice(&[0xaa; 32]);
+        pruned_data.extend_from_slice(&0u16.to_be_bytes());
+        let pruned_boc = build_raw_boc_for_test(&[(0x08 | (1u8 << 5), 72, &pruned_data, &[])]);
+        let err = decode_jetton_data(&[
+            StackValue::int(1),
+            StackValue::bool(false),
+            StackValue::Slice(addr_none_boc()),
+            StackValue::Cell(content.to_boc()),
+            StackValue::Cell(pruned_boc),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Protocol(_)), "expected Protocol error, got {err:?}");
     }
 
     #[test]

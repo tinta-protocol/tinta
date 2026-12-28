@@ -7,11 +7,16 @@ use std::path::PathBuf;
 use aegis_core::address::TonAddress;
 use aegis_core::env::{
     optional_env, parse_checkpoint_path_env, parse_healthcheck_path_env, parse_integer_env,
-    parse_ton_to_nano_env, parse_u64_env, parse_url_env, parse_wad_decimal_env, validate_path_env,
-    EnvMap,
+    parse_ton_to_nano_env, parse_u64_env, parse_wad_decimal_env, validate_path_env, EnvMap,
 };
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::math::WAD;
+use aegis_core::ton::lite::TonNetwork;
+use aegis_core::ton::rpc::{
+    parse_daemon_rpc_env, TonRpcSource, DEFAULT_TON_ADNL_MAX_CONNECTIONS,
+    DEFAULT_TON_ADNL_TIMEOUT_MS, MAX_TON_ADNL_MAX_CONNECTIONS, MAX_TON_ADNL_TIMEOUT_MS,
+    MIN_TON_ADNL_MAX_CONNECTIONS, MIN_TON_ADNL_TIMEOUT_MS,
+};
 
 pub const DEFAULT_LST_DEPEG_BPS: u16 = 200; // 2%
 pub const DEFAULT_STABLE_DEPEG_BPS: u16 = 100; // 1%
@@ -47,6 +52,12 @@ pub struct SentinelConfig {
     pub healthcheck_path: Option<PathBuf>,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
+    pub rpc_fallback_endpoints: Vec<String>,
+    pub ton_rpc_source: TonRpcSource,
+    pub ton_network: TonNetwork,
+    pub ton_liteserver_config_path: Option<PathBuf>,
+    pub ton_adnl_max_connections: usize,
+    pub ton_adnl_timeout_ms: u64,
     /// Dynamic marketId-indexed static pools (0..=31).
     pub pool_addresses: Vec<Option<TonAddress>>,
     pub protocol_registry_address: Option<TonAddress>,
@@ -80,6 +91,15 @@ impl fmt::Debug for SentinelConfig {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("max_consecutive_errors", &self.max_consecutive_errors)
             .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("rpc_fallback_endpoints", &self.rpc_fallback_endpoints)
+            .field("ton_rpc_source", &self.ton_rpc_source)
+            .field("ton_network", &self.ton_network)
+            .field(
+                "ton_liteserver_config_path",
+                &self.ton_liteserver_config_path,
+            )
+            .field("ton_adnl_max_connections", &self.ton_adnl_max_connections)
+            .field("ton_adnl_timeout_ms", &self.ton_adnl_timeout_ms)
             .field("pool_addresses", &self.pool_addresses)
             .field(
                 "protocol_registry_address",
@@ -142,6 +162,20 @@ impl SentinelConfig {
             return Err(CoreError::config(
                 "SENTINEL_GOV_MAX_PAGES_PER_POLL must be in [1, 64]",
             ));
+        }
+        if self.ton_adnl_max_connections < MIN_TON_ADNL_MAX_CONNECTIONS
+            || self.ton_adnl_max_connections > MAX_TON_ADNL_MAX_CONNECTIONS
+        {
+            return Err(CoreError::config(format!(
+                "TON_ADNL_MAX_CONNECTIONS must be in [{MIN_TON_ADNL_MAX_CONNECTIONS}, {MAX_TON_ADNL_MAX_CONNECTIONS}]"
+            )));
+        }
+        if self.ton_adnl_timeout_ms < MIN_TON_ADNL_TIMEOUT_MS
+            || self.ton_adnl_timeout_ms > MAX_TON_ADNL_TIMEOUT_MS
+        {
+            return Err(CoreError::config(format!(
+                "TON_ADNL_TIMEOUT_MS must be in [{MIN_TON_ADNL_TIMEOUT_MS}, {MAX_TON_ADNL_TIMEOUT_MS}]"
+            )));
         }
         for (i, slot) in self.pool_addresses.iter().enumerate() {
             if let Some(a) = slot {
@@ -373,34 +407,30 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         pool_addresses[0] = Some(legacy);
     }
 
-    let rpc_raw = env
-        .get("RPC_ENDPOINT")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let rpc_endpoint = if rpc_raw.is_empty() {
-        None
+    let sentinel_network_id_raw = env
+        .get("SENTINEL_NETWORK_ID")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ton_network_raw = env.get("TON_NETWORK").map(|s| s.trim()).unwrap_or("");
+    let network_id = if !sentinel_network_id_raw.is_empty() {
+        parse_integer_env(
+            env,
+            "SENTINEL_NETWORK_ID",
+            -239,
+            i32::MIN as i64,
+            i32::MAX as i64,
+        )? as i32
+    } else if !ton_network_raw.is_empty() {
+        TonNetwork::parse(ton_network_raw)?.network_id()
     } else {
-        Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
+        -239
     };
-    let rpc_api_key = env
-        .get("RPC_API_KEY")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(k) = &rpc_api_key {
-        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
-            return Err(CoreError::Config(
-                "RPC_API_KEY is too long or invalid".to_string(),
-            ));
-        }
-    }
 
-    let network_id = parse_integer_env(
-        env,
-        "SENTINEL_NETWORK_ID",
-        -239,
-        i32::MIN as i64,
-        i32::MAX as i64,
-    )? as i32;
+    let parsed_rpc_env = parse_daemon_rpc_env(env, Some(network_id))?;
+    let rpc_endpoint = parsed_rpc_env.rpc_endpoint.clone();
+    let rpc_api_key = parsed_rpc_env.rpc_api_key.clone();
+    let explicit_adnl = parsed_rpc_env.explicit_adnl;
+    let rpc_stack_cfg = parsed_rpc_env.stack_config;
 
     let price_feed_file = optional_path(
         env,
@@ -458,6 +488,12 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         healthcheck_path,
         rpc_endpoint,
         rpc_api_key,
+        rpc_fallback_endpoints: rpc_stack_cfg.rpc_fallback_endpoints,
+        ton_rpc_source: rpc_stack_cfg.source,
+        ton_network: rpc_stack_cfg.network,
+        ton_liteserver_config_path: rpc_stack_cfg.liteserver_config_path,
+        ton_adnl_max_connections: rpc_stack_cfg.adnl_max_connections,
+        ton_adnl_timeout_ms: rpc_stack_cfg.adnl_timeout_ms,
         pool_addresses,
         protocol_registry_address,
         guardian_timelock_address,
@@ -480,15 +516,17 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         gov_max_pages_per_poll,
     };
     config.validate()?;
-    if config.protocol_registry_address.is_some() && config.rpc_endpoint.is_none() {
-        return Err(CoreError::Config(
-            "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
-        ));
-    }
-    if config.has_any_monitored_target() && config.rpc_endpoint.is_none() {
-        return Err(CoreError::Config(
-            "RPC_ENDPOINT is required when any monitored address is configured".to_string(),
-        ));
+    if !explicit_adnl {
+        if config.protocol_registry_address.is_some() && config.rpc_endpoint.is_none() {
+            return Err(CoreError::Config(
+                "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+            ));
+        }
+        if config.has_any_monitored_target() && config.rpc_endpoint.is_none() {
+            return Err(CoreError::Config(
+                "RPC_ENDPOINT is required when any monitored address is configured".to_string(),
+            ));
+        }
     }
     Ok(config)
 }
@@ -502,6 +540,12 @@ pub fn default_test_config(dir: &std::path::Path) -> SentinelConfig {
         healthcheck_path: None,
         rpc_endpoint: Some("https://toncenter.example.com/api/v2/jsonRPC".to_string()),
         rpc_api_key: None,
+        rpc_fallback_endpoints: Vec::new(),
+        ton_rpc_source: TonRpcSource::AdnlWithHttpFallback,
+        ton_network: TonNetwork::Mainnet,
+        ton_liteserver_config_path: None,
+        ton_adnl_max_connections: DEFAULT_TON_ADNL_MAX_CONNECTIONS,
+        ton_adnl_timeout_ms: DEFAULT_TON_ADNL_TIMEOUT_MS,
         pool_addresses: vec![None; MAX_MARKET_COUNT],
         protocol_registry_address: None,
         guardian_timelock_address: None,
@@ -636,5 +680,179 @@ mod tests {
         assert!(load_sentinel_config(&e_extra_only).is_err());
         assert!(load_sentinel_config(&env(&[("MAX_LST_DEPEG_BPS", "20000")])).is_err());
         assert!(load_sentinel_config(&env(&[("MAX_ORACLE_AGE_SEC", "0")])).is_err());
+    }
+
+    #[test]
+    fn config_supports_explicit_adnl_without_rpc_endpoint_and_preserves_legacy_errors() {
+        let registry = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+        let pool0 = format!("0:{}", "11".repeat(32));
+        let pool1 = format!("0:{}", "22".repeat(32));
+        let pool2 = format!("0:{}", "33".repeat(32));
+
+        // Explicit TON_RPC_SOURCE=adnl allows registry and monitored pools without RPC_ENDPOINT.
+        let cfg = load_sentinel_config(&env(&[
+            ("TON_RPC_SOURCE", " ADNL "),
+            ("PROTOCOL_REGISTRY_ADDRESS", registry),
+            ("POOL_ADDRESS_MARKET_0", &pool0),
+            ("POOL_ADDRESS_MARKET_1", &pool1),
+            ("POOL_ADDRESS_MARKET_2", &pool2),
+            ("WTON_MASTER_ADDRESS", &format!("0:{}", "44".repeat(32))),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert_eq!(cfg.ton_network, TonNetwork::Mainnet);
+        assert!(cfg.rpc_endpoint.is_none());
+        assert_eq!(cfg.ton_adnl_max_connections, DEFAULT_TON_ADNL_MAX_CONNECTIONS);
+        assert_eq!(cfg.ton_adnl_timeout_ms, DEFAULT_TON_ADNL_TIMEOUT_MS);
+
+        // Blank TON_RPC_SOURCE preserves verbatim RPC_ENDPOINT errors.
+        let err = load_sentinel_config(&env(&[("PROTOCOL_REGISTRY_ADDRESS", registry)]))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string())
+                .to_string()
+        );
+        let err = load_sentinel_config(&env(&[
+            ("POOL_ADDRESS_MARKET_0", &pool0),
+            ("POOL_ADDRESS_MARKET_1", &pool1),
+            ("POOL_ADDRESS_MARKET_2", &pool2),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config(
+                "RPC_ENDPOINT is required when any monitored address is configured".to_string()
+            )
+            .to_string()
+        );
+
+        // Explicit adnl_with_http_fallback also preserves verbatim RPC_ENDPOINT errors.
+        let err = load_sentinel_config(&env(&[
+            ("TON_RPC_SOURCE", "adnl_with_http_fallback"),
+            ("PROTOCOL_REGISTRY_ADDRESS", registry),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string())
+                .to_string()
+        );
+        let err = load_sentinel_config(&env(&[
+            ("TON_RPC_SOURCE", "adnl_with_http_fallback"),
+            ("WTON_MASTER_ADDRESS", &format!("0:{}", "44".repeat(32))),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config(
+                "RPC_ENDPOINT is required when any monitored address is configured".to_string()
+            )
+            .to_string()
+        );
+
+        // Explicit TON_RPC_SOURCE=http rejects missing RPC_ENDPOINT.
+        let err = load_sentinel_config(&env(&[("TON_RPC_SOURCE", "http")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("TON_RPC_SOURCE=http requires RPC_ENDPOINT".to_string()).to_string()
+        );
+    }
+
+    #[test]
+    fn config_validates_ton_network_fallbacks_and_adnl_bounds() {
+        // Explicit SENTINEL_NETWORK_ID conflicting with TON_NETWORK fails closed.
+        assert!(load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("SENTINEL_NETWORK_ID", "-239"),
+        ]))
+        .is_err());
+        assert!(load_sentinel_config(&env(&[
+            ("TON_NETWORK", "mainnet"),
+            ("SENTINEL_NETWORK_ID", "-3"),
+        ]))
+        .is_err());
+
+        // Matching testnet network_id and TON_NETWORK succeeds with fallbacks and boundary values.
+        let cfg = load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("SENTINEL_NETWORK_ID", "-3"),
+            ("TON_RPC_SOURCE", "adnl_with_http_fallback"),
+            ("RPC_ENDPOINT", "https://testnet.toncenter.com/api/v2/jsonRPC"),
+            (
+                "RPC_FALLBACK_ENDPOINTS",
+                "https://fallback.example.com/api/v2/jsonRPC/, http://127.0.0.1:8081/jsonRPC",
+            ),
+            ("TON_ADNL_MAX_CONNECTIONS", "1"),
+            ("TON_ADNL_TIMEOUT_MS", "1000"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.network_id, -3);
+        assert_eq!(cfg.ton_network, TonNetwork::Testnet);
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::AdnlWithHttpFallback);
+        assert_eq!(
+            cfg.rpc_fallback_endpoints,
+            vec![
+                "https://fallback.example.com/api/v2/jsonRPC".to_string(),
+                "http://127.0.0.1:8081/jsonRPC".to_string(),
+            ]
+        );
+        assert_eq!(cfg.ton_adnl_max_connections, 1);
+        assert_eq!(cfg.ton_adnl_timeout_ms, 1_000);
+
+        let upper_cfg = load_sentinel_config(&env(&[
+            ("TON_ADNL_MAX_CONNECTIONS", "20"),
+            ("TON_ADNL_TIMEOUT_MS", "60000"),
+        ]))
+        .unwrap();
+        assert_eq!(upper_cfg.ton_adnl_max_connections, 20);
+        assert_eq!(upper_cfg.ton_adnl_timeout_ms, 60_000);
+
+        // Out-of-bounds ADNL values and remote plaintext HTTP fallback URLs are rejected.
+        assert!(load_sentinel_config(&env(&[("TON_ADNL_MAX_CONNECTIONS", "0")])).is_err());
+        assert!(load_sentinel_config(&env(&[("TON_ADNL_MAX_CONNECTIONS", "21")])).is_err());
+        assert!(load_sentinel_config(&env(&[("TON_ADNL_TIMEOUT_MS", "999")])).is_err());
+        assert!(load_sentinel_config(&env(&[("TON_ADNL_TIMEOUT_MS", "60001")])).is_err());
+        assert!(load_sentinel_config(&env(&[
+            ("RPC_FALLBACK_ENDPOINTS", "http://example.com/api/v2/jsonRPC"),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn ton_network_testnet_auto_aligns_blank_sentinel_network_id() {
+        let default_cfg = load_sentinel_config(&env(&[])).unwrap();
+        assert_eq!(default_cfg.network_id, -239);
+        assert_eq!(default_cfg.ton_network, TonNetwork::Mainnet);
+
+        // TON_NETWORK=testnet with blank/unset SENTINEL_NETWORK_ID derives -3.
+        let auto_unset =
+            load_sentinel_config(&env(&[("TON_NETWORK", "testnet")])).unwrap();
+        assert_eq!(auto_unset.network_id, -3);
+        assert_eq!(auto_unset.ton_network, TonNetwork::Testnet);
+
+        let auto_blank = load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("SENTINEL_NETWORK_ID", ""),
+        ]))
+        .unwrap();
+        assert_eq!(auto_blank.network_id, -3);
+        assert_eq!(auto_blank.ton_network, TonNetwork::Testnet);
+
+        let auto_whitespace = load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("SENTINEL_NETWORK_ID", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(auto_whitespace.network_id, -3);
+        assert_eq!(auto_whitespace.ton_network, TonNetwork::Testnet);
+
+        // Explicit SENTINEL_NETWORK_ID=-239 + TON_NETWORK=testnet still fails closed.
+        let err = load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("SENTINEL_NETWORK_ID", "-239"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
     }
 }

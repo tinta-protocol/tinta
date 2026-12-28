@@ -31,8 +31,10 @@ import {
 } from '../apiClient';
 import { newKeystorePasswordError } from '../passwordPolicy';
 import {
+  clearLivePricesCache,
   fetchLiveMarketPrices,
   type LiveMarketPricesSnapshot,
+  type LivePriceHistoryResult,
   type WalletTokenBalances,
 } from '../livePrices';
 import {
@@ -124,6 +126,7 @@ import type { SwapViewState } from './swapView';
 import type { UiLang } from './i18n';
 import {
   badge,
+  clearOnchainMarketHistoryCache,
   copyButton,
   errorMessage,
   field,
@@ -237,6 +240,7 @@ export interface SettingsPanelState {
   dataError: string | null;
   loading: boolean;
   livePrices: LiveMarketPricesSnapshot | null;
+  livePriceHistory?: Record<string, LivePriceHistoryResult>;
   accountError: string | null;
   accountNotice?: string | null;
   walletBalances?: WalletTokenBalances | null;
@@ -1807,6 +1811,7 @@ export async function actionUnlockKeystore(
             mode: state.mode,
             network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
             positions,
+            indexerBaseUrl: state.client?.baseUrl ?? null,
             requireComplete: positions.length > 0,
           });
           active = reconciled.keystore;
@@ -1972,6 +1977,7 @@ export async function actionImportKeystore(
       mode: state.mode,
       network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
+      indexerBaseUrl: state.client?.baseUrl ?? null,
     });
     let saved = await saveAegisPqKeystoreToVaultLocked({
       vault: ctx.keystoreVault,
@@ -1991,6 +1997,7 @@ export async function actionImportKeystore(
           mode: state.mode,
           network: ctx.currentNetworkId() === -3 ? 'testnet' : 'mainnet',
           positions: state.account?.positions ?? [],
+          indexerBaseUrl: state.client?.baseUrl ?? null,
           requireComplete: true,
         });
         saved = reconciled.keystore;
@@ -2498,6 +2505,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               mode: state.mode,
               network: networkId === -3 ? 'testnet' : 'mainnet',
               positionAddress: v1UserPos ?? '',
+              indexerBaseUrl: state.client?.baseUrl ?? null,
             });
             workingKeystore = reconciled.keystore;
             if (reconciled.updated) {
@@ -3934,6 +3942,10 @@ export function actionApplyCustomUrl(ctx: SettingsPanelsContext): void {
   state.lastTxSent = false;
   state.localTestApplied = false;
   if (!state.devModeUnlocked || !isDevModeAllowed(ctx)) return;
+  // A custom indexer origin change invalidates every cached live-price,
+  // history and wallet-balance entry (cache keys are origin-scoped).
+  clearLivePricesCache();
+  clearOnchainMarketHistoryCache();
   const swap = state.swap;
   if (swap) {
     swap.quoteGeneration += 1;
@@ -3955,9 +3967,10 @@ export function actionApplyCustomUrl(ctx: SettingsPanelsContext): void {
       : resolveDefaultNetworkMode();
   if (wasDemo) {
     ctx.disconnectDemoWallet?.();
-    state.walletBalances = null;
   }
+  state.walletBalances = null;
   state.livePrices = null;
+  state.livePriceHistory = {};
   state.inlinePqPrompt = false;
   state.account = null;
   state.accountError = null;

@@ -629,11 +629,46 @@ fn reject_symlink_target(path: &Path, label: &str) -> CoreResult<()> {
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CoreError::keystore(format!(
+                    "refusing symlink {label} path {}",
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to open {label} {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
     let file = File::open(path).map_err(|e| {
         CoreError::Io(format!("failed to open {label} {}: {e}", path.display()))
     })?;
+    let meta = file.metadata().map_err(|err| {
+        CoreError::Io(format!(
+            "failed to stat {label} {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CoreError::keystore(format!(
+            "{label} path is not a regular file: {}",
+            path.display()
+        )));
+    }
     same_file_and_not_symlink(path, &file)?;
-    let meta = file.metadata()?;
     if meta.len() > max_bytes as u64 {
         return Err(CoreError::keystore(format!(
             "{label} exceeds max size {max_bytes} bytes"
@@ -927,7 +962,18 @@ pub fn reserve_leaf(
             (derived_slot, derived_offset as u32)
         }
         None => {
-            let s = slot_arg.expect("validated above") as usize;
+            let Some(slot_u8) = slot_arg else {
+                return Err(CoreError::invalid(
+                    "either slot or requested_leaf must be specified",
+                ));
+            };
+            let s = slot_u8 as usize;
+            if s >= tracker.slots.len() {
+                return Err(CoreError::invalid(format!(
+                    "slot {s} out of range (expected 0..{})",
+                    tracker.slots.len()
+                )));
+            }
             (s, tracker.slots[s].next_leaf as u32)
         }
     };
@@ -1472,4 +1518,29 @@ mod tests {
         assert_eq!(load_keystore(&path).unwrap(), ks);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("pass.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should execute");
+        assert!(status.success(), "mkfifo failed");
+        let started = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_keystore(&fifo_path));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("FIFO open must not block");
+        assert!(result.is_err(), "FIFO keystore path must be rejected");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "FIFO rejection must complete in < 1s"
+        );
+    }
 }

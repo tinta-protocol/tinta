@@ -76,7 +76,7 @@ import type {
   LiveTokenPrice,
   WalletTokenBalances,
 } from '../livePrices';
-import { fetchLivePairPriceHistory } from '../livePrices';
+import { fetchLivePairPriceHistory, normalizeIndexerBaseUrl } from '../livePrices';
 import { getKytDisplayStatus, type KytActorScreening } from '../kytClient';
 import {
   computeLiquidationMetrics,
@@ -3550,11 +3550,21 @@ const onchainHistoryCache = new Map<string, CachedOnchainHistory>();
 const onchainHistoryInFlight = new Set<string>();
 const onchainHistoryFailedAt = new Map<string, number>();
 const onchainHistoryLastAttempt = new Map<string, number>();
+let onchainHistoryCacheGen = 0;
 const ONCHAIN_HISTORY_TTL_MS = 30_000;
 const ONCHAIN_HISTORY_RETRY_MS = 15_000;
 
+export function clearOnchainMarketHistoryCache(): void {
+  onchainHistoryCache.clear();
+  onchainHistoryInFlight.clear();
+  onchainHistoryFailedAt.clear();
+  onchainHistoryLastAttempt.clear();
+  onchainHistoryCacheGen += 1;
+}
+
 function onchainHistoryKey(ctx: TradeViewContext, market: MarketTelemetry, poolAddress: string): string {
-  return `${ctx.state.mode}:${market.marketId}:${poolAddress}`;
+  const indexerBase = normalizeIndexerBaseUrl(ctx.state.client?.baseUrl) || 'default';
+  return `${ctx.state.mode}:${indexerBase}:${market.marketId}:${poolAddress}`;
 }
 
 function onchainNetworkForMode(ctx: TradeViewContext): OnchainNetwork {
@@ -3612,6 +3622,8 @@ export function ensureOnchainMarketHistory(
   onchainHistoryLastAttempt.set(key, now);
   onchainHistoryFailedAt.delete(key);
   onchainHistoryInFlight.add(key);
+  const startGen = onchainHistoryCacheGen;
+  const startClient = ctx.state.client;
   const meta = {
     colSymbol: displayTokenSymbol(market.colSymbol),
     loanSymbol: displayTokenSymbol(market.loanSymbol),
@@ -3620,13 +3632,18 @@ export function ensureOnchainMarketHistory(
   };
   const network = onchainNetworkForMode(ctx);
   void (async () => {
+    const isStale = (): boolean =>
+      onchainHistoryCacheGen !== startGen || ctx.state.client !== startClient;
     try {
       const result = await fetchTonApiMarketHistoryResult({
         network,
         poolAddress,
         market: meta,
         limit: 30,
+        indexerBaseUrl: ctx.state.client?.baseUrl ?? null,
+        marketId: market.marketId,
       });
+      if (isStale()) return;
       if (result !== null) {
         onchainHistoryCache.set(key, {
           entries: result.entries,
@@ -3639,10 +3656,16 @@ export function ensureOnchainMarketHistory(
         onchainHistoryFailedAt.set(key, Date.now());
       }
     } catch {
-      onchainHistoryFailedAt.set(key, Date.now());
+      if (!isStale()) onchainHistoryFailedAt.set(key, Date.now());
     } finally {
-      onchainHistoryInFlight.delete(key);
+      const stale = isStale();
+      // Only delete our own in-flight marker when the cache generation is
+      // unchanged; a cleared/reissued request may own the same key now.
+      if (!stale && onchainHistoryCacheGen === startGen) {
+        onchainHistoryInFlight.delete(key);
+      }
       const stillRelevant =
+        !stale &&
         ctx.state.route === 'trade' &&
         ctx.state.tradeBottomTab === 'history' &&
         ctx.state.selectedMarketId === market.marketId &&
@@ -8409,6 +8432,7 @@ async function handleSignAndBuild(): Promise<void> {
               mode: state.mode,
               network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
               positionAddress: resolveEffectiveUserPositionAddress(tradeCtx(), market),
+              indexerBaseUrl: tradeCtx().state.client?.baseUrl ?? null,
             });
             workingKeystore = reconciled.keystore;
             if (reconciled.updated) {

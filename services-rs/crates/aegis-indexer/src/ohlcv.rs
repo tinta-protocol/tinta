@@ -10,6 +10,20 @@
 //! across all five markets for incremental `last_seen_lt` sync and bounded
 //! `before_lt` historical backfill (at most
 //! [`MAX_BACKFILL_PAGES_PER_MINUTE`] pages per minute across all markets).
+//!
+//! # Mainnet pinning / testnet isolation (ARCH-13)
+//!
+//! The canonical STON.fi pools `0..=4` are hardcoded TON Mainnet contracts:
+//! their pool addresses, jetton masters (USDT, tsTON, STON, GRAM), router
+//! versions, and historical data sources (TonAPI/Binance/OKX/DeFiLlama) all
+//! refer to Mainnet state. They intentionally stay pinned to TON Mainnet even
+//! when the indexer daemon is configured for TON Testnet, and this OHLCV
+//! runtime is intentionally isolated from testnet protocol pools. Testnet
+//! deployments use different pool/jetton addresses and protocol state, so
+//! mixing them into these five market series would corrupt prices and history
+//! (and Mainnet candles must never leak into testnet views). Do not
+//! parameterize `canonical_pools()` by the daemon's `TON_NETWORK`; the mainnet
+//! OHLCV runtime keeps its own mainnet-only history/adnl pool lifecycle.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -18,15 +32,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use aegis_core::address::TonAddress;
 use aegis_core::daemon::{log_info, log_warn};
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::http::{HttpRequest, HttpTransport, UreqHttpTransport};
 use aegis_core::oracle::sources::system_now_sec;
+use aegis_core::ton::boc_proof::VerifiedAccountState;
+use aegis_core::ton::lite::{
+    GlobalConfig, LiteClientPool, LiteClientPoolConfig, LiteClientTrait, LiteTxResult,
+};
+use aegis_core::ton::stack::GetMethodResult;
+use aegis_core::ton::tl::{BlockIdExt, MasterchainInfo};
 use aegis_ohlcv::{
-    base_token_master, canonical_pools, BackfillOutcome, Candle, IngestOutcome, IncrementalOutcome,
-    OhlcvAggregator, OhlcvPoolConfig, Timeframe, TonApiClient, TonApiFetcherConfig,
-    CANONICAL_MARKET_COUNT, DEFAULT_PAGE_LIMIT, DEFAULT_RETRY_ATTEMPTS,
-    DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, TONAPI_BASE_URL,
+    base_token_master, canonical_pools, AdnlBackfillOutcome, AdnlPoolFetcher, BackfillOutcome,
+    Candle, IngestOutcome, IncrementalOutcome, OhlcvAggregator, OhlcvPoolConfig, Timeframe,
+    TonApiClient, TonApiFetcherConfig, CANONICAL_MARKET_COUNT, DEFAULT_PAGE_LIMIT,
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, TONAPI_BASE_URL,
 };
 pub use aegis_ohlcv::TONCENTER_BASE_URL;
 use serde::{Deserialize, Serialize};
@@ -78,6 +99,57 @@ pub const DEFILLAMA_CHART_BASE_URL: &str = "https://coins.llama.fi/chart";
 pub const GRAM_MASTER: &str = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
 /// Periodic non-blocking re-attempt interval for sparse historical seeding.
 pub const SEED_RETRY_INTERVAL_SEC: u64 = 1800;
+/// Default maximum concurrent direct ADNL liteserver connections.
+pub const DEFAULT_ADNL_MAX_CONNECTIONS: usize = 6;
+/// Minimum accepted direct ADNL liteserver connections.
+pub const MIN_ADNL_MAX_CONNECTIONS: usize = 1;
+/// Maximum accepted direct ADNL liteserver connections.
+pub const MAX_ADNL_MAX_CONNECTIONS: usize = 20;
+/// Default per-query direct ADNL liteserver timeout in milliseconds.
+pub const DEFAULT_ADNL_TIMEOUT_MS: u64 = 10_000;
+/// Minimum accepted direct ADNL liteserver query timeout in milliseconds.
+pub const MIN_ADNL_TIMEOUT_MS: u64 = 1_000;
+/// Maximum accepted direct ADNL liteserver query timeout in milliseconds.
+pub const MAX_ADNL_TIMEOUT_MS: u64 = 60_000;
+/// Hard cap on ADNL historical backfill pages fetched per minute across all markets.
+pub const MAX_ADNL_BACKFILL_PAGES_PER_MINUTE: usize = 120;
+/// Bound on pages walked per market during one ADNL incremental sync pass.
+pub const ADNL_INCREMENTAL_SYNC_MAX_PAGES: usize = 32;
+
+/// Live-sync transport selected for the OHLCV background loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OhlcvSyncSource {
+    /// Direct ADNL to the official TON Foundation public liteservers only.
+    #[default]
+    Adnl,
+    /// Direct ADNL first; HTTP TonAPI/Toncenter fallback only when every
+    /// market's incremental ADNL sync fails.
+    AdnlWithHttpFallback,
+    /// TonAPI/Toncenter HTTP only.
+    Http,
+}
+
+impl OhlcvSyncSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adnl => "adnl",
+            Self::AdnlWithHttpFallback => "adnl_with_http_fallback",
+            Self::Http => "http",
+        }
+    }
+
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "adnl" => Ok(Self::Adnl),
+            "adnl_with_http_fallback" => Ok(Self::AdnlWithHttpFallback),
+            "http" => Ok(Self::Http),
+            _ => Err(CoreError::Config(format!(
+                "INDEXER_OHLCV_SOURCE must be one of adnl, adnl_with_http_fallback or http, got {normalized:?}"
+            ))),
+        }
+    }
+}
 
 /// Runtime configuration for [`OhlcvRuntime`].
 #[derive(Clone)]
@@ -93,6 +165,14 @@ pub struct OhlcvRuntimeConfig {
     pub toncenter_base_url: String,
     /// Optional Toncenter v3 mainnet API key (redacted in `Debug`).
     pub toncenter_api_key: Option<String>,
+    /// Live-sync source (`adnl`, `adnl_with_http_fallback`, or `http`).
+    pub sync_source: OhlcvSyncSource,
+    /// Optional bounded TON global config JSON path for public liteservers.
+    pub liteserver_config_path: Option<PathBuf>,
+    /// Maximum concurrent direct ADNL liteserver connections.
+    pub adnl_max_connections: usize,
+    /// Per-query direct ADNL liteserver timeout in milliseconds.
+    pub adnl_timeout_ms: u64,
 }
 
 impl OhlcvRuntimeConfig {
@@ -104,9 +184,13 @@ impl OhlcvRuntimeConfig {
             backfill_days: DEFAULT_BACKFILL_DAYS,
             api_key: None,
             min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
-            seed_history: true,
+            seed_history: false,
             toncenter_base_url: TONCENTER_BASE_URL.to_string(),
             toncenter_api_key: None,
+            sync_source: OhlcvSyncSource::Adnl,
+            liteserver_config_path: None,
+            adnl_max_connections: DEFAULT_ADNL_MAX_CONNECTIONS,
+            adnl_timeout_ms: DEFAULT_ADNL_TIMEOUT_MS,
         }
     }
 
@@ -157,6 +241,10 @@ impl fmt::Debug for OhlcvRuntimeConfig {
                 "toncenter_api_key",
                 &self.toncenter_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("sync_source", &self.sync_source)
+            .field("liteserver_config_path", &self.liteserver_config_path)
+            .field("adnl_max_connections", &self.adnl_max_connections)
+            .field("adnl_timeout_ms", &self.adnl_timeout_ms)
             .finish()
     }
 }
@@ -649,17 +737,38 @@ fn last_price_per_bucket(points: &[HistoricalPricePoint], tf: Timeframe) -> BTre
     out
 }
 
+/// Maximum delay between ADNL pool initialization retry attempts.
+const MAX_ADNL_INIT_BACKOFF_SECS: u64 = 300;
+
+/// Bounded exponential backoff for repeated ADNL liteserver pool
+/// initialization failures: starts at `sync_period`, doubles per consecutive
+/// failure, and is capped at [`MAX_ADNL_INIT_BACKOFF_SECS`].
+fn adnl_init_backoff_delay(sync_period: Duration, failures: u32) -> Duration {
+    let base_secs = sync_period.as_secs().max(1);
+    let shift = failures.saturating_sub(1).min(10);
+    let delay_secs = base_secs
+        .saturating_mul(1u64 << shift)
+        .min(MAX_ADNL_INIT_BACKOFF_SECS);
+    Duration::from_secs(delay_secs)
+}
+
 /// Per-minute backfill page budget shared across all five markets.
 struct BackfillBudget {
     window_start: Instant,
     pages_used: usize,
+    limit: usize,
 }
 
 impl BackfillBudget {
     fn new() -> Self {
+        Self::with_limit(MAX_BACKFILL_PAGES_PER_MINUTE)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         Self {
             window_start: Instant::now(),
             pages_used: 0,
+            limit,
         }
     }
 
@@ -672,15 +781,12 @@ impl BackfillBudget {
 
     fn remaining(&mut self) -> usize {
         self.refill(Instant::now());
-        MAX_BACKFILL_PAGES_PER_MINUTE.saturating_sub(self.pages_used)
+        self.limit.saturating_sub(self.pages_used)
     }
 
     fn record(&mut self, pages: usize) {
         self.refill(Instant::now());
-        self.pages_used = self
-            .pages_used
-            .saturating_add(pages)
-            .min(MAX_BACKFILL_PAGES_PER_MINUTE);
+        self.pages_used = self.pages_used.saturating_add(pages).min(self.limit);
     }
 }
 
@@ -1200,12 +1306,70 @@ fn spawn_horizon_seeder(seed_ctx: OhlcvSeedContext) -> tokio::task::JoinHandle<(
     })
 }
 
+/// Lightweight `LiteClientTrait` adapter around `Arc<LiteClientPool>` so
+/// `OhlcvRuntime` can either share a caller-owned mainnet pool or own its own.
+struct SharedLitePool(Arc<LiteClientPool>);
+
+impl SharedLitePool {
+    fn close_all(&self) {
+        self.0.close_all();
+    }
+}
+
+#[async_trait::async_trait]
+impl LiteClientTrait for SharedLitePool {
+    async fn get_time(&self) -> CoreResult<u32> {
+        self.0.get_time().await
+    }
+
+    async fn get_masterchain_info(&self) -> CoreResult<MasterchainInfo> {
+        self.0.get_masterchain_info().await
+    }
+
+    async fn get_account_state(
+        &self,
+        block: &BlockIdExt,
+        account: &TonAddress,
+    ) -> CoreResult<VerifiedAccountState> {
+        self.0.get_account_state(block, account).await
+    }
+
+    async fn get_transactions(
+        &self,
+        account: &TonAddress,
+        count: u32,
+        lt: u64,
+        hash: [u8; 32],
+    ) -> CoreResult<LiteTxResult> {
+        self.0.get_transactions(account, count, lt, hash).await
+    }
+
+    async fn send_message(&self, body_boc: &[u8]) -> CoreResult<i32> {
+        self.0.send_message(body_boc).await
+    }
+
+    async fn run_smc_method(
+        &self,
+        block: &BlockIdExt,
+        account: &TonAddress,
+        method_id: i64,
+        params_boc: &[u8],
+    ) -> CoreResult<GetMethodResult> {
+        self.0
+            .run_smc_method(block, account, method_id, params_boc)
+            .await
+    }
+}
+
 /// Shared OHLCV runtime attached to the indexer daemon and HTTP server state.
 pub struct OhlcvRuntime {
     config: OhlcvRuntimeConfig,
     markets: Arc<RwLock<Vec<OhlcvAggregator>>>,
     /// Bitmask of markets with in-memory mutations not yet checkpointed.
     dirty: Arc<AtomicU64>,
+    /// Optional caller-owned mainnet liteserver pool reused instead of dialing
+    /// a second duplicate pool.
+    shared_mainnet_pool: Option<Arc<LiteClientPool>>,
 }
 
 impl fmt::Debug for OhlcvRuntime {
@@ -1213,6 +1377,7 @@ impl fmt::Debug for OhlcvRuntime {
         f.debug_struct("OhlcvRuntime")
             .field("config", &self.config)
             .field("dirty", &self.dirty.load(Ordering::SeqCst))
+            .field("shared_mainnet_pool", &self.shared_mainnet_pool.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1223,6 +1388,9 @@ impl OhlcvRuntime {
     /// market empty without ever crashing the indexer.
     pub fn new(config: OhlcvRuntimeConfig) -> Self {
         let mut markets = Vec::with_capacity(CANONICAL_MARKET_COUNT);
+        // ARCH-13: canonical STON.fi pools 0..=4 are Mainnet-only contracts and
+        // intentionally remain pinned to TON Mainnet regardless of the daemon's
+        // TON_NETWORK/testnet protocol pools (never mix testnet state here).
         for pool in canonical_pools() {
             let market_id = pool.market_id;
             let path = checkpoint_path_for(&config.data_dir, market_id);
@@ -1260,7 +1428,21 @@ impl OhlcvRuntime {
             config,
             markets: Arc::new(RwLock::new(markets)),
             dirty: Arc::new(AtomicU64::new(0)),
+            shared_mainnet_pool: None,
         }
+    }
+
+    /// Reuses an already-initialized mainnet [`LiteClientPool`] instead of
+    /// opening a second duplicate pool. The caller retains ownership and must
+    /// close the pool only after [`Self::run_sync_loop`] completes.
+    pub fn with_shared_mainnet_pool(mut self, pool: Arc<LiteClientPool>) -> Self {
+        self.shared_mainnet_pool = Some(pool);
+        self
+    }
+
+    /// Returns `true` when this runtime reuses a caller-owned mainnet pool.
+    pub fn has_shared_mainnet_pool(&self) -> bool {
+        self.shared_mainnet_pool.is_some()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1415,6 +1597,25 @@ impl OhlcvRuntime {
         TonApiClient::with_config(UreqHttpTransport, config)
     }
 
+    /// Builds the pooled direct ADNL liteserver client. Custom global configs
+    /// are always parsed with SSRF filtering enabled (private/loopback IPs are
+    /// rejected); when no path is configured the embedded 18 official TON
+    /// Foundation mainnet liteservers are used.
+    fn build_adnl_pool(&self) -> CoreResult<LiteClientPool> {
+        let global_config = match &self.config.liteserver_config_path {
+            Some(path) => {
+                let global_config = GlobalConfig::from_file_bounded(path, false)?;
+                global_config.validate_for_network(aegis_core::ton::lite::TonNetwork::Mainnet)?;
+                global_config
+            }
+            None => GlobalConfig::default_mainnet(),
+        };
+        let mut pool_config = LiteClientPoolConfig::default();
+        pool_config.max_active_connections = self.config.adnl_max_connections;
+        pool_config.query_timeout_ms = self.config.adnl_timeout_ms;
+        LiteClientPool::new(global_config, pool_config)
+    }
+
     fn market_last_seen_lt(&self, market_id: u16) -> Option<u64> {
         self.markets
             .read()
@@ -1424,14 +1625,137 @@ impl OhlcvRuntime {
             .and_then(|agg| agg.last_seen_lt())
     }
 
-    fn market_backfill_state(&self, market_id: u16) -> (Option<u64>, bool) {
+    fn market_adnl_backfill_cursor(
+        &self,
+        market_id: u16,
+    ) -> (Option<u64>, Option<String>, Option<u64>, bool) {
         self.markets
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|agg| u16::from(agg.market().market_id) == market_id)
-            .map(|agg| (agg.backfill_before_lt(), agg.backfill_complete()))
-            .unwrap_or((None, true))
+            .map(|agg| {
+                (
+                    agg.backfill_before_lt(),
+                    agg.backfill_before_hash().map(str::to_string),
+                    agg.backfill_legacy_skip_lt(),
+                    agg.backfill_complete(),
+                )
+            })
+            .unwrap_or((None, None, None, true))
+    }
+
+    /// Runs one incremental + bounded-backfill ADNL pass across all five
+    /// canonical pools. Returns the market ids whose incremental ADNL sync
+    /// failed (used by `AdnlWithHttpFallback` to fall back to HTTP for only
+    /// those markets).
+    async fn sync_cycle_with_adnl<L: LiteClientTrait>(
+        &self,
+        fetcher: &AdnlPoolFetcher<L>,
+        budget: &mut BackfillBudget,
+        now_sec: u64,
+    ) -> Vec<u16> {
+        let mut failed_market_ids = Vec::new();
+        for pool in canonical_pools() {
+            let market_id = u16::from(pool.market_id);
+            let last_seen_lt = self.market_last_seen_lt(market_id);
+            let max_pages = if last_seen_lt.is_some() {
+                ADNL_INCREMENTAL_SYNC_MAX_PAGES
+            } else {
+                1
+            };
+            match fetcher
+                .sync_incremental_pool(&pool, last_seen_lt, max_pages)
+                .await
+            {
+                Ok(outcome) => {
+                    if last_seen_lt.is_some()
+                        && !outcome.reached_previous_cursor
+                        && !outcome.exhausted
+                    {
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "ohlcv ADNL incremental sync for market {market_id} did not reach previous cursor within {max_pages} page(s); retrying next cycle"
+                            ),
+                        );
+                    }
+                    self.apply_incremental_outcome(market_id, &outcome);
+                }
+                Err(err) => {
+                    failed_market_ids.push(market_id);
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ohlcv ADNL incremental sync failed for market {market_id}: {err}; retrying next cycle"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let active: Vec<OhlcvPoolConfig> = canonical_pools()
+            .into_iter()
+            .filter(|pool| {
+                let (_, _, _, complete) =
+                    self.market_adnl_backfill_cursor(u16::from(pool.market_id));
+                !complete
+            })
+            .collect();
+        if active.is_empty() {
+            return failed_market_ids;
+        }
+        let remaining = budget.remaining();
+        if remaining == 0 {
+            return failed_market_ids;
+        }
+        let base_share = remaining / active.len();
+        let extra = remaining % active.len();
+        let days = self
+            .config
+            .backfill_days
+            .clamp(MIN_BACKFILL_DAYS, MAX_BACKFILL_DAYS);
+        let cutoff_sec = now_sec.saturating_sub(u64::from(days).saturating_mul(86_400));
+        for (idx, pool) in active.iter().enumerate() {
+            let allowance = base_share + usize::from(idx < extra);
+            if allowance == 0 {
+                break;
+            }
+            let market_id = u16::from(pool.market_id);
+            let (before_lt, before_hash, legacy_skip_lt, _) =
+                self.market_adnl_backfill_cursor(market_id);
+            let mut pages_attempted = 0usize;
+            match fetcher
+                .backfill_pool_with_state(
+                    pool,
+                    before_lt,
+                    before_hash.as_deref(),
+                    legacy_skip_lt,
+                    allowance,
+                    &mut pages_attempted,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    budget.record(outcome.pages_fetched);
+                    self.apply_adnl_backfill_outcome(market_id, &outcome, cutoff_sec);
+                }
+                Err(err) => {
+                    budget.record(pages_attempted.max(1));
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ohlcv ADNL backfill failed for market {market_id}: {err}; retrying next cycle"
+                        ),
+                    );
+                }
+            }
+        }
+        failed_market_ids
+    }
+
+    fn market_in_target(target_markets: Option<&[u16]>, market_id: u16) -> bool {
+        target_markets.map_or(true, |ids| ids.contains(&market_id))
     }
 
     /// Runs one incremental + bounded-backfill pass across all five pools
@@ -1442,11 +1766,27 @@ impl OhlcvRuntime {
         budget: &mut BackfillBudget,
         now_sec: u64,
     ) {
+        self.sync_cycle_with_client_for_markets(client, budget, now_sec, None)
+            .await;
+    }
+
+    /// Runs one incremental + bounded-backfill pass across the selected
+    /// markets (all canonical markets when `target_markets` is `None`).
+    async fn sync_cycle_with_client_for_markets<T: HttpTransport>(
+        &self,
+        client: &mut TonApiClient<T>,
+        budget: &mut BackfillBudget,
+        now_sec: u64,
+        target_markets: Option<&[u16]>,
+    ) {
         // Incremental live sync for each canonical market using its persisted
         // `last_seen_lt` cursor. Failed calls leave cursors untouched and are
         // retried on the next cycle.
         for pool in canonical_pools() {
             let market_id = u16::from(pool.market_id);
+            if !Self::market_in_target(target_markets, market_id) {
+                continue;
+            }
             let last_seen_lt = self.market_last_seen_lt(market_id);
             let max_pages = if last_seen_lt.is_some() {
                 INCREMENTAL_SYNC_MAX_PAGES
@@ -1487,7 +1827,20 @@ impl OhlcvRuntime {
         let active: Vec<OhlcvPoolConfig> = canonical_pools()
             .into_iter()
             .filter(|pool| {
-                let (_, complete) = self.market_backfill_state(u16::from(pool.market_id));
+                let market_id = u16::from(pool.market_id);
+                if !Self::market_in_target(target_markets, market_id) {
+                    return false;
+                }
+                let (_, before_hash, legacy_skip_lt, complete) =
+                    self.market_adnl_backfill_cursor(market_id);
+                // On partial ADNL fallback, never overwrite a market's paired
+                // ADNL/legacy backfill cursor with a single-field HTTP cursor.
+                if self.config.sync_source == OhlcvSyncSource::AdnlWithHttpFallback
+                    && target_markets.is_some()
+                    && (before_hash.is_some() || legacy_skip_lt.is_some())
+                {
+                    return false;
+                }
                 !complete
             })
             .collect();
@@ -1511,16 +1864,39 @@ impl OhlcvRuntime {
                 break;
             }
             let market_id = u16::from(pool.market_id);
-            let (before_lt, _) = self.market_backfill_state(market_id);
-            match client.backfill_pool(pool, before_lt, allowance).await {
+            let (before_lt, before_hash, legacy_skip_lt, _) =
+                self.market_adnl_backfill_cursor(market_id);
+            // Convert the inclusive ADNL cursor (or legacy migration bound) to
+            // the exclusive HTTP `before_lt` so transaction `lt` is never
+            // skipped when switching transports.
+            let effective_before_lt = if let Some(bound) = legacy_skip_lt {
+                Some(bound)
+            } else if before_hash.is_some() {
+                before_lt.and_then(|lt| {
+                    lt.checked_add(1)
+                        .filter(|&value| value <= i64::MAX as u64)
+                })
+            } else {
+                before_lt
+            };
+            let mut pages_attempted = 0usize;
+            match client
+                .backfill_pool_counted(
+                    pool,
+                    effective_before_lt,
+                    allowance,
+                    &mut pages_attempted,
+                )
+                .await
+            {
                 Ok(outcome) => {
                     budget.record(outcome.pages_fetched);
                     self.apply_backfill_outcome(market_id, &outcome, cutoff_sec);
                 }
                 Err(err) => {
-                    // Charge one page for the failed attempt so retries stay
-                    // within the shared <=30 pages/min cap.
-                    budget.record(1);
+                    // Charge every page attempted before the failure so retries
+                    // stay within the shared <=30 pages/min cap.
+                    budget.record(pages_attempted.max(1));
                     log_warn(
                         "aegis-indexer",
                         &format!(
@@ -1554,7 +1930,12 @@ impl OhlcvRuntime {
                 }
             }
             if let Some(lt) = outcome.last_seen_lt {
-                aggregator.advance_last_seen_lt(lt);
+                if before_cursor.is_none()
+                    || outcome.reached_previous_cursor
+                    || outcome.exhausted
+                {
+                    aggregator.advance_last_seen_lt(lt);
+                }
             }
             if aggregator.last_seen_lt() != before_cursor {
                 changed = true;
@@ -1581,6 +1962,9 @@ impl OhlcvRuntime {
                 return;
             };
             let before_before_lt = aggregator.backfill_before_lt();
+            let before_before_hash =
+                aggregator.backfill_before_hash().map(str::to_string);
+            let before_legacy_skip_lt = aggregator.backfill_legacy_skip_lt();
             let before_complete = aggregator.backfill_complete();
             let mut crossed_horizon = false;
             for swap in &outcome.swaps {
@@ -1597,16 +1981,29 @@ impl OhlcvRuntime {
                     ),
                 }
             }
-            if outcome.exhausted || crossed_horizon {
-                aggregator.set_backfill_complete(true);
-            }
-            if outcome.next_before_lt != before_before_lt {
-                aggregator.set_backfill_before_lt(outcome.next_before_lt);
-            }
-            if aggregator.backfill_before_lt() != before_before_lt
-                || aggregator.backfill_complete() != before_complete
-            {
-                changed = true;
+            if let Err(err) = aggregator.set_backfill_cursor(
+                outcome.next_before_lt,
+                None,
+                None,
+            ) {
+                log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv backfill rejected cursor state for market {market_id}: {err}; leaving backfill cursor and completion state unchanged"
+                    ),
+                );
+            } else {
+                if outcome.exhausted || crossed_horizon {
+                    aggregator.set_backfill_complete(true);
+                }
+                if aggregator.backfill_before_lt() != before_before_lt
+                    || aggregator.backfill_before_hash()
+                        != before_before_hash.as_deref()
+                    || aggregator.backfill_legacy_skip_lt() != before_legacy_skip_lt
+                    || aggregator.backfill_complete() != before_complete
+                {
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1614,10 +2011,184 @@ impl OhlcvRuntime {
         }
     }
 
-    /// Background OHLCV sync loop. Runs a serialized TonAPI client over all
-    /// five canonical pools, persists dirty checkpoints every
-    /// `checkpoint_interval_sec`, and flushes dirty checkpoints before
-    /// returning on graceful shutdown.
+    /// Applies a direct ADNL `(lt, hash)` backfill outcome, persisting the
+    /// cursor triple atomically with respect to malformed hashes/cursors. If
+    /// `set_backfill_cursor` rejects any component, the completion flag and
+    /// cursor are left untouched so corrupted state is never checkpointed.
+    fn apply_adnl_backfill_outcome(
+        &self,
+        market_id: u16,
+        outcome: &AdnlBackfillOutcome,
+        cutoff_sec: u64,
+    ) {
+        let mut changed = false;
+        let mut cursor_rejected = false;
+        {
+            let mut markets = self.markets.write().unwrap_or_else(|e| e.into_inner());
+            let Some(aggregator) = markets
+                .iter_mut()
+                .find(|agg| u16::from(agg.market().market_id) == market_id)
+            else {
+                return;
+            };
+            let before_before_lt = aggregator.backfill_before_lt();
+            let before_before_hash = aggregator.backfill_before_hash().map(str::to_string);
+            let before_legacy_skip_lt = aggregator.backfill_legacy_skip_lt();
+            let before_complete = aggregator.backfill_complete();
+            let mut crossed_horizon = false;
+            for swap in &outcome.swaps {
+                if swap.utime < cutoff_sec {
+                    crossed_horizon = true;
+                    continue;
+                }
+                match aggregator.ingest_swap(swap) {
+                    Ok(IngestOutcome::Inserted) => changed = true,
+                    Ok(IngestOutcome::Duplicate) => {}
+                    Err(err) => log_warn(
+                        "aegis-indexer",
+                        &format!("ohlcv rejected ADNL backfill swap for market {market_id}: {err}"),
+                    ),
+                }
+            }
+            if let Err(err) = aggregator.set_backfill_cursor(
+                outcome.next_before_lt,
+                outcome.next_before_hash.clone(),
+                outcome.next_legacy_skip_lt,
+            ) {
+                cursor_rejected = true;
+                log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv ADNL backfill rejected cursor state for market {market_id}: {err}; leaving backfill cursor and completion state unchanged"
+                    ),
+                );
+            } else {
+                if outcome.exhausted || outcome.history_pruned || crossed_horizon {
+                    aggregator.set_backfill_complete(true);
+                }
+                if aggregator.backfill_before_lt() != before_before_lt
+                    || aggregator.backfill_before_hash() != before_before_hash.as_deref()
+                    || aggregator.backfill_legacy_skip_lt() != before_legacy_skip_lt
+                    || aggregator.backfill_complete() != before_complete
+                {
+                    changed = true;
+                }
+            }
+        }
+        if outcome.history_pruned && !cursor_rejected {
+            log_info(
+                "aegis-indexer",
+                &format!(
+                    "event=ohlcv_adnl_history_pruned market={market_id} reason=\"public liteserver history retention reached; marking backfill complete\""
+                ),
+            );
+        }
+        if changed {
+            self.mark_dirty(market_id);
+        }
+    }
+
+    /// Dispatches one live-sync tick for the configured [`OhlcvSyncSource`].
+    ///
+    /// Returns `true` when the HTTP live-sync client ran during this tick.
+    /// `Adnl` never touches the HTTP client; `AdnlWithHttpFallback` only uses
+    /// it when the ADNL pool is unavailable or some market's incremental ADNL
+    /// sync failed.
+    async fn run_sync_tick_mode<L, T>(
+        &self,
+        adnl: Option<&AdnlPoolFetcher<L>>,
+        http: Option<&mut TonApiClient<T>>,
+        adnl_budget: &mut BackfillBudget,
+        http_budget: &mut BackfillBudget,
+        now_sec: u64,
+    ) -> bool
+    where
+        L: LiteClientTrait,
+        T: HttpTransport,
+    {
+        match self.config.sync_source {
+            OhlcvSyncSource::Http => {
+                if let Some(client) = http {
+                    self.sync_cycle_with_client(client, http_budget, now_sec)
+                        .await;
+                    true
+                } else {
+                    false
+                }
+            }
+            OhlcvSyncSource::Adnl => {
+                if let Some(fetcher) = adnl {
+                    let _ = self
+                        .sync_cycle_with_adnl(fetcher, adnl_budget, now_sec)
+                        .await;
+                }
+                false
+            }
+            OhlcvSyncSource::AdnlWithHttpFallback => {
+                let had_adnl = adnl.is_some();
+                let failed_market_ids = match adnl {
+                    Some(fetcher) => {
+                        let failed = self
+                            .sync_cycle_with_adnl(fetcher, adnl_budget, now_sec)
+                            .await;
+                        if failed.is_empty() {
+                            return false;
+                        }
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "ohlcv ADNL incremental sync failed for market(s) {failed:?}; falling back to HTTP live sync for those markets only"
+                            ),
+                        );
+                        failed
+                    }
+                    None => {
+                        log_warn(
+                            "aegis-indexer",
+                            "ohlcv ADNL pool unavailable; falling back to HTTP live sync for this cycle",
+                        );
+                        Vec::new()
+                    }
+                };
+                if let Some(client) = http {
+                    if had_adnl {
+                        self.sync_cycle_with_client_for_markets(
+                            client,
+                            http_budget,
+                            now_sec,
+                            Some(&failed_market_ids),
+                        )
+                        .await;
+                    } else {
+                        self.sync_cycle_with_client_for_markets(
+                            client,
+                            http_budget,
+                            now_sec,
+                            None,
+                        )
+                        .await;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn select_adnl_fetcher_for_loop(&self) -> CoreResult<(AdnlPoolFetcher<SharedLitePool>, bool)> {
+        if let Some(pool) = self.shared_mainnet_pool.as_ref() {
+            Ok((AdnlPoolFetcher::new(SharedLitePool(Arc::clone(pool))), false))
+        } else {
+            let pool = self.build_adnl_pool()?;
+            Ok((AdnlPoolFetcher::new(SharedLitePool(Arc::new(pool))), true))
+        }
+    }
+
+    /// Background OHLCV sync loop. Runs the configured live-sync transport
+    /// (`adnl`, `adnl_with_http_fallback`, or `http`) over the five canonical
+    /// pools, persists dirty checkpoints every `checkpoint_interval_sec`, and
+    /// flushes dirty checkpoints before returning on graceful shutdown.
     pub async fn run_sync_loop(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
             if let Err(err) = self.save_dirty_checkpoints() {
@@ -1628,8 +2199,39 @@ impl OhlcvRuntime {
             }
             return;
         }
-        let mut client = self.build_client();
-        let mut budget = BackfillBudget::new();
+        let sync_source = self.config.sync_source;
+        let mut http_client = match sync_source {
+            OhlcvSyncSource::Http | OhlcvSyncSource::AdnlWithHttpFallback => {
+                Some(self.build_client())
+            }
+            OhlcvSyncSource::Adnl => None,
+        };
+        let sync_period = Duration::from_secs(self.config.sync_interval_sec.max(1));
+        let mut next_adnl_init_retry: Option<tokio::time::Instant> = None;
+        let mut adnl_init_failures: u32 = 0;
+        let (mut adnl_fetcher, mut owns_pool) = match sync_source {
+            OhlcvSyncSource::Adnl | OhlcvSyncSource::AdnlWithHttpFallback => {
+                match self.select_adnl_fetcher_for_loop() {
+                    Ok((fetcher, owns)) => (Some(fetcher), owns),
+                    Err(err) => {
+                        adnl_init_failures = adnl_init_failures.saturating_add(1);
+                        let delay = adnl_init_backoff_delay(sync_period, adnl_init_failures);
+                        next_adnl_init_retry = Some(tokio::time::Instant::now() + delay);
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "ohlcv ADNL liteserver pool initialization failed: {err}; retrying in {}s",
+                                delay.as_secs()
+                            ),
+                        );
+                        (None, true)
+                    }
+                }
+            }
+            OhlcvSyncSource::Http => (None, false),
+        };
+        let mut http_budget = BackfillBudget::new();
+        let mut adnl_budget = BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
         // Best-effort background historical seeding: spawned so it never
         // blocks `/health`, startup, or the incremental sync loop. Periodically
         // re-attempted every 30 min while any pool remains sparse or Market 0
@@ -1640,7 +2242,6 @@ impl OhlcvRuntime {
         } else {
             None
         };
-        let sync_period = Duration::from_secs(self.config.sync_interval_sec.max(1));
         let checkpoint_period = Duration::from_secs(self.config.checkpoint_interval_sec.max(1));
         let mut sync_interval = tokio::time::interval(sync_period);
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1668,7 +2269,45 @@ impl OhlcvRuntime {
                     }
                 }
                 _ = sync_interval.tick() => {
-                    let cycle = self.sync_cycle_with_client(&mut client, &mut budget, system_now_sec());
+                    let retry_due = next_adnl_init_retry.map_or(true, |retry_at| {
+                        tokio::time::Instant::now() >= retry_at
+                    });
+                    if matches!(
+                        sync_source,
+                        OhlcvSyncSource::Adnl | OhlcvSyncSource::AdnlWithHttpFallback
+                    ) && adnl_fetcher.is_none()
+                        && retry_due
+                    {
+                        match self.select_adnl_fetcher_for_loop() {
+                            Ok((fetcher, owns)) => {
+                                adnl_fetcher = Some(fetcher);
+                                owns_pool = owns;
+                                adnl_init_failures = 0;
+                                next_adnl_init_retry = None;
+                            }
+                            Err(err) => {
+                                adnl_init_failures = adnl_init_failures.saturating_add(1);
+                                let delay =
+                                    adnl_init_backoff_delay(sync_period, adnl_init_failures);
+                                next_adnl_init_retry =
+                                    Some(tokio::time::Instant::now() + delay);
+                                log_warn(
+                                    "aegis-indexer",
+                                    &format!(
+                                        "ohlcv ADNL liteserver pool initialization failed: {err}; retrying in {}s",
+                                        delay.as_secs()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    let cycle = self.run_sync_tick_mode(
+                        adnl_fetcher.as_ref(),
+                        http_client.as_mut(),
+                        &mut adnl_budget,
+                        &mut http_budget,
+                        system_now_sec(),
+                    );
                     tokio::pin!(cycle);
                     tokio::select! {
                         _ = &mut cycle => {}
@@ -1701,6 +2340,11 @@ impl OhlcvRuntime {
             task.abort();
             let _ = task.await;
         }
+        if owns_pool {
+            if let Some(fetcher) = adnl_fetcher.as_ref() {
+                fetcher.client().close_all();
+            }
+        }
         if let Err(err) = self.save_dirty_checkpoints() {
             log_warn(
                 "aegis-indexer",
@@ -1718,8 +2362,16 @@ mod tests {
 
     use aegis_core::env::EnvMap;
     use aegis_core::http::{HttpRequest, HttpResponse};
+    use aegis_core::ton::boc_proof::{AccountStatusKind, VerifiedAccountState};
+    use aegis_core::ton::lite::{LiteClientTrait, LiteTxResult};
+    use aegis_core::ton::tl::{BlockIdExt, MasterchainInfo, ZeroStateIdExt};
+    use aegis_core::ton::tlb_tx::{
+        ParsedTlbActionPhase, ParsedTlbComputePhase, ParsedTlbMessage, ParsedTlbTransaction,
+    };
+    use aegis_core::TonAddress;
     use aegis_ohlcv::{pool_by_market_id, DecodedSwap};
     use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
 
     fn test_config(dir: &Path) -> OhlcvRuntimeConfig {
@@ -1733,6 +2385,10 @@ mod tests {
             seed_history: false,
             toncenter_base_url: TONCENTER_BASE_URL.to_string(),
             toncenter_api_key: None,
+            sync_source: OhlcvSyncSource::Adnl,
+            liteserver_config_path: None,
+            adnl_max_connections: DEFAULT_ADNL_MAX_CONNECTIONS,
+            adnl_timeout_ms: DEFAULT_ADNL_TIMEOUT_MS,
         }
     }
 
@@ -1903,8 +2559,8 @@ mod tests {
         assert_eq!(defaults.ohlcv_backfill_days, 7);
         assert!(defaults.ohlcv_tonapi_api_key.is_none());
         assert_eq!(defaults.ohlcv_tonapi_min_spacing_ms, 1_000);
-        assert!(defaults.ohlcv_seed_history);
-        assert!(OhlcvRuntimeConfig::new("/tmp/ohlcv").seed_history);
+        assert!(!defaults.ohlcv_seed_history);
+        assert!(!OhlcvRuntimeConfig::new("/tmp/ohlcv").seed_history);
 
         let mut env = EnvMap::new();
         env.insert("INDEXER_OHLCV_ENABLED".to_string(), "true".to_string());
@@ -1921,7 +2577,8 @@ mod tests {
         assert_eq!(cfg.ohlcv_backfill_days, 30);
         assert_eq!(cfg.ohlcv_tonapi_api_key.as_deref(), Some("super-secret-tonapi-key"));
         assert_eq!(cfg.ohlcv_tonapi_min_spacing_ms, 350);
-        assert!(cfg.ohlcv_seed_history);
+        // Default source is strict ADNL => history seeding defaults off.
+        assert!(!cfg.ohlcv_seed_history);
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("super-secret-tonapi-key"));
         assert!(debug.contains("redacted"));
@@ -1929,6 +2586,28 @@ mod tests {
         let mut no_seed_env = env.clone();
         no_seed_env.insert("INDEXER_OHLCV_SEED_HISTORY".to_string(), "false".to_string());
         assert!(!crate::daemon::load_indexer_config(&no_seed_env)
+            .unwrap()
+            .ohlcv_seed_history);
+
+        let mut adnl_explicit_seed = env.clone();
+        adnl_explicit_seed.insert("INDEXER_OHLCV_SOURCE".to_string(), "adnl".to_string());
+        adnl_explicit_seed.insert("INDEXER_OHLCV_SEED_HISTORY".to_string(), "true".to_string());
+        assert!(crate::daemon::load_indexer_config(&adnl_explicit_seed)
+            .unwrap()
+            .ohlcv_seed_history);
+
+        let mut http_env = env.clone();
+        http_env.insert("INDEXER_OHLCV_SOURCE".to_string(), "http".to_string());
+        assert!(crate::daemon::load_indexer_config(&http_env)
+            .unwrap()
+            .ohlcv_seed_history);
+
+        let mut fallback_env = env.clone();
+        fallback_env.insert(
+            "INDEXER_OHLCV_SOURCE".to_string(),
+            "adnl_with_http_fallback".to_string(),
+        );
+        assert!(crate::daemon::load_indexer_config(&fallback_env)
             .unwrap()
             .ohlcv_seed_history);
 
@@ -2020,13 +2699,20 @@ mod tests {
     }
 
     fn test_client(transport: MockTransport) -> TonApiClient<MockTransport> {
+        test_client_with_page_limit(transport, 100)
+    }
+
+    fn test_client_with_page_limit(
+        transport: MockTransport,
+        page_limit: usize,
+    ) -> TonApiClient<MockTransport> {
         TonApiClient::with_config(
             transport,
             TonApiFetcherConfig {
                 base_url: "https://tonapi.example".to_string(),
                 api_key: None,
                 timeout_ms: 5_000,
-                page_limit: 100,
+                page_limit,
                 min_request_spacing_ms: 0,
                 retry_attempts: 1,
                 retry_base_delay_ms: 0,
@@ -3304,5 +3990,1384 @@ mod tests {
         assert!(config.prefer_toncenter_when_anonymous);
         let debug = format!("{config:?}");
         assert!(!debug.contains("tc-key-value"));
+    }
+
+    const FIXTURE_BUY_GRAM_TX_HASH: &str =
+        "0495480453a98edf3deb465e227adc938565aec8ab009328ecc2c808a15f04d7";
+    const FIXTURE_BUY_GRAM_LT: u64 = 125_506_694_000_061;
+    const FIXTURE_BUY_GRAM_UTIME: u64 = 1_798_214_199;
+    const FIXTURE_BUY_GRAM_IN_RAW: &str = "b5ee9c720101030100f60001636664de2a1f6725c392c18cd18001ef374b28c22a9641ebbf871b1fc9b77701ee51c386551bd1e19a96ef3ba02226168dfa100101e16664de2a801244183034d9fd59a236f71ec4271be377399056dda4cc3a5ebf5dc40967df6410003de6e965184552c83d77f0e363f936eee03dca3870caa37a3c3352dde7740446003d7282b61feca037cdddf3e3844e6a620400ec83aa4365f6dbe7096f88cf5678800000007fffffffc002009543a9712fe8001ef374b28c22a9641ebbf871b1fc9b77701ee51c386551bd1e19a96ef3ba022200001e4005492f827c95ad63903a32f00a2f61bd1db1de7acd1c6ec4823b43cde4940f9dc8";
+    const FIXTURE_BUY_GRAM_PAY_TO_RAW: &str = "b5ee9c720101020100c30001e9657b54f51f6725c392c18cd18001ef374b28c22a9641ebbf871b1fc9b77701ee51c386551bd1e19a96ef3ba0223001eb9415b0ff6501be6eef9f1c227353102007641d521b2fb6df384b7c467ab3c60007bcdd2ca308aa5907aefe1c6c7f26dddc07b9470e19546f47866a5bbcee8088e321b872a001009100801245ac4fafb1db7a01c9c477b618a94eddcbc3e8cae7435e882f0aff47c47d23e8765d21bd002488306069b3fab3446dee3d884e37c6ee7320adbb499874bd7ebb8812cfbec820";
+
+    fn mock_masterchain_info() -> MasterchainInfo {
+        MasterchainInfo {
+            last: BlockIdExt {
+                workchain: -1,
+                shard: i64::MIN,
+                seqno: 123,
+                root_hash: [0x11; 32],
+                file_hash: [0x22; 32],
+            },
+            state_root_hash: [0x33; 32],
+            init: ZeroStateIdExt {
+                workchain: -1,
+                root_hash: [0x44; 32],
+                file_hash: [0x55; 32],
+            },
+        }
+    }
+
+    fn present_state(last_trans_lt: u64, last_trans_hash: [u8; 32]) -> VerifiedAccountState {
+        VerifiedAccountState::Present {
+            last_trans_lt,
+            last_trans_hash,
+            balance_nano: 1,
+            status: AccountStatusKind::Active,
+        }
+    }
+
+    fn parsed_buy_gram_tx(
+        hash_hex: &str,
+        lt: u64,
+        utime: u64,
+        prev_trans_lt: u64,
+        prev_trans_hash: [u8; 32],
+    ) -> ParsedTlbTransaction {
+        let hash_bytes = hex::decode(hash_hex).unwrap();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&hash_bytes);
+        ParsedTlbTransaction {
+            hash,
+            account_addr: [0xAB; 32],
+            lt,
+            prev_trans_hash,
+            prev_trans_lt,
+            utime,
+            outmsg_cnt: 1,
+            orig_status: "active",
+            end_status: "active",
+            aborted: false,
+            compute_phase: Some(ParsedTlbComputePhase {
+                skipped: false,
+                success: true,
+                exit_code: Some(0),
+            }),
+            action_phase: Some(ParsedTlbActionPhase {
+                success: true,
+                result_code: 0,
+                skipped_actions: 0,
+                total_actions: 1,
+            }),
+            success: true,
+            in_msg: Some(ParsedTlbMessage {
+                msg_type: "int_msg",
+                bounced: false,
+                src: Some(TonAddress::new(0, [0x11; 32])),
+                dest: Some(TonAddress::new(0, [0x22; 32])),
+                created_lt: 1,
+                body_boc: hex::decode(FIXTURE_BUY_GRAM_IN_RAW).unwrap(),
+            }),
+            out_msgs: vec![ParsedTlbMessage {
+                msg_type: "int_msg",
+                bounced: false,
+                src: Some(TonAddress::new(0, [0x22; 32])),
+                dest: Some(TonAddress::new(0, [0x33; 32])),
+                created_lt: 2,
+                body_boc: hex::decode(FIXTURE_BUY_GRAM_PAY_TO_RAW).unwrap(),
+            }],
+        }
+    }
+
+    fn empty_tx_page() -> CoreResult<LiteTxResult> {
+        Ok(LiteTxResult::Transactions(Vec::new()))
+    }
+
+    fn tonapi_swap_tx_json(hash: &str, lt: u64, utime: u64) -> serde_json::Value {
+        serde_json::json!({
+            "hash": hash,
+            "lt": lt,
+            "utime": utime,
+            "success": true,
+            "aborted": false,
+            "compute_phase": {"skipped": false, "success": true, "exit_code": 0},
+            "action_phase": {"success": true, "result_code": 0, "skipped_actions": 0},
+            "in_msg": {
+                "msg_type": "int_msg",
+                "bounced": false,
+                "op_code": "0x6664de2a",
+                "raw_body": FIXTURE_BUY_GRAM_IN_RAW
+            },
+            "out_msgs": [{
+                "op_code": "0x657b54f5",
+                "raw_body": FIXTURE_BUY_GRAM_PAY_TO_RAW
+            }]
+        })
+    }
+
+    struct MockLiteClient {
+        state: VerifiedAccountState,
+        fail_state_all: bool,
+        fail_state_first: bool,
+        fail_state_second: bool,
+        state_calls: AtomicUsize,
+        tx_calls: Mutex<Vec<(u32, u64, [u8; 32])>>,
+        pages: Mutex<VecDeque<CoreResult<LiteTxResult>>>,
+    }
+
+    impl MockLiteClient {
+        fn new(state: VerifiedAccountState) -> Self {
+            Self {
+                state,
+                fail_state_all: false,
+                fail_state_first: false,
+                fail_state_second: false,
+                state_calls: AtomicUsize::new(0),
+                tx_calls: Mutex::new(Vec::new()),
+                pages: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn tx_calls(&self) -> Vec<(u32, u64, [u8; 32])> {
+            self.tx_calls.lock().unwrap().clone()
+        }
+
+        fn with_pages(state: VerifiedAccountState, pages: Vec<CoreResult<LiteTxResult>>) -> Self {
+            let mock = Self::new(state);
+            *mock.pages.lock().unwrap() = pages.into();
+            mock
+        }
+
+        fn failing_all(state: VerifiedAccountState) -> Self {
+            let mut mock = Self::new(state);
+            mock.fail_state_all = true;
+            mock
+        }
+
+        fn failing_first(state: VerifiedAccountState) -> Self {
+            let mut mock = Self::new(state);
+            mock.fail_state_first = true;
+            mock
+        }
+
+        fn failing_second(state: VerifiedAccountState) -> Self {
+            let mut mock = Self::new(state);
+            mock.fail_state_second = true;
+            mock
+        }
+    }
+
+    #[async_trait]
+    impl LiteClientTrait for MockLiteClient {
+        async fn get_time(&self) -> CoreResult<u32> {
+            Ok(1_700_000_000)
+        }
+
+        async fn get_masterchain_info(&self) -> CoreResult<MasterchainInfo> {
+            Ok(mock_masterchain_info())
+        }
+
+        async fn get_account_state(
+            &self,
+            _block: &BlockIdExt,
+            _account: &TonAddress,
+        ) -> CoreResult<VerifiedAccountState> {
+            let call = self.state_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_state_all
+                || (self.fail_state_first && call == 0)
+                || (self.fail_state_second && call == 1)
+            {
+                return Err(CoreError::Protocol(
+                    "mock liteserver unavailable".to_string(),
+                ));
+            }
+            Ok(self.state.clone())
+        }
+
+        async fn get_transactions(
+            &self,
+            _account: &TonAddress,
+            count: u32,
+            lt: u64,
+            hash: [u8; 32],
+        ) -> CoreResult<LiteTxResult> {
+            self.tx_calls.lock().unwrap().push((count, lt, hash));
+            let mut pages = self.pages.lock().unwrap();
+            match pages.pop_front() {
+                Some(page) => page,
+                None => Ok(LiteTxResult::Transactions(Vec::new())),
+            }
+        }
+    }
+
+    #[test]
+    fn sync_source_and_adnl_env_defaults_bounds_are_validated() {
+        assert_eq!(OhlcvSyncSource::default(), OhlcvSyncSource::Adnl);
+        assert_eq!(OhlcvSyncSource::Adnl.as_str(), "adnl");
+        assert_eq!(
+            OhlcvSyncSource::AdnlWithHttpFallback.as_str(),
+            "adnl_with_http_fallback"
+        );
+        assert_eq!(OhlcvSyncSource::Http.as_str(), "http");
+        for (raw, expected) in [
+            ("adnl", OhlcvSyncSource::Adnl),
+            ("  ADNL  ", OhlcvSyncSource::Adnl),
+            (
+                "AdNl_WiTh_HtTp_FaLlBaCk",
+                OhlcvSyncSource::AdnlWithHttpFallback,
+            ),
+            ("HTTP", OhlcvSyncSource::Http),
+        ] {
+            assert_eq!(OhlcvSyncSource::parse(raw).unwrap(), expected);
+        }
+        for bad in ["", "adhoc", "adnl-http", "http_fallback"] {
+            let err = OhlcvSyncSource::parse(bad).unwrap_err();
+            assert!(matches!(err, CoreError::Config(_)), "{err}");
+        }
+
+        let runtime_defaults = OhlcvRuntimeConfig::new("/tmp/ohlcv");
+        assert_eq!(runtime_defaults.sync_source, OhlcvSyncSource::Adnl);
+        assert!(!runtime_defaults.seed_history);
+        assert!(runtime_defaults.liteserver_config_path.is_none());
+        assert_eq!(
+            runtime_defaults.adnl_max_connections,
+            DEFAULT_ADNL_MAX_CONNECTIONS
+        );
+        assert_eq!(runtime_defaults.adnl_timeout_ms, DEFAULT_ADNL_TIMEOUT_MS);
+        let debug = format!("{runtime_defaults:?}");
+        for field in [
+            "sync_source",
+            "liteserver_config_path",
+            "adnl_max_connections",
+            "adnl_timeout_ms",
+        ] {
+            assert!(debug.contains(field), "missing {field} in {debug}");
+        }
+
+        let defaults = crate::daemon::load_indexer_config(&EnvMap::new()).unwrap();
+        assert_eq!(defaults.ohlcv_sync_source, OhlcvSyncSource::Adnl);
+        assert!(!defaults.ohlcv_seed_history);
+        assert!(defaults.ohlcv_liteserver_config_path.is_none());
+        assert_eq!(defaults.ohlcv_adnl_max_connections, 6);
+        assert_eq!(defaults.ohlcv_adnl_timeout_ms, 10_000);
+
+        let mut env = EnvMap::new();
+        env.insert(
+            "INDEXER_OHLCV_SOURCE".to_string(),
+            "  AdNl_WiTh_HtTp_FaLlBaCk ".to_string(),
+        );
+        env.insert(
+            "INDEXER_OHLCV_LITESERVER_CONFIG_PATH".to_string(),
+            "  /etc/aegis/global.config.json  ".to_string(),
+        );
+        env.insert(
+            "INDEXER_OHLCV_ADNL_MAX_CONNECTIONS".to_string(),
+            "20".to_string(),
+        );
+        env.insert(
+            "INDEXER_OHLCV_ADNL_TIMEOUT_MS".to_string(),
+            "60000".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.ohlcv_sync_source, OhlcvSyncSource::AdnlWithHttpFallback);
+        assert!(cfg.ohlcv_seed_history);
+        assert_eq!(
+            cfg.ohlcv_liteserver_config_path,
+            Some(PathBuf::from("/etc/aegis/global.config.json"))
+        );
+        assert_eq!(cfg.ohlcv_adnl_max_connections, 20);
+        assert_eq!(cfg.ohlcv_adnl_timeout_ms, 60_000);
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("ohlcv_sync_source"));
+        assert!(debug.contains("ohlcv_liteserver_config_path"));
+        assert!(debug.contains("ohlcv_adnl_max_connections"));
+        assert!(debug.contains("ohlcv_adnl_timeout_ms"));
+
+        let mut http_env = EnvMap::new();
+        http_env.insert("INDEXER_OHLCV_SOURCE".to_string(), "HTTP".to_string());
+        http_env.insert(
+            "INDEXER_OHLCV_ADNL_MAX_CONNECTIONS".to_string(),
+            "1".to_string(),
+        );
+        http_env.insert(
+            "INDEXER_OHLCV_ADNL_TIMEOUT_MS".to_string(),
+            "1000".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&http_env).unwrap();
+        assert_eq!(cfg.ohlcv_sync_source, OhlcvSyncSource::Http);
+        assert!(cfg.ohlcv_seed_history);
+        assert_eq!(cfg.ohlcv_adnl_max_connections, 1);
+        assert_eq!(cfg.ohlcv_adnl_timeout_ms, 1_000);
+
+        let mut blank_source = EnvMap::new();
+        blank_source.insert("INDEXER_OHLCV_SOURCE".to_string(), "   ".to_string());
+        blank_source.insert(
+            "INDEXER_OHLCV_LITESERVER_CONFIG_PATH".to_string(),
+            "   ".to_string(),
+        );
+        let cfg = crate::daemon::load_indexer_config(&blank_source).unwrap();
+        assert_eq!(cfg.ohlcv_sync_source, OhlcvSyncSource::Adnl);
+        assert!(cfg.ohlcv_liteserver_config_path.is_none());
+
+        for bad_source in ["adhoc", "adnl;drop", "tonapi"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert("INDEXER_OHLCV_SOURCE".to_string(), bad_source.to_string());
+            assert!(
+                crate::daemon::load_indexer_config(&bad_env).is_err(),
+                "source {bad_source:?} must be rejected"
+            );
+        }
+        for bad_path in ["/tmp/bad\npath", "bad\0path"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert(
+                "INDEXER_OHLCV_LITESERVER_CONFIG_PATH".to_string(),
+                bad_path.to_string(),
+            );
+            assert!(
+                crate::daemon::load_indexer_config(&bad_env).is_err(),
+                "path {bad_path:?} must be rejected"
+            );
+        }
+        for bad in ["0", "21", "abc", "-1"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert(
+                "INDEXER_OHLCV_ADNL_MAX_CONNECTIONS".to_string(),
+                bad.to_string(),
+            );
+            assert!(
+                crate::daemon::load_indexer_config(&bad_env).is_err(),
+                "max connections {bad} must be rejected"
+            );
+        }
+        for bad in ["999", "60001", "abc", "-1"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert(
+                "INDEXER_OHLCV_ADNL_TIMEOUT_MS".to_string(),
+                bad.to_string(),
+            );
+            assert!(
+                crate::daemon::load_indexer_config(&bad_env).is_err(),
+                "timeout {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_adnl_pool_defaults_to_mainnet_and_rejects_private_configs() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let pool = runtime.build_adnl_pool().unwrap();
+        assert_eq!(pool.health_snapshot().total_nodes, 18);
+        pool.close_all();
+
+        let cfg_path = dir.path().join("private-liteserver.json");
+        let config = serde_json::json!({
+            "liteservers": [{
+                "ip": 2_130_706_433u32,
+                "port": 17491,
+                "id": {
+                    "@type": "pub.ed25519",
+                    "key": "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk="
+                }
+            }]
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.liteserver_config_path = Some(cfg_path);
+        let runtime = OhlcvRuntime::new(cfg);
+        let err = match runtime.build_adnl_pool() {
+            Ok(pool) => {
+                pool.close_all();
+                panic!("private liteserver config must be rejected");
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("global IPv4"), "{err}");
+    }
+
+    #[test]
+    fn build_adnl_pool_rejects_testnet_or_missing_zero_state_configs() {
+        let dir = tempdir().unwrap();
+        let liteserver = serde_json::json!({
+            "ip": 1_495_755_372u32,
+            "port": 36414,
+            "id": {
+                "@type": "pub.ed25519",
+                "key": "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk="
+            }
+        });
+
+        // Testnet zero_state on a Mainnet-pinned OHLCV runtime must fail closed.
+        let testnet_zero_state = serde_json::json!({
+            "liteservers": [liteserver.clone()],
+            "validator": {
+                "zero_state": {
+                    "workchain": -1,
+                    "shard": -9223372036854775808i64,
+                    "seqno": 0,
+                    "root_hash": "gj+B8wb/AmlPk1z1AhVI484rhrUpgSr2oSFIh56VoSg=",
+                    "file_hash": "Z+IKwYS54DmmJmesw/nAD5DzWadnOCMzee+kdgSYDOg="
+                }
+            }
+        });
+        let testnet_path = dir.path().join("testnet-liteserver.json");
+        std::fs::write(&testnet_path, serde_json::to_vec(&testnet_zero_state).unwrap()).unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.liteserver_config_path = Some(testnet_path);
+        let runtime = OhlcvRuntime::new(cfg);
+        match runtime.build_adnl_pool() {
+            Ok(pool) => {
+                pool.close_all();
+                panic!("testnet zero_state config must be rejected");
+            }
+            Err(err) => assert!(
+                matches!(err, CoreError::Config(_)),
+                "expected CoreError::Config, got {err:?}"
+            ),
+        }
+
+        // Missing validator.zero_state must also fail closed.
+        let missing_zero_state = serde_json::json!({
+            "liteservers": [liteserver],
+        });
+        let missing_path = dir.path().join("missing-zero-state.json");
+        std::fs::write(
+            &missing_path,
+            serde_json::to_vec(&missing_zero_state).unwrap(),
+        )
+        .unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.liteserver_config_path = Some(missing_path);
+        let runtime = OhlcvRuntime::new(cfg);
+        match runtime.build_adnl_pool() {
+            Ok(pool) => {
+                pool.close_all();
+                panic!("missing zero_state config must be rejected");
+            }
+            Err(err) => assert!(
+                matches!(err, CoreError::Config(_)),
+                "expected CoreError::Config, got {err:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn adnl_backfill_rejects_malformed_hash_without_corrupting_state() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let outcome = AdnlBackfillOutcome {
+            next_before_lt: Some(123),
+            next_before_hash: Some("not-a-valid-hash".to_string()),
+            exhausted: true,
+            history_pruned: true,
+            ..Default::default()
+        };
+        runtime.apply_adnl_backfill_outcome(0, &outcome, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert!(!market0.backfill_complete());
+            assert_eq!(market0.backfill_before_lt(), None);
+            assert_eq!(market0.backfill_before_hash(), None);
+        }
+        assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_cycle_with_adnl_ingests_swaps_and_persists_both_adnl_cursors() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let tip_hash_bytes = hex::decode(FIXTURE_BUY_GRAM_TX_HASH).unwrap();
+        let mut tip_hash = [0u8; 32];
+        tip_hash.copy_from_slice(&tip_hash_bytes);
+        let state = present_state(FIXTURE_BUY_GRAM_LT, tip_hash);
+
+        let incremental_tx = parsed_buy_gram_tx(
+            FIXTURE_BUY_GRAM_TX_HASH,
+            FIXTURE_BUY_GRAM_LT,
+            FIXTURE_BUY_GRAM_UTIME,
+            0,
+            [0u8; 32],
+        );
+        let cursor_lt = FIXTURE_BUY_GRAM_LT - 2_000;
+        let cursor_hash = [0xBB; 32];
+        let expected_cursor_hash = hex::encode(cursor_hash);
+        let backfill_tx = parsed_buy_gram_tx(
+            &hex::encode([0xCC; 32]),
+            FIXTURE_BUY_GRAM_LT - 1_000,
+            FIXTURE_BUY_GRAM_UTIME,
+            cursor_lt,
+            cursor_hash,
+        );
+        let mut pages: Vec<CoreResult<LiteTxResult>> = Vec::new();
+        pages.push(Ok(LiteTxResult::Transactions(vec![incremental_tx])));
+        for _ in 0..4 {
+            pages.push(empty_tx_page());
+        }
+        pages.push(Ok(LiteTxResult::Transactions(vec![backfill_tx])));
+        for _ in 0..4 {
+            pages.push(empty_tx_page());
+        }
+        let mock = MockLiteClient::with_pages(state, pages);
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 16).unwrap();
+        let mut budget = BackfillBudget::with_limit(5);
+        let now_sec = FIXTURE_BUY_GRAM_UTIME + 3_600;
+        let failed_market_ids = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut budget, now_sec)
+            .await;
+        assert!(failed_market_ids.is_empty());
+        assert!(budget.pages_used > 0);
+        assert!(runtime.dirty_mask() & 0b1_1111 != 0);
+        let candles = runtime.query_candles(0, Timeframe::M1, 10).unwrap();
+        assert!(!candles.points.is_empty());
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.last_seen_lt(), Some(FIXTURE_BUY_GRAM_LT));
+            assert_eq!(market0.backfill_before_lt(), Some(cursor_lt));
+            assert_eq!(
+                market0.backfill_before_hash(),
+                Some(expected_cursor_hash.as_str())
+            );
+            assert!(!market0.backfill_complete());
+        }
+
+        runtime.save_dirty_checkpoints().unwrap();
+        assert!(runtime.checkpoint_path(0).exists());
+        let reloaded = OhlcvRuntime::new(test_config(dir.path()));
+        {
+            let markets = reloaded.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.last_seen_lt(), Some(FIXTURE_BUY_GRAM_LT));
+            assert_eq!(market0.backfill_before_lt(), Some(cursor_lt));
+            assert_eq!(
+                market0.backfill_before_hash(),
+                Some(expected_cursor_hash.as_str())
+            );
+            assert!(!market0.backfill_complete());
+        }
+        let reloaded_candles = reloaded.query_candles(0, Timeframe::M1, 10).unwrap();
+        assert_eq!(reloaded_candles.points.len(), candles.points.len());
+    }
+
+    #[tokio::test]
+    async fn sync_cycle_with_adnl_history_pruned_marks_backfill_complete_and_persists() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let state = present_state(FIXTURE_BUY_GRAM_LT, [0xAA; 32]);
+        let mut pages: Vec<CoreResult<LiteTxResult>> = Vec::new();
+        for _ in 0..5 {
+            pages.push(empty_tx_page());
+        }
+        pages.push(Ok(LiteTxResult::HistoryPruned));
+        for _ in 0..4 {
+            pages.push(empty_tx_page());
+        }
+        let mock = MockLiteClient::with_pages(state, pages);
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 4).unwrap();
+        let mut budget = BackfillBudget::with_limit(5);
+        let failed_market_ids = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut budget, FIXTURE_BUY_GRAM_UTIME)
+            .await;
+        assert!(failed_market_ids.is_empty());
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert!(market0.backfill_complete());
+            assert_eq!(market0.backfill_before_lt(), None);
+            assert_eq!(market0.backfill_before_hash(), None);
+        }
+        runtime.save_dirty_checkpoints().unwrap();
+        assert!(runtime.checkpoint_path(0).exists());
+        let reloaded = OhlcvRuntime::new(test_config(dir.path()));
+        let markets = reloaded.markets.read().unwrap();
+        let market0 = markets
+            .iter()
+            .find(|agg| agg.market().market_id == 0)
+            .unwrap();
+        assert!(market0.backfill_complete());
+    }
+
+    #[tokio::test]
+    async fn adnl_mode_makes_zero_http_live_sync_calls() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::Adnl;
+        let runtime = OhlcvRuntime::new(cfg);
+        let mock = MockLiteClient::new(VerifiedAccountState::Absent);
+        let fetcher = AdnlPoolFetcher::new(mock);
+        let mut adnl_budget = BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
+        let mut http_budget = BackfillBudget::new();
+        let transport = MockTransport::new(Vec::new());
+        let mut client = test_client(transport);
+        let used_http = runtime
+            .run_sync_tick_mode(
+                Some(&fetcher),
+                Some(&mut client),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(!used_http);
+        assert!(client.transport().requests().is_empty());
+        assert_eq!(http_budget.pages_used, 0);
+
+        let mut cfg2 = test_config(dir.path());
+        cfg2.sync_source = OhlcvSyncSource::Adnl;
+        let runtime2 = OhlcvRuntime::new(cfg2);
+        let transport2 = MockTransport::new(Vec::new());
+        let mut client2 = test_client(transport2);
+        let used_http = runtime2
+            .run_sync_tick_mode::<MockLiteClient, MockTransport>(
+                None,
+                Some(&mut client2),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(!used_http);
+        assert!(client2.transport().requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adnl_with_http_fallback_uses_http_only_when_adnl_fails_all_markets() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime = OhlcvRuntime::new(cfg);
+
+        let mock = MockLiteClient::new(VerifiedAccountState::Absent);
+        let fetcher = AdnlPoolFetcher::new(mock);
+        let mut adnl_budget = BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
+        let mut http_budget = BackfillBudget::new();
+        let transport = MockTransport::new(Vec::new());
+        let mut client = test_client(transport);
+        let used_http = runtime
+            .run_sync_tick_mode(
+                Some(&fetcher),
+                Some(&mut client),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(!used_http);
+        assert!(client.transport().requests().is_empty());
+        assert_eq!(http_budget.pages_used, 0);
+
+        let dir2 = tempdir().unwrap();
+        let mut cfg2 = test_config(dir2.path());
+        cfg2.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime2 = OhlcvRuntime::new(cfg2);
+        let mock_partial = MockLiteClient::failing_first(VerifiedAccountState::Absent);
+        let fetcher_partial = AdnlPoolFetcher::new(mock_partial);
+        let transport_partial = MockTransport::new(Vec::new());
+        let mut client_partial = test_client(transport_partial);
+        let used_http = runtime2
+            .run_sync_tick_mode(
+                Some(&fetcher_partial),
+                Some(&mut client_partial),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        // Partial ADNL failure now falls back to HTTP only for market 0.
+        assert!(used_http);
+        let partial_requests = client_partial.transport().requests();
+        assert_eq!(partial_requests.len(), 1);
+        let market0 = pool_by_market_id(0).unwrap();
+        assert!(partial_requests[0].url.contains(&market0.pool_address));
+
+        let dir3 = tempdir().unwrap();
+        let mut cfg3 = test_config(dir3.path());
+        cfg3.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime3 = OhlcvRuntime::new(cfg3);
+        let mock_fail = MockLiteClient::failing_all(VerifiedAccountState::Absent);
+        let fetcher_fail = AdnlPoolFetcher::new(mock_fail);
+        let mut adnl_budget_fail =
+            BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
+        let mut http_budget_fail = BackfillBudget::new();
+        let responses = (0..10)
+            .map(|_| ok_json(serde_json::json!({ "transactions": [] })))
+            .collect();
+        let transport_fail = MockTransport::new(responses);
+        let mut client_fail = test_client(transport_fail);
+        let used_http = runtime3
+            .run_sync_tick_mode(
+                Some(&fetcher_fail),
+                Some(&mut client_fail),
+                &mut adnl_budget_fail,
+                &mut http_budget_fail,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(used_http);
+        let requests = client_fail.transport().requests();
+        assert_eq!(requests.len(), 10);
+        assert!(requests.iter().all(|req| req
+            .url
+            .starts_with("https://tonapi.example/v2/blockchain/accounts/")));
+    }
+
+    #[tokio::test]
+    async fn adnl_with_http_fallback_only_retries_failed_market_via_http() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime = OhlcvRuntime::new(cfg);
+        // Market 0 succeeds on ADNL (call 0), market 1 fails (call 1).
+        let mock = MockLiteClient::failing_second(VerifiedAccountState::Absent);
+        let fetcher = AdnlPoolFetcher::new(mock);
+        let mut adnl_budget = BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
+        let mut http_budget = BackfillBudget::new();
+        let responses = vec![ok_json(serde_json::json!({ "transactions": [] }))];
+        let transport = MockTransport::new(responses);
+        let mut client = test_client(transport);
+        let used_http = runtime
+            .run_sync_tick_mode(
+                Some(&fetcher),
+                Some(&mut client),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(used_http);
+        let requests = client.transport().requests();
+        assert_eq!(requests.len(), 1);
+        let market0 = pool_by_market_id(0).unwrap();
+        let market1 = pool_by_market_id(1).unwrap();
+        assert!(requests[0].url.contains(&market1.pool_address));
+        assert!(!requests[0].url.contains(&market0.pool_address));
+    }
+
+    #[tokio::test]
+    async fn adnl_with_http_fallback_uses_http_when_pool_unavailable() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime = OhlcvRuntime::new(cfg);
+        let mut adnl_budget = BackfillBudget::with_limit(MAX_ADNL_BACKFILL_PAGES_PER_MINUTE);
+        let mut http_budget = BackfillBudget::new();
+        let responses = (0..10)
+            .map(|_| ok_json(serde_json::json!({ "transactions": [] })))
+            .collect();
+        let transport = MockTransport::new(responses);
+        let mut client = test_client(transport);
+        let used_http = runtime
+            .run_sync_tick_mode::<MockLiteClient, MockTransport>(
+                None,
+                Some(&mut client),
+                &mut adnl_budget,
+                &mut http_budget,
+                FIXTURE_BUY_GRAM_UTIME,
+            )
+            .await;
+        assert!(used_http);
+        assert_eq!(client.transport().requests().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn adnl_default_config_makes_zero_http_requests_including_seeder() {
+        let dir = tempdir().unwrap();
+        let defaults = crate::daemon::load_indexer_config(&EnvMap::new()).unwrap();
+        assert_eq!(defaults.ohlcv_sync_source, OhlcvSyncSource::Adnl);
+        assert!(!defaults.ohlcv_seed_history);
+
+        let cfg = OhlcvRuntimeConfig::new(dir.path());
+        assert_eq!(cfg.sync_source, OhlcvSyncSource::Adnl);
+        assert!(!cfg.seed_history);
+        let runtime = OhlcvRuntime::new(cfg);
+        // All pools start empty/sparse, so only the seed_history guard prevents
+        // outbound HTTP requests.
+        assert!(runtime.seed_context().needs_seed_pass());
+        let transport = MockTransport::new(Vec::new());
+        let seeded = runtime
+            .seed_long_horizon_if_sparse(&transport, 1_800_000_000)
+            .await;
+        assert_eq!(seeded, 0);
+        assert!(transport.requests().is_empty());
+
+        let mut env = EnvMap::new();
+        env.insert("INDEXER_OHLCV_SOURCE".to_string(), "adnl".to_string());
+        let env_cfg = crate::daemon::load_indexer_config(&env).unwrap();
+        assert_eq!(env_cfg.ohlcv_sync_source, OhlcvSyncSource::Adnl);
+        assert!(!env_cfg.ohlcv_seed_history);
+    }
+
+    #[tokio::test]
+    async fn adnl_backfill_budget_charges_all_pages_attempted_on_mid_call_error() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            for agg in markets.iter_mut() {
+                agg.advance_last_seen_lt(1_000);
+                if agg.market().market_id != 0 {
+                    agg.set_backfill_complete(true);
+                }
+            }
+        }
+        let state = present_state(500, [0xAA; 32]);
+        let tx1 = parsed_buy_gram_tx(
+            &hex::encode([0x11; 32]),
+            500,
+            FIXTURE_BUY_GRAM_UTIME,
+            400,
+            [0x22; 32],
+        );
+        let tx2 = parsed_buy_gram_tx(
+            &hex::encode([0x33; 32]),
+            400,
+            FIXTURE_BUY_GRAM_UTIME,
+            300,
+            [0x44; 32],
+        );
+        let pages = vec![
+            Ok(LiteTxResult::Transactions(vec![tx1])),
+            Ok(LiteTxResult::Transactions(vec![tx2])),
+            Err(CoreError::Protocol("mock page 3 failure".to_string())),
+        ];
+        let mock = MockLiteClient::with_pages(state, pages);
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 1).unwrap();
+        let mut budget = BackfillBudget::with_limit(5);
+        let failed = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut budget, FIXTURE_BUY_GRAM_UTIME)
+            .await;
+        assert!(failed.is_empty());
+        assert_eq!(budget.pages_used, 3);
+        assert_eq!(budget.remaining(), 2);
+        // Budget caps overflow at the configured limit.
+        budget.record(usize::MAX);
+        assert_eq!(budget.pages_used, 5);
+        assert_eq!(budget.remaining(), 0);
+        budget.record(10);
+        assert_eq!(budget.pages_used, 5);
+        assert_eq!(budget.remaining(), 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), None);
+            assert_eq!(market0.backfill_before_hash(), None);
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+            assert!(!market0.backfill_complete());
+        }
+        assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[test]
+    fn apply_incremental_outcome_keeps_cursor_when_gap_not_reached() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            let market0 = markets
+                .iter_mut()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            market0.advance_last_seen_lt(100);
+        }
+        let gap_outcome = IncrementalOutcome {
+            last_seen_lt: Some(500),
+            reached_previous_cursor: false,
+            exhausted: false,
+            ..Default::default()
+        };
+        runtime.apply_incremental_outcome(0, &gap_outcome);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.last_seen_lt(), Some(100));
+        }
+        let reached = IncrementalOutcome {
+            last_seen_lt: Some(500),
+            reached_previous_cursor: true,
+            ..Default::default()
+        };
+        runtime.apply_incremental_outcome(0, &reached);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.last_seen_lt(), Some(500));
+        }
+    }
+
+    #[test]
+    fn apply_adnl_backfill_outcome_persists_and_clears_legacy_skip() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let hash = "ab".repeat(32);
+        let pending = AdnlBackfillOutcome {
+            next_before_lt: Some(400),
+            next_before_hash: Some(hash.clone()),
+            next_legacy_skip_lt: Some(350),
+            ..Default::default()
+        };
+        runtime.apply_adnl_backfill_outcome(0, &pending, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(400));
+            assert_eq!(market0.backfill_before_hash(), Some(hash.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), Some(350));
+            assert!(!market0.backfill_complete());
+        }
+        // Malformed cursor leaves the entire triple and completion untouched.
+        let malformed = AdnlBackfillOutcome {
+            next_before_lt: Some(300),
+            next_before_hash: Some("bad".to_string()),
+            next_legacy_skip_lt: Some(300),
+            exhausted: true,
+            ..Default::default()
+        };
+        runtime.apply_adnl_backfill_outcome(0, &malformed, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(400));
+            assert_eq!(market0.backfill_before_hash(), Some(hash.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), Some(350));
+            assert!(!market0.backfill_complete());
+        }
+        let crossed = AdnlBackfillOutcome {
+            next_before_lt: Some(200),
+            next_before_hash: Some(hash.clone()),
+            next_legacy_skip_lt: None,
+            ..Default::default()
+        };
+        runtime.apply_adnl_backfill_outcome(0, &crossed, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(200));
+            assert_eq!(market0.backfill_before_hash(), Some(hash.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_backfill_budget_charges_all_pages_attempted_on_mid_call_error() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            let market0 = markets
+                .iter_mut()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            market0.advance_last_seen_lt(1_000);
+        }
+        let transport = MockTransport::new(vec![
+            ok_json(serde_json::json!({"transactions": []})),
+            ok_json(serde_json::json!({"transactions": [non_swap_tx(500)]})),
+            ok_json(serde_json::json!({"transactions": [non_swap_tx(400)]})),
+            Err(CoreError::Http("mock HTTP page 3 failure".to_string())),
+        ]);
+        let mut client = test_client_with_page_limit(transport, 1);
+        let mut budget = BackfillBudget::with_limit(10);
+        runtime
+            .sync_cycle_with_client_for_markets(
+                &mut client,
+                &mut budget,
+                1_700_000_000,
+                Some(&[0]),
+            )
+            .await;
+        assert_eq!(budget.pages_used, 3);
+        assert_eq!(budget.remaining(), 7);
+        assert_eq!(client.transport().requests().len(), 4);
+        let markets = runtime.markets.read().unwrap();
+        let market0 = markets
+            .iter()
+            .find(|agg| agg.market().market_id == 0)
+            .unwrap();
+        assert_eq!(market0.backfill_before_lt(), None);
+        assert_eq!(market0.backfill_before_hash(), None);
+        assert!(!market0.backfill_complete());
+        drop(markets);
+        assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[tokio::test]
+    async fn adnl_with_http_fallback_partial_failure_preserves_adnl_backfill_cursor() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::AdnlWithHttpFallback;
+        let runtime = OhlcvRuntime::new(cfg);
+        let tip_state = present_state(400, [0x40; 32]);
+        let hash300 = hex::encode([0xCC; 32]);
+        let now_sec = FIXTURE_BUY_GRAM_UTIME + 3_600;
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            for agg in markets.iter_mut() {
+                agg.advance_last_seen_lt(400);
+                if agg.market().market_id != 1 {
+                    agg.set_backfill_complete(true);
+                }
+            }
+        }
+
+        // Prior ADNL backfill advances market 1 to the inclusive (300, H300)
+        // cursor by crossing older tx 400 -> prev_trans_lt 300.
+        let tx400 = parsed_buy_gram_tx(
+            &hex::encode([0x40; 32]),
+            400,
+            FIXTURE_BUY_GRAM_UTIME,
+            300,
+            [0xCC; 32],
+        );
+        let mock = MockLiteClient::with_pages(
+            tip_state.clone(),
+            vec![Ok(LiteTxResult::Transactions(vec![tx400]))],
+        );
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 4).unwrap();
+        let mut adnl_budget = BackfillBudget::with_limit(1);
+        let failed = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut adnl_budget, now_sec)
+            .await;
+        assert!(failed.is_empty());
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market1 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 1)
+                .unwrap();
+            assert_eq!(market1.backfill_before_lt(), Some(300));
+            assert_eq!(market1.backfill_before_hash(), Some(hash300.as_str()));
+            assert_eq!(market1.backfill_legacy_skip_lt(), None);
+            assert!(!market1.backfill_complete());
+        }
+
+        // Market 1 incremental ADNL fails; HTTP fallback must still run its
+        // incremental sync but skip HTTP backfill so the ADNL cursor survives.
+        let failing_mock = MockLiteClient::failing_second(tip_state.clone());
+        let failing_fetcher = AdnlPoolFetcher::new(failing_mock);
+        let mut adnl_budget = BackfillBudget::with_limit(0);
+        let mut http_budget = BackfillBudget::with_limit(10);
+        let transport =
+            MockTransport::new(vec![ok_json(serde_json::json!({"transactions": []}))]);
+        let mut client = test_client(transport);
+        let used_http = runtime
+            .run_sync_tick_mode(
+                Some(&failing_fetcher),
+                Some(&mut client),
+                &mut adnl_budget,
+                &mut http_budget,
+                now_sec,
+            )
+            .await;
+        assert!(used_http);
+        let requests = client.transport().requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only HTTP incremental sync should run; backfill must be skipped"
+        );
+        let market1 = pool_by_market_id(1).unwrap();
+        assert!(requests[0].url.contains(&market1.pool_address));
+        assert!(!requests[0].url.contains("before_lt="));
+        assert_eq!(http_budget.pages_used, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market1 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 1)
+                .unwrap();
+            assert_eq!(market1.backfill_before_lt(), Some(300));
+            assert_eq!(market1.backfill_before_hash(), Some(hash300.as_str()));
+            assert_eq!(market1.backfill_legacy_skip_lt(), None);
+            assert!(!market1.backfill_complete());
+        }
+
+        // Next ADNL tick resumes inclusively at (300, H300), so tx 300 is
+        // requested rather than skipped.
+        let tx300 = parsed_buy_gram_tx(
+            &hash300,
+            300,
+            FIXTURE_BUY_GRAM_UTIME,
+            200,
+            [0x44; 32],
+        );
+        let mock = MockLiteClient::with_pages(
+            tip_state,
+            vec![Ok(LiteTxResult::Transactions(vec![tx300]))],
+        );
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 4).unwrap();
+        let mut adnl_budget = BackfillBudget::with_limit(1);
+        let failed = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut adnl_budget, now_sec)
+            .await;
+        assert!(failed.is_empty());
+        assert_eq!(fetcher.client().tx_calls(), vec![(4, 300, [0xCC; 32])]);
+        let hash200 = hex::encode([0x44; 32]);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market1 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 1)
+                .unwrap();
+            assert_eq!(market1.backfill_before_lt(), Some(200));
+            assert_eq!(market1.backfill_before_hash(), Some(hash200.as_str()));
+            assert_eq!(market1.backfill_legacy_skip_lt(), None);
+            assert!(!market1.backfill_complete());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_switch_from_adnl_converts_inclusive_cursor_and_clears_hash() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::Http;
+        let runtime = OhlcvRuntime::new(cfg);
+        let hash300 = "ab".repeat(32);
+        let now_sec = FIXTURE_BUY_GRAM_UTIME + 3_600;
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            for agg in markets.iter_mut() {
+                agg.advance_last_seen_lt(1_000);
+                if agg.market().market_id == 0 {
+                    agg.set_backfill_cursor(Some(300), Some(hash300.clone()), None)
+                        .unwrap();
+                } else {
+                    agg.set_backfill_complete(true);
+                }
+            }
+        }
+        let tx_hash300 = "cd".repeat(32);
+        let tx300 = tonapi_swap_tx_json(&tx_hash300, 300, FIXTURE_BUY_GRAM_UTIME);
+        let transport = MockTransport::new(vec![
+            ok_json(serde_json::json!({"transactions": []})),
+            ok_json(serde_json::json!({"transactions": [tx300]})),
+        ]);
+        let mut client = test_client_with_page_limit(transport, 1);
+        let mut budget = BackfillBudget::with_limit(1);
+        runtime
+            .sync_cycle_with_client_for_markets(
+                &mut client,
+                &mut budget,
+                now_sec,
+                Some(&[0]),
+            )
+            .await;
+        let requests = client.transport().requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].url.contains("before_lt="));
+        assert!(
+            requests[1].url.contains("before_lt=301"),
+            "exclusive HTTP cursor must include tx 300: {}",
+            requests[1].url
+        );
+        assert_eq!(budget.pages_used, 1);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(300));
+            assert_eq!(market0.backfill_before_hash(), None);
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+            assert!(!market0.backfill_complete());
+            assert_eq!(market0.last_seen_lt(), Some(1_000));
+            assert_eq!(market0.seen_count(), 1);
+        }
+
+        // ADNL resumption now treats before_lt=300 as a legacy HTTP bound and
+        // starts migration from the verified account tip with its real hash.
+        let tip_lt = 1_000u64;
+        let tip_hash = [0x99u8; 32];
+        let tip_hash_hex = hex::encode(tip_hash);
+        let tx_tip = parsed_buy_gram_tx(
+            &tip_hash_hex,
+            tip_lt,
+            FIXTURE_BUY_GRAM_UTIME,
+            250,
+            [0x66; 32],
+        );
+        let mock = MockLiteClient::with_pages(
+            present_state(tip_lt, tip_hash),
+            vec![Ok(LiteTxResult::Transactions(vec![tx_tip]))],
+        );
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 4).unwrap();
+        let mut adnl_budget = BackfillBudget::with_limit(1);
+        let failed = runtime
+            .sync_cycle_with_adnl(&fetcher, &mut adnl_budget, now_sec)
+            .await;
+        assert!(failed.is_empty());
+        assert_eq!(fetcher.client().tx_calls(), vec![(4, tip_lt, tip_hash)]);
+        let hash250 = hex::encode([0x66; 32]);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(250));
+            assert_eq!(market0.backfill_before_hash(), Some(hash250.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_switch_honors_legacy_skip_bound_and_clears_cursor_pair() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::Http;
+        let runtime = OhlcvRuntime::new(cfg);
+        let hash = "ab".repeat(32);
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            for agg in markets.iter_mut() {
+                agg.advance_last_seen_lt(1_000);
+                if agg.market().market_id == 0 {
+                    agg.set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+                        .unwrap();
+                } else {
+                    agg.set_backfill_complete(true);
+                }
+            }
+        }
+        let tx349 = tonapi_swap_tx_json(&"ef".repeat(32), 349, FIXTURE_BUY_GRAM_UTIME);
+        let transport = MockTransport::new(vec![
+            ok_json(serde_json::json!({"transactions": []})),
+            ok_json(serde_json::json!({"transactions": [tx349]})),
+        ]);
+        let mut client = test_client_with_page_limit(transport, 1);
+        let mut budget = BackfillBudget::with_limit(1);
+        runtime
+            .sync_cycle_with_client_for_markets(
+                &mut client,
+                &mut budget,
+                FIXTURE_BUY_GRAM_UTIME + 3_600,
+                Some(&[0]),
+            )
+            .await;
+        let requests = client.transport().requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].url.contains("before_lt=350"),
+            "legacy skip bound must be sent as exclusive HTTP bound: {}",
+            requests[1].url
+        );
+        let markets = runtime.markets.read().unwrap();
+        let market0 = markets
+            .iter()
+            .find(|agg| agg.market().market_id == 0)
+            .unwrap();
+        assert_eq!(market0.backfill_before_lt(), Some(349));
+        assert_eq!(market0.backfill_before_hash(), None);
+        assert_eq!(market0.backfill_legacy_skip_lt(), None);
+    }
+
+    #[test]
+    fn apply_backfill_outcome_rejects_invalid_cursor_without_mutating_state() {
+        let dir = tempdir().unwrap();
+        let runtime = OhlcvRuntime::new(test_config(dir.path()));
+        let hash = "ab".repeat(32);
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            let market0 = markets
+                .iter_mut()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            market0
+                .set_backfill_cursor(Some(500), Some(hash.clone()), None)
+                .unwrap();
+        }
+        let outcome = BackfillOutcome {
+            next_before_lt: Some(u64::MAX),
+            exhausted: true,
+            ..Default::default()
+        };
+        runtime.apply_backfill_outcome(0, &outcome, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(500));
+            assert_eq!(market0.backfill_before_hash(), Some(hash.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+            assert!(!market0.backfill_complete());
+        }
+        assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[test]
+    fn adnl_init_backoff_doubles_and_caps_at_300s() {
+        let period = Duration::from_secs(60);
+        assert_eq!(adnl_init_backoff_delay(period, 1), Duration::from_secs(60));
+        assert_eq!(adnl_init_backoff_delay(period, 2), Duration::from_secs(120));
+        assert_eq!(adnl_init_backoff_delay(period, 3), Duration::from_secs(240));
+        assert_eq!(adnl_init_backoff_delay(period, 4), Duration::from_secs(300));
+        assert_eq!(adnl_init_backoff_delay(period, 50), Duration::from_secs(300));
+        assert_eq!(
+            adnl_init_backoff_delay(Duration::from_secs(1), 1),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            adnl_init_backoff_delay(Duration::from_secs(600), 1),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn shared_mainnet_pool_sets_owns_pool_false_and_preserves_pointer() {
+        let dir = tempdir().unwrap();
+        let shared = Arc::new(
+            LiteClientPool::new(
+                GlobalConfig::default_mainnet(),
+                LiteClientPoolConfig::default(),
+            )
+            .unwrap(),
+        );
+        let runtime_owned = OhlcvRuntime::new(test_config(dir.path()));
+        assert!(!runtime_owned.has_shared_mainnet_pool());
+        let (owned_fetcher, owns_owned) = runtime_owned.select_adnl_fetcher_for_loop().unwrap();
+        assert!(owns_owned);
+        owned_fetcher.client().close_all();
+
+        let runtime_shared =
+            OhlcvRuntime::new(test_config(dir.path())).with_shared_mainnet_pool(shared.clone());
+        assert!(runtime_shared.has_shared_mainnet_pool());
+        let debug = format!("{runtime_shared:?}");
+        assert!(debug.contains("shared_mainnet_pool: true"), "{debug}");
+        let (shared_fetcher, owns_shared) = runtime_shared.select_adnl_fetcher_for_loop().unwrap();
+        assert!(!owns_shared);
+        assert!(Arc::ptr_eq(&shared_fetcher.client().0, &shared));
+        shared.close_all();
     }
 }

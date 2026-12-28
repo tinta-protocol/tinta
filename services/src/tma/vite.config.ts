@@ -111,6 +111,40 @@ export default defineConfig(({ mode, command }) => {
           index: path.resolve(__dirname, 'index.html'),
           app: path.resolve(__dirname, 'app.html'),
         },
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            // Keep @tonconnect/ui in its lazy `lib-*` chunk: the release
+            // manifest gate only allows its vendored example.com URL helper
+            // inside `assets/lib-*.js`.
+            if (/[\\/]node_modules[\\/]@tonconnect[\\/]ui[\\/]/.test(id)) {
+              return undefined;
+            }
+            // Split heavy immutable third-party packages out of the shared
+            // app/index chunks. Keep dependency direction acyclic:
+            // stonfi -> ton-api -> ton-core, tonconnect -> ton-core
+            // (shared tweetnacl).
+            if (
+              /[\\/]node_modules[\\/]@ton[\\/]ton[\\/]/.test(id) ||
+              /[\\/]node_modules[\\/](?:axios|dataloader|zod)[\\/]/.test(id)
+            ) {
+              return 'vendor-ton-api';
+            }
+            if (
+              /[\\/]node_modules[\\/]@ton[\\/]/.test(id) ||
+              /[\\/]node_modules[\\/](?:tweetnacl|tweetnacl-util|jssha)[\\/]/.test(id)
+            ) {
+              return 'vendor-ton-core';
+            }
+            if (/[\\/]node_modules[\\/]@tonconnect[\\/]/.test(id)) {
+              return 'vendor-tonconnect';
+            }
+            if (/[\\/]node_modules[\\/]@ston-fi[\\/]/.test(id)) {
+              return 'vendor-stonfi';
+            }
+            return undefined;
+          },
+        },
       },
     },
     server: {

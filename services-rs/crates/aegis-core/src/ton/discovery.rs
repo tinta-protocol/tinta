@@ -407,14 +407,39 @@ impl PositionDiscovery {
                         .get_latest_transactions(&pool.pool_address, self.config.page_size)
                         .await?
                 } else {
-                    self.transport
+                    let after_lt = cursor.as_ref().map(|c| c.last_lt);
+                    let after_hash = cursor.as_ref().map(|c| c.last_hash.clone());
+                    match self
+                        .transport
                         .get_transactions(
                             &pool.pool_address,
                             self.config.page_size,
-                            cursor.as_ref().map(|c| c.last_lt),
-                            cursor.as_ref().map(|c| c.last_hash.as_str()),
+                            after_lt,
+                            after_hash.as_deref(),
                         )
-                        .await?
+                        .await
+                    {
+                        Ok(txs) => txs,
+                        Err(CoreError::CursorTooOld(reason)) => {
+                            crate::daemon::log_warn(
+                                "discovery",
+                                &format!(
+                                    "transaction cursor too old for pool {key} ({reason}); reseeding from latest transactions"
+                                ),
+                            );
+                            cursor = None;
+                            if self.state.cursors.remove(&key).is_some() {
+                                state_changed = true;
+                            }
+                            self.transport
+                                .get_latest_transactions(
+                                    &pool.pool_address,
+                                    self.config.page_size,
+                                )
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
                 if txs.is_empty() {
                     break;
@@ -830,6 +855,8 @@ mod tests {
             now: 1_700_000_000,
             in_msg,
             out_msgs,
+            success: true,
+            aborted: false,
         }
     }
 
@@ -1115,6 +1142,114 @@ mod tests {
         assert_eq!(disc.cursor_for_pool(&pool).unwrap().last_lt, 100);
         // Cursor exists on next poll -> incremental get_transactions path.
         let _ = disc.poll_once(2000).await.unwrap();
+        assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
+    }
+
+    struct CursorTooOldReseedTransport {
+        get_transactions_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
+        latest_calls: Mutex<usize>,
+        latest_txs: Vec<TonTransaction>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for CursorTooOldReseedTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.get_transactions_calls
+                .lock()
+                .unwrap()
+                .push((after_lt, after_hash.map(str::to_string)));
+            Err(CoreError::CursorTooOld(
+                "lt 10 pruned from archive".to_string(),
+            ))
+        }
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            *self.latest_calls.lock().unwrap() += 1;
+            Ok(self.latest_txs.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_too_old_reseeds_advances_cursor_and_discovers_positions() {
+        let pool = pool_addr();
+        let pos = user_pos(4);
+        let owner = owner_for_pos(4);
+        let tx_new = tx(
+            pool,
+            500,
+            None,
+            vec![msg(Some(pool), Some(pos), body_boc(OP_CREDIT_SUP, Some(owner)))],
+        );
+        let transport = Arc::new(CursorTooOldReseedTransport {
+            get_transactions_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(0),
+            latest_txs: vec![tx_new],
+        });
+        let mut disc = PositionDiscovery::new(
+            transport.clone(),
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            DiscoveryConfig {
+                page_size: 10,
+                max_tracked_positions: 10,
+                max_pages_per_poll: 2,
+            },
+        )
+        .unwrap();
+        let mut initial = DiscoveryState::default();
+        initial.cursors.insert(
+            pool.to_raw_string(),
+            DiscoveryCursor {
+                last_lt: 10,
+                last_hash: "old-cursor".to_string(),
+            },
+        );
+        disc.restore_state(initial).unwrap();
+
+        let res = disc.poll_once(1234).await.unwrap();
+        assert_eq!(res.scanned_transactions, 1);
+        assert_eq!(res.new_positions, 1);
+        assert_eq!(disc.positions().len(), 1);
+        assert_eq!(disc.positions()[0].position_address, pos.to_raw_string());
+        let cursor = disc.cursor_for_pool(&pool).unwrap();
+        assert_eq!(cursor.last_lt, 500);
+        assert_eq!(cursor.last_hash, "hash-500");
+        let exported = disc.export_state();
+        assert_eq!(
+            exported
+                .cursors
+                .get(&pool.to_raw_string())
+                .unwrap()
+                .last_lt,
+            500
+        );
+        assert_eq!(exported.updated_at, 1234);
+        let tx_calls = transport.get_transactions_calls.lock().unwrap();
+        assert_eq!(tx_calls.len(), 1);
+        assert_eq!(tx_calls[0].0, Some(10));
+        assert_eq!(tx_calls[0].1.as_deref(), Some("old-cursor"));
         assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
     }
 

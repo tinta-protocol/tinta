@@ -697,8 +697,12 @@ export async function simulateStonFiSwap(params: {
   referralAddress?: string;
   referralBps?: number;
   referral?: StonFiReferralConfig | null;
+  network?: 'mainnet' | 'testnet';
 }): Promise<StonFiSwapSimulation> {
   if (!isRecord(params)) throw new Error('simulateStonFiSwap params are required');
+  if (params.network !== undefined && params.network !== 'mainnet') {
+    throw new Error('STON.fi live swap API is only available on mainnet');
+  }
   const offer = lookupToken(params.offerToken, 'offerToken');
   const ask = lookupToken(params.askToken, 'askToken');
   if (offer.symbol === ask.symbol) {
@@ -986,8 +990,12 @@ export async function buildStonFiSwapTx(params: {
   /** SDK v2 naming alias for `referralBps` (0..100 BPS). */
   referralValue?: number;
   referral?: StonFiReferralConfig | null;
+  network?: 'mainnet' | 'testnet';
 }): Promise<StonFiTonConnectMessage> {
   if (!isRecord(params)) throw new Error('buildStonFiSwapTx params are required');
+  if (params.network !== undefined && params.network !== 'mainnet') {
+    throw new Error('STON.fi live swap API is only available on mainnet');
+  }
   const simulation = params.simulation;
   if (!isRecord(simulation)) throw new Error('simulation is required');
 

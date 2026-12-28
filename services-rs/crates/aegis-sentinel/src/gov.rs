@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use aegis_core::address::TonAddress;
 use aegis_core::alerts::{AlertEvent, AlertKind, AlertSeverity};
+use aegis_core::daemon::log_warn;
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::ton::cell::Cell;
 use aegis_core::ton::registry::{
@@ -525,11 +526,36 @@ pub async fn poll_gov_transactions(
     let mut findings = Vec::new();
     let mut pages = 0usize;
     while pages < max_pages {
-        let after_lt = working_cursor.as_ref().map(|c| c.last_lt);
-        let after_hash = working_cursor.as_ref().map(|c| c.last_hash.as_str());
-        let txs = transport
-            .get_transactions(guardian, page_size, after_lt, after_hash)
-            .await?;
+        let txs = if working_cursor.is_none() {
+            // Fresh cursor: seed from the newest governance transactions
+            // instead of crawling the guardian account from lt=0.
+            transport
+                .get_latest_transactions(guardian, page_size)
+                .await?
+        } else {
+            let after_lt = working_cursor.as_ref().map(|c| c.last_lt);
+            let after_hash = working_cursor.as_ref().map(|c| c.last_hash.clone());
+            match transport
+                .get_transactions(guardian, page_size, after_lt, after_hash.as_deref())
+                .await
+            {
+                Ok(txs) => txs,
+                Err(CoreError::CursorTooOld(reason)) => {
+                    log_warn(
+                        "aegis-sentinel",
+                        &format!(
+                            "governance cursor too old for {} ({reason}); reseeding from latest transactions",
+                            guardian
+                        ),
+                    );
+                    working_cursor = None;
+                    transport
+                        .get_latest_transactions(guardian, page_size)
+                        .await?
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if txs.is_empty() {
             break;
         }
@@ -672,12 +698,15 @@ mod tests {
                 created_lt: 1,
             }),
             out_msgs: Vec::new(),
+            success: true,
+            aborted: false,
         }
     }
 
     struct ScriptedGovTransport {
         pages: Mutex<std::collections::VecDeque<Vec<TonTransaction>>>,
         cursor_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
+        latest_calls: Mutex<Vec<usize>>,
     }
 
     #[async_trait]
@@ -723,6 +752,19 @@ mod tests {
                 .pop_front()
                 .unwrap_or_default())
         }
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            limit: usize,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.latest_calls.lock().unwrap().push(limit);
+            Ok(self
+                .pages
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default())
+        }
     }
 
     #[tokio::test]
@@ -739,6 +781,7 @@ mod tests {
                 .into(),
             ),
             cursor_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(Vec::new()),
         });
         let transport: Arc<dyn TonRpcTransport> = mock.clone();
         let g = guardian();
@@ -796,10 +839,129 @@ mod tests {
         let expected_hash = compute_gov_instant_pause_payload_hash(9, &pool()).unwrap();
         assert_eq!(pd["payloadHashHex"], json!(hex::encode(expected_hash)));
         assert_eq!(cursor2.unwrap().last_lt, 102);
-        // Polling passed the persisted cursor (101, h101) on resume.
+        // Fresh poll seeded via get_latest_transactions; resume passed the
+        // persisted cursor (101, h101) to get_transactions.
         let calls = mock.cursor_calls.lock().unwrap();
-        assert_eq!(calls[0], (None, None));
-        assert_eq!(calls[1], (Some(101), Some("h101".to_string())));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (Some(101), Some("h101".to_string())));
+        assert_eq!(mock.latest_calls.lock().unwrap().as_slice(), &[10]);
+    }
+
+    #[tokio::test]
+    async fn fresh_gov_cursor_seeds_via_get_latest_transactions_only() {
+        let mock = Arc::new(ScriptedGovTransport {
+            pages: Mutex::new(
+                vec![vec![tx(200, 1_700_000_000, execute_body(11, 77))]].into(),
+            ),
+            cursor_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(Vec::new()),
+        });
+        let transport: Arc<dyn TonRpcTransport> = mock.clone();
+        let g = guardian();
+        let (findings, cursor) = poll_gov_transactions(
+            &transport,
+            &g,
+            None,
+            86_400,
+            10,
+            4,
+            1_700_000_100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].alert.kind, AlertKind::GovExecute);
+        let cursor = cursor.unwrap();
+        assert_eq!(cursor.last_lt, 200);
+        assert_eq!(cursor.last_hash, "h200");
+        assert!(mock.cursor_calls.lock().unwrap().is_empty());
+        assert_eq!(mock.latest_calls.lock().unwrap().as_slice(), &[10]);
+    }
+
+    struct CursorTooOldGovTransport {
+        get_transactions_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
+        latest_calls: Mutex<usize>,
+        latest_txs: Vec<TonTransaction>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for CursorTooOldGovTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            after_lt: Option<u64>,
+            after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            self.get_transactions_calls
+                .lock()
+                .unwrap()
+                .push((after_lt, after_hash.map(str::to_string)));
+            Err(CoreError::CursorTooOld(
+                "lt 10 pruned from archive".to_string(),
+            ))
+        }
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            *self.latest_calls.lock().unwrap() += 1;
+            Ok(self.latest_txs.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_too_old_reseeds_via_latest_transactions_and_advances_cursor() {
+        let g = guardian();
+        let transport = Arc::new(CursorTooOldGovTransport {
+            get_transactions_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(0),
+            latest_txs: vec![tx(
+                500,
+                1_700_000_500,
+                queue_body(9, &pool(), 1_000_000_000, 0),
+            )],
+        });
+        let transport_arc: Arc<dyn TonRpcTransport> = transport.clone();
+        let stale_cursor = GovCursor {
+            last_lt: 10,
+            last_hash: "old-cursor".to_string(),
+        };
+        let (findings, cursor) = poll_gov_transactions(
+            &transport_arc,
+            &g,
+            Some(&stale_cursor),
+            86_400,
+            10,
+            4,
+            1_700_000_600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].alert.kind, AlertKind::GovQueue);
+        let details = findings[0].alert.details.as_ref().unwrap();
+        assert_eq!(details["opId"], json!("9"));
+        let cursor = cursor.unwrap();
+        assert_eq!(cursor.last_lt, 500);
+        assert_eq!(cursor.last_hash, "h500");
+        let calls = transport.get_transactions_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Some(10));
+        assert_eq!(calls[0].1.as_deref(), Some("old-cursor"));
+        assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
     }
 
     #[test]
@@ -881,6 +1043,8 @@ mod tests {
                 created_lt: 1,
             }),
             out_msgs: Vec::new(),
+            success: true,
+            aborted: false,
         };
         let unpause = decode_gov_body(&Cell::from_boc(&make_unpause()).unwrap()[0]).unwrap();
         assert_eq!(unpause.kind, GovEventKind::Unpause);
@@ -912,6 +1076,7 @@ mod tests {
                 .into(),
             ),
             cursor_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(Vec::new()),
         });
         let transport: Arc<dyn TonRpcTransport> = mock;
         let (findings, cursor) = poll_gov_transactions(

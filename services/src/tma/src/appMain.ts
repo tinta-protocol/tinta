@@ -76,7 +76,7 @@ import {
   resetSwapHistoryCache, type SwapViewContext,
 } from './app/swapView';
 import {
-  activatePqKeyOnChain, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
+  activatePqKeyOnChain, clearOnchainMarketHistoryCache, createMarketDataHelpers, buildPostTradeHfDelta, buildTradePage, buildUiSnapshot, createTradeActions,
   ensureLivePriceHistory, errorMessage, fetchOracleProofIfNeeded, formatUsd, friendlyWalletError, getVisibleSecondaryActions,
   modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
   realPoolHistoryKey,
@@ -833,6 +833,7 @@ function fetchWalletBalancesForAddress(raw: string, forceRefresh = false): Promi
   const masters = resolveWalletJettonMasters(state.marketsResp?.markets);
   return fetchWalletTokenBalances(raw, {
     network,
+    indexerBaseUrl: state.client?.baseUrl ?? null,
     usdtMaster: masters.usdtMaster,
     tstonMaster: masters.tstonMaster,
     ...(masters.stonMaster ? { stonMaster: masters.stonMaster } : {}),
@@ -842,6 +843,7 @@ function fetchWalletBalancesForAddress(raw: string, forceRefresh = false): Promi
 
 async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
   const gen = walletRequestGen;
+  const startClient = state.client;
   const watched = walletAdapter.address;
   if (!watched) {
     const changed = state.walletBalances !== null;
@@ -868,7 +870,7 @@ async function refreshWalletBalances(forceRefresh = false): Promise<boolean> {
   }
   const previous = state.walletBalances;
   const balances = await fetchWalletBalancesForAddress(watched.raw, forceRefresh);
-  if (gen !== walletRequestGen) return false;
+  if (state.client !== startClient || gen !== walletRequestGen) return false;
   if (!walletAdapter.address || walletAdapter.address.raw !== watched.raw) return false;
   state.walletBalances = balances;
   if (previous === balances) return false;
@@ -1236,14 +1238,17 @@ async function submitRecoveryRestore(): Promise<void> {
   // fetched or shows incompatible/risky slot state; a trailing backup is
   // fast-forwarded later on unlock/pre-sign under the keystore lock.
   let trailsOnchain = false;
+  let verificationPending = false;
   try {
     const precheck = await precheckRestoredKeystoreAgainstOnchain({
       keystore: restoredCandidate,
       mode: state.mode,
       network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
+      indexerBaseUrl: state.client?.baseUrl ?? null,
     });
     trailsOnchain = precheck.trailsOnchain;
+    verificationPending = precheck.verificationPending === true;
   } catch (err) {
     state.recoveryRestoreError = tr(
       `Не удалось сверить восстановленный ключ с ончейн-состоянием слотов: ${errorMessage(err, 'ошибка проверки')}`,
@@ -1278,7 +1283,9 @@ async function submitRecoveryRestore(): Promise<void> {
   state.keystoreImportText = '';
   state.ksStatus = trailsOnchain
     ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slots are ahead; unlock will fast-forward counters under lock). Enter password to unlock.'
-    : 'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
+    : verificationPending
+      ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slot verification pending: no deployed positions were available to check; unlock and pre-sign will verify). Enter password to unlock.'
+      : 'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
   state.ksStatusKind = 'info';
   state.recoveryModalOpen = false;
   state.recoveryRestoreInput = '';
@@ -1566,7 +1573,11 @@ function reconcileAccountPqStateFromChain(opts?: { force?: boolean }): Promise<v
     let patchedAny = false;
     for (const target of targets) {
       if (isDemoMode() || state.account !== account) break;
-      const result = await fetchOnchainPqState({ network, positionAddress: target.address });
+      const result = await fetchOnchainPqState({
+        network,
+        positionAddress: target.address,
+        indexerBaseUrl: state.client?.baseUrl ?? null,
+      });
       if (isDemoMode() || state.account !== account) break;
       if (!result) continue;
       posInitProbeLastAt.set(target.key, Date.now());
@@ -1643,7 +1654,11 @@ function startPosInitConfirmationPoll(positionAddress: string): void {
     if (tickGen !== posInitPollGeneration) return;
     attempts += 1;
     try {
-      const result = await fetchOnchainPqState({ network, positionAddress: trimmedAddress });
+      const result = await fetchOnchainPqState({
+        network,
+        positionAddress: trimmedAddress,
+        indexerBaseUrl: state.client?.baseUrl ?? null,
+      });
       if (tickGen !== posInitPollGeneration || isDemoMode()) return;
       const wasPending = pendingPosInitConfirm.has(key);
       if (result?.initialized) {
@@ -1686,7 +1701,11 @@ async function verifyPosInitOnChain(positionAddress: string): Promise<boolean> {
   const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
   const key = canonicalPosInitKey(address);
   try {
-    const result = await fetchOnchainPqState({ network, positionAddress: address });
+    const result = await fetchOnchainPqState({
+      network,
+      positionAddress: address,
+      indexerBaseUrl: state.client?.baseUrl ?? null,
+    });
     if (!result?.initialized) return false;
     applyConfirmedPqStateToAccount(key, result);
     if (state.pqModalError) state.pqModalError = null;
@@ -2395,7 +2414,14 @@ async function refreshLivePrices(): Promise<void> {
 }
 function applyCustomUrl(): void {
   actionApplyCustomUrl(settingsCtx());
+  walletRequestGen++;
+  state.walletBalances = null;
+  state.livePriceHistory = {};
+  clearOnchainMarketHistoryCache();
   resetRealPoolHistoryCache();
+  clearLivePricesCache();
+  resetTradePriceHistoryCaches();
+  resetSwapHistoryCache();
 }
 
 let lastWalletSyncRaw: string | null = null;
@@ -2762,6 +2788,7 @@ function selectMode(mode: UiMode): void {
   state.swap.quoteStatusNotice = null;
   state.swap.quoteRefreshPending = false;
   resetRealPoolHistoryCache();
+  clearOnchainMarketHistoryCache();
   clearLivePricesCache();
   state.livePriceHistory = {};
   resetTradePriceHistoryCaches();

@@ -10,6 +10,7 @@
  * tested in Node.
  */
 
+import { normalizeIndexerBaseUrl } from '../livePrices';
 import { canonicalizeTonAddress } from '../walletAdapter';
 
 export type OnchainNetwork = 'mainnet' | 'testnet';
@@ -51,6 +52,8 @@ export interface FetchOnchainHistoryOptions {
   limit?: number;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  indexerBaseUrl?: string | null;
+  marketId?: number;
 }
 
 // User-facing protocol opcodes only. Internal/system ops (oracle root pushes,
@@ -79,6 +82,11 @@ export function onchainApiBase(network: OnchainNetwork): string {
   return network === 'testnet' ? 'https://testnet.tonapi.io' : 'https://tonapi.io';
 }
 
+/** Canonical TON `networkId` values stored by the PQ contracts. */
+export function expectedTonNetworkId(network: OnchainNetwork): number {
+  return network === 'testnet' ? -3 : -239;
+}
+
 export interface OnchainPqSlotState {
   slot: number;
   nextLeaf: number;
@@ -98,6 +106,7 @@ export interface OnchainPqStateResult {
 export interface FetchOnchainPqStateOptions {
   network: OnchainNetwork;
   positionAddress: string;
+  indexerBaseUrl?: string | null;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
@@ -107,11 +116,25 @@ const UINT256_MASK = (1n << 256n) - 1n;
 function readStackNum(item: unknown): bigint | null {
   if (!isRecord(item)) return null;
   const raw = item.num;
-  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
-  const text = typeof raw === 'string' ? raw.trim() : raw;
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) ? BigInt(raw) : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
   if (text === '') return null;
+  let negative = false;
+  let unsigned = text;
+  if (unsigned[0] === '-' || unsigned[0] === '+') {
+    negative = unsigned[0] === '-';
+    unsigned = unsigned.slice(1);
+  }
+  // Validate the unsigned portion explicitly: BigInt() rejects signed hex
+  // literals ("-0xef") and would accept malformed signs like "+-1" or
+  // "- 0x1" inconsistently across engines, so strip one optional sign first.
+  if (!/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(unsigned)) return null;
   try {
-    return BigInt(text);
+    const value = BigInt(unsigned);
+    return negative ? -value : value;
   } catch {
     return null;
   }
@@ -139,7 +162,10 @@ const UINT64_MAX = 0xffffffffffffffffn;
  * present and valid (missing/malformed slot state omits `slots` so signing can
  * fail closed instead of guessing zero consumed counters).
  */
-export function parseOnchainPqStateResponse(payload: unknown): OnchainPqStateResult | null {
+export function parseOnchainPqStateResponse(
+  payload: unknown,
+  expectedNetwork?: OnchainNetwork
+): OnchainPqStateResult | null {
   try {
     if (!isRecord(payload)) return null;
     if (payload.success !== true) return null;
@@ -154,6 +180,13 @@ export function parseOnchainPqStateResponse(payload: unknown): OnchainPqStateRes
     const networkId = bigintToSafeInt(readStackNum(stack[3]));
     const initialized =
       height > 0 && rootHex !== null && !/^0+$/.test(rootHex);
+    if (
+      initialized &&
+      expectedNetwork !== undefined &&
+      networkId !== expectedTonNetworkId(expectedNetwork)
+    ) {
+      return null;
+    }
     let slots: OnchainPqSlotState[] | undefined;
     if (stack.length >= 13) {
       const parsedSlots: OnchainPqSlotState[] = [];
@@ -196,10 +229,149 @@ export function onchainPqStateUrl(network: OnchainNetwork, positionAddress: stri
   return `${onchainApiBase(network)}/v2/blockchain/accounts/${encodeURIComponent(positionAddress)}/methods/getPqState`;
 }
 
+export function onchainIndexerPqStateUrl(indexerBaseUrl: string, positionAddress: string): string {
+  // `fresh=1` asks the indexer gateway to bypass its short-lived getPqState
+  // cache (bounded by PQ_STATE_MIN_FRESH_AGE) so pre-sign reconciliation never
+  // consumes a stale WOTS slot state. The indexer rejects unknown query keys on
+  // its other routes, so this is scoped to the pq-state endpoint.
+  return `${normalizeIndexerBaseUrl(indexerBaseUrl)}/api/v1/ton/pq-state/${encodeURIComponent(positionAddress)}?fresh=1`;
+}
+
+async function fetchJsonWithAbort(
+  url: string,
+  timeoutMs: number,
+  fetchImpl: typeof fetch,
+  requireStatus200: boolean
+): Promise<unknown> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) return null;
+    if (requireStatus200 && typeof res.status === 'number' && res.status !== 200) return null;
+    try {
+      return await res.json();
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+export function parseIndexerOnchainPqStateResponse(
+  payload: unknown,
+  expectedNetwork: OnchainNetwork
+): OnchainPqStateResult | null {
+  if (!isRecord(payload)) return null;
+  if (payload.network !== expectedNetwork) return null;
+  if (typeof payload.initialized !== 'boolean') return null;
+
+  let xmssRootHex: string | null;
+  if (payload.xmssRootHex === null) {
+    xmssRootHex = null;
+  } else if (
+    typeof payload.xmssRootHex === 'string' &&
+    /^[0-9a-fA-F]{64}$/.test(payload.xmssRootHex)
+  ) {
+    xmssRootHex = payload.xmssRootHex.toLowerCase();
+  } else {
+    return null;
+  }
+
+  if (
+    typeof payload.xmssHeight !== 'number' ||
+    !Number.isSafeInteger(payload.xmssHeight) ||
+    payload.xmssHeight < 0
+  ) {
+    return null;
+  }
+
+  if (
+    payload.networkId !== null &&
+    (typeof payload.networkId !== 'number' || !Number.isSafeInteger(payload.networkId))
+  ) {
+    return null;
+  }
+
+  let slots: OnchainPqSlotState[] | undefined;
+  if (payload.slots !== undefined && payload.slots !== null) {
+    if (!Array.isArray(payload.slots) || payload.slots.length !== 4) return null;
+    const seenSlots = new Set<number>();
+    const parsedSlots: OnchainPqSlotState[] = [];
+    for (const item of payload.slots) {
+      if (!isRecord(item)) return null;
+      if (
+        typeof item.slot !== 'number' ||
+        !Number.isInteger(item.slot) ||
+        item.slot < 0 ||
+        item.slot > 3 ||
+        seenSlots.has(item.slot)
+      ) {
+        return null;
+      }
+      if (
+        typeof item.nextLeaf !== 'number' ||
+        !Number.isInteger(item.nextLeaf) ||
+        item.nextLeaf < 0 ||
+        item.nextLeaf > 0xffff
+      ) {
+        return null;
+      }
+      if (typeof item.bitmap !== 'string' || !/^0x[0-9a-fA-F]{16}$/.test(item.bitmap)) {
+        return null;
+      }
+      seenSlots.add(item.slot);
+      parsedSlots.push({
+        slot: item.slot,
+        nextLeaf: item.nextLeaf,
+        bitmap: item.bitmap.toLowerCase(),
+      });
+    }
+    parsedSlots.sort((a, b) => a.slot - b.slot);
+    slots = parsedSlots;
+  }
+
+  const expectedNetworkId = expectedTonNetworkId(expectedNetwork);
+  if (payload.initialized) {
+    // Initialized state must be complete and belong to the expected chain.
+    if (!slots) return null;
+    if (payload.networkId !== expectedNetworkId) return null;
+    if (xmssRootHex === null || /^0+$/.test(xmssRootHex)) return null;
+  } else {
+    // Uninitialized state must also be explicit and complete: a slotless or
+    // null-field response can never be trusted as "no state" (it would let a
+    // rogue/stale indexer skip WOTS slot reconciliation).
+    if (!slots) return null;
+    if (xmssRootHex !== '0'.repeat(64)) return null;
+    if (payload.networkId !== expectedNetworkId && payload.networkId !== 0) return null;
+    for (const slot of slots) {
+      if (slot.nextLeaf !== 0 || slot.bitmap !== '0x0000000000000000') return null;
+    }
+  }
+
+  return {
+    initialized: payload.initialized,
+    xmssRootHex,
+    xmssHeight: payload.xmssHeight,
+    networkId: payload.networkId,
+    ...(slots ? { slots } : {}),
+  };
+}
+
 /**
- * Read a deployed UserPosition's PQ initialization state straight from TON L1
- * via TonAPI `getPqState`, bypassing indexer lag. Never throws; returns null
- * on any HTTP/network/parse failure.
+ * Read a deployed UserPosition's PQ initialization state from the indexer
+ * gateway when configured, always corroborated against TON L1 via TonAPI
+ * `getPqState` in parallel within one shared deadline. An invalid indexer
+ * response falls back silently to L1; or a missing/conflicting L1 response
+ * fails closed (null). Never throws; returns null on any HTTP/network/parse
+ * failure.
  */
 export async function fetchOnchainPqState(
   options: FetchOnchainPqStateOptions
@@ -210,28 +382,75 @@ export async function fetchOnchainPqState(
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(30_000, Math.max(100, options.timeoutMs))
       : 6_000;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  try {
-    const fetchFn = options.fetchImpl ?? fetch;
-    const res = await fetchFn(onchainPqStateUrl(options.network, address), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller ? controller.signal : undefined,
-    });
-    if (!res.ok) return null;
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      return null;
-    }
-    return parseOnchainPqStateResponse(json);
-  } catch {
-    return null;
-  } finally {
-    if (timer !== null) clearTimeout(timer);
+  // Single absolute budget shared by the indexer and TonAPI/L1 requests so a
+  // hanging provider cannot double the caller's timeout.
+  const deadlineMs = Date.now() + timeoutMs;
+  const fetchFn = options.fetchImpl ?? fetch;
+  const indexerBase = normalizeIndexerBaseUrl(options.indexerBaseUrl);
+  if (!indexerBase) {
+    const tonApiRemainingMs = Math.max(0, deadlineMs - Date.now());
+    if (tonApiRemainingMs <= 0) return null;
+    const tonApiJson = await fetchJsonWithAbort(
+      onchainPqStateUrl(options.network, address),
+      tonApiRemainingMs,
+      fetchFn,
+      false
+    );
+    return parseOnchainPqStateResponse(tonApiJson, options.network);
   }
+  const remainingMs = Math.max(0, deadlineMs - Date.now());
+  if (remainingMs <= 0) return null;
+  // Always fetch the indexer gateway and TON L1 (TonAPI) in parallel within the
+  // shared budget. Neither `initialized: false` nor `initialized: true` may
+  // bypass L1 corroboration: a rogue/stale indexer must never skip WOTS slot
+  // reconciliation or burn leaves on its own.
+  const [indexerJson, tonApiJson] = await Promise.all([
+    fetchJsonWithAbort(
+      onchainIndexerPqStateUrl(indexerBase, address),
+      remainingMs,
+      fetchFn,
+      true
+    ),
+    fetchJsonWithAbort(onchainPqStateUrl(options.network, address), remainingMs, fetchFn, false),
+  ]);
+  const parsedIndexer = parseIndexerOnchainPqStateResponse(indexerJson, options.network);
+  const parsedTonApi = parseOnchainPqStateResponse(tonApiJson, options.network);
+  // Invalid indexer payload -> silent TonAPI/L1 fallback.
+  if (!parsedIndexer) return parsedTonApi;
+  // L1 unavailable or unparsable -> fail closed.
+  if (!parsedTonApi) return null;
+  // Initialization status conflict -> fail closed.
+  if (parsedIndexer.initialized !== parsedTonApi.initialized) return null;
+  // Both corroborated uninitialized -> return L1 state.
+  if (!parsedIndexer.initialized) return parsedTonApi;
+  // Initialized state must match the L1 commitment/network metadata exactly.
+  if (
+    parsedIndexer.xmssRootHex !== parsedTonApi.xmssRootHex ||
+    parsedIndexer.xmssHeight !== parsedTonApi.xmssHeight ||
+    parsedIndexer.networkId !== parsedTonApi.networkId
+  ) {
+    return null;
+  }
+  if (parsedTonApi.slots) {
+    if (!parsedIndexer.slots) return null;
+    for (let slotIndex = 0; slotIndex < 4; slotIndex++) {
+      const l1Slot = parsedTonApi.slots.find((slot) => slot.slot === slotIndex);
+      const idxSlot = parsedIndexer.slots.find((slot) => slot.slot === slotIndex);
+      if (!l1Slot || !idxSlot) return null;
+      // A rogue indexer must not claim a consumed leaf beyond L1 (which would
+      // allow WOTS leaf burning / slot skipping).
+      if (idxSlot.nextLeaf > l1Slot.nextLeaf) return null;
+      const delta = l1Slot.nextLeaf - idxSlot.nextLeaf;
+      const idxBm = BigInt(idxSlot.bitmap);
+      const l1Bm = BigInt(l1Slot.bitmap);
+      if (delta === 0 && (idxBm & ~l1Bm) !== 0n) return null;
+      if (delta > 0 && delta < 64) {
+        const shiftedIdx = (idxBm << BigInt(delta)) & UINT64_MAX;
+        if ((shiftedIdx & ~l1Bm) !== 0n) return null;
+      }
+    }
+  }
+  return parsedTonApi;
 }
 
 export function tonviewerTxUrl(network: OnchainNetwork, hash: string): string {
@@ -284,6 +503,109 @@ export function onchainMarketEventsUrl(
   const base = `${onchainApiBase(network)}/v2/accounts/${encodeURIComponent(poolAddress)}/events?limit=${safeLimit}`;
   const cursor = normalizeCursor(beforeLt);
   return cursor ? `${base}&before_lt=${encodeURIComponent(cursor)}` : base;
+}
+
+export function onchainIndexerMarketActivityUrl(
+  indexerBaseUrl: string,
+  marketId: number,
+  limit = 12
+): string {
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(50, limit) : 12;
+  return `${normalizeIndexerBaseUrl(indexerBaseUrl)}/api/v1/markets/${marketId}/activity?limit=${safeLimit}`;
+}
+
+const VALID_DIRECTIONS: ReadonlySet<string> = new Set<OnchainActionDirection>([
+  'inflow',
+  'outflow',
+  'liquidation',
+  'neutral',
+]);
+
+function isValidHttpsUrl(raw: string): boolean {
+  if (!raw) return false;
+  try {
+    return new URL(raw).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function parseIndexerMarketActivityResponse(
+  payload: unknown,
+  expectedNetwork: OnchainNetwork,
+  targetLimit: number
+): OnchainHistoryFetchResult | null {
+  if (!isRecord(payload)) return null;
+  if (payload.network !== expectedNetwork) return null;
+  if (!Array.isArray(payload.entries)) return null;
+  if (
+    typeof payload.rawEventCount !== 'number' ||
+    !Number.isFinite(payload.rawEventCount) ||
+    payload.rawEventCount < 0
+  ) {
+    return null;
+  }
+  if (
+    typeof payload.pagesFetched !== 'number' ||
+    !Number.isFinite(payload.pagesFetched) ||
+    payload.pagesFetched < 0
+  ) {
+    return null;
+  }
+
+  const entries: OnchainHistoryEntry[] = [];
+  for (const item of payload.entries) {
+    if (!isRecord(item)) return null;
+    if (typeof item.eventId !== 'string' || item.eventId.trim().length === 0) return null;
+    if (typeof item.timestampSec !== 'number' || !Number.isFinite(item.timestampSec)) return null;
+    if (typeof item.actionLabel !== 'string') return null;
+    if (typeof item.amountText !== 'string') return null;
+    if (typeof item.success !== 'boolean') return null;
+    if (typeof item.pending !== 'boolean') return null;
+    if (typeof item.txHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(item.txHash)) return null;
+    const txHash = item.txHash.toLowerCase();
+    if (typeof item.explorerUrl !== 'string' || !isValidHttpsUrl(item.explorerUrl)) return null;
+    if (typeof item.direction !== 'string' || !VALID_DIRECTIONS.has(item.direction)) return null;
+    if (
+      item.amountNum !== null &&
+      (typeof item.amountNum !== 'number' || !Number.isFinite(item.amountNum))
+    ) {
+      return null;
+    }
+    if (typeof item.tokenSymbol !== 'string') return null;
+    if (typeof item.actorAddress !== 'string') return null;
+    if (
+      typeof item.actorExplorerUrl !== 'string' ||
+      (item.actorExplorerUrl !== '' && !isValidHttpsUrl(item.actorExplorerUrl))
+    ) {
+      return null;
+    }
+    entries.push({
+      eventId: item.eventId,
+      timestampSec: item.timestampSec,
+      actionLabel: item.actionLabel,
+      amountText: item.amountText,
+      success: item.success,
+      pending: item.pending,
+      txHash,
+      // Never trust raw explorer URLs from indexer JSON: always rebuild
+      // canonical Tonviewer URLs from the validated hash / actor address.
+      explorerUrl: tonviewerTxUrl(expectedNetwork, txHash),
+      direction: item.direction as OnchainActionDirection,
+      amountNum: item.amountNum,
+      tokenSymbol: item.tokenSymbol,
+      actorAddress: item.actorAddress,
+      actorExplorerUrl: item.actorAddress
+        ? tonviewerAddressUrl(expectedNetwork, item.actorAddress)
+        : '',
+    });
+  }
+
+  return {
+    entries: entries.slice(0, targetLimit),
+    rawEventCount: payload.rawEventCount,
+    pagesFetched: payload.pagesFetched,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -616,8 +938,44 @@ export async function fetchTonApiMarketHistoryResult(
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(30_000, Math.max(100, options.timeoutMs))
       : 6_000;
+  // Single absolute budget shared by the indexer attempt and TonAPI fallback.
+  const deadlineMs = Date.now() + timeoutMs;
+  const fetchFn = options.fetchImpl ?? fetch;
+  const indexerBase = normalizeIndexerBaseUrl(options.indexerBaseUrl);
+  if (
+    indexerBase &&
+    typeof options.marketId === 'number' &&
+    Number.isInteger(options.marketId) &&
+    options.marketId >= 0
+  ) {
+    const indexerRemainingMs = Math.max(0, deadlineMs - Date.now());
+    if (indexerRemainingMs > 0) {
+      const indexerJson = await fetchJsonWithAbort(
+        onchainIndexerMarketActivityUrl(indexerBase, options.marketId, targetLimit),
+        indexerRemainingMs,
+        fetchFn,
+        true
+      );
+      const parsedIndexer = parseIndexerMarketActivityResponse(
+        indexerJson,
+        options.network,
+        targetLimit
+      );
+      if (
+        parsedIndexer &&
+        (parsedIndexer.entries.length > 0 || parsedIndexer.rawEventCount === 0)
+      ) {
+        return parsedIndexer;
+      }
+      // A valid capped indexer page with raw events but zero decoded user
+      // entries (e.g. oracle/system txs only) can hide older activity; fall
+      // through to TonAPI within the same shared deadline.
+    }
+  }
+  const tonApiRemainingMs = Math.max(0, deadlineMs - Date.now());
+  if (tonApiRemainingMs <= 0) return null;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), tonApiRemainingMs) : null;
   const collected: OnchainHistoryEntry[] = [];
   const seen = new Set<string>();
   let rawEventCount = 0;
@@ -629,7 +987,6 @@ export async function fetchTonApiMarketHistoryResult(
   const partialOrError = (): OnchainHistoryFetchResult | null =>
     collected.length > 0 ? snapshot() : null;
   try {
-    const fetchFn = options.fetchImpl ?? fetch;
     let cursor: string | undefined;
     for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
       const url = onchainMarketEventsUrl(options.network, pool, HISTORY_PAGE_SIZE, cursor);

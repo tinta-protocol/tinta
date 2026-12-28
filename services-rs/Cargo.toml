@@ -18,22 +18,29 @@ description = "Aegis TON-PQ pure-Rust production backend services"
 [workspace.dependencies]
 aegis-core = { path = "crates/aegis-core" }
 aegis-ohlcv = { path = "crates/aegis-ohlcv" }
+aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "matched-path", "query"] }
 base64 = "0.22"
+cipher = { version = "0.4", features = ["zeroize"] }
+ctr = { version = "0.9", features = ["zeroize"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 fs2 = "0.4"
 futures = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"
+libc = "0.2"
 percent-encoding = "2.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+subtle = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "net", "fs"] }
 tower = { version = "0.5", features = ["util"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2"
+zeroize = { version = "1", features = ["derive"] }
 tempfile = "3"

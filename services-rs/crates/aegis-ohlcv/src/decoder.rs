@@ -48,6 +48,7 @@
 use std::fmt;
 
 use aegis_core::ton::cell::Cell;
+use aegis_core::ton::tlb_tx::{ParsedTlbMessage, ParsedTlbTransaction};
 use serde::Deserialize;
 
 use crate::pools::{OhlcvPoolConfig, RouterVersion};
@@ -432,6 +433,16 @@ impl<'a> BitReader<'a> {
     }
 }
 
+fn decode_boc_root_bytes(bytes: &[u8]) -> Result<Cell, DecodeError> {
+    let mut roots = Cell::from_boc(bytes).map_err(|e| DecodeError::InvalidBoc(e.to_string()))?;
+    if roots.len() != 1 {
+        return Err(DecodeError::MalformedBody("expected single-root BOC"));
+    }
+    roots
+        .pop()
+        .ok_or(DecodeError::MalformedBody("empty BOC roots"))
+}
+
 fn decode_boc_root(hex_body: &str) -> Result<Cell, DecodeError> {
     let trimmed = hex_body.trim();
     if trimmed.is_empty() {
@@ -442,13 +453,7 @@ fn decode_boc_root(hex_body: &str) -> Result<Cell, DecodeError> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     let bytes = hex::decode(raw).map_err(|_| DecodeError::InvalidBodyHex)?;
-    let mut roots = Cell::from_boc(&bytes).map_err(|e| DecodeError::InvalidBoc(e.to_string()))?;
-    if roots.len() != 1 {
-        return Err(DecodeError::MalformedBody("expected single-root BOC"));
-    }
-    roots
-        .pop()
-        .ok_or(DecodeError::MalformedBody("empty BOC roots"))
+    decode_boc_root_bytes(&bytes)
 }
 
 fn root_opcode(cell: &Cell) -> Result<u32, DecodeError> {
@@ -601,10 +606,21 @@ fn message_root(msg: &RawTonMessage) -> Option<Result<Cell, DecodeError>> {
     msg.raw_body.as_deref().map(decode_boc_root)
 }
 
-fn find_matching_out_root(tx: &RawTonTransaction, expected_op: u32) -> Result<Cell, DecodeError> {
+fn tlb_message_root(msg: &ParsedTlbMessage) -> Option<Result<Cell, DecodeError>> {
+    if msg.body_boc.is_empty() {
+        None
+    } else {
+        Some(decode_boc_root_bytes(&msg.body_boc))
+    }
+}
+
+fn find_matching_out_root_from_roots(
+    expected_op: u32,
+    roots: impl Iterator<Item = Option<Result<Cell, DecodeError>>>,
+) -> Result<Cell, DecodeError> {
     let mut found: Option<Cell> = None;
-    for msg in &tx.out_msgs {
-        let Some(root_result) = message_root(msg) else {
+    for root_result in roots {
+        let Some(root_result) = root_result else {
             continue;
         };
         let root = match root_result {
@@ -623,6 +639,17 @@ fn find_matching_out_root(tx: &RawTonTransaction, expected_op: u32) -> Result<Ce
         found = Some(root);
     }
     found.ok_or(DecodeError::MissingPaymentOut)
+}
+
+fn find_matching_out_root(tx: &RawTonTransaction, expected_op: u32) -> Result<Cell, DecodeError> {
+    find_matching_out_root_from_roots(expected_op, tx.out_msgs.iter().map(message_root))
+}
+
+fn find_matching_out_root_tlb(
+    tx: &ParsedTlbTransaction,
+    expected_op: u32,
+) -> Result<Cell, DecodeError> {
+    find_matching_out_root_from_roots(expected_op, tx.out_msgs.iter().map(tlb_message_root))
 }
 
 fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
@@ -666,14 +693,54 @@ fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn build_decoded_swap(
+fn validate_tlb_envelope(tx: &ParsedTlbTransaction) -> Result<&ParsedTlbMessage, DecodeError> {
+    if !tx.success {
+        return Err(DecodeError::FailedTransaction);
+    }
+    if tx.aborted {
+        return Err(DecodeError::Aborted);
+    }
+    let compute = tx
+        .compute_phase
+        .as_ref()
+        .ok_or(DecodeError::ComputePhaseFailed)?;
+    if compute.skipped || !compute.success || compute.exit_code != Some(0) {
+        return Err(DecodeError::ComputePhaseFailed);
+    }
+    let action = tx
+        .action_phase
+        .as_ref()
+        .ok_or(DecodeError::ActionPhaseFailed)?;
+    if !action.success || action.result_code != 0 || action.skipped_actions != 0 {
+        return Err(DecodeError::ActionPhaseFailed);
+    }
+    let in_msg = tx.in_msg.as_ref().ok_or(DecodeError::MissingInMsg)?;
+    if in_msg.bounced {
+        return Err(DecodeError::Bounced);
+    }
+    if in_msg.msg_type != "int_msg" {
+        return Err(DecodeError::MalformedBody(
+            "in_msg is not an internal message",
+        ));
+    }
+    Ok(in_msg)
+}
+
+struct SwapMath {
+    base_units: u128,
+    quote_units: u128,
+    price: f64,
+    volume_quote: f64,
+    is_buy: bool,
+}
+
+fn compute_swap_math(
     market: &OhlcvPoolConfig,
-    tx: &RawTonTransaction,
     token0_in: u128,
     token0_out: u128,
     token1_in: u128,
     token1_out: u128,
-) -> Result<DecodedSwap, DecodeError> {
+) -> Result<SwapMath, DecodeError> {
     if (token0_in > 0) == (token1_in > 0) {
         return Err(DecodeError::ZeroAmount);
     }
@@ -719,6 +786,20 @@ fn build_decoded_swap(
     if !price.is_finite() || price <= 0.0 {
         return Err(DecodeError::NonFinitePrice);
     }
+    Ok(SwapMath {
+        base_units,
+        quote_units,
+        price,
+        volume_quote: quote_human,
+        is_buy,
+    })
+}
+
+fn finish_decoded_swap_raw(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    math: SwapMath,
+) -> Result<DecodedSwap, DecodeError> {
     if tx.utime == 0 || tx.lt == 0 {
         return Err(DecodeError::InvalidTime);
     }
@@ -731,22 +812,43 @@ fn build_decoded_swap(
         lt: tx.lt,
         tx_hash,
         utime: tx.utime,
-        base_units,
-        quote_units,
-        price,
-        volume_quote: quote_human,
-        is_buy,
+        base_units: math.base_units,
+        quote_units: math.quote_units,
+        price: math.price,
+        volume_quote: math.volume_quote,
+        is_buy: math.is_buy,
     })
 }
 
-fn decode_v2_swap(
+fn finish_decoded_swap_tlb(
     market: &OhlcvPoolConfig,
-    tx: &RawTonTransaction,
-    in_root: &Cell,
+    tx: &ParsedTlbTransaction,
+    math: SwapMath,
 ) -> Result<DecodedSwap, DecodeError> {
-    let swap = parse_v2_swap_root(in_root)?;
-    let pay_root = find_matching_out_root(tx, OP_STONFI_PAY_TO_V2)?;
-    let pay = parse_v2_pay_to_root(&pay_root)?;
+    if tx.utime == 0 || tx.lt == 0 {
+        return Err(DecodeError::InvalidTime);
+    }
+    // `hex::encode` on a 32-byte hash always yields 64 lowercase hex chars, so
+    // this matches `tlb_tx_to_raw` + `finish_decoded_swap_raw` (including the
+    // unreachable `InvalidHash` case) and allocates only on successful swaps.
+    Ok(DecodedSwap {
+        market_id: market.market_id,
+        lt: tx.lt,
+        tx_hash: hex::encode(tx.hash),
+        utime: tx.utime,
+        base_units: math.base_units,
+        quote_units: math.quote_units,
+        price: math.price,
+        volume_quote: math.volume_quote,
+        is_buy: math.is_buy,
+    })
+}
+
+fn validate_v2_swap(
+    market: &OhlcvPoolConfig,
+    swap: &V2SwapBody,
+    pay: &V2PayTo,
+) -> Result<SwapMath, DecodeError> {
     if pay.query_id != swap.query_id {
         return Err(DecodeError::MalformedBody(
             "v2 pay-to query_id mismatches swap",
@@ -787,23 +889,39 @@ fn decode_v2_swap(
             output,
         });
     }
-    build_decoded_swap(market, tx, token0_in, token0_out, token1_in, token1_out)
+    compute_swap_math(market, token0_in, token0_out, token1_in, token1_out)
 }
 
-fn decode_v1_swap(
+fn decode_v2_swap(
     market: &OhlcvPoolConfig,
     tx: &RawTonTransaction,
     in_root: &Cell,
 ) -> Result<DecodedSwap, DecodeError> {
-    let swap = parse_v1_swap_root(in_root)?;
-    // A v1 swap transaction may emit more than one `stonfi_payment_request`:
-    // e.g. a referral/fee payout with a non-success custom exit code plus the
-    // actual user payout carrying STONFI_SUCCESS_EXIT_CODE. Select the unique
-    // success request matching this swap's query_id; if none exist, propagate
-    // the non-success exit code so refunds are never counted.
+    let swap = parse_v2_swap_root(in_root)?;
+    let pay_root = find_matching_out_root(tx, OP_STONFI_PAY_TO_V2)?;
+    let pay = parse_v2_pay_to_root(&pay_root)?;
+    let math = validate_v2_swap(market, &swap, &pay)?;
+    finish_decoded_swap_raw(market, tx, math)
+}
+
+fn decode_v2_swap_tlb(
+    market: &OhlcvPoolConfig,
+    tx: &ParsedTlbTransaction,
+    in_root: &Cell,
+) -> Result<DecodedSwap, DecodeError> {
+    let swap = parse_v2_swap_root(in_root)?;
+    let pay_root = find_matching_out_root_tlb(tx, OP_STONFI_PAY_TO_V2)?;
+    let pay = parse_v2_pay_to_root(&pay_root)?;
+    let math = validate_v2_swap(market, &swap, &pay)?;
+    finish_decoded_swap_tlb(market, tx, math)
+}
+
+fn collect_v1_payments(
+    roots: impl Iterator<Item = Option<Result<Cell, DecodeError>>>,
+) -> Result<Vec<V1PaymentRequest>, DecodeError> {
     let mut payments: Vec<V1PaymentRequest> = Vec::new();
-    for msg in &tx.out_msgs {
-        let Some(root_result) = message_root(msg) else {
+    for root_result in roots {
+        let Some(root_result) = root_result else {
             continue;
         };
         let Ok(root) = root_result else {
@@ -817,10 +935,35 @@ fn decode_v1_swap(
         }
         payments.push(parse_v1_payment_request_root(&root)?);
     }
+    Ok(payments)
+}
+
+fn collect_v1_payments_raw(
+    tx: &RawTonTransaction,
+) -> Result<Vec<V1PaymentRequest>, DecodeError> {
+    collect_v1_payments(tx.out_msgs.iter().map(message_root))
+}
+
+fn collect_v1_payments_tlb(
+    tx: &ParsedTlbTransaction,
+) -> Result<Vec<V1PaymentRequest>, DecodeError> {
+    collect_v1_payments(tx.out_msgs.iter().map(tlb_message_root))
+}
+
+fn validate_v1_swap(
+    market: &OhlcvPoolConfig,
+    swap: &V1SwapBody,
+    payments: &[V1PaymentRequest],
+) -> Result<SwapMath, DecodeError> {
+    // A v1 swap transaction may emit more than one `stonfi_payment_request`:
+    // e.g. a referral/fee payout with a non-success custom exit code plus the
+    // actual user payout carrying STONFI_SUCCESS_EXIT_CODE. Select the unique
+    // success request matching this swap's query_id; if none exist, propagate
+    // the non-success exit code so refunds are never counted.
     if payments.is_empty() {
         return Err(DecodeError::MissingPaymentOut);
     }
-    let mut success: Option<V1PaymentRequest> = None;
+    let mut success: Option<&V1PaymentRequest> = None;
     let mut non_success_exit: Option<u32> = None;
     for pay in payments {
         if pay.query_id != swap.query_id {
@@ -872,7 +1015,29 @@ fn decode_v1_swap(
             output,
         });
     }
-    build_decoded_swap(market, tx, token0_in, token0_out, token1_in, token1_out)
+    compute_swap_math(market, token0_in, token0_out, token1_in, token1_out)
+}
+
+fn decode_v1_swap(
+    market: &OhlcvPoolConfig,
+    tx: &RawTonTransaction,
+    in_root: &Cell,
+) -> Result<DecodedSwap, DecodeError> {
+    let swap = parse_v1_swap_root(in_root)?;
+    let payments = collect_v1_payments_raw(tx)?;
+    let math = validate_v1_swap(market, &swap, &payments)?;
+    finish_decoded_swap_raw(market, tx, math)
+}
+
+fn decode_v1_swap_tlb(
+    market: &OhlcvPoolConfig,
+    tx: &ParsedTlbTransaction,
+    in_root: &Cell,
+) -> Result<DecodedSwap, DecodeError> {
+    let swap = parse_v1_swap_root(in_root)?;
+    let payments = collect_v1_payments_tlb(tx)?;
+    let math = validate_v1_swap(market, &swap, &payments)?;
+    finish_decoded_swap_tlb(market, tx, math)
 }
 
 /// Decode one pool transaction into a validated [`DecodedSwap`].
@@ -905,6 +1070,38 @@ pub fn decode_swap_transaction(
                 return Err(DecodeError::NotSwap);
             }
             decode_v1_swap(market, tx, &in_root)
+        }
+    }
+}
+
+/// Decode one parsed TL-B pool transaction directly from its raw BOC bytes
+/// without a hex or [`RawTonTransaction`] roundtrip.
+///
+/// Bit-exact parity with `decode_swap_transaction(market, &tlb_tx_to_raw(tx))`
+/// is preserved for all validation, payout matching, direction/min-out/dust
+/// checks, price/volume math, and returned error variants.
+pub fn decode_swap_tlb_transaction(
+    market: &OhlcvPoolConfig,
+    tx: &ParsedTlbTransaction,
+) -> Result<DecodedSwap, DecodeError> {
+    let in_msg = validate_tlb_envelope(tx)?;
+    if in_msg.body_boc.is_empty() {
+        return Err(DecodeError::MissingBody);
+    }
+    let in_root = decode_boc_root_bytes(&in_msg.body_boc)?;
+    let op = root_opcode(&in_root)?;
+    match market.router_version {
+        RouterVersion::V2 => {
+            if op != OP_STONFI_SWAP_V2 {
+                return Err(DecodeError::NotSwap);
+            }
+            decode_v2_swap_tlb(market, tx, &in_root)
+        }
+        RouterVersion::V1 => {
+            if op != OP_STONFI_SWAP_V1 {
+                return Err(DecodeError::NotSwap);
+            }
+            decode_v1_swap_tlb(market, tx, &in_root)
         }
     }
 }
@@ -1015,5 +1212,731 @@ mod tests {
             }
             assert!(elapsed < std::time::Duration::from_millis(10), "{elapsed:?}");
         }
+    }
+
+    use crate::adnl_fetcher::tlb_tx_to_raw;
+    use crate::test_fixtures as common;
+    use aegis_core::ton::cell::CellBuilder;
+    use aegis_core::ton::tlb_tx::{
+        ParsedTlbActionPhase, ParsedTlbComputePhase, ParsedTlbMessage, ParsedTlbTransaction,
+    };
+
+    fn decoded_tlb_tx(
+        hash: [u8; 32],
+        lt: u64,
+        utime: u64,
+        in_body: Vec<u8>,
+        out_bodies: Vec<Vec<u8>>,
+    ) -> ParsedTlbTransaction {
+        ParsedTlbTransaction {
+            hash,
+            account_addr: [0xAB; 32],
+            lt,
+            prev_trans_hash: [0xCD; 32],
+            prev_trans_lt: lt.saturating_sub(1),
+            utime,
+            outmsg_cnt: out_bodies.len() as u16,
+            orig_status: "active",
+            end_status: "active",
+            aborted: false,
+            compute_phase: Some(ParsedTlbComputePhase {
+                skipped: false,
+                success: true,
+                exit_code: Some(0),
+            }),
+            action_phase: Some(ParsedTlbActionPhase {
+                success: true,
+                result_code: 0,
+                skipped_actions: 0,
+                total_actions: out_bodies.len() as u64,
+            }),
+            success: true,
+            in_msg: Some(ParsedTlbMessage {
+                msg_type: "int_msg",
+                bounced: false,
+                src: None,
+                dest: None,
+                created_lt: 1,
+                body_boc: in_body,
+            }),
+            out_msgs: out_bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body_boc)| ParsedTlbMessage {
+                    msg_type: "int_msg",
+                    bounced: false,
+                    src: None,
+                    dest: None,
+                    created_lt: 2 + i as u64,
+                    body_boc,
+                })
+                .collect(),
+        }
+    }
+
+    fn fixture_tlb_tx(
+        hash_hex: &str,
+        lt: u64,
+        utime: u64,
+        in_raw: &str,
+        out_raws: &[&str],
+    ) -> ParsedTlbTransaction {
+        let mut hash = [0u8; 32];
+        let decoded_hash = hex::decode(hash_hex).unwrap();
+        hash.copy_from_slice(&decoded_hash);
+        decoded_tlb_tx(
+            hash,
+            lt,
+            utime,
+            hex::decode(in_raw).unwrap(),
+            out_raws
+                .iter()
+                .map(|raw| hex::decode(raw).unwrap())
+                .collect(),
+        )
+    }
+
+    fn assert_decode_parity(
+        market: &OhlcvPoolConfig,
+        tx: &ParsedTlbTransaction,
+    ) -> Result<DecodedSwap, DecodeError> {
+        let raw = tlb_tx_to_raw(tx);
+        let expected = decode_swap_transaction(market, &raw);
+        let actual = decode_swap_tlb_transaction(market, tx);
+        match (&actual, &expected) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b);
+                assert_eq!(a.price.to_bits(), b.price.to_bits());
+                assert_eq!(a.volume_quote.to_bits(), b.volume_quote.to_bits());
+            }
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            _ => panic!("decode mismatch: tlb={actual:?}, raw={expected:?}"),
+        }
+        actual
+    }
+
+    fn synthetic_v2_tx(
+        query_id: u64,
+        left_amount: u128,
+        right_amount: u128,
+        min_out: u128,
+        pay_amount0_out: u128,
+        pay_amount1_out: u128,
+    ) -> ParsedTlbTransaction {
+        let swap_body = {
+            let mut b = CellBuilder::new();
+            b.store_coins(min_out).unwrap();
+            b.build().unwrap()
+        };
+        let dex_payload = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(0, 32).unwrap(); // transferred_op
+            b.store_uint_u64(0, 2).unwrap(); // token_wallet1 addr_none
+            b.store_uint_u64(0, 2).unwrap(); // refund_address
+            b.store_uint_u64(0, 2).unwrap(); // excesses_address
+            b.store_uint_u64(0, 64).unwrap(); // tx_deadline
+            b.store_ref(swap_body).unwrap();
+            b.build().unwrap()
+        };
+        let swap_root = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_SWAP_V2 as u64, 32).unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // from_user addr_none
+            b.store_coins(left_amount).unwrap();
+            b.store_coins(right_amount).unwrap();
+            b.store_ref(dex_payload).unwrap();
+            b.build().unwrap()
+        };
+        let additional_info = {
+            let mut b = CellBuilder::new();
+            b.store_coins(0).unwrap(); // fwd_ton_amount
+            b.store_coins(pay_amount0_out).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // token0_address
+            b.store_coins(pay_amount1_out).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // token1_address
+            b.build().unwrap()
+        };
+        let pay_to = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_PAY_TO_V2 as u64, 32).unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // to_address
+            b.store_uint_u64(0, 2).unwrap(); // excesses_address
+            b.store_uint_u64(0, 2).unwrap(); // original_caller
+            b.store_uint_u64(STONFI_SUCCESS_EXIT_CODE as u64, 32).unwrap();
+            b.store_bit(false).unwrap(); // has_custom_payload
+            b.store_ref(additional_info).unwrap();
+            b.build().unwrap()
+        };
+        decoded_tlb_tx(
+            [0x42; 32],
+            123,
+            1_700_000_000,
+            swap_root.to_boc(),
+            vec![pay_to.to_boc()],
+        )
+    }
+
+    fn synthetic_v1_tx(
+        query_id: u64,
+        jetton_amount: u128,
+        min_out: u128,
+        amount0_out: u128,
+        amount1_out: u128,
+    ) -> ParsedTlbTransaction {
+        let swap_root = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_SWAP_V1 as u64, 32).unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // to_address
+            b.store_uint_u64(0, 2).unwrap(); // sender_address
+            b.store_coins(jetton_amount).unwrap();
+            b.store_coins(min_out).unwrap();
+            b.store_bit(true).unwrap(); // has_ref_address
+            b.build().unwrap()
+        };
+        let payment = {
+            let value = {
+                let mut b = CellBuilder::new();
+                b.store_coins(amount0_out).unwrap();
+                b.store_uint_u64(0, 2).unwrap(); // token0_address
+                b.store_coins(amount1_out).unwrap();
+                b.store_uint_u64(0, 2).unwrap(); // token1_address
+                b.build().unwrap()
+            };
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_PAYMENT_REQUEST_V1 as u64, 32)
+                .unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // owner
+            b.store_uint_u64(STONFI_SUCCESS_EXIT_CODE as u64, 32).unwrap();
+            b.store_bit(amount1_out > 0).unwrap(); // is_right
+            b.store_ref(value).unwrap();
+            b.build().unwrap()
+        };
+        decoded_tlb_tx(
+            [0x43; 32],
+            456,
+            1_700_000_001,
+            swap_root.to_boc(),
+            vec![payment.to_boc()],
+        )
+    }
+
+    #[test]
+    fn decode_boc_root_bytes_matches_hex_decoder() {
+        let cell = CellBuilder::new()
+            .store_uint_u64(0x1234_5678, 32)
+            .unwrap()
+            .build()
+            .unwrap();
+        let boc = cell.to_boc();
+        let from_bytes = decode_boc_root_bytes(&boc).unwrap();
+        let from_hex = decode_boc_root(&hex::encode(&boc)).unwrap();
+        let from_prefixed =
+            decode_boc_root(&format!(" 0x{} \n", hex::encode(&boc).to_uppercase())).unwrap();
+        assert_eq!(from_bytes.hash(), cell.hash());
+        assert_eq!(from_hex.hash(), cell.hash());
+        assert_eq!(from_prefixed.hash(), cell.hash());
+        assert_eq!(
+            decode_boc_root_bytes(&[0xde, 0xad]).unwrap_err(),
+            decode_boc_root("dead").unwrap_err()
+        );
+        assert_eq!(decode_boc_root("").unwrap_err(), DecodeError::MissingBody);
+        assert_eq!(
+            decode_boc_root("zz").unwrap_err(),
+            DecodeError::InvalidBodyHex
+        );
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_live_v1_and_v2_fixture_parity() {
+        let market0 = crate::pools::pool_by_market_id(0).unwrap();
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+
+        let cases: Vec<(&OhlcvPoolConfig, ParsedTlbTransaction)> = vec![
+            (
+                &market0,
+                fixture_tlb_tx(
+                    common::V2_BUY_GRAM_TX_HASH,
+                    common::V2_BUY_GRAM_LT,
+                    common::V2_BUY_GRAM_UTIME,
+                    common::V2_BUY_GRAM_IN_RAW,
+                    &[common::V2_BUY_GRAM_PAY_TO_RAW],
+                ),
+            ),
+            (
+                &market0,
+                fixture_tlb_tx(
+                    common::V2_SELL_GRAM_TX_HASH,
+                    common::V2_SELL_GRAM_LT,
+                    common::V2_SELL_GRAM_UTIME,
+                    common::V2_SELL_GRAM_IN_RAW,
+                    &[common::V2_SELL_GRAM_PAY_TO_RAW],
+                ),
+            ),
+            (
+                &market0,
+                fixture_tlb_tx(
+                    common::V2_CUSTOM_PAYLOAD_TX_HASH,
+                    common::V2_CUSTOM_PAYLOAD_LT,
+                    common::V2_CUSTOM_PAYLOAD_UTIME,
+                    common::V2_CUSTOM_PAYLOAD_IN_RAW,
+                    &[common::V2_CUSTOM_PAYLOAD_PAY_TO_RAW],
+                ),
+            ),
+            (
+                &market4,
+                fixture_tlb_tx(
+                    common::V1_BUY_STON_TX_HASH,
+                    common::V1_BUY_STON_LT,
+                    common::V1_BUY_STON_UTIME,
+                    common::V1_BUY_STON_IN_RAW,
+                    &[common::V1_BUY_STON_PAYMENT_REQUEST_RAW],
+                ),
+            ),
+            (
+                &market4,
+                fixture_tlb_tx(
+                    common::V1_SELL_STON_TX_HASH,
+                    common::V1_SELL_STON_LT,
+                    common::V1_SELL_STON_UTIME,
+                    common::V1_SELL_STON_IN_RAW,
+                    &[common::V1_SELL_STON_PAYMENT_REQUEST_RAW],
+                ),
+            ),
+            (
+                &market4,
+                fixture_tlb_tx(
+                    common::V1_SELL_STON_REFERRAL_TX_HASH,
+                    common::V1_SELL_STON_REFERRAL_LT,
+                    common::V1_SELL_STON_REFERRAL_UTIME,
+                    common::V1_SELL_STON_REFERRAL_IN_RAW,
+                    &[
+                        common::V1_SELL_STON_REFERRAL_PAYMENT_0_RAW,
+                        common::V1_SELL_STON_REFERRAL_PAYMENT_1_RAW,
+                    ],
+                ),
+            ),
+        ];
+        for (market, tx) in cases {
+            let swap = assert_decode_parity(market, &tx).expect("fixture swap should decode");
+            assert_eq!(swap.tx_hash, hex::encode(tx.hash));
+        }
+
+        // Zero hash still encodes to 64 hex chars, matching raw decoder parity.
+        let mut zero_hash = fixture_tlb_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        zero_hash.hash = [0u8; 32];
+        let swap = assert_decode_parity(&market0, &zero_hash).unwrap();
+        assert_eq!(swap.tx_hash, "00".repeat(32));
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_refund_non_success_parity() {
+        let market0 = crate::pools::pool_by_market_id(0).unwrap();
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+
+        let v2_refund = fixture_tlb_tx(
+            common::V2_REFUND_GRAM_TX_HASH,
+            common::V2_REFUND_GRAM_LT,
+            common::V2_REFUND_GRAM_UTIME,
+            common::V2_REFUND_GRAM_IN_RAW,
+            &[common::V2_REFUND_GRAM_PAY_TO_RAW],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &v2_refund),
+            Err(DecodeError::NonSuccessExitCode {
+                exit_code: 0x3960_3190
+            })
+        );
+
+        let v1_refund = fixture_tlb_tx(
+            common::V1_REFUND_STON_TX_HASH,
+            common::V1_REFUND_STON_LT,
+            common::V1_REFUND_STON_UTIME,
+            common::V1_REFUND_STON_IN_RAW,
+            &[common::V1_REFUND_STON_PAYMENT_REQUEST_RAW],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_refund),
+            Err(DecodeError::NonSuccessExitCode {
+                exit_code: 0x5ffe_1295
+            })
+        );
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_non_swap_parity() {
+        let market0 = crate::pools::pool_by_market_id(0).unwrap();
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+
+        let non_swap_v2 = decoded_tlb_tx(
+            [0x11; 32],
+            10,
+            1_700_000_000,
+            hex::decode(common::V2_BUY_GRAM_PAY_TO_RAW).unwrap(),
+            vec![],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &non_swap_v2),
+            Err(DecodeError::NotSwap)
+        );
+
+        let non_swap_v1 = decoded_tlb_tx(
+            [0x12; 32],
+            11,
+            1_700_000_000,
+            hex::decode(common::V1_BUY_STON_PAYMENT_REQUEST_RAW).unwrap(),
+            vec![],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &non_swap_v1),
+            Err(DecodeError::NotSwap)
+        );
+
+        let v1_body_on_v2_market = fixture_tlb_tx(
+            common::V1_BUY_STON_TX_HASH,
+            common::V1_BUY_STON_LT,
+            common::V1_BUY_STON_UTIME,
+            common::V1_BUY_STON_IN_RAW,
+            &[common::V1_BUY_STON_PAYMENT_REQUEST_RAW],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &v1_body_on_v2_market),
+            Err(DecodeError::NotSwap)
+        );
+
+        let v2_body_on_v1_market = fixture_tlb_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &v2_body_on_v1_market),
+            Err(DecodeError::NotSwap)
+        );
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_envelope_failure_parity() {
+        let market = crate::pools::pool_by_market_id(0).unwrap();
+        let base = fixture_tlb_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+
+        let mut failed = base.clone();
+        failed.success = false;
+        assert_eq!(
+            assert_decode_parity(&market, &failed),
+            Err(DecodeError::FailedTransaction)
+        );
+
+        let mut aborted = base.clone();
+        aborted.aborted = true;
+        assert_eq!(
+            assert_decode_parity(&market, &aborted),
+            Err(DecodeError::Aborted)
+        );
+
+        let mut bounced = base.clone();
+        bounced.in_msg.as_mut().unwrap().bounced = true;
+        assert_eq!(
+            assert_decode_parity(&market, &bounced),
+            Err(DecodeError::Bounced)
+        );
+
+        let mut no_in_msg = base.clone();
+        no_in_msg.in_msg = None;
+        assert_eq!(
+            assert_decode_parity(&market, &no_in_msg),
+            Err(DecodeError::MissingInMsg)
+        );
+
+        let mut non_internal = base.clone();
+        non_internal.in_msg.as_mut().unwrap().msg_type = "ext_in_msg";
+        assert_eq!(
+            assert_decode_parity(&market, &non_internal),
+            Err(DecodeError::MalformedBody(
+                "in_msg is not an internal message"
+            ))
+        );
+
+        let mut no_compute = base.clone();
+        no_compute.compute_phase = None;
+        assert_eq!(
+            assert_decode_parity(&market, &no_compute),
+            Err(DecodeError::ComputePhaseFailed)
+        );
+
+        let mut compute_exit = base.clone();
+        compute_exit.compute_phase.as_mut().unwrap().exit_code = Some(1);
+        assert_eq!(
+            assert_decode_parity(&market, &compute_exit),
+            Err(DecodeError::ComputePhaseFailed)
+        );
+
+        let mut compute_skipped = base.clone();
+        compute_skipped.compute_phase.as_mut().unwrap().skipped = true;
+        assert_eq!(
+            assert_decode_parity(&market, &compute_skipped),
+            Err(DecodeError::ComputePhaseFailed)
+        );
+
+        let mut no_action = base.clone();
+        no_action.action_phase = None;
+        assert_eq!(
+            assert_decode_parity(&market, &no_action),
+            Err(DecodeError::ActionPhaseFailed)
+        );
+
+        let mut action_result = base.clone();
+        action_result.action_phase.as_mut().unwrap().result_code = 1;
+        assert_eq!(
+            assert_decode_parity(&market, &action_result),
+            Err(DecodeError::ActionPhaseFailed)
+        );
+
+        let mut action_skipped = base.clone();
+        action_skipped.action_phase.as_mut().unwrap().skipped_actions = 1;
+        assert_eq!(
+            assert_decode_parity(&market, &action_skipped),
+            Err(DecodeError::ActionPhaseFailed)
+        );
+
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+        let base_v1 = fixture_tlb_tx(
+            common::V1_BUY_STON_TX_HASH,
+            common::V1_BUY_STON_LT,
+            common::V1_BUY_STON_UTIME,
+            common::V1_BUY_STON_IN_RAW,
+            &[common::V1_BUY_STON_PAYMENT_REQUEST_RAW],
+        );
+        let mut v1_failed = base_v1.clone();
+        v1_failed.success = false;
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_failed),
+            Err(DecodeError::FailedTransaction)
+        );
+        let mut v1_bounced = base_v1;
+        v1_bounced.in_msg.as_mut().unwrap().bounced = true;
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_bounced),
+            Err(DecodeError::Bounced)
+        );
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_dust_and_below_min_out_parity() {
+        let market0 = crate::pools::pool_by_market_id(0).unwrap();
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+
+        let v2_dust = synthetic_v2_tx(7, 500, 0, 0, 0, 500);
+        assert_eq!(
+            assert_decode_parity(&market0, &v2_dust),
+            Err(DecodeError::Dust)
+        );
+
+        let v2_below = synthetic_v2_tx(8, 500_000, 0, 1_000_000_000, 0, 500_000_000);
+        assert_eq!(
+            assert_decode_parity(&market0, &v2_below),
+            Err(DecodeError::BelowMinOut {
+                min_out: 1_000_000_000,
+                output: 500_000_000,
+            })
+        );
+
+        let v1_dust = synthetic_v1_tx(9, 500, 0, 0, 500);
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_dust),
+            Err(DecodeError::Dust)
+        );
+
+        let v1_below = synthetic_v1_tx(10, 100_000_000, 50_000_000, 0, 40_000_000);
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_below),
+            Err(DecodeError::BelowMinOut {
+                min_out: 50_000_000,
+                output: 40_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_swap_tlb_transaction_matches_missing_and_malformed_body_parity() {
+        let market0 = crate::pools::pool_by_market_id(0).unwrap();
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+
+        let missing_body = decoded_tlb_tx([0x21; 32], 100, 1_700_000_000, Vec::new(), vec![]);
+        assert_eq!(
+            assert_decode_parity(&market0, &missing_body),
+            Err(DecodeError::MissingBody)
+        );
+
+        let malformed_boc =
+            decoded_tlb_tx([0x22; 32], 100, 1_700_000_000, vec![0xde, 0xad], vec![]);
+        assert_eq!(
+            assert_decode_parity(&market0, &malformed_boc),
+            Err(DecodeError::InvalidBoc(
+                "protocol error: BOC too short".to_string()
+            ))
+        );
+
+        let short_root = CellBuilder::new()
+            .store_uint_u64(0, 8)
+            .unwrap()
+            .build()
+            .unwrap()
+            .to_boc();
+        let truncated_tlb = decoded_tlb_tx([0x23; 32], 100, 1_700_000_000, short_root, vec![]);
+        assert_eq!(
+            assert_decode_parity(&market0, &truncated_tlb),
+            Err(DecodeError::MalformedBody("body truncated"))
+        );
+
+        let dag_bomb_tx = decoded_tlb_tx(
+            [0x24; 32],
+            100,
+            1_700_000_000,
+            four_ref_dag_bomb_boc(10),
+            vec![],
+        );
+        match assert_decode_parity(&market0, &dag_bomb_tx) {
+            Err(DecodeError::InvalidBoc(msg)) => {
+                assert!(msg.contains("boc expanded cell graph exceeds limit"), "{msg}")
+            }
+            other => panic!("unexpected DAG bomb result: {other:?}"),
+        }
+
+        // Valid v2 swap body with a malformed pay-to (missing additional_info ref).
+        let swap_body = {
+            let mut b = CellBuilder::new();
+            b.store_coins(0).unwrap();
+            b.build().unwrap()
+        };
+        let dex_payload = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(0, 32).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(0, 64).unwrap();
+            b.store_ref(swap_body).unwrap();
+            b.build().unwrap()
+        };
+        let swap_root = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_SWAP_V2 as u64, 32).unwrap();
+            b.store_uint_u64(77, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_coins(1_000_000).unwrap();
+            b.store_coins(0).unwrap();
+            b.store_ref(dex_payload).unwrap();
+            b.build().unwrap()
+        };
+        let bad_pay_to = {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_PAY_TO_V2 as u64, 32).unwrap();
+            b.store_uint_u64(77, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(0, 2).unwrap();
+            b.store_uint_u64(STONFI_SUCCESS_EXIT_CODE as u64, 32).unwrap();
+            b.store_bit(false).unwrap(); // has_custom_payload, no refs
+            b.build().unwrap()
+        };
+        let malformed_pay = decoded_tlb_tx(
+            [0x25; 32],
+            100,
+            1_700_000_000,
+            swap_root.to_boc(),
+            vec![bad_pay_to.to_boc()],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &malformed_pay),
+            Err(DecodeError::MalformedBody(
+                "missing v2 additional_info ref"
+            ))
+        );
+
+        // Missing and duplicate payout outputs remain parity-identical.
+        let v2_missing_payout = decoded_tlb_tx(
+            [0x26; 32],
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            hex::decode(common::V2_BUY_GRAM_IN_RAW).unwrap(),
+            vec![],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &v2_missing_payout),
+            Err(DecodeError::MissingPaymentOut)
+        );
+        let v1_missing_payout = decoded_tlb_tx(
+            [0x27; 32],
+            common::V1_BUY_STON_LT,
+            common::V1_BUY_STON_UTIME,
+            hex::decode(common::V1_BUY_STON_IN_RAW).unwrap(),
+            vec![],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_missing_payout),
+            Err(DecodeError::MissingPaymentOut)
+        );
+
+        let v2_duplicate_payout = decoded_tlb_tx(
+            [0x28; 32],
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            hex::decode(common::V2_BUY_GRAM_IN_RAW).unwrap(),
+            vec![
+                hex::decode(common::V2_BUY_GRAM_PAY_TO_RAW).unwrap(),
+                hex::decode(common::V2_BUY_GRAM_PAY_TO_RAW).unwrap(),
+            ],
+        );
+        assert_eq!(
+            assert_decode_parity(&market0, &v2_duplicate_payout),
+            Err(DecodeError::MultiplePaymentOuts)
+        );
+        let v1_duplicate_payout = decoded_tlb_tx(
+            [0x29; 32],
+            common::V1_BUY_STON_LT,
+            common::V1_BUY_STON_UTIME,
+            hex::decode(common::V1_BUY_STON_IN_RAW).unwrap(),
+            vec![
+                hex::decode(common::V1_BUY_STON_PAYMENT_REQUEST_RAW).unwrap(),
+                hex::decode(common::V1_BUY_STON_PAYMENT_REQUEST_RAW).unwrap(),
+            ],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &v1_duplicate_payout),
+            Err(DecodeError::MultiplePaymentOuts)
+        );
+
+        // Empty and undecodable out bodies are skipped identically before the
+        // valid payout is located.
+        let v2_extra_invalid_outs = decoded_tlb_tx(
+            [0x2A; 32],
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            hex::decode(common::V2_BUY_GRAM_IN_RAW).unwrap(),
+            vec![
+                Vec::new(),
+                vec![0xde, 0xad],
+                hex::decode(common::V2_BUY_GRAM_PAY_TO_RAW).unwrap(),
+            ],
+        );
+        assert!(assert_decode_parity(&market0, &v2_extra_invalid_outs).is_ok());
     }
 }

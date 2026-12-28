@@ -47,7 +47,7 @@ export interface WalletTokenBalances {
   ston?: number | null;
   /** True when the TonAPI jetton lookup failed; jetton fields are unknown (not real zeros). */
   jettonsUnavailable?: boolean;
-  source: 'tonapi';
+  source: 'indexer' | 'tonapi';
   fetchedAtSec: number;
 }
 
@@ -601,7 +601,8 @@ function readResponseJson(response: unknown): Promise<unknown> {
 async function fetchJsonWithTimeout(
   url: string,
   timeoutMs: number,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  requireStatus200 = false
 ): Promise<unknown> {
   const fetchFn = resolveFetchFn(fetchImpl);
   if (!fetchFn) throw new Error('fetch is unavailable in this runtime');
@@ -629,6 +630,12 @@ async function fetchJsonWithTimeout(
     };
     if (controller) init.signal = controller.signal;
     const response = await fetchFn(url, init);
+    if (requireStatus200 && response && typeof response === 'object') {
+      const status = (response as { status?: unknown }).status;
+      if (typeof status === 'number' && status !== 200) {
+        throw new Error(`HTTP ${status}`);
+      }
+    }
     return readResponseJson(response);
   })();
 
@@ -963,7 +970,7 @@ function getIndexerSwapPoolId(pairId: string): number | null {
   return INDEXER_SWAP_POOL_IDS[trimmed] ?? null;
 }
 
-function normalizeIndexerBaseUrl(raw: string | null | undefined): string {
+export function normalizeIndexerBaseUrl(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (trimmed.length === 0) return '';
@@ -1172,7 +1179,14 @@ export async function fetchLivePairPriceHistory(
   }
   const spec = INDEXER_TIMEFRAME_SPECS[timeframe];
   if (!spec) return null;
-  return fetchCachedPoolPriceHistory(`${marketId}:${timeframe}`, poolId, timeframe, spec, options);
+  const baseKey = normalizeIndexerBaseUrl(options?.indexerBaseUrl);
+  return fetchCachedPoolPriceHistory(
+    `${baseKey}|${marketId}:${timeframe}`,
+    poolId,
+    timeframe,
+    spec,
+    options
+  );
 }
 
 function crossRatePoints(
@@ -1314,7 +1328,8 @@ async function fetchCachedCrossSwapPriceHistory(
   spec: IndexerTimeframeSpec,
   options?: FetchPriceHistoryOptions
 ): Promise<LivePriceHistoryResult | null> {
-  const key = `swap:${CROSS_SWAP_PAIR_ID}:${timeframe}`;
+  const baseKey = normalizeIndexerBaseUrl(options?.indexerBaseUrl);
+  const key = `${baseKey}|swap:${CROSS_SWAP_PAIR_ID}:${timeframe}`;
   const forceRefresh = options?.forceRefresh === true;
   const throwOnError = options?.throwOnError === true;
 
@@ -1400,8 +1415,9 @@ export async function fetchSwapPairPriceHistory(
   }
   const poolId = getIndexerSwapPoolId(trimmedPairId);
   if (poolId === null) return null;
+  const baseKey = normalizeIndexerBaseUrl(options?.indexerBaseUrl);
   return fetchCachedPoolPriceHistory(
-    `swap:${trimmedPairId}:${timeframe}`,
+    `${baseKey}|swap:${trimmedPairId}:${timeframe}`,
     poolId,
     timeframe,
     spec,
@@ -1478,6 +1494,79 @@ export function resolveWalletJettonMasters(
     : { usdtMaster, tstonMaster };
 }
 
+function isFiniteNonNegativeNumber(raw: unknown): raw is number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0;
+}
+
+function buildIndexerWalletBalancesUrl(
+  indexerBase: string,
+  encodedAddress: string,
+  usdtMaster?: string | null,
+  tstonMaster?: string | null,
+  stonMaster?: string | null,
+  forceRefresh = false
+): string {
+  const queryParts: string[] = [];
+  const usdt = typeof usdtMaster === 'string' ? usdtMaster.trim() : '';
+  const tston = typeof tstonMaster === 'string' ? tstonMaster.trim() : '';
+  const ston = typeof stonMaster === 'string' ? stonMaster.trim() : '';
+  if (usdt) queryParts.push(`usdtMaster=${encodeURIComponent(usdt)}`);
+  if (tston) queryParts.push(`tstonMaster=${encodeURIComponent(tston)}`);
+  if (ston) queryParts.push(`stonMaster=${encodeURIComponent(ston)}`);
+  // `fresh=1` asks the indexer to bypass its short-lived wallet-balances
+  // cache so an explicit wallet refresh never resolves stale balances.
+  if (forceRefresh) queryParts.push('fresh=1');
+  const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+  return `${indexerBase}/api/v1/wallet/${encodedAddress}/balances${query}`;
+}
+
+function parseIndexerWalletTokenBalances(
+  json: unknown,
+  address: string,
+  expectedNetwork: WalletBalancesNetwork
+): WalletTokenBalances | null {
+  if (!isRecord(json)) return null;
+  if (json.network !== expectedNetwork) return null;
+  const ton = json.ton;
+  const usdt = json.usdt;
+  const tston = json.tston;
+  if (
+    !isFiniteNonNegativeNumber(ton) ||
+    !isFiniteNonNegativeNumber(usdt) ||
+    !isFiniteNonNegativeNumber(tston)
+  ) {
+    return null;
+  }
+  const fetchedAtSec = json.fetchedAtSec;
+  if (!isFinitePositiveNumber(fetchedAtSec)) return null;
+
+  let hasSton = false;
+  let ston = 0;
+  if (json.ston !== undefined && json.ston !== null) {
+    if (!isFiniteNonNegativeNumber(json.ston)) return null;
+    hasSton = true;
+    ston = json.ston;
+  }
+
+  let jettonsUnavailable = false;
+  if (json.jettonsUnavailable !== undefined) {
+    if (typeof json.jettonsUnavailable !== 'boolean') return null;
+    jettonsUnavailable = json.jettonsUnavailable;
+  }
+
+  const balances: WalletTokenBalances = {
+    address,
+    ton,
+    usdt,
+    tston,
+    ...(jettonsUnavailable ? { jettonsUnavailable: true } : {}),
+    source: 'indexer',
+    fetchedAtSec,
+  };
+  if (hasSton) balances.ston = ston;
+  return balances;
+}
+
 export async function fetchWalletTokenBalances(
   address: string,
   options?: {
@@ -1488,6 +1577,7 @@ export async function fetchWalletTokenBalances(
     usdtMaster?: string | null;
     tstonMaster?: string | null;
     stonMaster?: string | null;
+    indexerBaseUrl?: string | null;
   }
 ): Promise<WalletTokenBalances | null> {
   if (typeof address !== 'string') return null;
@@ -1501,6 +1591,7 @@ export async function fetchWalletTokenBalances(
   }
 
   const network: WalletBalancesNetwork = options?.network === 'testnet' ? 'testnet' : 'mainnet';
+  const indexerBase = normalizeIndexerBaseUrl(options?.indexerBaseUrl);
   const matcher = buildWalletJettonMasterMatcher(
     network,
     options?.usdtMaster,
@@ -1508,7 +1599,7 @@ export async function fetchWalletTokenBalances(
     options?.stonMaster
   );
   const key =
-    `${network}|${Array.from(matcher.usdt).sort().join(',')}|` +
+    `${indexerBase}|${network}|${Array.from(matcher.usdt).sort().join(',')}|` +
     `${Array.from(matcher.tston).sort().join(',')}|` +
     `${Array.from(matcher.ston).sort().join(',')}|${trimmed}`;
   const forceRefresh = options?.forceRefresh === true;
@@ -1534,14 +1625,52 @@ export async function fetchWalletTokenBalances(
   const task = (async (): Promise<WalletTokenBalances | null> => {
     try {
       const timeoutMs = resolveTimeoutMs(options?.timeoutMs);
+      // Single absolute deadline shared across the indexer attempt and the
+      // TonAPI fallback so the total budget never doubles.
+      const deadlineMs = Date.now() + timeoutMs;
       const encoded = encodeURIComponent(trimmed);
+
+      if (indexerBase) {
+        try {
+          const indexerRemainingMs = Math.max(0, deadlineMs - Date.now());
+          if (indexerRemainingMs > 0) {
+            const indexerUrl = buildIndexerWalletBalancesUrl(
+              indexerBase,
+              encoded,
+              options?.usdtMaster,
+              options?.tstonMaster,
+              options?.stonMaster,
+              forceRefresh
+            );
+            const indexerJson = await fetchJsonWithTimeout(
+              indexerUrl,
+              indexerRemainingMs,
+              options?.fetchImpl,
+              true
+            );
+            const parsedIndexer = parseIndexerWalletTokenBalances(indexerJson, trimmed, network);
+            if (parsedIndexer !== null) {
+              if (generation === cacheGeneration) {
+                walletBalancesCache.set(key, { balances: parsedIndexer, cachedAtMs: Date.now() });
+              }
+              return parsedIndexer;
+            }
+          }
+        } catch {
+          // Silently fall back to TonAPI on any indexer error or timeout.
+        }
+      }
+
+      const tonApiRemainingMs = Math.max(0, deadlineMs - Date.now());
+      if (tonApiRemainingMs <= 0) return null;
+
       const apiBase = network === 'testnet' ? TONAPI_TESTNET_BASE : TONAPI_MAINNET_BASE;
       const accountUrl = `${apiBase}/v2/accounts/${encoded}`;
       const jettonsUrl = `${apiBase}/v2/accounts/${encoded}/jettons`;
 
       const results = await Promise.allSettled([
-        fetchJsonWithTimeout(accountUrl, timeoutMs, options?.fetchImpl),
-        fetchJsonWithTimeout(jettonsUrl, timeoutMs, options?.fetchImpl),
+        fetchJsonWithTimeout(accountUrl, tonApiRemainingMs, options?.fetchImpl),
+        fetchJsonWithTimeout(jettonsUrl, tonApiRemainingMs, options?.fetchImpl),
       ]);
 
       const accountRes = results[0];

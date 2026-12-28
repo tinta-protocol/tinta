@@ -1249,7 +1249,11 @@ impl RemoteKytProvider {
                 req = req.header("Authorization", format!("Bearer {}", self.api_key));
                 req
             }
-            KytProviderKind::LocalDenylist => unreachable!("local provider has no HTTP request"),
+            KytProviderKind::LocalDenylist => {
+                return Err(CoreError::Config(
+                    "local KYT provider does not perform HTTP requests".to_string(),
+                ));
+            }
         };
         Ok(req)
     }
@@ -1294,7 +1298,9 @@ impl KytProvider for RemoteKytProvider {
             }
             KytProviderKind::Trm => parse_trm_response(&response.body, canonical_address),
             KytProviderKind::Custom => parse_custom_response(&response.body, canonical_address),
-            KytProviderKind::LocalDenylist => unreachable!(),
+            KytProviderKind::LocalDenylist => Err(CoreError::Config(
+                "local KYT provider has no HTTP response".to_string(),
+            )),
         }
         .map_err(|err| {
             CoreError::Protocol(format!(

@@ -2101,6 +2101,7 @@ export interface AegisOnchainPqStateLike {
   initialized: boolean;
   xmssRootHex: string | null;
   xmssHeight: number;
+  networkId?: number | null;
   slots?: AegisOnchainPqSlotState[] | null;
 }
 
@@ -2226,13 +2227,25 @@ export function mergeAegisPqSlotWithOnchain(
 
 export function reconcileAegisPqPublicWithOnchain(
   publicMetadata: AegisPqPublicMetadata,
-  onchainState: AegisOnchainPqStateLike
+  onchainState: AegisOnchainPqStateLike,
+  expectedNetworkId?: number
 ): AegisPqPublicMetadata {
   const meta = validateAegisPqPublicMetadata(publicMetadata);
   if (!onchainState || typeof onchainState !== 'object') {
     throw new PqOnchainReconciliationError('On-chain getPqState result is unavailable');
   }
   if (!onchainState.initialized) return meta;
+  if (expectedNetworkId !== undefined) {
+    if (
+      typeof onchainState.networkId !== 'number' ||
+      !Number.isInteger(onchainState.networkId) ||
+      onchainState.networkId !== expectedNetworkId
+    ) {
+      throw new PqOnchainReconciliationError(
+        `On-chain PQ networkId ${String(onchainState.networkId)} does not match expected networkId ${expectedNetworkId}`
+      );
+    }
+  }
   const slots = onchainState.slots;
   if (!Array.isArray(slots) || slots.length !== AEGIS_KEYSTORE_SLOT_COUNT) {
     throw new PqOnchainReconciliationError(
@@ -3025,6 +3038,8 @@ export interface ReconcileAegisPqKeystoreWithOnchainParams {
   lockManager?: KeystoreLockManagerLike | null;
   lockName?: string;
   onKeystoreLocked?: (current: AegisPqKeystoreV1) => void;
+  /** Expected TON networkId (e.g. -239 mainnet, -3 testnet); enforced when on-chain state is initialized. */
+  expectedNetworkId?: number;
 }
 
 /**
@@ -3064,7 +3079,11 @@ export async function reconcileAegisPqKeystoreWithOnchainStateFromVault(
       if (!params.onchainState.initialized) {
         return { keystore: current, updated: false };
       }
-      const nextPublic = reconcileAegisPqPublicWithOnchain(current.public, params.onchainState);
+      const nextPublic = reconcileAegisPqPublicWithOnchain(
+        current.public,
+        params.onchainState,
+        params.expectedNetworkId
+      );
       if (sameAegisPqPublicState(current.public, nextPublic)) {
         return { keystore: current, updated: false };
       }

@@ -79,6 +79,16 @@ fn read_capped<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> (Vec<u8
 
 /// Runs `program` with JSON bytes on stdin, returning capped stdout/stderr and
 /// enforcing a hard timeout. The child is killed if it exceeds `timeout_ms`.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub fn run_signer_hook(
     program: &Path,
     input: &[u8],
@@ -106,6 +116,7 @@ pub fn run_signer_hook(
     let mut child = command
         .spawn()
         .map_err(|e| CoreError::Io(format!("signer hook spawn failed: {e}")))?;
+    let child_pid = child.id();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -115,8 +126,14 @@ pub fn run_signer_hook(
             let _ = pipe.write_all(&input_bytes);
         }
     });
-    let stdout_reader = std::thread::spawn(move || read_capped(stdout, max_stdout));
-    let stderr_reader = std::thread::spawn(move || read_capped(stderr, max_stderr));
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let _ = stdout_tx.send(read_capped(stdout, max_stdout));
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let _ = stderr_tx.send(read_capped(stderr, max_stderr));
+    });
     let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
     let mut timed_out = false;
@@ -127,16 +144,7 @@ pub fn run_signer_hook(
                 if started.elapsed() >= timeout {
                     timed_out = true;
                     #[cfg(unix)]
-                    {
-                        // Kill the entire child process group (hook + any
-                        // grandchildren holding stdout/stderr open).
-                        let _ = Command::new("kill")
-                            .arg("-KILL")
-                            .arg(format!("-{}", child.id()))
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
+                    kill_process_group(child_pid);
                     let _ = child.kill();
                     break child
                         .wait()
@@ -145,6 +153,8 @@ pub fn run_signer_hook(
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
+                #[cfg(unix)]
+                kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(CoreError::Io(format!(
@@ -154,8 +164,32 @@ pub fn run_signer_hook(
         }
     };
     let _ = writer.join();
-    let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or((Vec::new(), false));
-    let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or((Vec::new(), false));
+    // On normal exit, let pipes drain naturally first so we do not spawn `kill`
+    // or risk PID reuse; only signal the process group if a grandchild is still
+    // holding stdout/stderr open after the grace window (guaranteeing PGID is live).
+    let mut stdout_out = None;
+    let mut stderr_out = None;
+    if !timed_out {
+        let drain_deadline = Instant::now() + Duration::from_millis(50);
+        if let Ok(res) = stdout_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
+            stdout_out = Some(res);
+        }
+        if let Ok(res) = stderr_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
+            stderr_out = Some(res);
+        }
+        if stdout_out.is_none() || stderr_out.is_none() {
+            #[cfg(unix)]
+            kill_process_group(child_pid);
+        }
+    }
+    let (stdout, stdout_truncated) = stdout_out
+        .or_else(|| stdout_rx.recv().ok())
+        .unwrap_or((Vec::new(), false));
+    let (stderr, stderr_truncated) = stderr_out
+        .or_else(|| stderr_rx.recv().ok())
+        .unwrap_or((Vec::new(), false));
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
     Ok(SignerHookOutput {
         status_success: status.success() && !timed_out,
         status_code: status.code(),
@@ -199,6 +233,19 @@ mod tests {
         assert!(out.stdout_truncated);
         assert_eq!(out.stderr.len(), 16);
         assert!(out.stderr_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_holding_pipes_does_not_hang_after_exit() {
+        let dir = tempdir().unwrap();
+        let script = write_script(dir.path(), "grandchild.sh", "printf 'ok'; sleep 30 & exit 0");
+        let started = Instant::now();
+        let out = run_signer_hook(&script, b"{}", 2_000, 64, 64).unwrap();
+        assert!(out.status_success, "{out:?}");
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout, b"ok");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

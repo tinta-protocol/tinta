@@ -17,15 +17,16 @@ use aegis_core::env::{
     parse_port_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env, EnvMap,
 };
 use aegis_core::error::{CoreError, CoreResult};
-use aegis_core::http::{validate_https_url, HttpTransport, UreqHttpTransport};
+use aegis_core::http::{HttpTransport, UreqHttpTransport};
 use aegis_core::kyt::{KytConfig, KytGateway};
 use aegis_core::oracle::sources::system_now_sec;
+use aegis_core::ton::lite::{LiteClientPool, TonNetwork};
 use aegis_core::ton::registry::{
     resolve_registry_markets_selected, ProtocolRegistryClient, RegistrySnapshot,
 };
 use aegis_core::ton::rpc::{
-    AegisTonRpc, FailoverTonRpcTransport, TonRpcTransport, ToncenterApiVersion, ToncenterConfig,
-    ToncenterTransport,
+    build_ton_rpc_stack, parse_daemon_rpc_env, AegisTonRpc, BuiltTonRpcStack, TonRpcSource,
+    TonRpcStackConfig, TonRpcTransport, TonTransportTelemetry,
 };
 use aegis_core::liquidation::{
     scan_position, FeedSnapshot, PoolStateSnapshot, PositionSnapshot,
@@ -42,14 +43,16 @@ use aegis_core::u256::mul_div_floor_u128;
 use aegis_core::WAD;
 use async_trait::async_trait;
 use tokio::net::TcpListener;
-use url::Url;
 
 use crate::ohlcv::{
-    OhlcvRuntime, OhlcvRuntimeConfig, DEFAULT_ANONYMOUS_MIN_SPACING_MS,
-    DEFAULT_API_KEY_MIN_SPACING_MS, DEFAULT_BACKFILL_DAYS, DEFAULT_CHECKPOINT_INTERVAL_SEC,
-    DEFAULT_SYNC_INTERVAL_SEC, MAX_BACKFILL_DAYS, MIN_BACKFILL_DAYS, TONCENTER_BASE_URL,
+    OhlcvRuntime, OhlcvRuntimeConfig, OhlcvSyncSource, DEFAULT_ADNL_MAX_CONNECTIONS,
+    DEFAULT_ADNL_TIMEOUT_MS, DEFAULT_ANONYMOUS_MIN_SPACING_MS, DEFAULT_API_KEY_MIN_SPACING_MS,
+    DEFAULT_BACKFILL_DAYS, DEFAULT_CHECKPOINT_INTERVAL_SEC, DEFAULT_SYNC_INTERVAL_SEC,
+    MAX_ADNL_MAX_CONNECTIONS, MAX_ADNL_TIMEOUT_MS, MAX_BACKFILL_DAYS, MIN_ADNL_MAX_CONNECTIONS,
+    MIN_ADNL_TIMEOUT_MS, MIN_BACKFILL_DAYS, TONCENTER_BASE_URL,
 };
 use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
+use crate::ton_gateway::TonReadGateway;
 use crate::state::{
     create_default_indexer_state, create_empty_live_indexer_state, create_empty_market_telemetry,
     derive_indexer_alerts, market_config_for_offchain, validate_indexer_state,
@@ -89,6 +92,16 @@ pub struct IndexerConfig {
     pub rpc_api_key: Option<String>,
     /// Optional ordered comma-separated fallback RPC endpoints (`RPC_FALLBACK_ENDPOINTS`).
     pub rpc_fallback_endpoints: Vec<String>,
+    /// Primary/fallback TON RPC transport source (`TON_RPC_SOURCE`).
+    pub ton_rpc_source: TonRpcSource,
+    /// Target TON network (`TON_NETWORK`), inferred from `RPC_ENDPOINT` when unset.
+    pub ton_network: TonNetwork,
+    /// Optional bounded TON global config JSON path (`TON_LITESERVER_CONFIG_PATH`).
+    pub ton_liteserver_config_path: Option<PathBuf>,
+    /// Maximum concurrent ADNL liteserver connections (`TON_ADNL_MAX_CONNECTIONS`).
+    pub ton_adnl_max_connections: usize,
+    /// Per-query ADNL liteserver timeout in milliseconds (`TON_ADNL_TIMEOUT_MS`).
+    pub ton_adnl_timeout_ms: u64,
     /// Configured static `(market_id, pool_address)` pairs (markets 0..=31).
     pub pool_addresses: Option<Vec<(u16, TonAddress)>>,
     pub rate_limit_per_sec: f64,
@@ -121,6 +134,14 @@ pub struct IndexerConfig {
     pub ohlcv_toncenter_api_key: Option<String>,
     /// Best-effort history seeding for long-horizon `1h`/`1d` charts.
     pub ohlcv_seed_history: bool,
+    /// Live-sync source: direct ADNL, ADNL with HTTP fallback, or HTTP.
+    pub ohlcv_sync_source: OhlcvSyncSource,
+    /// Optional bounded TON global config JSON path for public liteservers.
+    pub ohlcv_liteserver_config_path: Option<PathBuf>,
+    /// Maximum concurrent direct ADNL liteserver connections.
+    pub ohlcv_adnl_max_connections: usize,
+    /// Per-query direct ADNL liteserver timeout in milliseconds.
+    pub ohlcv_adnl_timeout_ms: u64,
 }
 
 /// Optional live jetton derivation metadata exposed on `/api/v1/markets/:id`
@@ -150,6 +171,14 @@ impl std::fmt::Debug for IndexerConfig {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("rpc_endpoint", &self.rpc_endpoint)
             .field("rpc_fallback_endpoints", &self.rpc_fallback_endpoints)
+            .field("ton_rpc_source", &self.ton_rpc_source)
+            .field("ton_network", &self.ton_network)
+            .field(
+                "ton_liteserver_config_path",
+                &self.ton_liteserver_config_path,
+            )
+            .field("ton_adnl_max_connections", &self.ton_adnl_max_connections)
+            .field("ton_adnl_timeout_ms", &self.ton_adnl_timeout_ms)
             .field("pool_addresses", &self.pool_addresses)
             .field("protocol_registry_address", &self.protocol_registry_address)
             .field(
@@ -179,6 +208,16 @@ impl std::fmt::Debug for IndexerConfig {
                 &self.ohlcv_toncenter_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("ohlcv_seed_history", &self.ohlcv_seed_history)
+            .field("ohlcv_sync_source", &self.ohlcv_sync_source)
+            .field(
+                "ohlcv_liteserver_config_path",
+                &self.ohlcv_liteserver_config_path,
+            )
+            .field(
+                "ohlcv_adnl_max_connections",
+                &self.ohlcv_adnl_max_connections,
+            )
+            .field("ohlcv_adnl_timeout_ms", &self.ohlcv_adnl_timeout_ms)
             .finish_non_exhaustive()
     }
 }
@@ -265,9 +304,14 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
     let port = parse_port_env(env, 8080)?;
     let cors_raw = env
         .get("CORS_ORIGINS")
-        .or_else(|| env.get("CORS_ORIGIN"))
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.get("CORS_ORIGIN")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
         .unwrap_or_else(|| "https://aegis-api.example.com".to_string());
     let allow_credentials = parse_boolean_env(env, "CORS_ALLOW_CREDENTIALS", true)?;
     let origins: Vec<String> = cors_raw
@@ -292,50 +336,18 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
     )?;
     let min_gas_reserve_nano = parse_ton_to_nano_env(env, "MIN_GAS_RESERVE_TON", "0.5")?;
 
-    let rpc_raw = env
-        .get("RPC_ENDPOINT")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let rpc_endpoint = if rpc_raw.is_empty() {
-        None
-    } else {
-        Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
-    };
-    let rpc_api_key = env
-        .get("RPC_API_KEY")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(k) = &rpc_api_key {
-        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
-            return Err(CoreError::Config(
-                "RPC_API_KEY is too long or invalid".to_string(),
-            ));
-        }
-    }
     // Trusted-operator allowlist. The primary RPC_API_KEY is forwarded only
     // to same-origin fallbacks (same scheme, ASCII case-insensitive host, and
     // effective port) via `rpc_fallback_api_key`; never to cross-network or
     // third-party hosts. Loopback HTTP URLs (localhost / 127.0.0.1 / [::1])
     // are intentionally accepted only for trusted operator-hosted local RPC
     // nodes.
-    let rpc_fallback_endpoints = {
-        let raw = env
-            .get("RPC_FALLBACK_ENDPOINTS")
-            .map(|s| s.trim())
-            .unwrap_or("");
-        let mut endpoints = Vec::new();
-        if !raw.is_empty() {
-            for part in raw.split(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let url = validate_https_url(trimmed, "RPC_FALLBACK_ENDPOINTS", true)?;
-                endpoints.push(url.as_str().trim_end_matches('/').to_string());
-            }
-        }
-        endpoints
-    };
+    let parsed_rpc = parse_daemon_rpc_env(env, None)?;
+    let explicit_adnl = parsed_rpc.explicit_adnl;
+    let rpc_endpoint = parsed_rpc.rpc_endpoint;
+    let rpc_api_key = parsed_rpc.rpc_api_key;
+    let rpc_fallback_endpoints = parsed_rpc.rpc_fallback_endpoints;
+    let ton_rpc_stack = parsed_rpc.stack_config;
     let names: Vec<String> = (0..MAX_MARKET_COUNT)
         .map(|i| format!("POOL_ADDRESS_MARKET_{i}"))
         .collect();
@@ -360,7 +372,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         &["PROTOCOL_REGISTRY_ADDRESS"],
         "protocol registry address",
     )?;
-    if protocol_registry_address.is_some() && rpc_endpoint.is_none() {
+    if !explicit_adnl && protocol_registry_address.is_some() && rpc_endpoint.is_none() {
         return Err(CoreError::Config(
             "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
         ));
@@ -370,7 +382,7 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
             "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS".to_string(),
         ));
     }
-    if rpc_endpoint.is_none() && any {
+    if !explicit_adnl && rpc_endpoint.is_none() && any {
         return Err(CoreError::Config(
             "POOL_ADDRESS_MARKET_0..2 require RPC_ENDPOINT".to_string(),
         ));
@@ -501,7 +513,40 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         0,
         60_000,
     )?;
-    let ohlcv_seed_history = parse_boolean_env(env, "INDEXER_OHLCV_SEED_HISTORY", true)?;
+    let ohlcv_sync_source = match env
+        .get("INDEXER_OHLCV_SOURCE")
+        .map(|s| s.trim())
+        .unwrap_or("")
+    {
+        "" => OhlcvSyncSource::Adnl,
+        raw => OhlcvSyncSource::parse(raw)?,
+    };
+    // Strict zero-HTTP ADNL mode defaults history seeding off; HTTP-capable
+    // sources keep the one-time annual horizon seed enabled by default.
+    let ohlcv_seed_history = parse_boolean_env(
+        env,
+        "INDEXER_OHLCV_SEED_HISTORY",
+        ohlcv_sync_source != OhlcvSyncSource::Adnl,
+    )?;
+    let ohlcv_liteserver_config_path = optional_path_env_alias_indexer(
+        env,
+        &["INDEXER_OHLCV_LITESERVER_CONFIG_PATH"],
+        "INDEXER_OHLCV_LITESERVER_CONFIG_PATH",
+    )?;
+    let ohlcv_adnl_max_connections = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_ADNL_MAX_CONNECTIONS",
+        DEFAULT_ADNL_MAX_CONNECTIONS as u64,
+        MIN_ADNL_MAX_CONNECTIONS as u64,
+        MAX_ADNL_MAX_CONNECTIONS as u64,
+    )? as usize;
+    let ohlcv_adnl_timeout_ms = parse_u64_env(
+        env,
+        "INDEXER_OHLCV_ADNL_TIMEOUT_MS",
+        DEFAULT_ADNL_TIMEOUT_MS,
+        MIN_ADNL_TIMEOUT_MS,
+        MAX_ADNL_TIMEOUT_MS,
+    )?;
     let ohlcv_toncenter_url = parse_url_env(
         env,
         "INDEXER_OHLCV_TONCENTER_URL",
@@ -539,6 +584,11 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         rpc_endpoint,
         rpc_api_key,
         rpc_fallback_endpoints,
+        ton_rpc_source: ton_rpc_stack.source,
+        ton_network: ton_rpc_stack.network,
+        ton_liteserver_config_path: ton_rpc_stack.liteserver_config_path,
+        ton_adnl_max_connections: ton_rpc_stack.adnl_max_connections,
+        ton_adnl_timeout_ms: ton_rpc_stack.adnl_timeout_ms,
         pool_addresses,
         rate_limit_per_sec,
         rate_limit_burst,
@@ -566,6 +616,10 @@ pub fn load_indexer_config(env: &EnvMap) -> CoreResult<IndexerConfig> {
         ohlcv_toncenter_url,
         ohlcv_toncenter_api_key,
         ohlcv_seed_history,
+        ohlcv_sync_source,
+        ohlcv_liteserver_config_path,
+        ohlcv_adnl_max_connections,
+        ohlcv_adnl_timeout_ms,
     })
 }
 
@@ -590,12 +644,14 @@ fn load_jetton_metadata_config(env: &EnvMap) -> CoreResult<JettonMetadataConfig>
         Ok(Some(addr.to_raw_string()))
     };
     let opt_code = |name: &str| -> CoreResult<Option<String>> {
-        let raw = env
-            .get(name)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if raw.is_empty() {
+        let Some(raw_value) = env.get(name) else {
             return Ok(None);
+        };
+        let raw = raw_value.trim();
+        if raw.is_empty() {
+            return Err(CoreError::Config(format!(
+                "Environment variable {name} must be a valid base64/hex BOC cell"
+            )));
         }
         if raw.len() > 4096
             || raw
@@ -608,38 +664,75 @@ fn load_jetton_metadata_config(env: &EnvMap) -> CoreResult<JettonMetadataConfig>
         }
         let decoded = {
             use base64::Engine;
-            base64::engine::general_purpose::STANDARD
-                .decode(raw.as_bytes())
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw.as_bytes()))
-                .or_else(|_| {
-                    let h = raw.strip_prefix("0x").unwrap_or(&raw);
-                    hex::decode(h)
-                })
-        };
-        if let Ok(bytes) = decoded {
-            if !bytes.is_empty() {
-                let _ = aegis_core::ton::cell::Cell::from_boc(&bytes).map_err(|_| {
-                    CoreError::Config(format!(
-                        "Environment variable {name} must be a valid base64/hex BOC cell"
-                    ))
-                })?;
+            if let Some(hex_raw) = raw.strip_prefix("0x") {
+                hex::decode(hex_raw)
+            } else {
+                base64::engine::general_purpose::STANDARD
+                    .decode(raw.as_bytes())
+                    .or_else(|_| {
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw.as_bytes())
+                    })
+                    .or_else(|_| hex::decode(raw))
             }
-        } else {
+        };
+        let bytes = match decoded {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(CoreError::Config(format!(
+                    "Environment variable {name} must be a base64/hex BOC cell"
+                )));
+            }
+        };
+        if bytes.is_empty() {
             return Err(CoreError::Config(format!(
-                "Environment variable {name} must be a base64/hex BOC cell"
+                "Environment variable {name} must be a valid base64/hex BOC cell"
             )));
         }
-        Ok(Some(raw))
+        let roots = aegis_core::ton::cell::Cell::from_boc(&bytes).map_err(|_| {
+            CoreError::Config(format!(
+                "Environment variable {name} must be a valid base64/hex BOC cell"
+            ))
+        })?;
+        if roots.len() != 1 {
+            return Err(CoreError::Config(format!(
+                "Environment variable {name} must be a valid base64/hex BOC cell"
+            )));
+        }
+        let canonical = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(roots[0].to_boc())
+        };
+        Ok(Some(canonical))
     };
+    let usdt_master = opt_addr("USDT_JETTON_MASTER")?;
+    let tston_master = opt_addr("TSTON_JETTON_MASTER")?;
+    let wton_master = opt_addr("WTON_MASTER_ADDRESS")?;
+    let masters = [
+        ("USDT_JETTON_MASTER", usdt_master.as_deref()),
+        ("TSTON_JETTON_MASTER", tston_master.as_deref()),
+        ("WTON_MASTER_ADDRESS", wton_master.as_deref()),
+    ];
+    for (i, (name_i, addr_i)) in masters.iter().enumerate() {
+        let Some(addr_i) = addr_i else {
+            continue;
+        };
+        for (name_j, addr_j) in masters.iter().skip(i + 1) {
+            if addr_j.is_some_and(|addr_j| addr_j == *addr_i) {
+                return Err(CoreError::Config(format!(
+                    "Environment variables {name_i} and {name_j} must not configure the same jetton master address"
+                )));
+            }
+        }
+    }
     Ok(JettonMetadataConfig {
-        usdt_master: opt_addr("USDT_JETTON_MASTER")?,
+        usdt_master,
         usdt_wallet_code_boc: opt_code("USDT_JETTON_WALLET_CODE_BOC")?,
         usdt_layout: parse_u64_env(env, "USDT_JETTON_LAYOUT", 1, 0, 1)? as u8,
-        tston_master: opt_addr("TSTON_JETTON_MASTER")?,
+        tston_master,
         tston_wallet_code_boc: opt_code("TSTON_JETTON_WALLET_CODE_BOC")?,
         tston_layout: parse_u64_env(env, "TSTON_JETTON_LAYOUT", 0, 0, 1)? as u8,
         tston_silent_bounce_flag: parse_boolean_env(env, "TSTON_HAS_SILENT_BOUNCE_FLAG", false)?,
-        wton_master: opt_addr("WTON_MASTER_ADDRESS")?,
+        wton_master,
         wton_wallet_code_boc: opt_code("WTON_JETTON_WALLET_CODE_BOC")?,
         wton_layout: parse_u64_env(env, "WTON_JETTON_LAYOUT", 0, 0, 1)? as u8,
         wton_silent_bounce_flag: parse_boolean_env(env, "WTON_HAS_SILENT_BOUNCE_FLAG", true)?,
@@ -902,12 +995,12 @@ impl RpcTelemetryFetcher {
     pub fn with_protocol_registry(mut self, registry_address: TonAddress) -> CoreResult<Self> {
         self.registry_client =
             Some(ProtocolRegistryClient::new(self.transport.clone(), registry_address)?);
-        *self.resolved_registry.lock().unwrap() = None;
+        *self.resolved_registry.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(self)
     }
 
     pub fn with_discovery_config(mut self, config: DiscoveryConfig) -> CoreResult<Self> {
-        let current = self.pool_addresses.lock().unwrap().clone();
+        let current = self.pool_addresses.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let subscriptions: Vec<PoolSubscription> = if self.registry_client.is_some() {
             Vec::new()
         } else {
@@ -977,7 +1070,7 @@ impl RpcTelemetryFetcher {
     ) -> Option<(PoolStateSnapshot, aegis_core::ton::stack::PoolOracleState)> {
         self.pool_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(pool_key)
             .cloned()
     }
@@ -990,7 +1083,7 @@ impl RpcTelemetryFetcher {
     ) {
         self.pool_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(pool_key.to_string(), (pool, oracle));
     }
 
@@ -999,7 +1092,7 @@ impl RpcTelemetryFetcher {
         refresh: bool,
     ) -> CoreResult<(Vec<(u16, TonAddress)>, Option<RegistrySnapshot>)> {
         if let Some(client) = &self.registry_client {
-            let need = refresh || self.resolved_registry.lock().unwrap().is_none();
+            let need = refresh || self.resolved_registry.lock().unwrap_or_else(|e| e.into_inner()).is_none();
             if need {
                 let snapshot = resolve_registry_markets_selected(
                     client,
@@ -1022,14 +1115,14 @@ impl RpcTelemetryFetcher {
                         "ProtocolRegistry did not resolve markets 0, 1 and 2".to_string(),
                     ));
                 }
-                *self.pool_addresses.lock().unwrap() = active;
-                *self.resolved_registry.lock().unwrap() = Some(snapshot);
+                *self.pool_addresses.lock().unwrap_or_else(|e| e.into_inner()) = active;
+                *self.resolved_registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
             }
-            let snapshot = self.resolved_registry.lock().unwrap().clone();
-            let active = self.pool_addresses.lock().unwrap().clone();
+            let snapshot = self.resolved_registry.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let active = self.pool_addresses.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Ok((active, snapshot))
         } else {
-            Ok((self.pool_addresses.lock().unwrap().clone(), None))
+            Ok((self.pool_addresses.lock().unwrap_or_else(|e| e.into_inner()).clone(), None))
         }
     }
 
@@ -1063,7 +1156,7 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
         if let Some(snapshot) = &registry_snapshot {
             self.apply_registry_discovery_pools(snapshot).await?;
         }
-        self.pool_cache.lock().unwrap().clear();
+        self.pool_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut clients = Vec::with_capacity(active.len());
         for (market_id, addr) in &active {
             clients.push((
@@ -2237,6 +2330,23 @@ fn build_oracle_proof_telemetry(
     Ok((out, feed_prices_usd))
 }
 
+fn should_share_lite_pool_with_ohlcv(config: &IndexerConfig) -> bool {
+    config.ton_network == TonNetwork::Mainnet
+        && config.ton_liteserver_config_path.is_none()
+        && config.ohlcv_liteserver_config_path.is_none()
+}
+
+fn shared_mainnet_ohlcv_pool(
+    config: &IndexerConfig,
+    ton_lite_pool: Option<&Arc<LiteClientPool>>,
+) -> Option<Arc<LiteClientPool>> {
+    if should_share_lite_pool_with_ohlcv(config) {
+        ton_lite_pool.cloned()
+    } else {
+        None
+    }
+}
+
 pub struct IndexerDaemon {
     config: IndexerConfig,
     store: CheckpointStore<IndexerState>,
@@ -2253,6 +2363,10 @@ pub struct IndexerDaemon {
     ticks_completed: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
     ohlcv: Option<Arc<OhlcvRuntime>>,
+    ton_transport: Option<Arc<dyn TonRpcTransport>>,
+    ton_lite_pool: Option<Arc<LiteClientPool>>,
+    ton_telemetry: Option<Arc<TonTransportTelemetry>>,
+    ton_gateway: Option<Arc<TonReadGateway>>,
 }
 
 impl IndexerDaemon {
@@ -2260,6 +2374,15 @@ impl IndexerDaemon {
         config: IndexerConfig,
         fetcher: Option<Arc<dyn TelemetryFetcher>>,
         dispatcher: Option<Arc<AlertDispatcher>>,
+    ) -> CoreResult<Self> {
+        Self::new_inner(config, fetcher, dispatcher, None)
+    }
+
+    fn new_inner(
+        config: IndexerConfig,
+        fetcher: Option<Arc<dyn TelemetryFetcher>>,
+        dispatcher: Option<Arc<AlertDispatcher>>,
+        shared_mainnet_ohlcv_pool: Option<Arc<LiteClientPool>>,
     ) -> CoreResult<Self> {
         let store = CheckpointStore::new(config.checkpoint_path.clone())
             .with_max_bytes(INDEXER_CHECKPOINT_MAX_BYTES);
@@ -2329,7 +2452,7 @@ impl IndexerDaemon {
                 .ohlcv_data_dir
                 .clone()
                 .unwrap_or_else(|| default_ohlcv_data_dir(&config.checkpoint_path));
-            Some(Arc::new(OhlcvRuntime::new(OhlcvRuntimeConfig {
+            let mut runtime = OhlcvRuntime::new(OhlcvRuntimeConfig {
                 data_dir,
                 sync_interval_sec: config.ohlcv_sync_interval_sec,
                 checkpoint_interval_sec: config.ohlcv_checkpoint_interval_sec,
@@ -2339,7 +2462,15 @@ impl IndexerDaemon {
                 seed_history: config.ohlcv_seed_history,
                 toncenter_base_url: config.ohlcv_toncenter_url.clone(),
                 toncenter_api_key: config.ohlcv_toncenter_api_key.clone(),
-            })))
+                sync_source: config.ohlcv_sync_source,
+                liteserver_config_path: config.ohlcv_liteserver_config_path.clone(),
+                adnl_max_connections: config.ohlcv_adnl_max_connections,
+                adnl_timeout_ms: config.ohlcv_adnl_timeout_ms,
+            });
+            if let Some(pool) = shared_mainnet_ohlcv_pool {
+                runtime = runtime.with_shared_mainnet_pool(pool);
+            }
+            Some(Arc::new(runtime))
         } else {
             None
         };
@@ -2359,6 +2490,10 @@ impl IndexerDaemon {
             ticks_completed: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
             ohlcv,
+            ton_transport: None,
+            ton_lite_pool: None,
+            ton_telemetry: None,
+            ton_gateway: None,
         })
     }
 
@@ -2379,6 +2514,51 @@ impl IndexerDaemon {
     /// Attaches an already constructed OHLCV runtime (tests / custom lifecycle).
     pub fn with_ohlcv(mut self, ohlcv: Arc<OhlcvRuntime>) -> Self {
         self.ohlcv = Some(ohlcv);
+        self
+    }
+
+    /// Attaches the unified TON RPC transport and builds the cached
+    /// singleflight read-only gateway backed by it.
+    pub fn with_ton_transport(mut self, transport: Arc<dyn TonRpcTransport>) -> Self {
+        let mut gateway = TonReadGateway::new(
+            transport.clone(),
+            self.config.ton_network,
+            self.state.clone(),
+        );
+        if let Some(pools) = &self.config.pool_addresses {
+            gateway = gateway.with_pool_addresses(pools.iter().copied().collect());
+        }
+        let configured_usdt = self
+            .config
+            .jetton_metadata
+            .usdt_master
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| TonAddress::parse_basechain(raw).ok());
+        let configured_tston = self
+            .config
+            .jetton_metadata
+            .tston_master
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| TonAddress::parse_basechain(raw).ok());
+        gateway = gateway.with_configured_jetton_masters(configured_usdt, configured_tston);
+        self.ton_transport = Some(transport);
+        self.ton_gateway = Some(Arc::new(gateway));
+        self
+    }
+
+    /// Attaches the unified TON ADNL liteserver pool handle.
+    pub fn with_ton_lite_pool(mut self, lite_pool: Arc<LiteClientPool>) -> Self {
+        self.ton_lite_pool = Some(lite_pool);
+        self
+    }
+
+    /// Attaches shared TON RPC transport telemetry for `/health` and `/metrics`.
+    pub fn with_ton_telemetry(mut self, telemetry: Arc<TonTransportTelemetry>) -> Self {
+        self.ton_telemetry = Some(telemetry);
         self
     }
 
@@ -2406,11 +2586,17 @@ impl IndexerDaemon {
         if let Some(ohlcv) = &self.ohlcv {
             server_state = server_state.with_ohlcv(ohlcv.clone());
         }
+        if let Some(telemetry) = &self.ton_telemetry {
+            server_state = server_state.with_ton_telemetry(telemetry.clone());
+        }
+        if let Some(gateway) = &self.ton_gateway {
+            server_state = server_state.with_ton_gateway(gateway.clone());
+        }
         Arc::new(server_state)
     }
 
     pub fn state_snapshot(&self) -> IndexerState {
-        self.state.read().unwrap().clone()
+        self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn config(&self) -> &IndexerConfig {
@@ -2424,7 +2610,7 @@ impl IndexerDaemon {
             let batch = fetcher.fetch(now_ts).await?;
             gas = batch.gas;
             {
-                let mut state = self.state.write().unwrap();
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                 let before_markets = state.markets.clone();
                 let before_epoch_id = state.epoch_id.clone();
                 let before_epoch_ts = state.epoch_ts;
@@ -2498,10 +2684,10 @@ impl IndexerDaemon {
         if let Some(discovery) = &self.discovery {
             let mut disc = discovery.lock().await;
             if !self.discovery_restored.swap(true, Ordering::SeqCst) {
-                let persisted = self.state.read().unwrap().discovery.clone();
+                let persisted = self.state.read().unwrap_or_else(|e| e.into_inner()).discovery.clone();
                 disc.restore_state(persisted)?;
             }
-            let before = self.state.read().unwrap().discovery.clone();
+            let before = self.state.read().unwrap_or_else(|e| e.into_inner()).discovery.clone();
             let poll = disc.poll_once(now_ts).await?;
             let exported = disc.export_state();
             discovered_positions = exported.positions.clone();
@@ -2510,16 +2696,16 @@ impl IndexerDaemon {
                 || poll.updated_owners > 0
                 || poll.scanned_transactions > 0;
             if changed {
-                self.state.write().unwrap().discovery = exported;
+                self.state.write().unwrap_or_else(|e| e.into_inner()).discovery = exported;
                 dirty = true;
             }
         }
         else if let Some(fetcher) = &self.fetcher {
-            let persisted = self.state.read().unwrap().discovery.clone();
+            let persisted = self.state.read().unwrap_or_else(|e| e.into_inner()).discovery.clone();
             let (exported, positions) = fetcher.poll_discovery(now_ts, persisted.clone()).await?;
             discovered_positions = positions;
             if exported != persisted {
-                self.state.write().unwrap().discovery = exported;
+                self.state.write().unwrap_or_else(|e| e.into_inner()).discovery = exported;
                 dirty = true;
             }
         }
@@ -2548,7 +2734,7 @@ impl IndexerDaemon {
             }
         }
         {
-            let mut state = self.state.write().unwrap();
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             let mut accounts_changed = false;
             for telemetry in live_positions {
                 if upsert_live_position(&mut state, telemetry) {
@@ -2582,7 +2768,7 @@ impl IndexerDaemon {
         let mut feed_prices_usd: Option<std::collections::BTreeMap<u16, f64>> = None;
         if let Some(path) = &self.config.oracle_bundle_path {
             let (fallback_epoch, market_ids) = {
-                let state = self.state.read().unwrap();
+                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
                 (
                     state.epoch_id.clone(),
                     state.markets.iter().map(|m| m.market_id).collect::<Vec<_>>(),
@@ -2590,14 +2776,14 @@ impl IndexerDaemon {
             };
             let (proofs, prices) =
                 build_oracle_proof_telemetry(path, &fallback_epoch, &market_ids)?;
-            *self.oracle_proofs.write().unwrap() = proofs;
+            *self.oracle_proofs.write().unwrap_or_else(|e| e.into_inner()) = proofs;
             feed_prices_usd = Some(prices);
         }
         // Record genuine poll snapshots only on live fetcher ticks and only
         // with real oracle feed prices loaded from the configured bundle.
         if self.fetcher.is_some() {
             if let Some(prices) = feed_prices_usd.as_ref() {
-                let mut state = self.state.write().unwrap();
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                 if state.record_market_history_snapshot(now_ts, Some(prices)) {
                     dirty = true;
                 }
@@ -2606,7 +2792,7 @@ impl IndexerDaemon {
         // R-H1/R-H4: derive alerts and serialize checkpoints from a borrowed
         // read guard instead of cloning the full account map per tick.
         let alerts = {
-            let state = self.state.read().unwrap();
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             derive_indexer_alerts(&state, now_ts, self.config.epoch_max_age_sec, &gas)?
         };
         if let Some(dispatcher) = &self.dispatcher {
@@ -2621,7 +2807,7 @@ impl IndexerDaemon {
             }
         }
         if dirty {
-            let state = self.state.read().unwrap();
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             self.store.save(&*state)?;
         }
         self.ticks_completed.fetch_add(1, Ordering::SeqCst);
@@ -2630,7 +2816,7 @@ impl IndexerDaemon {
     }
 
     pub async fn save_checkpoint(&self) -> CoreResult<()> {
-        let state = self.state.read().unwrap();
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         validate_indexer_state(&state)?;
         self.store.save(&*state)
     }
@@ -2640,16 +2826,31 @@ pub struct IndexerDaemonDeps {
     pub fetcher: Option<Arc<dyn TelemetryFetcher>>,
     pub dispatcher: Option<Arc<AlertDispatcher>>,
     pub discovery: Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
+    pub ton_transport: Option<Arc<dyn TonRpcTransport>>,
+    pub ton_lite_pool: Option<Arc<LiteClientPool>>,
+    pub ton_telemetry: Option<Arc<TonTransportTelemetry>>,
 }
 
 pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) -> CoreResult<()> {
-    let mut daemon_inner = IndexerDaemon::new(
+    let shared_ohlcv_pool = shared_mainnet_ohlcv_pool(&config, deps.ton_lite_pool.as_ref());
+    let ton_lite_pool_for_shutdown = deps.ton_lite_pool.clone();
+    let mut daemon_inner = IndexerDaemon::new_inner(
         config.clone(),
         deps.fetcher,
         deps.dispatcher,
+        shared_ohlcv_pool,
     )?;
     if let Some(discovery) = deps.discovery {
         daemon_inner = daemon_inner.with_discovery(discovery);
+    }
+    if let Some(transport) = deps.ton_transport {
+        daemon_inner = daemon_inner.with_ton_transport(transport);
+    }
+    if let Some(lite_pool) = deps.ton_lite_pool {
+        daemon_inner = daemon_inner.with_ton_lite_pool(lite_pool);
+    }
+    if let Some(telemetry) = deps.ton_telemetry {
+        daemon_inner = daemon_inner.with_ton_telemetry(telemetry);
     }
     let daemon = Arc::new(daemon_inner);
     let server_state = daemon.server_state();
@@ -2704,35 +2905,10 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
             Err(e) => log_error("aegis-indexer", &format!("ohlcv sync join error: {e}")),
         }
     }
+    if let Some(pool) = ton_lite_pool_for_shutdown {
+        pool.close_all();
+    }
     loop_result
-}
-
-/// Returns the primary `RPC_API_KEY` for a fallback endpoint only when both
-/// URLs share the exact same origin: identical scheme, ASCII case-insensitive
-/// host, and effective port. Cross-network, third-party, malformed, or
-/// missing-key cases return `None` so the primary key is never leaked.
-fn rpc_fallback_api_key(
-    primary_endpoint: &str,
-    fallback_endpoint: &str,
-    primary_api_key: Option<&str>,
-) -> Option<String> {
-    let key = primary_api_key?;
-    let primary = Url::parse(primary_endpoint).ok()?;
-    let fallback = Url::parse(fallback_endpoint).ok()?;
-    if primary.scheme() != fallback.scheme() {
-        return None;
-    }
-    let (Some(primary_host), Some(fallback_host)) = (primary.host_str(), fallback.host_str())
-    else {
-        return None;
-    };
-    if !primary_host.eq_ignore_ascii_case(fallback_host) {
-        return None;
-    }
-    if primary.port_or_known_default() != fallback.port_or_known_default() {
-        return None;
-    }
-    Some(key.to_string())
 }
 
 pub fn build_daemon_from_env(
@@ -2741,101 +2917,87 @@ pub fn build_daemon_from_env(
     http: Arc<dyn HttpTransport>,
 ) -> CoreResult<IndexerDaemonDeps> {
     let dispatcher = create_alert_dispatcher_from_env(env, http.clone())?;
-    let (fetcher, discovery): (
+    let has_targets = config.pool_addresses.is_some() || config.protocol_registry_address.is_some();
+    let should_build_transport = has_targets
+        && (config.rpc_endpoint.is_some()
+            || matches!(config.ton_rpc_source, TonRpcSource::Adnl | TonRpcSource::Http));
+    let (fetcher, discovery, ton_transport, ton_lite_pool, ton_telemetry): (
         Option<Arc<dyn TelemetryFetcher>>,
         Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
-    ) = match (
-        &config.rpc_endpoint,
-        config.pool_addresses.is_some() || config.protocol_registry_address.is_some(),
-    ) {
-        (Some(endpoint), true) => {
-            let version = if endpoint.contains("/api/v3") {
-                ToncenterApiVersion::V3
-            } else {
-                ToncenterApiVersion::V2
-            };
-            let tc_cfg = match version {
-                ToncenterApiVersion::V2 => {
-                    ToncenterConfig::v2(endpoint.clone(), config.rpc_api_key.clone())?
-                }
-                ToncenterApiVersion::V3 => {
-                    ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
-                }
-            };
-            let primary = ToncenterTransport::new(http.clone(), tc_cfg);
-            let transport: Arc<dyn TonRpcTransport> = if config.rpc_fallback_endpoints.is_empty() {
-                Arc::new(primary)
-            } else {
-                let mut fallbacks = Vec::with_capacity(config.rpc_fallback_endpoints.len());
-                for fallback_endpoint in &config.rpc_fallback_endpoints {
-                    let fallback_version = if fallback_endpoint.contains("/api/v3") {
-                        ToncenterApiVersion::V3
-                    } else {
-                        ToncenterApiVersion::V2
-                    };
-                    let fallback_api_key = rpc_fallback_api_key(
-                        endpoint,
-                        fallback_endpoint,
-                        config.rpc_api_key.as_deref(),
-                    );
-                    let fallback_cfg = match fallback_version {
-                        ToncenterApiVersion::V2 => {
-                            ToncenterConfig::v2(fallback_endpoint.clone(), fallback_api_key)?
-                        }
-                        ToncenterApiVersion::V3 => {
-                            ToncenterConfig::v3(fallback_endpoint.clone(), fallback_api_key)?
-                        }
-                    };
-                    fallbacks.push(ToncenterTransport::new(http.clone(), fallback_cfg));
-                }
-                Arc::new(FailoverTonRpcTransport::new(primary, fallbacks))
-            };
-            let mut fetcher = match &config.pool_addresses {
-                Some(pools) => {
-                    RpcTelemetryFetcher::new_with_markets(transport.clone(), pools.clone())?
-                }
-                None => RpcTelemetryFetcher::new_with_registry(
-                    transport.clone(),
-                    config.protocol_registry_address.ok_or_else(|| {
-                        CoreError::Config(
-                            "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS"
-                                .to_string(),
-                        )
-                    })?,
-                    config.discovery_config.clone(),
-                )?,
-            };
-            if let Some(registry) = config.protocol_registry_address {
-                fetcher = fetcher.with_protocol_registry(registry)?;
+        Option<Arc<dyn TonRpcTransport>>,
+        Option<Arc<LiteClientPool>>,
+        Option<Arc<TonTransportTelemetry>>,
+    ) = if should_build_transport {
+        let stack_cfg = TonRpcStackConfig {
+            source: config.ton_rpc_source,
+            network: config.ton_network,
+            rpc_endpoint: config.rpc_endpoint.clone(),
+            rpc_api_key: config.rpc_api_key.clone(),
+            rpc_fallback_endpoints: config.rpc_fallback_endpoints.clone(),
+            liteserver_config_path: config.ton_liteserver_config_path.clone(),
+            adnl_max_connections: config.ton_adnl_max_connections,
+            adnl_timeout_ms: config.ton_adnl_timeout_ms,
+        };
+        let BuiltTonRpcStack {
+            transport,
+            lite_pool,
+            telemetry,
+        } = build_ton_rpc_stack(&stack_cfg, http.clone())?;
+        let mut fetcher = match &config.pool_addresses {
+            Some(pools) => {
+                RpcTelemetryFetcher::new_with_markets(transport.clone(), pools.clone())?
             }
-            fetcher = fetcher
-                .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
-                .with_discovery_config(config.discovery_config.clone())?;
-            if let Some(path) = &config.oracle_bundle_path {
-                fetcher = fetcher
-                    .with_feed_provider(Arc::new(FileFeedProvider::new(path.clone())));
-            }
-            let mut extra_gas = Vec::new();
-            if let Some(addr) = config.oracle_epoch_address {
-                extra_gas.push(("oracle".to_string(), addr));
-            }
-            if let Some(addr) = config.guardian_timelock_address {
-                extra_gas.push(("guardian".to_string(), addr));
-            }
-            if let Some(addr) = config.liquidator_address {
-                extra_gas.push(("liquidator".to_string(), addr));
-            }
-            if !extra_gas.is_empty() {
-                fetcher = fetcher.with_extra_gas_accounts(extra_gas)?;
-            }
-            (Some(Arc::new(fetcher)), None)
+            None => RpcTelemetryFetcher::new_with_registry(
+                transport.clone(),
+                config.protocol_registry_address.ok_or_else(|| {
+                    CoreError::Config(
+                        "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS"
+                            .to_string(),
+                    )
+                })?,
+                config.discovery_config.clone(),
+            )?,
+        };
+        if let Some(registry) = config.protocol_registry_address {
+            fetcher = fetcher.with_protocol_registry(registry)?;
         }
-        _ => (None, None),
+        fetcher = fetcher
+            .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+            .with_discovery_config(config.discovery_config.clone())?;
+        if let Some(path) = &config.oracle_bundle_path {
+            fetcher =
+                fetcher.with_feed_provider(Arc::new(FileFeedProvider::new(path.clone())));
+        }
+        let mut extra_gas = Vec::new();
+        if let Some(addr) = config.oracle_epoch_address {
+            extra_gas.push(("oracle".to_string(), addr));
+        }
+        if let Some(addr) = config.guardian_timelock_address {
+            extra_gas.push(("guardian".to_string(), addr));
+        }
+        if let Some(addr) = config.liquidator_address {
+            extra_gas.push(("liquidator".to_string(), addr));
+        }
+        if !extra_gas.is_empty() {
+            fetcher = fetcher.with_extra_gas_accounts(extra_gas)?;
+        }
+        (
+            Some(Arc::new(fetcher)),
+            None,
+            Some(transport),
+            lite_pool,
+            Some(telemetry),
+        )
+    } else {
+        (None, None, None, None, None)
     };
     Ok(IndexerDaemonDeps {
         fetcher,
         dispatcher,
         discovery,
+        ton_transport,
+        ton_lite_pool,
+        ton_telemetry,
     })
 }
 
@@ -2854,6 +3016,7 @@ pub async fn run_from_env(env: &EnvMap) -> CoreResult<()> {
 mod tests {
     use super::*;
     use aegis_core::alerts::{AlertEvent, AlertSender};
+    use aegis_core::ton::rpc::rpc_fallback_api_key;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
@@ -2874,6 +3037,11 @@ mod tests {
             rpc_endpoint: None,
             rpc_api_key: None,
             rpc_fallback_endpoints: Vec::new(),
+            ton_rpc_source: TonRpcSource::Adnl,
+            ton_network: TonNetwork::Mainnet,
+            ton_liteserver_config_path: None,
+            ton_adnl_max_connections: aegis_core::ton::rpc::DEFAULT_TON_ADNL_MAX_CONNECTIONS,
+            ton_adnl_timeout_ms: aegis_core::ton::rpc::DEFAULT_TON_ADNL_TIMEOUT_MS,
             pool_addresses: None,
             rate_limit_per_sec: 10.0,
             rate_limit_burst: 60.0,
@@ -2900,7 +3068,11 @@ mod tests {
             ohlcv_tonapi_min_spacing_ms: DEFAULT_ANONYMOUS_MIN_SPACING_MS,
             ohlcv_toncenter_url: TONCENTER_BASE_URL.to_string(),
             ohlcv_toncenter_api_key: None,
-            ohlcv_seed_history: true,
+            ohlcv_seed_history: false,
+            ohlcv_sync_source: OhlcvSyncSource::Adnl,
+            ohlcv_liteserver_config_path: None,
+            ohlcv_adnl_max_connections: DEFAULT_ADNL_MAX_CONNECTIONS,
+            ohlcv_adnl_timeout_ms: DEFAULT_ADNL_TIMEOUT_MS,
         }
     }
 
@@ -3101,6 +3273,18 @@ mod tests {
             format!("-1:{:064x}", 1),
         );
         assert!(load_indexer_config(&mc).is_err());
+        // Empty/whitespace-only CORS_ORIGINS must fall back to CORS_ORIGIN,
+        // not shadow it and revert to the default origin.
+        for blank in ["", "   "] {
+            let mut env = EnvMap::new();
+            env.insert("CORS_ORIGINS".to_string(), blank.to_string());
+            env.insert(
+                "CORS_ORIGIN".to_string(),
+                "https://tinta.example.com".to_string(),
+            );
+            let cfg = load_indexer_config(&env).unwrap();
+            assert_eq!(cfg.cors_origins, vec!["https://tinta.example.com"]);
+        }
         // Defaults: no RPC dry-run allowed.
         let cfg = load_indexer_config(&EnvMap::new()).unwrap();
         assert_eq!(cfg.host, "127.0.0.1");
@@ -3833,6 +4017,8 @@ mod tests {
                 body_boc: body,
                 created_lt: 1,
             }],
+            success: true,
+            aborted: false,
         }
     }
 
@@ -5890,5 +6076,365 @@ mod tests {
         .unwrap();
         let err = fetcher_can.fetch(1_700_000_010).await.unwrap_err();
         assert!(err.to_string().contains("simulated pool timeout"), "{err}");
+    }
+
+    #[test]
+    fn ton_rpc_source_adnl_allows_pools_and_registry_without_rpc_endpoint() {
+        let mut pools_env = EnvMap::new();
+        pools_env.insert("TON_RPC_SOURCE".to_string(), "  ADNL ".to_string());
+        for i in 0..3 {
+            pools_env.insert(
+                format!("POOL_ADDRESS_MARKET_{i}"),
+                format!("0:{}", format!("{:02x}", i + 1).repeat(32)),
+            );
+        }
+        let cfg = load_indexer_config(&pools_env).unwrap();
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert!(cfg.rpc_endpoint.is_none());
+        assert_eq!(cfg.pool_addresses.as_ref().map(Vec::len), Some(3));
+        assert_eq!(cfg.ton_network, TonNetwork::Mainnet);
+
+        let mut reg_env = EnvMap::new();
+        reg_env.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        reg_env.insert("TON_NETWORK".to_string(), "testnet".to_string());
+        reg_env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        let reg_cfg = load_indexer_config(&reg_env).unwrap();
+        assert_eq!(reg_cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert_eq!(reg_cfg.ton_network, TonNetwork::Testnet);
+        assert!(reg_cfg.rpc_endpoint.is_none());
+        assert!(reg_cfg.protocol_registry_address.is_some());
+
+        // ADNL with RPC_ENDPOINT set but no pools/registry still rejects verbatim.
+        let mut rpc_only = EnvMap::new();
+        rpc_only.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        rpc_only.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v3".to_string(),
+        );
+        let err = load_indexer_config(&rpc_only).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config(
+                "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS"
+                    .to_string()
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn blank_ton_rpc_source_preserves_legacy_rpc_endpoint_errors() {
+        for source in ["", "   ", "adnl_with_http_fallback"] {
+            let mut reg_env = EnvMap::new();
+            if !source.is_empty() {
+                reg_env.insert("TON_RPC_SOURCE".to_string(), source.to_string());
+            }
+            reg_env.insert(
+                "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+                format!("0:{}", "99".repeat(32)),
+            );
+            let err = load_indexer_config(&reg_env).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                CoreError::Config("PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string())
+                    .to_string(),
+                "source={source:?}"
+            );
+
+            let mut pools_env = EnvMap::new();
+            if !source.is_empty() {
+                pools_env.insert("TON_RPC_SOURCE".to_string(), source.to_string());
+            }
+            for i in 0..3 {
+                pools_env.insert(
+                    format!("POOL_ADDRESS_MARKET_{i}"),
+                    format!("0:{}", format!("{:02x}", i + 1).repeat(32)),
+                );
+            }
+            let err = load_indexer_config(&pools_env).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                CoreError::Config("POOL_ADDRESS_MARKET_0..2 require RPC_ENDPOINT".to_string())
+                    .to_string(),
+                "source={source:?}"
+            );
+
+            let mut rpc_only = EnvMap::new();
+            if !source.is_empty() {
+                rpc_only.insert("TON_RPC_SOURCE".to_string(), source.to_string());
+            }
+            rpc_only.insert(
+                "RPC_ENDPOINT".to_string(),
+                "https://toncenter.example.com/api/v3".to_string(),
+            );
+            let err = load_indexer_config(&rpc_only).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                CoreError::Config(
+                    "RPC_ENDPOINT requires POOL_ADDRESS_MARKET_0..2 or PROTOCOL_REGISTRY_ADDRESS"
+                        .to_string()
+                )
+                .to_string(),
+                "source={source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ton_rpc_source_http_rejects_missing_rpc_endpoint() {
+        let mut env = EnvMap::new();
+        env.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        let err = load_indexer_config(&env).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("TON_RPC_SOURCE=http requires RPC_ENDPOINT".to_string()).to_string()
+        );
+
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        let err = load_indexer_config(&env).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("TON_RPC_SOURCE=http requires RPC_ENDPOINT".to_string()).to_string()
+        );
+    }
+
+    #[test]
+    fn ton_network_and_adnl_env_vars_parsed_and_bounded() {
+        let mut env = EnvMap::new();
+        env.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        env.insert("TON_NETWORK".to_string(), "  TestNet ".to_string());
+        env.insert(
+            "TON_LITESERVER_CONFIG_PATH".to_string(),
+            "  /etc/aegis/ton.global.config.json  ".to_string(),
+        );
+        env.insert("TON_ADNL_MAX_CONNECTIONS".to_string(), "20".to_string());
+        env.insert("TON_ADNL_TIMEOUT_MS".to_string(), "60000".to_string());
+        let cfg = load_indexer_config(&env).unwrap();
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert_eq!(cfg.ton_network, TonNetwork::Testnet);
+        assert_eq!(
+            cfg.ton_liteserver_config_path,
+            Some(PathBuf::from("/etc/aegis/ton.global.config.json"))
+        );
+        assert_eq!(cfg.ton_adnl_max_connections, 20);
+        assert_eq!(cfg.ton_adnl_timeout_ms, 60_000);
+        let dbg = format!("{cfg:?}");
+        for field in [
+            "ton_rpc_source",
+            "ton_network",
+            "ton_liteserver_config_path",
+            "ton_adnl_max_connections",
+            "ton_adnl_timeout_ms",
+        ] {
+            assert!(dbg.contains(field), "missing {field} in {dbg}");
+        }
+
+        // Invalid bounds fail closed.
+        for bad in ["0", "21", "abc"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert("TON_ADNL_MAX_CONNECTIONS".to_string(), bad.to_string());
+            assert!(load_indexer_config(&bad_env).is_err(), "{bad}");
+        }
+        for bad in ["999", "60001", "abc"] {
+            let mut bad_env = EnvMap::new();
+            bad_env.insert("TON_ADNL_TIMEOUT_MS".to_string(), bad.to_string());
+            assert!(load_indexer_config(&bad_env).is_err(), "{bad}");
+        }
+        let mut bad_net = EnvMap::new();
+        bad_net.insert("TON_NETWORK".to_string(), "devnet".to_string());
+        assert!(load_indexer_config(&bad_net).is_err());
+
+        let mut bad_source = EnvMap::new();
+        bad_source.insert("TON_RPC_SOURCE".to_string(), "websocket".to_string());
+        assert!(load_indexer_config(&bad_source).is_err());
+
+        let mut bad_path = EnvMap::new();
+        bad_path.insert(
+            "TON_LITESERVER_CONFIG_PATH".to_string(),
+            "/tmp/bad\nconfig.json".to_string(),
+        );
+        assert!(load_indexer_config(&bad_path).is_err());
+    }
+
+    #[test]
+    fn shared_mainnet_ohlcv_pool_enforces_network_and_override_isolation() {
+        let dir = tempdir().unwrap();
+        let pool = Arc::new(
+            LiteClientPool::new(
+                aegis_core::ton::lite::GlobalConfig::default_mainnet(),
+                aegis_core::ton::lite::LiteClientPoolConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let mut cfg = base_config(dir.path());
+        cfg.ton_network = TonNetwork::Mainnet;
+        cfg.ton_liteserver_config_path = None;
+        cfg.ohlcv_liteserver_config_path = None;
+        assert!(should_share_lite_pool_with_ohlcv(&cfg));
+        let shared = shared_mainnet_ohlcv_pool(&cfg, Some(&pool)).unwrap();
+        assert!(Arc::ptr_eq(&shared, &pool));
+        assert!(shared_mainnet_ohlcv_pool(&cfg, None).is_none());
+
+        let mut testnet = cfg.clone();
+        testnet.ton_network = TonNetwork::Testnet;
+        assert!(!should_share_lite_pool_with_ohlcv(&testnet));
+        assert!(shared_mainnet_ohlcv_pool(&testnet, Some(&pool)).is_none());
+
+        let mut ton_override = cfg.clone();
+        ton_override.ton_liteserver_config_path = Some(dir.path().join("custom.json"));
+        assert!(!should_share_lite_pool_with_ohlcv(&ton_override));
+        assert!(shared_mainnet_ohlcv_pool(&ton_override, Some(&pool)).is_none());
+
+        let mut ohlcv_override = cfg.clone();
+        ohlcv_override.ohlcv_liteserver_config_path = Some(dir.path().join("ohlcv.json"));
+        assert!(!should_share_lite_pool_with_ohlcv(&ohlcv_override));
+        assert!(shared_mainnet_ohlcv_pool(&ohlcv_override, Some(&pool)).is_none());
+
+        pool.close_all();
+    }
+
+    #[test]
+    fn build_daemon_from_env_builds_adnl_stack_without_rpc_endpoint_and_attaches_telemetry() {
+        let dir = tempdir().unwrap();
+        let mut env = EnvMap::new();
+        env.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            format!("0:{}", "99".repeat(32)),
+        );
+        let cfg = load_indexer_config(&env).unwrap();
+        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+        let deps = build_daemon_from_env(&cfg, &env, http.clone()).unwrap();
+        assert!(deps.fetcher.is_some());
+        assert!(deps.ton_transport.is_some());
+        let lite_pool = deps.ton_lite_pool.expect("ADNL lite pool built");
+        let telemetry = deps.ton_telemetry.expect("telemetry built");
+        assert_eq!(telemetry.source(), TonRpcSource::Adnl);
+        assert_eq!(telemetry.network(), TonNetwork::Mainnet);
+
+        let daemon = IndexerDaemon::new_inner(
+            {
+                let mut c = cfg;
+                c.checkpoint_path = dir.path().join("state.json");
+                c.ohlcv_enabled = true;
+                c.ohlcv_data_dir = Some(dir.path().join("ohlcv"));
+                c
+            },
+            deps.fetcher,
+            deps.dispatcher,
+            Some(lite_pool.clone()),
+        )
+        .unwrap()
+        .with_ton_telemetry(telemetry.clone());
+        assert!(daemon.ohlcv().unwrap().has_shared_mainnet_pool());
+        assert!(daemon.server_state().ton_telemetry.is_some());
+        lite_pool.close_all();
+
+        // Manually constructed HTTP config without RPC_ENDPOINT fails closed.
+        let mut bad_http = base_config(dir.path());
+        bad_http.ton_rpc_source = TonRpcSource::Http;
+        bad_http.rpc_endpoint = None;
+        bad_http.protocol_registry_address = Some(TonAddress::new(0, [0x99; 32]));
+        let err = match build_daemon_from_env(&bad_http, &EnvMap::new(), http) {
+            Ok(_) => panic!("HTTP without RPC_ENDPOINT must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("TON_RPC_SOURCE=http requires RPC_ENDPOINT".to_string()).to_string()
+        );
+    }
+
+    #[test]
+    fn jetton_wallet_code_boc_rejects_empty_payloads_and_canonicalizes_base64() {
+        use base64::Engine;
+
+        // "0x" decodes to empty hex bytes; "" / valid-base64-of-empty-bytes
+        // decodes to an empty buffer; non-BOC bytes are rejected. All fail
+        // closed instead of being accepted as wallet code metadata.
+        for raw in ["0x", "", "0X", "AAAA", "not-base64!"] {
+            let mut env = EnvMap::new();
+            env.insert(
+                "USDT_JETTON_WALLET_CODE_BOC".to_string(),
+                raw.to_string(),
+            );
+            assert!(
+                load_indexer_config(&env).is_err(),
+                "expected rejection for raw={raw:?}"
+            );
+        }
+
+        // Absent remains optional/None.
+        let absent = load_indexer_config(&EnvMap::new()).unwrap();
+        assert!(absent.jetton_metadata.usdt_wallet_code_boc.is_none());
+
+        // Canonicalization: hex input returns standard base64 of the canonical
+        // single-root BOC.
+        let cell = aegis_core::CellBuilder::new()
+            .store_uint_u64(0x1234_5678, 32)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut env = EnvMap::new();
+        env.insert(
+            "USDT_JETTON_WALLET_CODE_BOC".to_string(),
+            format!("0x{}", hex::encode(cell.to_boc())),
+        );
+        let cfg = load_indexer_config(&env).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode(cell.to_boc());
+        assert_eq!(
+            cfg.jetton_metadata.usdt_wallet_code_boc.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn jetton_metadata_rejects_duplicate_master_addresses_across_pairs() {
+        let addr_a = format!("0:{}", "11".repeat(32));
+        let addr_b = format!("0:{}", "22".repeat(32));
+        let pairs = [
+            ("USDT_JETTON_MASTER", "TSTON_JETTON_MASTER"),
+            ("USDT_JETTON_MASTER", "WTON_MASTER_ADDRESS"),
+            ("TSTON_JETTON_MASTER", "WTON_MASTER_ADDRESS"),
+        ];
+        for (name_a, name_b) in pairs {
+            let mut env = EnvMap::new();
+            env.insert(name_a.to_string(), addr_a.clone());
+            env.insert(name_b.to_string(), addr_a.clone());
+            let err = load_indexer_config(&env).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Config(_)),
+                "{name_a}/{name_b} duplicate must be CoreError::Config, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(name_a) && err.to_string().contains(name_b),
+                "error must name both env vars: {err}"
+            );
+        }
+
+        // Distinct addresses across all three variables remain accepted.
+        let mut env = EnvMap::new();
+        env.insert("USDT_JETTON_MASTER".to_string(), addr_a.clone());
+        env.insert("TSTON_JETTON_MASTER".to_string(), addr_b.clone());
+        env.insert("WTON_MASTER_ADDRESS".to_string(), format!("0:{}", "33".repeat(32)));
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.jetton_metadata.usdt_master.is_some());
+        assert!(cfg.jetton_metadata.tston_master.is_some());
+        assert!(cfg.jetton_metadata.wton_master.is_some());
+
+        // A single configured master (others absent) remains valid.
+        let mut env = EnvMap::new();
+        env.insert("WTON_MASTER_ADDRESS".to_string(), addr_a);
+        let cfg = load_indexer_config(&env).unwrap();
+        assert!(cfg.jetton_metadata.usdt_master.is_none());
+        assert!(cfg.jetton_metadata.tston_master.is_none());
+        assert!(cfg.jetton_metadata.wton_master.is_some());
     }
 }

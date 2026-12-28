@@ -198,7 +198,7 @@ impl AlertDispatcher {
 
     pub fn with_initial_cooldowns(self, initial: BTreeMap<String, u64>) -> Self {
         {
-            let mut map = self.last_sent_by_key.lock().unwrap();
+            let mut map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
             for (k, v) in initial {
                 map.insert(k, v);
             }
@@ -248,7 +248,7 @@ impl AlertDispatcher {
         }
         let now = now_ts.unwrap_or_else(system_now_sec);
         {
-            let map = self.last_sent_by_key.lock().unwrap();
+            let map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&last) = map.get(&alert.key) {
                 let elapsed = now.saturating_sub(last);
                 if elapsed < self.cooldown_sec {
@@ -268,7 +268,7 @@ impl AlertDispatcher {
         match self.sender.send(&to_send).await {
             Ok(()) => {
                 {
-                    let mut map = self.last_sent_by_key.lock().unwrap();
+                    let mut map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
                     map.insert(alert.key.clone(), now);
                     self.prune(&mut map, now);
                 }
@@ -322,11 +322,11 @@ impl AlertDispatcher {
     }
 
     pub fn export_cooldowns(&self) -> BTreeMap<String, u64> {
-        self.last_sent_by_key.lock().unwrap().clone()
+        self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn restore_cooldowns(&self, state: BTreeMap<String, u64>) {
-        let mut map = self.last_sent_by_key.lock().unwrap();
+        let mut map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
         for (k, v) in state {
             if k.len() <= 512 {
                 map.insert(k, v);

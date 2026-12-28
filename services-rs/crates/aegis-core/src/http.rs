@@ -2,7 +2,7 @@
 //! All adapters and alert senders accept this trait so tests run offline.
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -216,6 +216,21 @@ fn validate_response_cap(
     Ok(())
 }
 
+/// Shared `ureq` agent providing HTTP keep-alive and TLS session reuse across
+/// requests. Built once with redirects disabled (SSRF guard), a bounded idle
+/// connection pool, and no cookie store (`ureq` has no `cookies` feature here,
+/// so no cross-request cookie leakage is possible).
+fn shared_ureq_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
+            .build()
+    })
+}
+
 fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     if request.timeout_ms == 0 || request.timeout_ms > 120_000 {
         return Err(CoreError::invalid("timeoutMs must be in (0, 120000]"));
@@ -242,11 +257,11 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     }
     // Redirects are disabled (0) to prevent SSRF via attacker-controlled
     // Location headers; 3xx responses are returned/treated as non-2xx errors.
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(request.timeout_ms))
-        .redirects(0)
-        .build();
-    let mut req = agent.request(&request.method, &request.url);
+    // Reuse the shared agent for keep-alive/TLS reuse while applying the
+    // per-request timeout override on each request.
+    let mut req = shared_ureq_agent()
+        .request(&request.method, &request.url)
+        .timeout(Duration::from_millis(request.timeout_ms));
     for (name, value) in &request.headers {
         req = req.set(name, value);
     }
@@ -609,5 +624,187 @@ mod tests {
         let resp = execute_blocking(r2).unwrap();
         assert_eq!(resp.status, 302);
         handle.join().unwrap();
+    }
+
+    fn handle_keep_alive_connection(mut stream: std::net::TcpStream) {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) => break None,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break None;
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let Some(header_end) = header_end else {
+                break;
+            };
+            buf.drain(..header_end);
+            let response =
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+            if stream.write_all(response.as_bytes()).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+        }
+    }
+
+    #[test]
+    fn shared_agent_reuses_single_tcp_connection_across_sequential_requests() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accept_count = Arc::clone(&accept_count);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut handlers = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accept_count.fetch_add(1, Ordering::SeqCst);
+                            handlers.push(thread::spawn(move || {
+                                handle_keep_alive_connection(stream);
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for handler in handlers {
+                    let _ = handler.join();
+                }
+            })
+        };
+
+        let first = HttpRequest::get(format!("http://{addr}/one"), 2_000);
+        let resp1 = execute_blocking(first).unwrap();
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body.as_slice(), &b"ok"[..]);
+
+        let second = HttpRequest::get(format!("http://{addr}/two"), 2_000);
+        let resp2 = execute_blocking(second).unwrap();
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body.as_slice(), &b"ok"[..]);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shared_agent_applies_per_request_timeout_and_recovers_for_later_requests() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut handlers = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            handlers.push(thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                                let mut req = [0u8; 2048];
+                                let n = stream.read(&mut req).unwrap_or(0);
+                                let text = String::from_utf8_lossy(&req[..n]);
+                                if text.contains("/slow") {
+                                    thread::sleep(Duration::from_millis(250));
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                );
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for handler in handlers {
+                    let _ = handler.join();
+                }
+            })
+        };
+
+        let slow = execute_blocking(HttpRequest::get(format!("http://{addr}/slow"), 50))
+            .unwrap_err();
+        assert!(matches!(slow, CoreError::Timeout(_)), "{slow:?}");
+
+        let fast = execute_blocking(HttpRequest::get(format!("http://{addr}/fast"), 2_000)).unwrap();
+        assert_eq!(fast.status, 200);
+        assert_eq!(fast.body.as_slice(), &b"ok"[..]);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_agent_does_not_follow_redirects_to_location_target() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_target = format!("http://{target_addr}/evil");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let req = HttpRequest::get(format!("http://{redirect_addr}/redirect"), 2_000);
+        let resp = execute_blocking(req).unwrap();
+        assert_eq!(resp.status, 302);
+        server.join().unwrap();
+
+        // Following the redirect would have connected to the target before
+        // execute_blocking returned, leaving a connection in its backlog.
+        match target_listener.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("redirect target was contacted: {other:?}"),
+        }
     }
 }

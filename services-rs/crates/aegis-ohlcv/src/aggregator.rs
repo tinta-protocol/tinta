@@ -50,6 +50,16 @@ fn default_max_daily_candles() -> usize {
     DEFAULT_MAX_DAILY_CANDLES
 }
 
+fn normalize_backfill_hash(hash: &str) -> CoreResult<String> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::invalid(format!(
+            "backfill_before_hash must be exactly 64 ASCII hex characters, got {} chars",
+            hash.len()
+        )));
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
 #[cfg(unix)]
 fn same_file_and_not_symlink(path: &Path, file: &fs::File) -> CoreResult<()> {
     use std::os::unix::fs::MetadataExt;
@@ -277,10 +287,70 @@ pub fn write_checkpoint_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResu
 /// [`MAX_CHECKPOINT_JSON_BYTES`] (64 MiB), refusing symlinks and non-regular
 /// files.
 pub fn read_checkpoint_bounded<T: DeserializeOwned>(path: &Path) -> CoreResult<T> {
-    let file = fs::File::open(path).map_err(|e| {
-        CoreError::Io(format!("failed to open checkpoint {}: {e}", path.display()))
-    })?;
-    same_file_and_not_symlink(path, &file)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CoreError::Io(format!(
+                    "refusing symlink checkpoint path {}",
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to open checkpoint {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = file.metadata().map_err(|e| {
+            CoreError::Io(format!(
+                "failed to stat checkpoint {}: {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(CoreError::Io(format!(
+                "checkpoint path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        same_file_and_not_symlink(path, &file)?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let file = OpenOptions::new().read(true).open(path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to open checkpoint {}: {e}",
+                path.display()
+            ))
+        })?;
+        let is_file = file
+            .metadata()
+            .map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to stat checkpoint {}: {e}",
+                    path.display()
+                ))
+            })?
+            .file_type()
+            .is_file();
+        if !is_file {
+            return Err(CoreError::Io(format!(
+                "checkpoint path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        same_file_and_not_symlink(path, &file)?;
+        file
+    };
     let meta = file.metadata().map_err(|e| {
         CoreError::Io(format!("failed to stat checkpoint {}: {e}", path.display()))
     })?;
@@ -919,6 +989,12 @@ pub struct OhlcvAggregator {
     last_seen_lt: Option<u64>,
     /// Persisted historical backfill cursor (`before_lt` for next older page).
     backfill_before_lt: Option<u64>,
+    /// Persisted ADNL `(lt, hash)` backfill cursor hash (lowercase 64-hex);
+    /// `None` for legacy HTTP-only cursors.
+    backfill_before_hash: Option<String>,
+    /// Legacy HTTP `before_lt` bound still being skipped while migrating to an
+    /// ADNL `(lt, hash)` backfill cursor.
+    backfill_legacy_skip_lt: Option<u64>,
     /// Whether historical backfill has reached the beginning of pool history.
     backfill_complete: bool,
 }
@@ -969,6 +1045,8 @@ impl OhlcvAggregator {
             seen_order: BTreeSet::new(),
             last_seen_lt: None,
             backfill_before_lt: None,
+            backfill_before_hash: None,
+            backfill_legacy_skip_lt: None,
             backfill_complete: false,
         }
     }
@@ -1034,6 +1112,114 @@ impl OhlcvAggregator {
 
     pub fn set_backfill_before_lt(&mut self, lt: Option<u64>) {
         self.backfill_before_lt = lt;
+        self.backfill_before_hash = None;
+        self.backfill_legacy_skip_lt = None;
+    }
+
+    pub fn backfill_before_hash(&self) -> Option<&str> {
+        self.backfill_before_hash.as_deref()
+    }
+
+    pub fn backfill_legacy_skip_lt(&self) -> Option<u64> {
+        self.backfill_legacy_skip_lt
+    }
+
+    /// Set or clear the persisted legacy HTTP `before_lt` skip bound while
+    /// migrating to an ADNL `(lt, hash)` cursor. Values must be in
+    /// `1..=i64::MAX` and require an existing non-zero `backfill_before_lt`
+    /// plus `backfill_before_hash`.
+    pub fn set_backfill_legacy_skip_lt(&mut self, lt: Option<u64>) -> CoreResult<()> {
+        if let Some(value) = lt {
+            if value == 0 || value > i64::MAX as u64 {
+                return Err(CoreError::invalid(format!(
+                    "backfill_legacy_skip_lt must be in 1..={}, got {value}",
+                    i64::MAX
+                )));
+            }
+            if !self.backfill_before_lt.is_some_and(|lt| lt != 0)
+                || self.backfill_before_hash.is_none()
+            {
+                return Err(CoreError::invalid(
+                    "backfill_legacy_skip_lt requires a non-zero backfill_before_lt and backfill_before_hash",
+                ));
+            }
+        }
+        self.backfill_legacy_skip_lt = lt;
+        Ok(())
+    }
+
+    /// Atomically replace the ADNL/legacy backfill cursor triple. All
+    /// invariants are validated before any field is mutated so malformed
+    /// hashes/cursors leave existing cursor state untouched.
+    pub fn set_backfill_cursor(
+        &mut self,
+        lt: Option<u64>,
+        hash: Option<String>,
+        legacy_skip_lt: Option<u64>,
+    ) -> CoreResult<()> {
+        if let Some(value) = lt.filter(|value| *value > i64::MAX as u64) {
+            return Err(CoreError::invalid(format!(
+                "backfill_before_lt must be <= {}, got {value}",
+                i64::MAX
+            )));
+        }
+        let normalized_hash = match hash {
+            Some(raw) => {
+                if !lt.is_some_and(|value| value != 0) {
+                    return Err(CoreError::invalid(
+                        "backfill_before_hash requires a non-zero backfill_before_lt",
+                    ));
+                }
+                Some(normalize_backfill_hash(&raw)?)
+            }
+            None => None,
+        };
+        if let Some(skip) = legacy_skip_lt {
+            if skip == 0 || skip > i64::MAX as u64 {
+                return Err(CoreError::invalid(format!(
+                    "backfill_legacy_skip_lt must be in 1..={}, got {skip}",
+                    i64::MAX
+                )));
+            }
+            if !lt.is_some_and(|value| value != 0) {
+                return Err(CoreError::invalid(
+                    "backfill_legacy_skip_lt requires a non-zero backfill_before_lt",
+                ));
+            }
+            if normalized_hash.is_none() {
+                return Err(CoreError::invalid(
+                    "backfill_legacy_skip_lt requires backfill_before_hash",
+                ));
+            }
+        }
+        self.backfill_before_lt = lt;
+        self.backfill_before_hash = normalized_hash;
+        self.backfill_legacy_skip_lt = legacy_skip_lt;
+        Ok(())
+    }
+
+    /// Set or clear the ADNL `(lt, hash)` backfill cursor hash. A `Some` hash
+    /// must be exactly 64 ASCII hex characters, is normalized to lowercase, and
+    /// requires a non-zero `backfill_before_lt`; malformed or inconsistent
+    /// updates are rejected without mutating state. Clearing the hash also
+    /// clears `backfill_legacy_skip_lt`.
+    pub fn set_backfill_before_hash(&mut self, hash: Option<String>) -> CoreResult<()> {
+        match hash {
+            Some(raw) => {
+                if !self.backfill_before_lt.is_some_and(|value| value != 0) {
+                    return Err(CoreError::invalid(
+                        "backfill_before_hash requires a non-zero backfill_before_lt",
+                    ));
+                }
+                let normalized = normalize_backfill_hash(&raw)?;
+                self.backfill_before_hash = Some(normalized);
+            }
+            None => {
+                self.backfill_before_hash = None;
+                self.backfill_legacy_skip_lt = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn backfill_complete(&self) -> bool {
@@ -1241,10 +1427,9 @@ impl OhlcvAggregator {
                 .first()
                 .is_some_and(|(utime, _, _)| *utime < oldest)
             {
-                let (_, lt, tx_hash) = self
-                    .seen_order
-                    .pop_first()
-                    .expect("seen_order is non-empty");
+                let Some((_, lt, tx_hash)) = self.seen_order.pop_first() else {
+                    break;
+                };
                 self.seen.remove(&(lt, tx_hash));
             }
         } else {
@@ -1267,7 +1452,7 @@ impl OhlcvAggregator {
         let horizon = match timeframe {
             Timeframe::H1 => &self.hourly_horizon,
             Timeframe::D1 => &self.daily_horizon,
-            _ => unreachable!("merged_horizon only supports H1 and D1"),
+            _ => return rollup_buckets(&self.buckets, timeframe),
         };
         let mut merged: BTreeMap<u64, RollupState> = horizon
             .iter()
@@ -1369,6 +1554,8 @@ impl OhlcvAggregator {
             seen,
             last_seen_lt: self.last_seen_lt,
             backfill_before_lt: self.backfill_before_lt,
+            backfill_before_hash: self.backfill_before_hash.clone(),
+            backfill_legacy_skip_lt: self.backfill_legacy_skip_lt,
             backfill_complete: self.backfill_complete,
         }
     }
@@ -1466,6 +1653,65 @@ impl OhlcvAggregator {
             seen_order.insert((s.utime, s.lt, s.tx_hash.clone()));
             seen.insert((s.lt, s.tx_hash), s.utime);
         }
+        if saved.last_seen_lt == Some(0)
+            || saved.last_seen_lt.is_some_and(|lt| lt > i64::MAX as u64)
+        {
+            return Err(CoreError::invalid(
+                "checkpoint last_seen_lt must be in 1..=i64::MAX",
+            ));
+        }
+        if saved
+            .backfill_before_lt
+            .is_some_and(|lt| lt > i64::MAX as u64)
+        {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_before_lt must be <= i64::MAX",
+            ));
+        }
+        if saved.backfill_before_hash.is_some() && saved.backfill_before_lt.is_none() {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_before_hash requires backfill_before_lt",
+            ));
+        }
+        if saved.backfill_before_hash.is_some() && saved.backfill_before_lt == Some(0) {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_before_hash cannot be paired with backfill_before_lt 0",
+            ));
+        }
+        if saved.backfill_legacy_skip_lt == Some(0)
+            || saved
+                .backfill_legacy_skip_lt
+                .is_some_and(|lt| lt > i64::MAX as u64)
+        {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_legacy_skip_lt must be in 1..=i64::MAX",
+            ));
+        }
+        if saved.backfill_legacy_skip_lt.is_some() && saved.backfill_before_lt.is_none() {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_legacy_skip_lt requires backfill_before_lt",
+            ));
+        }
+        if saved.backfill_legacy_skip_lt.is_some() && saved.backfill_before_lt == Some(0) {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_legacy_skip_lt cannot be paired with backfill_before_lt 0",
+            ));
+        }
+        if saved.backfill_legacy_skip_lt.is_some() && saved.backfill_before_hash.is_none() {
+            return Err(CoreError::invalid(
+                "checkpoint backfill_legacy_skip_lt requires backfill_before_hash",
+            ));
+        }
+        let backfill_before_hash = saved
+            .backfill_before_hash
+            .map(|hash| {
+                normalize_backfill_hash(&hash).map_err(|_| {
+                    CoreError::invalid(
+                        "checkpoint backfill_before_hash must be exactly 64 ASCII hex characters",
+                    )
+                })
+            })
+            .transpose()?;
         let mut agg = Self {
             market,
             max_candles: saved.max_candles,
@@ -1478,6 +1724,8 @@ impl OhlcvAggregator {
             seen_order,
             last_seen_lt: saved.last_seen_lt,
             backfill_before_lt: saved.backfill_before_lt,
+            backfill_before_hash,
+            backfill_legacy_skip_lt: saved.backfill_legacy_skip_lt,
             backfill_complete: saved.backfill_complete,
         };
         agg.enforce_retention();
@@ -1506,6 +1754,10 @@ struct CheckpointFile {
     last_seen_lt: Option<u64>,
     #[serde(default)]
     backfill_before_lt: Option<u64>,
+    #[serde(default)]
+    backfill_before_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backfill_legacy_skip_lt: Option<u64>,
     #[serde(default)]
     backfill_complete: bool,
 }
@@ -2164,6 +2416,7 @@ mod tests {
         let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
         assert_eq!(loaded.last_seen_lt(), Some(500));
         assert_eq!(loaded.backfill_before_lt(), Some(123));
+        assert_eq!(loaded.backfill_before_hash(), None);
         assert!(loaded.backfill_complete());
         assert_eq!(loaded.hourly_horizon_count(), 1);
         assert_eq!(loaded.daily_horizon_count(), 1);
@@ -2201,6 +2454,7 @@ mod tests {
         let legacy = OhlcvAggregator::load_checkpoint(&legacy_path, market).unwrap();
         assert_eq!(legacy.last_seen_lt(), None);
         assert_eq!(legacy.backfill_before_lt(), None);
+        assert_eq!(legacy.backfill_before_hash(), None);
         assert!(!legacy.backfill_complete());
         assert_eq!(legacy.max_hourly_candles(), DEFAULT_MAX_HOURLY_CANDLES);
         assert_eq!(legacy.max_daily_candles(), DEFAULT_MAX_DAILY_CANDLES);
@@ -2208,6 +2462,85 @@ mod tests {
         assert_eq!(legacy.daily_horizon_count(), 1);
         assert_eq!(legacy.candles(Timeframe::H1).len(), 1);
         assert_eq!(legacy.candles(Timeframe::D1).len(), 1);
+    }
+
+    #[test]
+    fn backfill_hash_roundtrips_and_malformed_hashes_are_rejected() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let hash = "0123456789abcdef".repeat(4);
+        assert_eq!(hash.len(), 64);
+
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 10);
+        assert_eq!(agg.backfill_before_hash(), None);
+        agg.set_backfill_before_lt(Some(42));
+        // Valid uppercase 64-hex is normalized to lowercase.
+        agg.set_backfill_before_hash(Some(hash.to_ascii_uppercase()))
+            .unwrap();
+        assert_eq!(agg.backfill_before_hash(), Some(hash.as_str()));
+
+        let path = dir.path().join("adnl-hash.json");
+        agg.save_checkpoint(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["backfill_before_hash"],
+            serde_json::Value::String(hash.clone())
+        );
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.backfill_before_lt(), Some(42));
+        assert_eq!(loaded.backfill_before_hash(), Some(hash.as_str()));
+
+        // Setter rejects malformed hashes without mutating existing state.
+        let bad_hashes = vec![
+            String::new(),
+            "abcd".to_string(),
+            "z".repeat(64),
+            format!("{hash} "),
+            hash[..63].to_string(),
+            format!("{hash}0"),
+        ];
+        for bad in &bad_hashes {
+            assert!(
+                agg.set_backfill_before_hash(Some(bad.clone())).is_err(),
+                "{bad:?}"
+            );
+            assert_eq!(agg.backfill_before_hash(), Some(hash.as_str()));
+        }
+        agg.set_backfill_before_hash(None).unwrap();
+        assert_eq!(agg.backfill_before_hash(), None);
+
+        // v1 checkpoint JSON without `backfill_before_hash` loads seamlessly.
+        let legacy_path = dir.path().join("legacy-v1.json");
+        let legacy_json = serde_json::json!({
+            "version": CHECKPOINT_VERSION,
+            "market_id": market.market_id,
+            "base_decimals": market.base_decimals,
+            "quote_decimals": market.quote_decimals,
+            "max_candles": 10,
+            "buckets": [],
+            "seen": [],
+            "backfill_before_lt": 777u64
+        });
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let legacy = OhlcvAggregator::load_checkpoint(&legacy_path, market.clone()).unwrap();
+        assert_eq!(legacy.backfill_before_lt(), Some(777));
+        assert_eq!(legacy.backfill_before_hash(), None);
+
+        // Malformed `backfill_before_hash` in a checkpoint fails closed on load.
+        let bad_values = [
+            serde_json::json!("abcd"),
+            serde_json::json!("z".repeat(64)),
+            serde_json::json!(format!("{hash}0")),
+        ];
+        for bad in bad_values {
+            let bad_path = dir.path().join("bad-hash.json");
+            let mut bad_json = legacy_json.clone();
+            bad_json["backfill_before_hash"] = bad;
+            fs::write(&bad_path, serde_json::to_vec(&bad_json).unwrap()).unwrap();
+            let err = OhlcvAggregator::load_checkpoint(&bad_path, market.clone()).unwrap_err();
+            assert!(err.to_string().contains("backfill_before_hash"), "{err}");
+        }
     }
 
     #[test]
@@ -2533,5 +2866,277 @@ mod tests {
             true,
         );
         assert_eq!(loaded.ingest_swap(&evicted).unwrap(), IngestOutcome::Inserted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_read_rejects_fifo_without_hanging() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("checkpoint.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let started = std::time::Instant::now();
+        let err = read_checkpoint_bounded::<serde_json::Value>(&fifo).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "FIFO checkpoint read blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn checkpoint_rejects_invalid_cursor_cross_fields() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let hash = "ab".repeat(32);
+        let base = serde_json::json!({
+            "version": CHECKPOINT_VERSION,
+            "market_id": market.market_id,
+            "base_decimals": market.base_decimals,
+            "quote_decimals": market.quote_decimals,
+            "max_candles": 10,
+            "buckets": [],
+            "seen": [],
+        });
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (
+                serde_json::json!({"backfill_before_hash": hash.as_str(), "backfill_before_lt": null}),
+                "backfill_before_hash",
+            ),
+            (
+                serde_json::json!({"backfill_before_hash": hash.as_str(), "backfill_before_lt": 0}),
+                "backfill_before_hash",
+            ),
+            (serde_json::json!({"last_seen_lt": u64::MAX}), "last_seen_lt"),
+            (serde_json::json!({"last_seen_lt": 0}), "last_seen_lt"),
+            (
+                serde_json::json!({"backfill_legacy_skip_lt": 0, "backfill_before_lt": 5}),
+                "backfill_legacy_skip_lt",
+            ),
+            (
+                serde_json::json!({"backfill_legacy_skip_lt": u64::MAX, "backfill_before_lt": 5}),
+                "backfill_legacy_skip_lt",
+            ),
+            (
+                serde_json::json!({"backfill_legacy_skip_lt": 5}),
+                "backfill_legacy_skip_lt",
+            ),
+            (
+                serde_json::json!({"backfill_legacy_skip_lt": 5, "backfill_before_lt": 0}),
+                "backfill_legacy_skip_lt",
+            ),
+            (
+                serde_json::json!({"backfill_before_lt": u64::MAX}),
+                "backfill_before_lt",
+            ),
+        ];
+        for (idx, (extra, needle)) in cases.into_iter().enumerate() {
+            let mut doc = base.clone();
+            let (Some(doc_obj), Some(extra_obj)) = (doc.as_object_mut(), extra.as_object()) else {
+                panic!("test JSON objects must be objects");
+            };
+            for (key, value) in extra_obj {
+                doc_obj.insert(key.clone(), value.clone());
+            }
+            let path = dir.path().join(format!("invalid-cursor-{idx}.json"));
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let err = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap_err();
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn legacy_skip_lt_roundtrips_and_rejects_invalid_values() {
+        let market = market0();
+        let dir = tempdir().unwrap();
+        let hash = "0123456789abcdef".repeat(4);
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 10);
+        agg.set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+            .unwrap();
+        let path = dir.path().join("legacy-skip.json");
+        agg.save_checkpoint(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["backfill_legacy_skip_lt"], serde_json::json!(350));
+        let loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
+        assert_eq!(loaded.backfill_before_lt(), Some(500));
+        assert_eq!(loaded.backfill_before_hash(), Some(hash.as_str()));
+        assert_eq!(loaded.backfill_legacy_skip_lt(), Some(350));
+
+        let mut plain = OhlcvAggregator::new(market.clone());
+        assert!(plain.set_backfill_legacy_skip_lt(Some(150)).is_err());
+        assert_eq!(plain.backfill_legacy_skip_lt(), None);
+        plain.set_backfill_before_lt(Some(200));
+        // Legacy skip now requires both a non-zero before_lt and a hash.
+        assert!(plain.set_backfill_legacy_skip_lt(Some(150)).is_err());
+        assert!(plain.set_backfill_legacy_skip_lt(Some(0)).is_err());
+        assert!(plain.set_backfill_legacy_skip_lt(Some(u64::MAX)).is_err());
+        assert!(plain
+            .set_backfill_legacy_skip_lt(Some(i64::MAX as u64 + 1))
+            .is_err());
+        assert_eq!(plain.backfill_legacy_skip_lt(), None);
+        plain.set_backfill_before_hash(Some(hash.clone())).unwrap();
+        plain.set_backfill_legacy_skip_lt(Some(150)).unwrap();
+        assert_eq!(plain.backfill_legacy_skip_lt(), Some(150));
+
+        // Atomic cursor setter validates everything before mutating state.
+        assert!(plain
+            .set_backfill_cursor(Some(100), Some(hash.clone()), Some(0))
+            .is_err());
+        assert!(plain
+            .set_backfill_cursor(Some(100), None, Some(u64::MAX))
+            .is_err());
+        assert!(plain
+            .set_backfill_cursor(Some(100), None, Some(150))
+            .is_err());
+        assert!(plain
+            .set_backfill_cursor(Some(100), Some("not-a-hash".to_string()), None)
+            .is_err());
+        assert!(plain.set_backfill_cursor(None, Some(hash.clone()), None).is_err());
+        assert!(plain.set_backfill_cursor(Some(0), Some(hash.clone()), None).is_err());
+        assert_eq!(plain.backfill_before_lt(), Some(200));
+        assert_eq!(plain.backfill_before_hash(), Some(hash.as_str()));
+        assert_eq!(plain.backfill_legacy_skip_lt(), Some(150));
+
+        plain
+            .set_backfill_cursor(Some(200), Some(hash.clone()), Some(150))
+            .unwrap();
+        // set_backfill_before_lt(None) clears both hash and legacy skip.
+        plain.set_backfill_before_lt(None);
+        assert_eq!(plain.backfill_before_lt(), None);
+        assert_eq!(plain.backfill_before_hash(), None);
+        assert_eq!(plain.backfill_legacy_skip_lt(), None);
+
+        // Invalid hash keeps the previous cursor triple and completion intact.
+        let mut atomic = OhlcvAggregator::with_max_candles(market, 10);
+        atomic
+            .set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+            .unwrap();
+        atomic.set_backfill_complete(true);
+        assert!(atomic
+            .set_backfill_cursor(Some(100), Some("bad".to_string()), None)
+            .is_err());
+        assert_eq!(atomic.backfill_before_lt(), Some(500));
+        assert_eq!(atomic.backfill_before_hash(), Some(hash.as_str()));
+        assert_eq!(atomic.backfill_legacy_skip_lt(), Some(350));
+        assert!(atomic.backfill_complete());
+        // Uppercase hash is normalized lowercase.
+        atomic
+            .set_backfill_cursor(Some(100), Some(hash.to_ascii_uppercase()), None)
+            .unwrap();
+        assert_eq!(atomic.backfill_before_lt(), Some(100));
+        assert_eq!(atomic.backfill_before_hash(), Some(hash.as_str()));
+        assert_eq!(atomic.backfill_legacy_skip_lt(), None);
+    }
+
+    #[test]
+    fn cursor_cross_field_invariants_and_clearing_are_enforced() {
+        let market = market0();
+        let hash = "0123456789abcdef".repeat(4);
+
+        // Checkpoints with a legacy skip bound but no paired ADNL hash are rejected.
+        let dir = tempdir().unwrap();
+        let checkpoint = serde_json::json!({
+            "version": CHECKPOINT_VERSION,
+            "market_id": market.market_id,
+            "base_decimals": market.base_decimals,
+            "quote_decimals": market.quote_decimals,
+            "max_candles": 10,
+            "buckets": [],
+            "seen": [],
+            "backfill_before_lt": 500u64,
+            "backfill_legacy_skip_lt": 350u64
+        });
+        let missing_hash_path = dir.path().join("missing-hash.json");
+        fs::write(
+            &missing_hash_path,
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        let err = OhlcvAggregator::load_checkpoint(&missing_hash_path, market.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("backfill_legacy_skip_lt"), "{err}");
+        assert!(err.to_string().contains("backfill_before_hash"), "{err}");
+
+        // Atomic cursor setter rejects legacy skip without hash.
+        let mut agg = OhlcvAggregator::new(market.clone());
+        assert!(agg.set_backfill_cursor(Some(5), None, Some(3)).is_err());
+        assert_eq!(agg.backfill_before_lt(), None);
+        assert_eq!(agg.backfill_before_hash(), None);
+        assert_eq!(agg.backfill_legacy_skip_lt(), None);
+
+        // Setting a hash requires a non-zero paired before_lt.
+        assert!(agg.set_backfill_before_hash(Some(hash.clone())).is_err());
+        assert_eq!(agg.backfill_before_hash(), None);
+        agg.set_backfill_before_lt(Some(0));
+        assert!(agg.set_backfill_before_hash(Some(hash.clone())).is_err());
+        assert_eq!(agg.backfill_before_hash(), None);
+
+        // set_backfill_before_lt(Some(0)) and Some(new_lt) clear both paired
+        // fields instead of leaving stale hash/legacy-skip state.
+        agg.set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+            .unwrap();
+        agg.set_backfill_before_lt(Some(0));
+        assert_eq!(agg.backfill_before_lt(), Some(0));
+        assert_eq!(agg.backfill_before_hash(), None);
+        assert_eq!(agg.backfill_legacy_skip_lt(), None);
+
+        agg.set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+            .unwrap();
+        agg.set_backfill_before_lt(Some(400));
+        assert_eq!(agg.backfill_before_lt(), Some(400));
+        assert_eq!(agg.backfill_before_hash(), None);
+        assert_eq!(agg.backfill_legacy_skip_lt(), None);
+
+        // Clearing the hash also clears the legacy skip bound.
+        agg.set_backfill_cursor(Some(500), Some(hash.clone()), Some(350))
+            .unwrap();
+        agg.set_backfill_before_hash(None).unwrap();
+        assert_eq!(agg.backfill_before_lt(), Some(500));
+        assert_eq!(agg.backfill_before_hash(), None);
+        assert_eq!(agg.backfill_legacy_skip_lt(), None);
+
+        // set_backfill_legacy_skip_lt requires both non-zero lt and hash.
+        agg.set_backfill_before_lt(Some(500));
+        assert!(agg.set_backfill_legacy_skip_lt(Some(350)).is_err());
+        assert_eq!(agg.backfill_legacy_skip_lt(), None);
+        assert!(agg.set_backfill_before_hash(Some(hash.clone())).is_ok());
+        agg.set_backfill_legacy_skip_lt(Some(350)).unwrap();
+        assert_eq!(agg.backfill_legacy_skip_lt(), Some(350));
+
+        // Valid paired checkpoint still loads and roundtrips.
+        let mut saved = checkpoint;
+        saved["backfill_before_hash"] = serde_json::json!(hash);
+        let valid_path = dir.path().join("valid-legacy-skip.json");
+        fs::write(&valid_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let loaded = OhlcvAggregator::load_checkpoint(&valid_path, market).unwrap();
+        assert_eq!(loaded.backfill_before_lt(), Some(500));
+        assert_eq!(loaded.backfill_before_hash(), Some(hash.as_str()));
+        assert_eq!(loaded.backfill_legacy_skip_lt(), Some(350));
+    }
+
+    #[test]
+    fn checkpoint_roundtrip_is_bit_exact_for_live_ratio_f64_prices() {
+        let prices = [
+            1.2042426748748827_f64,
+            0.39910603069256284_f64,
+            0.39405058104223667_f64,
+        ];
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("float-roundtrip.json");
+        write_checkpoint_atomic(&path, &prices.to_vec()).unwrap();
+        let loaded: Vec<f64> = read_checkpoint_bounded(&path).unwrap();
+        assert_eq!(loaded.len(), prices.len());
+        for (&got, &expected) in loaded.iter().zip(prices.iter()) {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "f64 roundtrip drifted: got={got:?} expected={expected:?}"
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod ohlcv;
 pub mod server;
 pub mod state;
+pub mod ton_gateway;
 
 pub use daemon::{
     build_daemon_from_env, load_indexer_config, run_from_env, run_indexer_daemon, EpochTelemetry,
@@ -27,3 +28,4 @@ pub use state::{
     HISTORY_HOUR_SEC, MAX_HISTORY_POINTS_PER_MARKET,
     MAX_HOURLY_HISTORY_POINTS_PER_MARKET,
 };
+pub use ton_gateway::{GatewayError, TonGatewayMetricsSnapshot, TonReadGateway};

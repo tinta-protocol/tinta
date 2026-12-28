@@ -25,6 +25,7 @@ pub enum CoreError {
     Config(String),
     NotFound(String),
     RateLimited { retry_after_sec: u64 },
+    CursorTooOld(String),
 }
 
 impl CoreError {
@@ -79,6 +80,7 @@ impl fmt::Display for CoreError {
             CoreError::RateLimited { retry_after_sec } => {
                 write!(f, "rate limited (retry after {retry_after_sec}s)")
             }
+            CoreError::CursorTooOld(e) => write!(f, "transaction cursor too old: {e}"),
         }
     }
 }

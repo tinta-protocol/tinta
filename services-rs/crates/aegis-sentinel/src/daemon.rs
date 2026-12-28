@@ -27,7 +27,8 @@ use aegis_core::ton::registry::{
     ProtocolRegistryClient,
 };
 use aegis_core::ton::rpc::{
-    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+    build_ton_rpc_stack, AegisTonRpc, BuiltTonRpcStack, TonRpcSource, TonRpcStackConfig,
+    TonRpcTransport,
 };
 use base64::Engine;
 
@@ -735,20 +736,23 @@ fn write_bytes_atomic_secure(path: &Path, bytes: &[u8]) -> CoreResult<()> {
 fn build_transport_from_config(
     config: &SentinelConfig,
     http: Arc<dyn HttpTransport>,
-) -> CoreResult<Arc<dyn TonRpcTransport>> {
-    let endpoint = config.rpc_endpoint.clone().ok_or_else(|| {
-        CoreError::Config("RPC_ENDPOINT is required to run aegis-sentinel".to_string())
-    })?;
-    let version = if endpoint.contains("/api/v3") {
-        ToncenterApiVersion::V3
-    } else {
-        ToncenterApiVersion::V2
+) -> CoreResult<BuiltTonRpcStack> {
+    if config.rpc_endpoint.is_none() && config.ton_rpc_source != TonRpcSource::Adnl {
+        return Err(CoreError::Config(
+            "RPC_ENDPOINT is required to run aegis-sentinel".to_string(),
+        ));
+    }
+    let stack_cfg = TonRpcStackConfig {
+        source: config.ton_rpc_source,
+        network: config.ton_network,
+        rpc_endpoint: config.rpc_endpoint.clone(),
+        rpc_api_key: config.rpc_api_key.clone(),
+        rpc_fallback_endpoints: config.rpc_fallback_endpoints.clone(),
+        liteserver_config_path: config.ton_liteserver_config_path.clone(),
+        adnl_max_connections: config.ton_adnl_max_connections,
+        adnl_timeout_ms: config.ton_adnl_timeout_ms,
     };
-    let tc_cfg = match version {
-        ToncenterApiVersion::V2 => ToncenterConfig::v2(endpoint, config.rpc_api_key.clone())?,
-        ToncenterApiVersion::V3 => ToncenterConfig::v3(endpoint, config.rpc_api_key.clone())?,
-    };
-    Ok(Arc::new(ToncenterTransport::new(http, tc_cfg)))
+    build_ton_rpc_stack(&stack_cfg, http)
 }
 
 pub fn build_price_provider_from_config(
@@ -772,7 +776,9 @@ pub fn build_price_provider_from_config(
 pub async fn run_daemon_from_env(env: &EnvMap) -> CoreResult<()> {
     let config = load_sentinel_config(env)?;
     let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
-    let transport = build_transport_from_config(&config, http.clone())?;
+    let rpc_stack = build_transport_from_config(&config, http.clone())?;
+    let transport = rpc_stack.transport;
+    let lite_pool = rpc_stack.lite_pool;
     let price_provider = build_price_provider_from_config(&config)?;
     let dispatcher = create_alert_dispatcher_from_env(env, http)?;
     let poll_interval_ms = config.poll_interval_ms;
@@ -784,7 +790,7 @@ pub async fn run_daemon_from_env(env: &EnvMap) -> CoreResult<()> {
         price_provider,
         dispatcher,
     )?));
-    run_daemon_loop(
+    let loop_result = run_daemon_loop(
         "aegis-sentinel",
         poll_interval_ms,
         max_errors,
@@ -811,7 +817,11 @@ pub async fn run_daemon_from_env(env: &EnvMap) -> CoreResult<()> {
             }
         },
     )
-    .await
+    .await;
+    if let Some(pool) = lite_pool {
+        pool.close_all();
+    }
+    loop_result
 }
 
 /// Helper used by tests/inspection: returns the monitored target addresses
@@ -1217,6 +1227,8 @@ mod tests {
                 created_lt: 1,
             }),
             out_msgs: Vec::new(),
+            success: true,
+            aborted: false,
         }
     }
 
@@ -1461,6 +1473,8 @@ mod tests {
                     created_lt: 1,
                 }),
                 out_msgs: Vec::new(),
+                success: true,
+                aborted: false,
             },
         ];
         let sender = Arc::new(RecordingSender {
@@ -1516,6 +1530,8 @@ mod tests {
                 created_lt: 1,
             }),
             out_msgs: Vec::new(),
+            success: true,
+            aborted: false,
         }];
         let r2 = daemon.run_tick(Some(1_700_000_210)).await.unwrap();
         assert!(r2.findings.iter().any(|a| a.kind == AlertKind::GovInstantPause));
@@ -2415,5 +2431,63 @@ mod tests {
             rep3.findings
         );
         assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, r0);
+    }
+
+    #[test]
+    fn build_transport_from_config_handles_adnl_tandem_and_http_modes() {
+        let dir = tempdir().unwrap();
+        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+
+        // ADNL-only succeeds without RPC_ENDPOINT and initializes a lite pool.
+        let mut adnl_cfg = default_test_config(dir.path());
+        adnl_cfg.ton_rpc_source = TonRpcSource::Adnl;
+        adnl_cfg.rpc_endpoint = None;
+        let built_adnl = build_transport_from_config(&adnl_cfg, http.clone()).unwrap();
+        let adnl_pool = built_adnl.lite_pool.expect("ADNL mode creates lite pool");
+        adnl_pool.close_all();
+
+        // Non-ADNL modes reject missing RPC_ENDPOINT with the existing error message.
+        let mut tandem_missing = default_test_config(dir.path());
+        tandem_missing.ton_rpc_source = TonRpcSource::AdnlWithHttpFallback;
+        tandem_missing.rpc_endpoint = None;
+        let err = match build_transport_from_config(&tandem_missing, http.clone()) {
+            Ok(_) => panic!("expected error when RPC_ENDPOINT is missing in tandem mode"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("RPC_ENDPOINT is required to run aegis-sentinel".to_string())
+                .to_string()
+        );
+
+        let mut http_missing = default_test_config(dir.path());
+        http_missing.ton_rpc_source = TonRpcSource::Http;
+        http_missing.rpc_endpoint = None;
+        let err = match build_transport_from_config(&http_missing, http.clone()) {
+            Ok(_) => panic!("expected error when RPC_ENDPOINT is missing in http mode"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            CoreError::Config("RPC_ENDPOINT is required to run aegis-sentinel".to_string())
+                .to_string()
+        );
+
+        // Tandem mode succeeds with RPC_ENDPOINT and optional fallback endpoints.
+        let mut tandem_cfg = default_test_config(dir.path());
+        tandem_cfg.ton_rpc_source = TonRpcSource::AdnlWithHttpFallback;
+        tandem_cfg.rpc_fallback_endpoints =
+            vec!["https://fallback.example.com/api/v2/jsonRPC".to_string()];
+        let built_tandem = build_transport_from_config(&tandem_cfg, http.clone()).unwrap();
+        let tandem_pool = built_tandem
+            .lite_pool
+            .expect("tandem mode creates lite pool");
+        tandem_pool.close_all();
+
+        // HTTP-only mode succeeds with RPC_ENDPOINT and does not create a lite pool.
+        let mut http_cfg = default_test_config(dir.path());
+        http_cfg.ton_rpc_source = TonRpcSource::Http;
+        let built_http = build_transport_from_config(&http_cfg, http).unwrap();
+        assert!(built_http.lite_pool.is_none());
     }
 }

@@ -154,7 +154,7 @@ pub fn pack_quorum_sig_list_cell(sigs: &[QuorumSigEntry]) -> CoreResult<Cell> {
         }
         cur = Some(b.build()?);
     }
-    Ok(cur.expect("non-empty validated"))
+    cur.ok_or_else(|| CoreError::Protocol("Quorum signature list must be non-empty".to_string()))
 }
 
 /// Linked list of Basechain addresses (max 32). Each cell:
@@ -188,7 +188,7 @@ pub fn pack_address_list_cell(addrs: &[TonAddress]) -> CoreResult<Cell> {
         }
         cur = Some(b.build()?);
     }
-    Ok(cur.expect("non-empty validated"))
+    cur.ok_or_else(|| CoreError::Protocol("Address list must be non-empty".to_string()))
 }
 
 /// Matches `contracts/wrappers/OracleMerkle.ts::packOracleProofCell`.

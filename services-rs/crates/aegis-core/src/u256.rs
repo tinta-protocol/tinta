@@ -242,7 +242,9 @@ impl U256 {
         let mut digits = Vec::new();
         let ten = Self::from_u64(10);
         while !n.is_zero() {
-            let (q, r) = n.div_rem(ten).expect("divide by 10 cannot fail");
+            let Ok((q, r)) = n.div_rem(ten) else {
+                break;
+            };
             digits.push((b'0' + r.low_u64() as u8) as char);
             n = q;
         }

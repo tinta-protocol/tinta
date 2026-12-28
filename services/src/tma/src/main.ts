@@ -1043,6 +1043,7 @@ async function unlockKeystore(password: string): Promise<void> {
             mode: state.mode,
             network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
             positions,
+            indexerBaseUrl: state.client?.baseUrl ?? null,
             requireComplete: positions.length > 0,
           });
           active = reconciled.keystore;
@@ -1215,6 +1216,7 @@ async function importKeystore(password: string): Promise<void> {
       mode: state.mode,
       network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
       positions: state.account?.positions ?? [],
+      indexerBaseUrl: state.client?.baseUrl ?? null,
     });
     let saved = await saveAegisPqKeystoreToVaultLocked({
       vault: keystoreVault,
@@ -1234,6 +1236,7 @@ async function importKeystore(password: string): Promise<void> {
           mode: state.mode,
           network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
           positions: state.account?.positions ?? [],
+          indexerBaseUrl: state.client?.baseUrl ?? null,
           requireComplete: true,
         });
         saved = reconciled.keystore;
@@ -2391,6 +2394,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
               mode: state.mode,
               network: networkId === -3 ? 'testnet' : 'mainnet',
               positionAddress: v1UserPos ?? '',
+              indexerBaseUrl: state.client?.baseUrl ?? null,
             });
             workingKeystore = reconciled.keystore;
             if (reconciled.updated) {
@@ -3691,6 +3695,7 @@ async function refreshLandingWalletBalances(forceRefresh = false): Promise<void>
     const masters = resolveWalletJettonMasters(state.marketsResp?.markets);
     const balances = await fetchWalletTokenBalances(watched.raw, {
       network,
+      indexerBaseUrl: state.client?.baseUrl ?? null,
       usdtMaster: masters.usdtMaster,
       tstonMaster: masters.tstonMaster,
       ...(masters.stonMaster ? { stonMaster: masters.stonMaster } : {}),
@@ -3910,6 +3915,7 @@ async function handleSignAndBuild(): Promise<void> {
             positionAddress:
               resolveActiveUserPositionAddress(market.marketId) ??
               state.userPositionAddressInput.trim(),
+            indexerBaseUrl: state.client?.baseUrl ?? null,
           });
           workingKeystore = reconciled.keystore;
           if (reconciled.updated) {

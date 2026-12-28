@@ -611,6 +611,21 @@ impl<T: HttpTransport> TonApiClient<T> {
         before_lt: Option<u64>,
         max_pages: usize,
     ) -> CoreResult<BackfillOutcome> {
+        let mut pages_attempted = 0usize;
+        self.backfill_pool_counted(market, before_lt, max_pages, &mut pages_attempted)
+            .await
+    }
+
+    /// Same as [`Self::backfill_pool`], but increments `pages_attempted`
+    /// immediately before each page request is awaited so callers can charge
+    /// mid-call failures accurately against a shared page budget.
+    pub async fn backfill_pool_counted(
+        &mut self,
+        market: &OhlcvPoolConfig,
+        before_lt: Option<u64>,
+        max_pages: usize,
+        pages_attempted: &mut usize,
+    ) -> CoreResult<BackfillOutcome> {
         let limit = self.config.page_limit;
         if limit == 0 || limit > MAX_PAGE_LIMIT {
             return Err(CoreError::invalid(format!(
@@ -627,6 +642,7 @@ impl<T: HttpTransport> TonApiClient<T> {
         let pages_to_fetch = max_pages.min(MAX_SYNC_PAGES);
         let mut cursor = before_lt;
         for _ in 0..pages_to_fetch {
+            *pages_attempted += 1;
             let page = self.fetch_page(&market.pool_address, cursor, limit).await?;
             outcome.pages_fetched += 1;
             let count = page.transactions.len();
@@ -693,6 +709,7 @@ impl<T: HttpTransport> TonApiClient<T> {
         }
         let pages_to_fetch = max_pages.min(MAX_SYNC_PAGES);
         let mut before: Option<u64> = None;
+        let mut highest_seen: Option<u64> = None;
         for _ in 0..pages_to_fetch {
             let page = self.fetch_page(&market.pool_address, before, limit).await?;
             outcome.pages_fetched += 1;
@@ -706,7 +723,7 @@ impl<T: HttpTransport> TonApiClient<T> {
             }
             outcome.transactions_seen += count;
             if let Some(newest) = page.newest_lt() {
-                outcome.last_seen_lt = Some(outcome.last_seen_lt.map_or(newest, |c| c.max(newest)));
+                highest_seen = Some(highest_seen.map_or(newest, |cur| cur.max(newest)));
             }
             let mut reached = false;
             for tx in &page.transactions {
@@ -743,6 +760,22 @@ impl<T: HttpTransport> TonApiClient<T> {
                 _ => min_lt,
             };
             before = Some(next_before);
+        }
+        // Only advance the persisted cursor when the walk reached the
+        // previous cursor, exhausted history, or had no prior cursor. If the
+        // page budget ran out mid-gap, keep `last_seen_lt` unchanged so the
+        // unfetched middle transactions are never silently skipped.
+        if let Some(highest) = highest_seen {
+            if last_seen_lt.is_none()
+                || outcome.reached_previous_cursor
+                || outcome.exhausted
+            {
+                outcome.last_seen_lt = Some(
+                    outcome
+                        .last_seen_lt
+                        .map_or(highest, |cursor| cursor.max(highest)),
+                );
+            }
         }
         outcome.swaps.sort_by(|a, b| {
             (a.utime, a.lt, a.tx_hash.as_str()).cmp(&(b.utime, b.lt, b.tx_hash.as_str()))
@@ -1739,5 +1772,34 @@ mod tests {
         let default = TonApiFetcherConfig::default();
         assert!(default.toncenter_base_url.is_none());
         assert!(default.toncenter_api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_keeps_last_seen_lt_when_page_budget_exhausted() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx_new = sample_tx_json(
+            common::V2_SELL_GRAM_TX_HASH,
+            common::V2_SELL_GRAM_LT,
+            common::V2_SELL_GRAM_UTIME,
+            common::V2_SELL_GRAM_IN_RAW,
+            common::V2_SELL_GRAM_PAY_TO_RAW,
+        );
+        let mut tx_newest = tx_new.clone();
+        tx_newest["hash"] = json!("ab".repeat(32));
+        tx_newest["lt"] = json!(common::V2_SELL_GRAM_LT + 1_000);
+        let transport = MockTransport::new(vec![ok_json(json!({
+            "transactions": [tx_newest, tx_new]
+        }))]);
+        let mut client = TonApiClient::with_config(transport, test_config());
+        let cursor = common::V2_BUY_GRAM_LT;
+        let out = client
+            .sync_incremental_pool(&market, Some(cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(out.pages_fetched, 1);
+        assert_eq!(out.new_transactions, 2);
+        assert!(!out.reached_previous_cursor);
+        assert!(!out.exhausted);
+        assert_eq!(out.last_seen_lt, Some(cursor));
     }
 }

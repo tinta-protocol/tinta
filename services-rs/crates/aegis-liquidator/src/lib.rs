@@ -19,7 +19,7 @@ use aegis_core::checkpoint::CheckpointStore;
 use aegis_core::daemon::{log_info, log_warn, run_daemon_loop};
 use aegis_core::env::{
     optional_env, parse_boolean_env, parse_checkpoint_path_env, parse_healthcheck_path_env,
-    parse_integer_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env, parse_wad_decimal_env,
+    parse_integer_env, parse_ton_to_nano_env, parse_u64_env, parse_wad_decimal_env,
     validate_path_env, EnvMap,
 };
 use aegis_core::error::{CoreError, CoreResult};
@@ -46,7 +46,11 @@ use aegis_core::ton::payloads::{
 };
 pub use aegis_core::ton::payloads::build_claim_refund_body;
 use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
-use aegis_core::ton::rpc::{AegisTonRpc, TonRpcTransport, ToncenterConfig, ToncenterTransport};
+use aegis_core::ton::lite::{LiteClientPool, TonNetwork};
+use aegis_core::ton::rpc::{
+    build_ton_rpc_stack, parse_daemon_rpc_env, AegisTonRpc, TonRpcSource, TonRpcStackConfig,
+    TonRpcTransport,
+};
 use aegis_core::{Cell, OracleProof, U256};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -242,6 +246,12 @@ pub struct LiquidatorConfig {
     pub min_gas_reserve_nano: u128,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
+    pub ton_rpc_source: TonRpcSource,
+    pub ton_network: TonNetwork,
+    pub rpc_fallback_endpoints: Vec<String>,
+    pub ton_liteserver_config_path: Option<PathBuf>,
+    pub ton_adnl_max_connections: usize,
+    pub ton_adnl_timeout_ms: u64,
     /// Legacy single-market pool address (market 0 alias).
     pub pool_address: Option<TonAddress>,
     /// Dynamic marketId-indexed IsolatedPool addresses (markets 0..=31).
@@ -271,6 +281,15 @@ impl std::fmt::Debug for LiquidatorConfig {
             .field("cooldown_sec", &self.cooldown_sec)
             .field("max_entries", &self.max_entries)
             .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("ton_rpc_source", &self.ton_rpc_source)
+            .field("ton_network", &self.ton_network)
+            .field("rpc_fallback_endpoints", &self.rpc_fallback_endpoints)
+            .field(
+                "ton_liteserver_config_path",
+                &self.ton_liteserver_config_path,
+            )
+            .field("ton_adnl_max_connections", &self.ton_adnl_max_connections)
+            .field("ton_adnl_timeout_ms", &self.ton_adnl_timeout_ms)
             .field("pool_address", &self.pool_address)
             .field("market_pool_addresses", &self.market_pool_addresses)
             .field("dry_run", &self.dry_run)
@@ -382,7 +401,7 @@ pub fn validate_live_liquidator_config(config: &LiquidatorConfig) -> CoreResult<
                 .to_string(),
         ));
     }
-    if config.rpc_endpoint.is_none() {
+    if config.rpc_endpoint.is_none() && config.ton_rpc_source != TonRpcSource::Adnl {
         return Err(CoreError::Config(
             "LIQUIDATOR_DRY_RUN=false requires RPC_ENDPOINT".to_string(),
         ));
@@ -530,17 +549,18 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         &["PROTOCOL_REGISTRY_ADDRESS"],
         "protocol registry address",
     )?;
+    let explicit_adnl = env
+        .get("TON_RPC_SOURCE")
+        .map(|s| s.trim().eq_ignore_ascii_case("adnl"))
+        .unwrap_or(false);
     let has_any_pool = any_market || !legacy_pool_raw.is_empty() || protocol_registry_address.is_some();
-    if rpc_raw.is_empty() != !has_any_pool {
+    if rpc_raw.is_empty() != !has_any_pool && !(explicit_adnl && rpc_raw.is_empty()) {
         return Err(CoreError::Config(
             "RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)".to_string(),
         ));
     }
-    let rpc_endpoint = if rpc_raw.is_empty() {
-        None
-    } else {
-        Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?)
-    };
+    let parsed_rpc_env = parse_daemon_rpc_env(env, None)?;
+    let rpc_endpoint = parsed_rpc_env.rpc_endpoint.clone();
     let mut market_pool_addresses: Vec<Option<TonAddress>> = vec![None; MAX_MARKET_COUNT];
     let mut pool_address: Option<TonAddress> = None;
     if any_market {
@@ -567,17 +587,10 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         pool_address = Some(addr);
         market_pool_addresses[0] = Some(addr);
     }
-    let rpc_api_key = env
-        .get("RPC_API_KEY")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(k) = &rpc_api_key {
-        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
-            return Err(CoreError::Config(
-                "RPC_API_KEY is too long or invalid".to_string(),
-            ));
-        }
-    }
+    let rpc_api_key = parsed_rpc_env.rpc_api_key.clone();
+    let rpc_fallback_endpoints = parsed_rpc_env.rpc_fallback_endpoints.clone();
+    let rpc_stack_cfg = parsed_rpc_env.stack_config;
+
     let watchlist_path = optional_path_env_alias(
         env,
         &["LIQUIDATOR_WATCHLIST_PATH"],
@@ -646,6 +659,12 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         min_gas_reserve_nano,
         rpc_endpoint,
         rpc_api_key,
+        ton_rpc_source: rpc_stack_cfg.source,
+        ton_network: rpc_stack_cfg.network,
+        rpc_fallback_endpoints,
+        ton_liteserver_config_path: rpc_stack_cfg.liteserver_config_path,
+        ton_adnl_max_connections: rpc_stack_cfg.adnl_max_connections,
+        ton_adnl_timeout_ms: rpc_stack_cfg.adnl_timeout_ms,
         pool_address,
         market_pool_addresses,
         watchlist_path,
@@ -3390,6 +3409,7 @@ pub struct LiquidatorDaemonDeps {
     pub provider: Arc<dyn LiquidationOpportunityProvider>,
     pub broadcaster: Arc<dyn LiquidationBroadcaster>,
     pub dispatcher: Option<Arc<AlertDispatcher>>,
+    pub lite_pool: Option<Arc<LiteClientPool>>,
 }
 
 pub async fn run_liquidator_daemon(
@@ -3399,13 +3419,14 @@ pub async fn run_liquidator_daemon(
     let poll_interval_ms = config.poll_interval_ms;
     let max_errors = config.max_consecutive_errors;
     let healthcheck = config.healthcheck_path.clone();
+    let lite_pool = deps.lite_pool;
     let daemon = Arc::new(tokio::sync::Mutex::new(LiquidatorDaemon::new(
         config,
         deps.provider,
         deps.broadcaster,
         deps.dispatcher,
     )?));
-    run_daemon_loop(
+    let result = run_daemon_loop(
         "aegis-liquidator",
         poll_interval_ms,
         max_errors,
@@ -3425,7 +3446,11 @@ pub async fn run_liquidator_daemon(
             }
         },
     )
-    .await
+    .await;
+    if let Some(pool) = lite_pool {
+        pool.close_all();
+    }
+    result
 }
 
 /// Builds the production daemon dependencies from environment configuration.
@@ -3439,128 +3464,130 @@ pub fn build_daemon_from_env(
     if !config.dry_run {
         validate_live_liquidator_config(config)?;
     }
-    let (provider, broadcaster): (Arc<dyn LiquidationOpportunityProvider>, Arc<dyn LiquidationBroadcaster>) =
-        match (
-            &config.rpc_endpoint,
-            markets.is_empty() && config.protocol_registry_address.is_none(),
-        ) {
-            (Some(endpoint), false) => {
-                let version = if endpoint.contains("/api/v3") {
-                    aegis_core::ToncenterApiVersion::V3
+    let (provider, broadcaster, lite_pool): (
+        Arc<dyn LiquidationOpportunityProvider>,
+        Arc<dyn LiquidationBroadcaster>,
+        Option<Arc<LiteClientPool>>,
+    ) = match (
+        config.rpc_endpoint.is_some() || config.ton_rpc_source == TonRpcSource::Adnl,
+        markets.is_empty() && config.protocol_registry_address.is_none(),
+    ) {
+        (true, false) => {
+            let stack_cfg = TonRpcStackConfig {
+                source: config.ton_rpc_source,
+                network: config.ton_network,
+                rpc_endpoint: config.rpc_endpoint.clone(),
+                rpc_api_key: config.rpc_api_key.clone(),
+                rpc_fallback_endpoints: config.rpc_fallback_endpoints.clone(),
+                liteserver_config_path: config.ton_liteserver_config_path.clone(),
+                adnl_max_connections: config.ton_adnl_max_connections,
+                adnl_timeout_ms: config.ton_adnl_timeout_ms,
+            };
+            let stack = build_ton_rpc_stack(&stack_cfg, http)?;
+            let transport: Arc<dyn TonRpcTransport> = stack.transport;
+            let lite_pool = stack.lite_pool;
+            let feeds: Arc<dyn OracleFeedProvider> = match &config.oracle_bundle_path {
+                Some(path) => Arc::new(FileFeedProvider::new(path.clone())),
+                None => Arc::new(StaticFeedProvider::new(Vec::new())),
+            };
+            let targets = match &config.watchlist_path {
+                Some(path) => load_watchlist_file(path)?,
+                None => Vec::new(),
+            };
+            let optional_market_ids = configured_optional_market_ids(config);
+            let provider: Arc<dyn LiquidationOpportunityProvider> =
+                if let Some(registry) = config.protocol_registry_address {
+                    Arc::new(
+                        MultiMarketScanningProvider::new_with_registry(
+                            transport.clone(),
+                            registry,
+                            config.discovery_config.clone(),
+                            targets,
+                            feeds.clone(),
+                            config.max_oracle_age_sec,
+                            config.max_relative_spread_wad,
+                            config.gas_cost_usd_wad,
+                        )?
+                        .with_optional_markets(optional_market_ids.iter().copied())
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+                        .with_wallet_address(config.wallet_address),
+                    )
                 } else {
-                    aegis_core::ToncenterApiVersion::V2
+                    Arc::new(
+                        MultiMarketScanningProvider::new(
+                            transport.clone(),
+                            markets.clone(),
+                            config.discovery_config.clone(),
+                            targets,
+                            feeds.clone(),
+                            config.max_oracle_age_sec,
+                            config.max_relative_spread_wad,
+                            config.gas_cost_usd_wad,
+                        )?
+                        .with_optional_markets(optional_market_ids.iter().copied())
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+                        .with_wallet_address(config.wallet_address),
+                    )
                 };
-                let tc_cfg = match version {
-                    aegis_core::ToncenterApiVersion::V2 => {
-                        ToncenterConfig::v2(endpoint.clone(), config.rpc_api_key.clone())?
-                    }
-                    aegis_core::ToncenterApiVersion::V3 => {
-                        ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
-                    }
-                };
-                let transport: Arc<dyn TonRpcTransport> =
-                    Arc::new(ToncenterTransport::new(http, tc_cfg));
-                let feeds: Arc<dyn OracleFeedProvider> = match &config.oracle_bundle_path {
-                    Some(path) => Arc::new(FileFeedProvider::new(path.clone())),
-                    None => Arc::new(StaticFeedProvider::new(Vec::new())),
-                };
-                let targets = match &config.watchlist_path {
-                    Some(path) => load_watchlist_file(path)?,
-                    None => Vec::new(),
-                };
-                let optional_market_ids = configured_optional_market_ids(config);
-                let provider: Arc<dyn LiquidationOpportunityProvider> =
-                    if let Some(registry) = config.protocol_registry_address {
-                        Arc::new(
-                            MultiMarketScanningProvider::new_with_registry(
-                                transport.clone(),
-                                registry,
-                                config.discovery_config.clone(),
-                                targets,
-                                feeds.clone(),
-                                config.max_oracle_age_sec,
-                                config.max_relative_spread_wad,
-                                config.gas_cost_usd_wad,
-                            )?
-                            .with_optional_markets(optional_market_ids.iter().copied())
-                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
-                            .with_wallet_address(config.wallet_address),
-                        )
-                    } else {
-                        Arc::new(
-                            MultiMarketScanningProvider::new(
-                                transport.clone(),
-                                markets.clone(),
-                                config.discovery_config.clone(),
-                                targets,
-                                feeds.clone(),
-                                config.max_oracle_age_sec,
-                                config.max_relative_spread_wad,
-                                config.gas_cost_usd_wad,
-                            )?
-                            .with_optional_markets(optional_market_ids.iter().copied())
-                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
-                            .with_wallet_address(config.wallet_address),
-                        )
-                    };
-                let broadcaster: Arc<dyn LiquidationBroadcaster> = if config.dry_run {
-                    Arc::new(DryRunBroadcaster)
+            let broadcaster: Arc<dyn LiquidationBroadcaster> = if config.dry_run {
+                Arc::new(DryRunBroadcaster)
+            } else {
+                let wallet = config.wallet_address.ok_or_else(|| {
+                    CoreError::Config(
+                        "LIQUIDATOR_DRY_RUN=false requires LIQUIDATOR_WALLET_ADDRESS".to_string(),
+                    )
+                })?;
+                let signer_path = config.signer_hook_path.clone().ok_or_else(|| {
+                    CoreError::Config(
+                        "LIQUIDATOR_DRY_RUN=false requires LIQUIDATOR_SIGNER_HOOK_PATH"
+                            .to_string(),
+                    )
+                })?;
+                let signer = Arc::new(
+                    CommandBocSigner::new(signer_path)?
+                        .with_timeout_ms(config.signer_hook_timeout_ms)?,
+                );
+                let registry_mode = config.protocol_registry_address.is_some();
+                let jetton_wallets =
+                    required_live_jetton_wallets(config, &markets, registry_mode)?;
+                if let Some(registry) = config.protocol_registry_address {
+                    Arc::new(
+                        LiveTonBroadcaster::new_with_registry(
+                            transport.clone(),
+                            signer,
+                            wallet,
+                            registry,
+                            jetton_wallets,
+                            feeds.clone(),
+                            config.forward_ton_amount,
+                        )?
+                        .with_optional_markets(optional_market_ids.iter().copied())
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
+                    )
                 } else {
-                    let wallet = config.wallet_address.ok_or_else(|| {
-                        CoreError::Config(
-                            "LIQUIDATOR_DRY_RUN=false requires LIQUIDATOR_WALLET_ADDRESS".to_string(),
-                        )
-                    })?;
-                    let signer_path = config.signer_hook_path.clone().ok_or_else(|| {
-                        CoreError::Config(
-                            "LIQUIDATOR_DRY_RUN=false requires LIQUIDATOR_SIGNER_HOOK_PATH"
-                                .to_string(),
-                        )
-                    })?;
-                    let signer = Arc::new(
-                        CommandBocSigner::new(signer_path)?
-                            .with_timeout_ms(config.signer_hook_timeout_ms)?,
-                    );
-                    let registry_mode = config.protocol_registry_address.is_some();
-                    let jetton_wallets =
-                        required_live_jetton_wallets(config, &markets, registry_mode)?;
-                    if let Some(registry) = config.protocol_registry_address {
-                        Arc::new(
-                            LiveTonBroadcaster::new_with_registry(
-                                transport.clone(),
-                                signer,
-                                wallet,
-                                registry,
-                                jetton_wallets,
-                                feeds.clone(),
-                                config.forward_ton_amount,
-                            )?
-                            .with_optional_markets(optional_market_ids.iter().copied())
-                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
-                        )
-                    } else {
-                        Arc::new(
-                            LiveTonBroadcaster::new(
-                                transport.clone(),
-                                signer,
-                                wallet,
-                                markets.clone(),
-                                jetton_wallets,
-                                feeds.clone(),
-                                config.forward_ton_amount,
-                            )?
-                            .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
-                        )
-                    }
-                };
-                (provider, broadcaster)
-            }
-            _ => (Arc::new(EmptyProvider), Arc::new(DryRunBroadcaster)),
-        };
+                    Arc::new(
+                        LiveTonBroadcaster::new(
+                            transport.clone(),
+                            signer,
+                            wallet,
+                            markets.clone(),
+                            jetton_wallets,
+                            feeds.clone(),
+                            config.forward_ton_amount,
+                        )?
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
+                    )
+                }
+            };
+            (provider, broadcaster, lite_pool)
+        }
+        _ => (Arc::new(EmptyProvider), Arc::new(DryRunBroadcaster), None),
+    };
     Ok(LiquidatorDaemonDeps {
         provider,
         broadcaster,
         dispatcher,
+        lite_pool,
     })
 }
 
@@ -3620,6 +3647,12 @@ mod tests {
             min_gas_reserve_nano: 500_000_000,
             rpc_endpoint: None,
             rpc_api_key: None,
+            ton_rpc_source: TonRpcSource::default(),
+            ton_network: TonNetwork::Mainnet,
+            rpc_fallback_endpoints: Vec::new(),
+            ton_liteserver_config_path: None,
+            ton_adnl_max_connections: aegis_core::DEFAULT_TON_ADNL_MAX_CONNECTIONS,
+            ton_adnl_timeout_ms: aegis_core::DEFAULT_TON_ADNL_TIMEOUT_MS,
             pool_address: None,
             market_pool_addresses: vec![None; MAX_MARKET_COUNT],
             watchlist_path: None,
@@ -4461,6 +4494,8 @@ mod tests {
             now: 1_700_000_000,
             in_msg: if market_id == 1 { Some(msg.clone()) } else { None },
             out_msgs: if market_id == 1 { vec![] } else { vec![msg] },
+            success: true,
+            aborted: false,
         }
     }
 
@@ -4915,7 +4950,8 @@ mod tests {
             r#"{"feeds":[{"feed_id":0,"price_wad":"1000000000000000000","sigma0_wad":"0","sample_ts":1700000000}]}"#,
         )
         .unwrap();
-        let env = live_env(dir.path(), &hook, &feeds_path);
+        let mut env = live_env(dir.path(), &hook, &feeds_path);
+        env.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
         let cfg = load_liquidator_config(&env).unwrap();
         assert!(!cfg.dry_run);
         assert_eq!(configured_market_pools(&cfg).len(), 1);
@@ -5018,7 +5054,8 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(&hook, perms).unwrap();
         }
-        let env = live_env(dir.path(), &hook, &feeds_path);
+        let mut env = live_env(dir.path(), &hook, &feeds_path);
+        env.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
         let cfg = load_liquidator_config(&env).unwrap();
         let http = Arc::new(MockHttpTransport::default());
         // 1) getAddressBalance (wallet gas reserve pre-check) 2) sendBoc.
@@ -6686,5 +6723,196 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("all 2 market"), "{err}");
+    }
+
+    #[test]
+    fn ton_rpc_source_adnl_allows_missing_rpc_endpoint_and_keeps_live_guards() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("signer-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho '{}'").unwrap();
+        let feeds_path = dir.path().join("feeds.json");
+        std::fs::write(&feeds_path, r#"{"feeds":[]}"#).unwrap();
+
+        let mut env = EnvMap::new();
+        env.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert("RPC_API_KEY".to_string(), "super-secret-liq-key".to_string());
+        let cfg = load_liquidator_config(&env).unwrap();
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert_eq!(cfg.ton_network, TonNetwork::Mainnet);
+        assert!(cfg.rpc_endpoint.is_none());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-liq-key"));
+        assert!(dbg.contains("<redacted>"));
+
+        // Pure ADNL with RPC_ENDPOINT set but no pools/registry still preserves mismatch error.
+        let mut mismatch = EnvMap::new();
+        mismatch.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        mismatch.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        let err = load_liquidator_config(&mismatch).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "config error: RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)"
+        );
+
+        // Live pure ADNL still requires wallet, jetton wallet, and signer hook.
+        let mut live = live_env(dir.path(), &hook, &feeds_path);
+        live.remove("RPC_ENDPOINT");
+        live.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+
+        let mut no_wallet = live.clone();
+        no_wallet.remove("LIQUIDATOR_WALLET_ADDRESS");
+        assert!(load_liquidator_config(&no_wallet)
+            .unwrap_err()
+            .to_string()
+            .contains("LIQUIDATOR_WALLET_ADDRESS"));
+
+        let mut no_jw = live.clone();
+        no_jw.remove("LIQUIDATOR_JETTON_WALLET_ADDRESS");
+        assert!(load_liquidator_config(&no_jw)
+            .unwrap_err()
+            .to_string()
+            .contains("LIQUIDATOR_JETTON_WALLET_ADDRESS"));
+
+        let mut no_hook = live.clone();
+        no_hook.remove("LIQUIDATOR_SIGNER_HOOK_PATH");
+        assert!(load_liquidator_config(&no_hook)
+            .unwrap_err()
+            .to_string()
+            .contains("LIQUIDATOR_SIGNER_HOOK_PATH"));
+
+        let live_cfg = load_liquidator_config(&live).unwrap();
+        assert_eq!(live_cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert!(live_cfg.rpc_endpoint.is_none());
+        let http = Arc::new(MockHttpTransport::default());
+        let deps = build_daemon_from_env(&live_cfg, &live, http).unwrap();
+        assert!(deps.lite_pool.is_some());
+        if let Some(pool) = &deps.lite_pool {
+            pool.close_all();
+        }
+    }
+
+    #[test]
+    fn blank_ton_rpc_source_preserves_rpc_endpoint_errors_verbatim() {
+        let mut env = EnvMap::new();
+        env.insert("TON_RPC_SOURCE".to_string(), "   ".to_string());
+        env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        let err = load_liquidator_config(&env).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "config error: RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)"
+        );
+
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.dry_run = false;
+        cfg.protocol_registry_address = Some(TonAddress::new(0, [0x11; 32]));
+        cfg.rpc_endpoint = None;
+        cfg.ton_rpc_source = TonRpcSource::AdnlWithHttpFallback;
+        let err = validate_live_liquidator_config(&cfg).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "config error: LIQUIDATOR_DRY_RUN=false requires RPC_ENDPOINT"
+        );
+    }
+
+    #[test]
+    fn ton_rpc_source_adnl_with_http_fallback_and_http_guards() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("signer-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho '{}'").unwrap();
+        let feeds_path = dir.path().join("feeds.json");
+        std::fs::write(&feeds_path, r#"{"feeds":[]}"#).unwrap();
+
+        let mut tandem = live_env(dir.path(), &hook, &feeds_path);
+        tandem.insert(
+            "TON_RPC_SOURCE".to_string(),
+            "adnl_with_http_fallback".to_string(),
+        );
+        tandem.insert(
+            "RPC_API_KEY".to_string(),
+            "primary-secret-key".to_string(),
+        );
+        tandem.insert(
+            "RPC_FALLBACK_ENDPOINTS".to_string(),
+            "https://toncenter.example.com/api/v3,https://other.example.org/api/v2/jsonRPC"
+                .to_string(),
+        );
+        let tandem_cfg = load_liquidator_config(&tandem).unwrap();
+        assert_eq!(tandem_cfg.ton_rpc_source, TonRpcSource::AdnlWithHttpFallback);
+        assert_eq!(
+            tandem_cfg.rpc_fallback_endpoints,
+            vec![
+                "https://toncenter.example.com/api/v3".to_string(),
+                "https://other.example.org/api/v2/jsonRPC".to_string(),
+            ]
+        );
+        assert_eq!(
+            aegis_core::rpc_fallback_api_key(
+                tandem_cfg.rpc_endpoint.as_deref().unwrap(),
+                &tandem_cfg.rpc_fallback_endpoints[0],
+                tandem_cfg.rpc_api_key.as_deref(),
+            ),
+            Some("primary-secret-key".to_string())
+        );
+        assert_eq!(
+            aegis_core::rpc_fallback_api_key(
+                tandem_cfg.rpc_endpoint.as_deref().unwrap(),
+                &tandem_cfg.rpc_fallback_endpoints[1],
+                tandem_cfg.rpc_api_key.as_deref(),
+            ),
+            None
+        );
+        let http = Arc::new(MockHttpTransport::default());
+        let tandem_deps = build_daemon_from_env(&tandem_cfg, &tandem, http.clone()).unwrap();
+        assert!(tandem_deps.lite_pool.is_some());
+        if let Some(pool) = &tandem_deps.lite_pool {
+            pool.close_all();
+        }
+
+        // Tandem without RPC_ENDPOINT preserves verbatim error.
+        let mut tandem_no_rpc = tandem.clone();
+        tandem_no_rpc.remove("RPC_ENDPOINT");
+        assert_eq!(
+            load_liquidator_config(&tandem_no_rpc)
+                .unwrap_err()
+                .to_string(),
+            "config error: RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)"
+        );
+
+        // HTTP without RPC_ENDPOINT rejects both with and without pools.
+        let mut http_only_no_pool = EnvMap::new();
+        http_only_no_pool.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        assert_eq!(
+            load_liquidator_config(&http_only_no_pool)
+                .unwrap_err()
+                .to_string(),
+            "config error: TON_RPC_SOURCE=http requires RPC_ENDPOINT"
+        );
+
+        let mut http_only_with_pool = tandem.clone();
+        http_only_with_pool.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        http_only_with_pool.remove("RPC_ENDPOINT");
+        assert_eq!(
+            load_liquidator_config(&http_only_with_pool)
+                .unwrap_err()
+                .to_string(),
+            "config error: RPC_ENDPOINT and pool address(es) or PROTOCOL_REGISTRY_ADDRESS must both be set (or both unset)"
+        );
+
+        let mut http_ok = tandem;
+        http_ok.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        let http_cfg = load_liquidator_config(&http_ok).unwrap();
+        let http_deps = build_daemon_from_env(&http_cfg, &http_ok, http).unwrap();
+        assert!(http_deps.lite_pool.is_none());
     }
 }

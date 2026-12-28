@@ -49,8 +49,10 @@ use aegis_core::ton::payloads::{
     QuorumSigEntry, ORACLE_POOL_PUSH_GAS,
 };
 use aegis_core::ton::registry::{resolve_registry_markets_selected, ProtocolRegistryClient};
+use aegis_core::ton::lite::{LiteClientPool, TonNetwork};
 use aegis_core::ton::rpc::{
-    AegisTonRpc, TonRpcTransport, ToncenterApiVersion, ToncenterConfig, ToncenterTransport,
+    build_ton_rpc_stack, parse_daemon_rpc_env, AegisTonRpc, BuiltTonRpcStack, TonRpcSource,
+    TonRpcStackConfig, TonRpcTransport,
 };
 use aegis_core::{
     hash_oracle_epoch_payload, hash_oracle_leaf, OracleMerkleTree, OraclePriceLeaf, OracleProof,
@@ -164,6 +166,12 @@ pub struct OracleRelayerConfig {
     pub valid_until_sec: u32,
     pub rpc_endpoint: Option<String>,
     pub rpc_api_key: Option<String>,
+    pub ton_rpc_source: TonRpcSource,
+    pub ton_network: TonNetwork,
+    pub rpc_fallback_endpoints: Vec<String>,
+    pub ton_liteserver_config_path: Option<PathBuf>,
+    pub ton_adnl_max_connections: usize,
+    pub ton_adnl_timeout_ms: u64,
     pub inline_pools: Vec<TonAddress>,
     pub protocol_registry_address: Option<TonAddress>,
     /// Operator-supplied wallet/KMS hook that wraps `OP_ORACLE_UPDATE_EPOCH`
@@ -192,6 +200,17 @@ pub struct OracleRelayerConfig {
     pub bundle_out_path: Option<PathBuf>,
 }
 
+impl OracleRelayerConfig {
+    /// Single source of truth for live broadcast mode: requires a target
+    /// oracle epoch contract plus either an HTTP RPC endpoint or explicit
+    /// pure-ADNL transport. Used by startup/broadcaster wiring and per-tick
+    /// quorum/gas preflight so pure-ADNL live mode never skips preflight.
+    pub fn is_live_broadcast_enabled(&self) -> bool {
+        self.oracle_epoch_address.is_some()
+            && (self.rpc_endpoint.is_some() || self.ton_rpc_source == TonRpcSource::Adnl)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QuorumSignerConfig {
     pub keystore_path: PathBuf,
@@ -213,6 +232,15 @@ impl fmt::Debug for OracleRelayerConfig {
             .field("keystore_path", &self.keystore_path)
             .field("oracle_epoch_address", &self.oracle_epoch_address)
             .field("protocol_registry_address", &self.protocol_registry_address)
+            .field("ton_rpc_source", &self.ton_rpc_source)
+            .field("ton_network", &self.ton_network)
+            .field("rpc_fallback_endpoints", &self.rpc_fallback_endpoints)
+            .field(
+                "ton_liteserver_config_path",
+                &self.ton_liteserver_config_path,
+            )
+            .field("ton_adnl_max_connections", &self.ton_adnl_max_connections)
+            .field("ton_adnl_timeout_ms", &self.ton_adnl_timeout_ms)
             .field(
                 "pyth_api_key",
                 &self.pyth_api_key.as_ref().map(|_| "<redacted>"),
@@ -678,13 +706,24 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
             Some(s) => Some(TonAddress::parse_basechain(&s)?),
             None => None,
         };
-    let network_id = parse_integer_env(
-        env,
-        "ORACLE_NETWORK_ID",
-        -239,
-        i32::MIN as i64,
-        i32::MAX as i64,
-    )? as i32;
+    let oracle_network_id_raw = env
+        .get("ORACLE_NETWORK_ID")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ton_network_raw = env.get("TON_NETWORK").map(|s| s.trim()).unwrap_or("");
+    let network_id = if !oracle_network_id_raw.is_empty() {
+        parse_integer_env(
+            env,
+            "ORACLE_NETWORK_ID",
+            -239,
+            i32::MIN as i64,
+            i32::MAX as i64,
+        )? as i32
+    } else if !ton_network_raw.is_empty() {
+        TonNetwork::parse(ton_network_raw)?.network_id()
+    } else {
+        -239
+    };
     let valid_until_sec =
         parse_u64_env(env, "ORACLE_VALID_UNTIL_SEC", 300, 1, u32::MAX as u64)? as u32;
 
@@ -740,30 +779,28 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         }
     }
 
-    let rpc_endpoint = match env
+    let rpc_endpoint_raw = env
         .get("RPC_ENDPOINT")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let explicit_adnl_env = env
+        .get("TON_RPC_SOURCE")
+        .map(|s| s.trim().eq_ignore_ascii_case("adnl"))
+        .unwrap_or(false);
+    if !explicit_adnl_env
+        && protocol_registry_address.is_some()
+        && rpc_endpoint_raw.is_empty()
     {
-        Some(_) => Some(parse_url_env(env, "RPC_ENDPOINT", None, true)?),
-        None => None,
-    };
-    let rpc_api_key = env
-        .get("RPC_API_KEY")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(k) = &rpc_api_key {
-        if k.len() > 512 || k.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
-            return Err(CoreError::Config(
-                "RPC_API_KEY is too long or invalid".to_string(),
-            ));
-        }
-    }
-    if protocol_registry_address.is_some() && rpc_endpoint.is_none() {
         return Err(CoreError::Config(
             "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
         ));
     }
+    let parsed_rpc_env = parse_daemon_rpc_env(env, Some(network_id))?;
+    let rpc_endpoint = parsed_rpc_env.rpc_endpoint.clone();
+    let rpc_api_key = parsed_rpc_env.rpc_api_key.clone();
+    let rpc_fallback_endpoints = parsed_rpc_env.rpc_fallback_endpoints.clone();
+    let explicit_adnl = parsed_rpc_env.explicit_adnl;
+    let rpc_stack_cfg = parsed_rpc_env.stack_config;
 
     let oracle_signer_hook_path = match env
         .get("ORACLE_SIGNER_HOOK_PATH")
@@ -805,9 +842,10 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         }
     }
 
-    // Live broadcast (RPC_ENDPOINT + ORACLE_EPOCH_ADDRESS) MUST use a real
-    // external-in wallet/KMS signer hook; fail fast at startup otherwise.
-    let live_broadcast_enabled = rpc_endpoint.is_some() && oracle_epoch_address.is_some();
+    // Live broadcast ((RPC_ENDPOINT or TON_RPC_SOURCE=adnl) + ORACLE_EPOCH_ADDRESS)
+    // MUST use a real external-in wallet/KMS signer hook; fail fast at startup otherwise.
+    let live_broadcast_enabled =
+        (rpc_endpoint.is_some() || explicit_adnl) && oracle_epoch_address.is_some();
     if live_broadcast_enabled {
         let hook = oracle_signer_hook_path.as_ref().ok_or_else(|| {
             CoreError::Config(
@@ -934,6 +972,12 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         valid_until_sec,
         rpc_endpoint,
         rpc_api_key,
+        ton_rpc_source: rpc_stack_cfg.source,
+        ton_network: rpc_stack_cfg.network,
+        rpc_fallback_endpoints,
+        ton_liteserver_config_path: rpc_stack_cfg.liteserver_config_path,
+        ton_adnl_max_connections: rpc_stack_cfg.adnl_max_connections,
+        ton_adnl_timeout_ms: rpc_stack_cfg.adnl_timeout_ms,
         inline_pools,
         protocol_registry_address,
         oracle_signer_hook_path,
@@ -2504,8 +2548,7 @@ impl OracleDaemon {
                 )));
             }
         }
-        let live_broadcast_enabled =
-            self.config.rpc_endpoint.is_some() && self.config.oracle_epoch_address.is_some();
+        let live_broadcast_enabled = self.config.is_live_broadcast_enabled();
         if let Some(dir) = &self.config.cosigner_signatures_dir {
             if live_broadcast_enabled
                 && self.config.cosigner_allowed_roots.is_empty()
@@ -2952,11 +2995,42 @@ pub async fn run_oracle_daemon(
     run_oracle_daemon_with_signers(config, deps.adapters, signers, deps.broadcaster).await
 }
 
+fn ton_rpc_stack_config(config: &OracleRelayerConfig) -> TonRpcStackConfig {
+    TonRpcStackConfig {
+        source: config.ton_rpc_source,
+        network: config.ton_network,
+        rpc_endpoint: config.rpc_endpoint.clone(),
+        rpc_api_key: config.rpc_api_key.clone(),
+        rpc_fallback_endpoints: config.rpc_fallback_endpoints.clone(),
+        liteserver_config_path: config.ton_liteserver_config_path.clone(),
+        adnl_max_connections: config.ton_adnl_max_connections,
+        adnl_timeout_ms: config.ton_adnl_timeout_ms,
+    }
+}
+
+fn build_ton_rpc_stack_from_config(
+    config: &OracleRelayerConfig,
+    http: Arc<dyn HttpTransport>,
+) -> CoreResult<BuiltTonRpcStack> {
+    build_ton_rpc_stack(&ton_rpc_stack_config(config), http)
+}
+
 async fn run_oracle_daemon_with_signers(
     config: OracleRelayerConfig,
     adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
     signers: Vec<Arc<OracleSigner>>,
     broadcaster: Arc<dyn EpochBroadcaster>,
+) -> CoreResult<()> {
+    run_oracle_daemon_with_transport(config, adapters, signers, broadcaster, None, None).await
+}
+
+async fn run_oracle_daemon_with_transport(
+    config: OracleRelayerConfig,
+    adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>>,
+    signers: Vec<Arc<OracleSigner>>,
+    broadcaster: Arc<dyn EpochBroadcaster>,
+    shared_transport: Option<Arc<dyn TonRpcTransport>>,
+    lite_pool: Option<Arc<LiteClientPool>>,
 ) -> CoreResult<()> {
     let poll_interval_ms = config.poll_interval_ms;
     let max_errors = config.max_consecutive_errors;
@@ -2968,32 +3042,26 @@ async fn run_oracle_daemon_with_signers(
         broadcaster,
     )
     .with_signers(signers);
+    let mut owned_lite_pool = lite_pool;
     if config.protocol_registry_address.is_some() {
-        let endpoint = config.rpc_endpoint.clone().ok_or_else(|| {
-            CoreError::Config(
-                "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
-            )
-        })?;
-        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
-        let version = if endpoint.contains("/api/v3") {
-            ToncenterApiVersion::V3
-        } else {
-            ToncenterApiVersion::V2
-        };
-        let tc_cfg = match version {
-            ToncenterApiVersion::V2 => {
-                ToncenterConfig::v2(endpoint, config.rpc_api_key.clone())?
-            }
-            ToncenterApiVersion::V3 => {
-                ToncenterConfig::v3(endpoint, config.rpc_api_key.clone())?
+        let transport = match shared_transport {
+            Some(t) => t,
+            None => {
+                if config.rpc_endpoint.is_none() && config.ton_rpc_source != TonRpcSource::Adnl {
+                    return Err(CoreError::Config(
+                        "PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT".to_string(),
+                    ));
+                }
+                let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+                let stack = build_ton_rpc_stack_from_config(&config, http)?;
+                owned_lite_pool = stack.lite_pool;
+                stack.transport
             }
         };
-        let transport: Arc<dyn TonRpcTransport> =
-            Arc::new(ToncenterTransport::new(http, tc_cfg));
         daemon_inner = daemon_inner.with_registry_transport(transport)?;
     }
     let daemon = Arc::new(tokio::sync::Mutex::new(daemon_inner));
-    run_daemon_loop(
+    let result = run_daemon_loop(
         "aegis-oracle",
         poll_interval_ms,
         max_errors,
@@ -3014,7 +3082,11 @@ async fn run_oracle_daemon_with_signers(
             }
         },
     )
-    .await
+    .await;
+    if let Some(pool) = owned_lite_pool {
+        pool.close_all();
+    }
+    result
 }
 
 fn resolve_signer_passphrase(
@@ -3133,12 +3205,15 @@ pub fn build_signer_from_env(
     Ok(Some(Arc::new(signer)))
 }
 
-pub fn build_broadcaster_from_env(
+fn build_broadcaster_with_transport(
     config: &OracleRelayerConfig,
-    http: Arc<dyn HttpTransport>,
+    transport: Arc<dyn TonRpcTransport>,
 ) -> CoreResult<Arc<dyn EpochBroadcaster>> {
-    match (&config.rpc_endpoint, &config.oracle_epoch_address) {
-        (Some(endpoint), Some(addr)) => {
+    if !config.is_live_broadcast_enabled() {
+        return Ok(Arc::new(NoopBroadcaster));
+    }
+    match &config.oracle_epoch_address {
+        Some(addr) => {
             let hook_path = config.oracle_signer_hook_path.clone().ok_or_else(|| {
                 CoreError::Config(
                     "live oracle broadcast requires ORACLE_SIGNER_HOOK_PATH (external wallet/KMS signer hook)"
@@ -3150,21 +3225,6 @@ pub fn build_broadcaster_from_env(
                 CommandOracleBocSigner::new(hook_path)?
                     .with_timeout_ms(config.oracle_signer_hook_timeout_ms)?,
             );
-            let version = if endpoint.contains("/api/v3") {
-                ToncenterApiVersion::V3
-            } else {
-                ToncenterApiVersion::V2
-            };
-            let tc_cfg = match version {
-                ToncenterApiVersion::V2 => {
-                    ToncenterConfig::v2(endpoint.clone(), config.rpc_api_key.clone())?
-                }
-                ToncenterApiVersion::V3 => {
-                    ToncenterConfig::v3(endpoint.clone(), config.rpc_api_key.clone())?
-                }
-            };
-            let transport: Arc<dyn TonRpcTransport> =
-                Arc::new(ToncenterTransport::new(http, tc_cfg));
             Ok(Arc::new(
                 ToncenterEpochBroadcaster::new(
                     transport,
@@ -3179,13 +3239,48 @@ pub fn build_broadcaster_from_env(
     }
 }
 
+pub fn build_broadcaster_from_env(
+    config: &OracleRelayerConfig,
+    http: Arc<dyn HttpTransport>,
+) -> CoreResult<Arc<dyn EpochBroadcaster>> {
+    let live_enabled = config.is_live_broadcast_enabled();
+    if !live_enabled {
+        return Ok(Arc::new(NoopBroadcaster));
+    }
+    let hook_path = config.oracle_signer_hook_path.as_ref().ok_or_else(|| {
+        CoreError::Config(
+            "live oracle broadcast requires ORACLE_SIGNER_HOOK_PATH (external wallet/KMS signer hook)"
+                .to_string(),
+        )
+    })?;
+    validate_signer_hook_file(hook_path, "ORACLE_SIGNER_HOOK_PATH")?;
+    let stack = build_ton_rpc_stack_from_config(config, http)?;
+    build_broadcaster_with_transport(config, stack.transport)
+}
+
 pub async fn run_from_env(env: &EnvMap) -> CoreResult<()> {
     let config = load_oracle_relayer_config(env)?;
     let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
     let adapters = create_oracle_feed_adapters(&config, http.clone(), None)?;
     let signers = build_signers_from_env(&config, env)?;
-    let broadcaster = build_broadcaster_from_env(&config, http)?;
-    run_oracle_daemon_with_signers(config, adapters, signers, broadcaster).await
+    let live_enabled = config.is_live_broadcast_enabled();
+    let needs_transport = live_enabled || config.protocol_registry_address.is_some();
+    let (broadcaster, shared_transport, lite_pool) = if needs_transport {
+        let stack = build_ton_rpc_stack_from_config(&config, http)?;
+        let broadcaster = build_broadcaster_with_transport(&config, stack.transport.clone())?;
+        (broadcaster, Some(stack.transport), stack.lite_pool)
+    } else {
+        (Arc::new(NoopBroadcaster) as Arc<dyn EpochBroadcaster>, None, None)
+    };
+    run_oracle_daemon_with_transport(
+        config,
+        adapters,
+        signers,
+        broadcaster,
+        shared_transport,
+        lite_pool,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3487,6 +3582,12 @@ mod tests {
             valid_until_sec: 300,
             rpc_endpoint: None,
             rpc_api_key: None,
+            ton_rpc_source: TonRpcSource::default(),
+            ton_network: TonNetwork::Mainnet,
+            rpc_fallback_endpoints: Vec::new(),
+            ton_liteserver_config_path: None,
+            ton_adnl_max_connections: aegis_core::DEFAULT_TON_ADNL_MAX_CONNECTIONS,
+            ton_adnl_timeout_ms: aegis_core::DEFAULT_TON_ADNL_TIMEOUT_MS,
             inline_pools: Vec::new(),
             protocol_registry_address: None,
             oracle_signer_hook_path: None,
@@ -4904,6 +5005,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pure_adnl_live_broadcast_fails_preflight_before_leaf_burn() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"oracle-adnl-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 1);
+        let signers_json = serde_json::json!([
+            {"keystorePath": ks_paths[0].to_string_lossy(), "slot": 0, "signerId": 1}
+        ])
+        .to_string();
+        let mut env = EnvMap::new();
+        env.insert("ORACLE_QUORUM_SIGNERS_JSON".to_string(), signers_json);
+        env.insert(
+            "AEGIS_PASSPHRASE".to_string(),
+            String::from_utf8(passphrase.to_vec()).unwrap(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert("MIN_SOURCES".to_string(), "2".to_string());
+        env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            dir.path().join("adnl-state.json").to_string_lossy().to_string(),
+        );
+        let mut config = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(config.min_quorum_signatures, 2);
+        config.rpc_endpoint = None;
+        config.ton_rpc_source = TonRpcSource::Adnl;
+        assert!(config.oracle_epoch_address.is_some());
+        assert!(config.is_live_broadcast_enabled());
+        let signers = build_signers_from_env(&config, &env).unwrap();
+        assert_eq!(signers.len(), 1);
+        let leaf_before = load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf;
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config.clone(),
+            fixed_adapters(1_700_000_000),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(signers);
+        let err = daemon.run_cycle(Some(1_700_000_000)).await.unwrap_err();
+        assert!(err.to_string().contains("quorum insufficient"), "{err}");
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        let leaf_after = load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf;
+        assert_eq!(leaf_after, leaf_before);
+        assert_eq!(leaf_after, 0);
+        assert!(!config.checkpoint_path.exists());
+    }
+
+    #[tokio::test]
     async fn sim_i1_checkpoint_alias_and_standalone_bundle_output() {
         let dir = tempdir().unwrap();
         let checkpoint_path = dir.path().join("oracle-cp.json");
@@ -5831,5 +5985,245 @@ mod tests {
                 tston.median_price_wad
             );
         }
+    }
+
+    #[test]
+    fn ton_rpc_source_adnl_allows_missing_rpc_endpoint_and_keeps_live_guards() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("oracle-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho '{}'").unwrap();
+        let cosig_dir = dir.path().join("cosigs");
+        std::fs::create_dir_all(&cosig_dir).unwrap();
+
+        let mut registry_env = EnvMap::new();
+        registry_env.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        registry_env.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        registry_env.insert("RPC_API_KEY".to_string(), "super-secret-oracle-key".to_string());
+        registry_env.insert(
+            "PYTH_HERMES_API_KEY".to_string(),
+            "super-secret-pyth-key".to_string(),
+        );
+        let registry_cfg = load_oracle_relayer_config(&registry_env).unwrap();
+        assert_eq!(registry_cfg.ton_rpc_source, TonRpcSource::Adnl);
+        assert_eq!(registry_cfg.ton_network, TonNetwork::Mainnet);
+        assert!(registry_cfg.rpc_endpoint.is_none());
+        let dbg = format!("{registry_cfg:?}");
+        assert!(!dbg.contains("super-secret-oracle-key"));
+        assert!(!dbg.contains("super-secret-pyth-key"));
+        assert!(dbg.contains("<redacted>"));
+
+        // Pure ADNL live broadcast still enforces ORACLE_SIGNER_HOOK_PATH and cosigner allowlists.
+        let mut live = EnvMap::new();
+        live.insert("TON_RPC_SOURCE".to_string(), "adnl".to_string());
+        live.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        let err = load_oracle_relayer_config(&live).unwrap_err();
+        assert!(err.to_string().contains("ORACLE_SIGNER_HOOK_PATH"), "{err}");
+
+        live.insert(
+            "ORACLE_SIGNER_HOOK_PATH".to_string(),
+            hook.to_string_lossy().to_string(),
+        );
+        let mut no_allowlist = live.clone();
+        no_allowlist.insert(
+            "ORACLE_COSIGNER_SIGNATURES_DIR".to_string(),
+            cosig_dir.to_string_lossy().to_string(),
+        );
+        let err = load_oracle_relayer_config(&no_allowlist).unwrap_err();
+        assert!(
+            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS")
+                && err.to_string().contains("ORACLE_COSIGNER_ALLOWED_PK_SEEDS"),
+            "{err}"
+        );
+
+        let live_cfg = load_oracle_relayer_config(&live).unwrap();
+        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+        let stack = build_ton_rpc_stack_from_config(&live_cfg, http.clone()).unwrap();
+        assert!(stack.lite_pool.is_some());
+        if let Some(pool) = &stack.lite_pool {
+            pool.close_all();
+        }
+        let _broadcaster = build_broadcaster_from_env(&live_cfg, http).unwrap();
+    }
+
+    #[test]
+    fn blank_ton_rpc_source_preserves_rpc_endpoint_errors_verbatim() {
+        let mut blank = EnvMap::new();
+        blank.insert("TON_RPC_SOURCE".to_string(), "   ".to_string());
+        blank.insert(
+            "PROTOCOL_REGISTRY_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        assert_eq!(
+            load_oracle_relayer_config(&blank).unwrap_err().to_string(),
+            "config error: PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT"
+        );
+
+        let mut tandem_no_rpc = blank.clone();
+        tandem_no_rpc.insert(
+            "TON_RPC_SOURCE".to_string(),
+            "adnl_with_http_fallback".to_string(),
+        );
+        assert_eq!(
+            load_oracle_relayer_config(&tandem_no_rpc)
+                .unwrap_err()
+                .to_string(),
+            "config error: PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT"
+        );
+
+        let mut http_no_registry = EnvMap::new();
+        http_no_registry.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        assert_eq!(
+            load_oracle_relayer_config(&http_no_registry)
+                .unwrap_err()
+                .to_string(),
+            "config error: TON_RPC_SOURCE=http requires RPC_ENDPOINT"
+        );
+
+        let mut http_with_registry = blank;
+        http_with_registry.insert("TON_RPC_SOURCE".to_string(), "http".to_string());
+        assert_eq!(
+            load_oracle_relayer_config(&http_with_registry)
+                .unwrap_err()
+                .to_string(),
+            "config error: PROTOCOL_REGISTRY_ADDRESS requires RPC_ENDPOINT"
+        );
+    }
+
+    #[test]
+    fn ton_rpc_source_adnl_with_http_fallback_network_conflict_and_key_isolation() {
+        let dir = tempdir().unwrap();
+        let hook = dir.path().join("oracle-hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\necho '{}'").unwrap();
+
+        let mut env = EnvMap::new();
+        env.insert(
+            "TON_RPC_SOURCE".to_string(),
+            "adnl_with_http_fallback".to_string(),
+        );
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        env.insert("RPC_API_KEY".to_string(), "oracle-primary-key".to_string());
+        env.insert(
+            "RPC_FALLBACK_ENDPOINTS".to_string(),
+            "https://toncenter.example.com/api/v3,https://other.example.org/api/v2/jsonRPC"
+                .to_string(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        env.insert(
+            "ORACLE_SIGNER_HOOK_PATH".to_string(),
+            hook.to_string_lossy().to_string(),
+        );
+        let cfg = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(cfg.ton_rpc_source, TonRpcSource::AdnlWithHttpFallback);
+        assert_eq!(cfg.ton_network, TonNetwork::Mainnet);
+        assert_eq!(
+            cfg.rpc_fallback_endpoints,
+            vec![
+                "https://toncenter.example.com/api/v3".to_string(),
+                "https://other.example.org/api/v2/jsonRPC".to_string(),
+            ]
+        );
+        assert_eq!(
+            aegis_core::rpc_fallback_api_key(
+                cfg.rpc_endpoint.as_deref().unwrap(),
+                &cfg.rpc_fallback_endpoints[0],
+                cfg.rpc_api_key.as_deref(),
+            ),
+            Some("oracle-primary-key".to_string())
+        );
+        assert_eq!(
+            aegis_core::rpc_fallback_api_key(
+                cfg.rpc_endpoint.as_deref().unwrap(),
+                &cfg.rpc_fallback_endpoints[1],
+                cfg.rpc_api_key.as_deref(),
+            ),
+            None
+        );
+        let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+        let stack = build_ton_rpc_stack_from_config(&cfg, http.clone()).unwrap();
+        assert!(stack.lite_pool.is_some());
+        if let Some(pool) = &stack.lite_pool {
+            pool.close_all();
+        }
+        let _broadcaster = build_broadcaster_from_env(&cfg, http).unwrap();
+
+        // Explicit ORACLE_NETWORK_ID conflicting with TON_NETWORK fails closed.
+        let mut testnet_conflict = env.clone();
+        testnet_conflict.insert("TON_NETWORK".to_string(), "testnet".to_string());
+        testnet_conflict.insert("ORACLE_NETWORK_ID".to_string(), "-239".to_string());
+        assert!(load_oracle_relayer_config(&testnet_conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicts"));
+
+        let mut mainnet_conflict = env.clone();
+        mainnet_conflict.insert("TON_NETWORK".to_string(), "mainnet".to_string());
+        mainnet_conflict.insert("ORACLE_NETWORK_ID".to_string(), "-3".to_string());
+        assert!(load_oracle_relayer_config(&mainnet_conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicts"));
+
+        let mut testnet_ok = env;
+        testnet_ok.insert("TON_NETWORK".to_string(), "testnet".to_string());
+        testnet_ok.insert("ORACLE_NETWORK_ID".to_string(), "-3".to_string());
+        let testnet_cfg = load_oracle_relayer_config(&testnet_ok).unwrap();
+        assert_eq!(testnet_cfg.network_id, -3);
+        assert_eq!(testnet_cfg.ton_network, TonNetwork::Testnet);
+    }
+
+    #[test]
+    fn ton_network_testnet_auto_aligns_blank_oracle_network_id() {
+        let env = |pairs: &[(&str, &str)]| -> EnvMap {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        let default_cfg = load_oracle_relayer_config(&env(&[])).unwrap();
+        assert_eq!(default_cfg.network_id, -239);
+        assert_eq!(default_cfg.ton_network, TonNetwork::Mainnet);
+
+        // TON_NETWORK=testnet with blank/unset ORACLE_NETWORK_ID derives -3.
+        let auto_unset =
+            load_oracle_relayer_config(&env(&[("TON_NETWORK", "testnet")])).unwrap();
+        assert_eq!(auto_unset.network_id, -3);
+        assert_eq!(auto_unset.ton_network, TonNetwork::Testnet);
+
+        let auto_blank = load_oracle_relayer_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("ORACLE_NETWORK_ID", ""),
+        ]))
+        .unwrap();
+        assert_eq!(auto_blank.network_id, -3);
+        assert_eq!(auto_blank.ton_network, TonNetwork::Testnet);
+
+        let auto_whitespace = load_oracle_relayer_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("ORACLE_NETWORK_ID", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(auto_whitespace.network_id, -3);
+        assert_eq!(auto_whitespace.ton_network, TonNetwork::Testnet);
+
+        // Explicit ORACLE_NETWORK_ID=-239 + TON_NETWORK=testnet still fails closed.
+        let err = load_oracle_relayer_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("ORACLE_NETWORK_ID", "-239"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
     }
 }
