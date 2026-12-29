@@ -247,7 +247,7 @@ fn verify_frame_checksum(body: &[u8]) -> CoreResult<()> {
     let payload_end = body.len() - 32;
     let digest = Sha256::digest(&body[..payload_end]);
     let received = &body[payload_end..];
-    if bool::from((&digest[..]).ct_eq(received)) {
+    if bool::from(digest[..].ct_eq(received)) {
         Ok(())
     } else {
         Err(CoreError::Protocol(
@@ -923,7 +923,7 @@ mod tests {
         hs_cipher.apply_keystream(&mut params[..]);
 
         let computed_digest = Sha256::digest(&params[..]);
-        if !bool::from((&computed_digest[..]).ct_eq(&digest[..])) {
+        if !bool::from(computed_digest[..].ct_eq(&digest[..])) {
             return Err(CoreError::Protocol(
                 "mock: handshake parameter digest mismatch".into(),
             ));
@@ -1466,9 +1466,9 @@ mod tests {
                             )));
                         }
                         if list.transactions.len() != 4 + 8 + 32
-                            || &list.transactions[0..4] != &count.to_le_bytes()
-                            || &list.transactions[4..12] != &lt.to_le_bytes()
-                            || &list.transactions[12..44] != &hash
+                            || list.transactions[0..4] != count.to_le_bytes()
+                            || list.transactions[4..12] != lt.to_le_bytes()
+                            || list.transactions[12..44] != hash
                         {
                             return Err(CoreError::Protocol(format!(
                                 "transaction bytes mismatch for count {count}"

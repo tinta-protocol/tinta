@@ -126,7 +126,7 @@ impl Tb {
     }
 
     fn bit(&mut self, bit: bool) {
-        if self.bit_len % 8 == 0 {
+        if self.bit_len.is_multiple_of(8) {
             self.data.push(0);
         }
         if bit {
@@ -154,7 +154,7 @@ impl Tb {
             self.uint(0, 4);
             return;
         }
-        let bytes_needed = ((128 - amount.leading_zeros() as usize) + 7) / 8;
+        let bytes_needed = (128 - amount.leading_zeros() as usize).div_ceil(8);
         assert!(bytes_needed < 16);
         self.uint(bytes_needed as u128, 4);
         self.uint(amount, bytes_needed * 8);
@@ -164,7 +164,7 @@ impl Tb {
         let bytes_needed = if value == 0 {
             0
         } else {
-            ((128 - value.leading_zeros() as usize) + 7) / 8
+            (128 - value.leading_zeros() as usize).div_ceil(8)
         };
         self.uint(bytes_needed as u128, len_bits);
         if bytes_needed > 0 {
@@ -181,7 +181,7 @@ impl Tb {
 
     fn finish(mut self) -> (Vec<u8>, usize) {
         let bit_len = self.bit_len;
-        if bit_len % 8 != 0 {
+        if !bit_len.is_multiple_of(8) {
             let idx = bit_len / 8;
             if idx >= self.data.len() {
                 self.data.push(0);
@@ -254,7 +254,7 @@ fn encode_boc_crc(nodes: &[RawNode], roots: &[usize]) -> Vec<u8> {
         } else {
             (usize::BITS - total.leading_zeros()) as usize
         };
-        ((bits + 7) / 8).max(1)
+        bits.div_ceil(8).max(1)
     };
     let mut out = Vec::new();
     out.extend_from_slice(&0xb5ee_9c72u32.to_be_bytes());
@@ -272,7 +272,7 @@ fn encode_boc_crc(nodes: &[RawNode], roots: &[usize]) -> Vec<u8> {
         out.push(node.d2());
         if node.has_hashes {
             let skip = (node.level_mask.count_ones() as usize + 1) * 34;
-            out.extend(std::iter::repeat(0u8).take(skip));
+            out.extend(std::iter::repeat_n(0u8, skip));
         }
         out.extend_from_slice(&node.data);
         for &r in &node.refs {
@@ -332,7 +332,7 @@ fn encode_boc_from_cell_roots(roots: &[Cell]) -> Vec<u8> {
         } else {
             (usize::BITS - total.leading_zeros()) as usize
         };
-        ((bits + 7) / 8).max(1)
+        bits.div_ceil(8).max(1)
     };
     let mut out = Vec::new();
     out.extend_from_slice(&0xb5ee_9c72u32.to_be_bytes());
@@ -743,9 +743,9 @@ fn tl_bytes_boundary_roundtrips_and_skip_parity() {
                 rb.is_ok(),
                 "read_bytes/skip_bytes parity mismatch len={len} cut={cut}"
             );
-            if ra.is_ok() {
+            if let Ok(ra_bytes) = ra {
                 assert_eq!(a.position(), b.position());
-                assert_eq!(ra.unwrap(), data);
+                assert_eq!(ra_bytes, data);
             }
         }
     }
@@ -766,7 +766,7 @@ fn tl_bytes_boundary_roundtrips_and_skip_parity() {
         {
             let mut v = vec![0xfe];
             v.extend_from_slice(&[254u8, 0, 0]);
-            v.extend(std::iter::repeat(0x11).take(254));
+            v.extend(std::iter::repeat_n(0x11, 254));
             v.extend_from_slice(&[0, 1]);
             v
         },
@@ -1044,7 +1044,7 @@ fn build_valid_boc_exact_len(target: usize) -> (Vec<u8>, usize) {
                 } else {
                     (usize::BITS - body.leading_zeros()) as usize
                 };
-                let actual_ob = ((bits + 7) / 8).max(1);
+                let actual_ob = bits.div_ceil(8).max(1);
                 if actual_ob != ob {
                     continue;
                 }
@@ -1075,9 +1075,8 @@ fn build_valid_boc_exact_len(target: usize) -> (Vec<u8>, usize) {
     out.push(roots_count as u8);
     out.push(0);
     push_be_var(&mut out, body, ob);
-    for _ in 0..roots_count {
-        out.push(0); // root index 0 (duplicate roots when roots_count > 1)
-    }
+    // root index 0 (duplicate roots when roots_count > 1)
+    out.extend(std::iter::repeat_n(0u8, roots_count));
 
     let mut rng = SplitMix64::new(0x9000_0000 ^ (target as u64) ^ ((n as u64) << 16));
     for (i, &data_len) in lens.iter().enumerate() {
@@ -1401,7 +1400,7 @@ fn boc_merkle_proof_update_and_compact_depth_hash_mismatches_rejected() {
         }),
     ] {
         let bad = RawNode {
-            data: data.drain(..).collect(),
+            data: std::mem::take(&mut data),
             ..valid_mp.clone()
         };
         assert!(
@@ -2640,14 +2639,14 @@ fn build_ext_in_inline_body_msg(offset: usize, body_cell: &Cell) -> Cell {
 }
 
 fn random_cell(rng: &mut SplitMix64, bit_len: usize, refs: Vec<Cell>) -> Cell {
-    let nbytes = (bit_len + 7) / 8;
+    let nbytes = bit_len.div_ceil(8);
     let mut data = vec![0u8; nbytes];
     rng.fill(&mut data);
     Cell::new(&data, bit_len, refs).expect("valid random test cell")
 }
 
 fn assert_all_boc_refs_forward(boc: &[u8]) {
-    assert!(boc.len() >= 4 + 2 + 4 + 1);
+    assert!(boc.len() > 4 + 2 + 4);
     assert_eq!(&boc[..4], &0xb5ee_9c72u32.to_be_bytes());
     let flags = boc[4];
     assert_eq!(flags & 0xf8, 0x40, "unexpected BOC flags 0x{flags:02x}");
@@ -2691,7 +2690,7 @@ fn assert_all_boc_refs_forward(boc: &[u8]) {
         let refs_count = (d1 & 0x07) as usize;
         assert!(refs_count <= 4);
         assert_eq!(d1 & 0x18, 0, "expected ordinary cell without hashes");
-        let data_len = (d2 as usize + 1) / 2;
+        let data_len = (d2 as usize).div_ceil(2);
         pos += data_len;
         assert!(pos <= body_end, "truncated cell data");
         for _ in 0..refs_count {
@@ -2870,7 +2869,7 @@ fn tlb_transaction_semantic_mutations_and_edge_cases_rejected() {
 
     // lt == 0.
     let zero_lt = success_tx_cell(account, 0, [0x03; 32], 0);
-    let zero_lt_boc = encode_boc_from_cell_roots(&[zero_lt.clone()]);
+    let zero_lt_boc = encode_boc_from_cell_roots(std::slice::from_ref(&zero_lt));
     assert!(verify_and_parse_transaction_list(
         &zero_lt_boc,
         &expected_account,
@@ -2883,7 +2882,7 @@ fn tlb_transaction_semantic_mutations_and_edge_cases_rejected() {
     // prev_trans_lt >= lt (equal and greater).
     for prev_lt in [100u64, 101] {
         let bad = success_tx_cell(account, 100, [0x04; 32], prev_lt);
-        let boc = encode_boc_from_cell_roots(&[bad.clone()]);
+        let boc = encode_boc_from_cell_roots(std::slice::from_ref(&bad));
         assert!(verify_and_parse_transaction_list(
             &boc,
             &expected_account,
@@ -2896,7 +2895,7 @@ fn tlb_transaction_semantic_mutations_and_edge_cases_rejected() {
 
     // Wrong account_addr in chain.
     let wrong_account = success_tx_cell([0xCD; 32], 100, [0x05; 32], 90);
-    let wrong_account_boc = encode_boc_from_cell_roots(&[wrong_account.clone()]);
+    let wrong_account_boc = encode_boc_from_cell_roots(std::slice::from_ref(&wrong_account));
     assert!(verify_and_parse_transaction_list(
         &wrong_account_boc,
         &expected_account,
@@ -3324,7 +3323,7 @@ async fn mock_handshake(
     hs_cipher.apply_keystream(&mut params[..]);
 
     let computed_digest = Sha256::digest(&params[..]);
-    if !bool::from((&computed_digest[..]).ct_eq(&digest[..])) {
+    if !bool::from(computed_digest[..].ct_eq(&digest[..])) {
         return Err(CoreError::Protocol(
             "mock: handshake parameter digest mismatch".into(),
         ));
@@ -3355,7 +3354,7 @@ async fn mock_read_client_frame(
     mock_read_exact_stream(stream, &mut len_raw).await?;
     rx_cipher.apply_keystream(&mut len_raw);
     let len = u32::from_le_bytes(len_raw) as usize;
-    if len < MOCK_ADNL_MIN_PACKET_BYTES || len > MAX_ADNL_PACKET_BYTES {
+    if !(MOCK_ADNL_MIN_PACKET_BYTES..=MAX_ADNL_PACKET_BYTES).contains(&len) {
         return Err(CoreError::Protocol(format!(
             "mock: invalid client frame length {len}"
         )));
@@ -3364,7 +3363,7 @@ async fn mock_read_client_frame(
     mock_read_exact_stream(stream, &mut body).await?;
     rx_cipher.apply_keystream(&mut body);
     let digest = Sha256::digest(&body[..len - 32]);
-    if !bool::from((&digest[..]).ct_eq(&body[len - 32..])) {
+    if !bool::from(digest[..].ct_eq(&body[len - 32..])) {
         return Err(CoreError::Protocol("mock: client frame checksum mismatch".into()));
     }
     Ok(body[32..len - 32].to_vec())

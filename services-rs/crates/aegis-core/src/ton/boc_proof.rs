@@ -53,8 +53,8 @@ static CRC32C_TABLES: [[u32; 256]; 8] = build_crc32c_tables();
 pub(crate) fn crc32c_fast(data: &[u8]) -> u32 {
     let t = &CRC32C_TABLES;
     let mut crc = 0xffff_ffffu32;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
         let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
         let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         crc = t[7][(lo & 0xff) as usize]
@@ -66,7 +66,7 @@ pub(crate) fn crc32c_fast(data: &[u8]) -> u32 {
             ^ t[1][((hi >> 16) & 0xff) as usize]
             ^ t[0][((hi >> 24) & 0xff) as usize];
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         crc = t[0][((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
@@ -333,7 +333,7 @@ impl ProofCell {
                     return Err(CoreError::Protocol("truncated BOC cell hashes".to_string()));
                 }
             }
-            let data_bytesize = (d2 as usize + 1) / 2;
+            let data_bytesize = (d2 as usize).div_ceil(2);
             let padding_added = (d2 & 1) != 0;
             if padding_added && data_bytesize == 0 {
                 return Err(CoreError::Protocol(
@@ -360,7 +360,7 @@ impl ProofCell {
                 }
                 let tz = last.trailing_zeros() as usize;
                 let bit_len = (data_bytesize - 1) * 8 + (7 - tz);
-                if bit_len % 8 == 0 {
+                if bit_len.is_multiple_of(8) {
                     return Err(CoreError::Protocol(
                         "invalid padded BOC cell: non-canonical padding".to_string(),
                     ));
@@ -773,7 +773,7 @@ fn compute_cell_meta(
             "too many refs in BOC cell".to_string(),
         ));
     }
-    let expected_bytes = (entry.bit_len + 7) / 8;
+    let expected_bytes = entry.bit_len.div_ceil(8);
     if data.len() != expected_bytes {
         return Err(CoreError::Protocol(
             "cell data length does not match bit length".to_string(),
@@ -810,7 +810,7 @@ fn compute_cell_meta(
                     ));
                 }
                 let lvl = mask.level();
-                if lvl < 1 || lvl > MAX_LEVEL {
+                if !(1..=MAX_LEVEL).contains(&lvl) {
                     return Err(CoreError::Protocol(
                         "PrunedBranch level must be in 1..=3".to_string(),
                     ));
@@ -1045,7 +1045,7 @@ fn compute_cell_meta(
         if hash_count == 0 {
             hash0 = digest;
         } else {
-            let extra = extra_hashes.get_or_insert_with(|| [[0u8; 32]; 3]);
+            let extra = extra_hashes.get_or_insert([[0u8; 32]; 3]);
             let Some(slot) = extra.get_mut(hash_count - 1) else {
                 return Err(CoreError::Protocol(
                     "cell hash count overflow".to_string(),
@@ -1579,7 +1579,7 @@ pub fn shard_contains_address(shard: i64, account_hash: &[u8; 32]) -> bool {
     if s == 0 {
         return false;
     }
-    let lower = s & s.wrapping_neg();
+    let lower = s.isolate_lowest_one();
     let mask = !lower.wrapping_mul(2).wrapping_sub(1);
     let addr_prefix = u64::from_be_bytes([
         account_hash[0],
@@ -2309,7 +2309,7 @@ mod tests {
         }
 
         fn store_bit(&mut self, bit: bool) {
-            if self.bit_len % 8 == 0 {
+            if self.bit_len.is_multiple_of(8) {
                 self.data.push(0);
             }
             if bit {
@@ -2341,7 +2341,7 @@ mod tests {
                 self.store_uint(0, 4);
                 return;
             }
-            let bytes_needed = ((128 - amount.leading_zeros() as usize) + 7) / 8;
+            let bytes_needed = (128 - amount.leading_zeros() as usize).div_ceil(8);
             assert!(bytes_needed <= 15);
             self.store_uint(bytes_needed as u128, 4);
             self.store_uint(amount, bytes_needed * 8);
@@ -2351,7 +2351,7 @@ mod tests {
             let bytes_needed = if value == 0 {
                 0
             } else {
-                ((128 - value.leading_zeros() as usize) + 7) / 8
+                (128 - value.leading_zeros() as usize).div_ceil(8)
             };
             self.store_uint(bytes_needed as u128, len_bits);
             if bytes_needed > 0 {
@@ -2361,7 +2361,7 @@ mod tests {
 
         fn finish(mut self) -> (Vec<u8>, usize) {
             let bit_len = self.bit_len;
-            if bit_len % 8 != 0 {
+            if !bit_len.is_multiple_of(8) {
                 let idx = bit_len / 8;
                 if idx >= self.data.len() {
                     self.data.push(0);
@@ -2453,7 +2453,7 @@ mod tests {
             out.push(node.d2());
             if node.has_hashes {
                 let skip = (node.level_mask.count_ones() as usize + 1) * 34;
-                out.extend(std::iter::repeat(0u8).take(skip));
+                out.extend(std::iter::repeat_n(0u8, skip));
             }
             out.extend_from_slice(&node.data);
             for &r in &node.refs {
@@ -2721,7 +2721,7 @@ mod tests {
         };
         for has_crc in [false, true] {
             for has_idx in [false, true] {
-                let boc = encode_boc(&[node.clone()], &[0], has_crc, has_idx);
+                let boc = encode_boc(std::slice::from_ref(&node), &[0], has_crc, has_idx);
                 let roots = ProofCell::from_boc(&boc).unwrap();
                 assert_eq!(roots.len(), 1);
                 let cell = &roots[0];
@@ -2783,7 +2783,7 @@ mod tests {
             bit_len: 8,
             refs: Vec::new(),
         };
-        let boc = encode_boc(&[node.clone()], &[0], true, false);
+        let boc = encode_boc(std::slice::from_ref(&node), &[0], true, false);
         assert!(ProofCell::from_boc(&boc).is_ok());
 
         // CRC mismatch.
@@ -2796,7 +2796,7 @@ mod tests {
         let mut trailing = boc.clone();
         trailing.push(0);
         assert!(ProofCell::from_boc(&trailing).is_err());
-        let no_crc = encode_boc(&[node.clone()], &[0], false, false);
+        let no_crc = encode_boc(std::slice::from_ref(&node), &[0], false, false);
         assert!(ProofCell::from_boc(&no_crc).is_ok());
         let mut trailing_no_crc = no_crc.clone();
         trailing_no_crc.push(0);
@@ -3767,6 +3767,7 @@ mod tests {
         tb.store_bit(false); // other extra currencies
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_shard_state_node(
         g: &mut Graph,
         accounts_idx: usize,
@@ -4391,7 +4392,7 @@ mod tests {
         assert_eq!(slice.remaining_bits(), 0);
         assert!(slice.read_u8().is_err());
         assert!(slice.load_maybe_ref().is_err());
-        let _ = slice.skip_bits(0).unwrap();
+        slice.skip_bits(0).unwrap();
 
         // read_var_uint overflow: 8-bit length prefix saying 200 bytes.
         let mut g = Graph::new();

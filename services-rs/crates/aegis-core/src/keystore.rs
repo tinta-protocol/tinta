@@ -1626,7 +1626,7 @@ mod tests {
         assert!(err.to_string().contains("exhausted"), "{err}");
         // Other slots are independent.
         let res = reserve_leaf(&path, Some(3), None, b"sign-pass").unwrap();
-        assert_eq!(res.leaf_idx, (3u32 << 2) | 0);
+        assert_eq!(res.leaf_idx, 3u32 << 2);
     }
 
     impl SignedOutput {

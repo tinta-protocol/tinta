@@ -30,6 +30,8 @@ pub const DEFAULT_PYTH_TON_PRICE_ID: &str =
     "0x8963217838ab4cf5cadc172203c1f0b763fbaa45f346d8ee50ba994bbcac3026";
 pub const DEFAULT_PYTH_USDT_PRICE_ID: &str =
     "0x2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b";
+pub const DEFAULT_DEFILLAMA_BASE_URL: &str = "https://coins.llama.fi";
+pub const MAX_DEFILLAMA_COIN_ID_LEN: usize = 128;
 
 pub fn system_now_sec() -> u64 {
     SystemTime::now()
@@ -267,9 +269,6 @@ pub fn parse_positive_decimal_to_wad(raw: &Value, field: &str) -> CoreResult<u12
             "{field}: must be strictly positive"
         )));
     }
-    if wad > MAX_U128 {
-        return Err(CoreError::invalid(format!("{field}: exceeds uint128")));
-    }
     Ok(wad)
 }
 
@@ -359,29 +358,36 @@ fn scale_int_to_wad(value: u128, expo: i32, field: &str) -> CoreResult<u128> {
 }
 
 fn parse_timestamped_number_to_sec(raw: &Value, field: &str) -> CoreResult<u32> {
-    if let Some(n) = raw.as_u64() {
-        if n > u32::MAX as u64 {
-            return Err(CoreError::invalid(format!(
-                "{field}: timestamp out of range"
-            )));
-        }
-        return Ok(n as u32);
-    }
-    if let Some(s) = raw.as_str() {
-        let t = s.trim();
-        if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
-            let n: u128 = t
-                .parse()
-                .map_err(|_| CoreError::invalid(format!("{field}: invalid timestamp")))?;
-            if n > u32::MAX as u128 {
-                return Err(CoreError::invalid(format!(
-                    "{field}: timestamp out of range"
-                )));
+    let value = match raw {
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| CoreError::invalid(format!("{field}: invalid timestamp")))?,
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+                return Err(CoreError::invalid(format!("{field}: invalid timestamp")));
             }
-            return Ok(n as u32);
+            t.parse::<f64>()
+                .map_err(|_| CoreError::invalid(format!("{field}: invalid timestamp")))?
         }
+        _ => return Err(CoreError::invalid(format!("{field}: invalid timestamp"))),
+    };
+    if !value.is_finite() || value <= 0.0 {
+        return Err(CoreError::invalid(format!(
+            "{field}: timestamp must be positive and finite"
+        )));
     }
-    Err(CoreError::invalid(format!("{field}: invalid timestamp")))
+    let secs = if value >= 1_000_000_000_000.0 {
+        value / 1000.0
+    } else {
+        value
+    };
+    if secs > u32::MAX as f64 {
+        return Err(CoreError::invalid(format!(
+            "{field}: timestamp out of range"
+        )));
+    }
+    Ok(secs.trunc() as u32)
 }
 
 fn extract_optional_timestamp_sec(
@@ -498,7 +504,7 @@ fn finalize_quote(
     opts: &AdapterOptions,
 ) -> CoreResult<PriceQuote> {
     opts.validate()?;
-    if price_wad == 0 || price_wad > MAX_U128 {
+    if price_wad == 0 {
         return Err(CoreError::invalid(format!(
             "{source_id}: price must be a positive uint128"
         )));
@@ -534,13 +540,13 @@ async fn fetch_json_inner(
     } else {
         MAX_RESPONSE_BYTES_HARD_CAP
     };
-    let max_bytes = max_bytes_override.unwrap_or_else(|| {
+    let max_bytes = max_bytes_override.unwrap_or(
         if dedust_pools_catalog && opts.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES {
             DEDUST_POOLS_MAX_RESPONSE_BYTES
         } else {
             opts.max_response_bytes
-        }
-    });
+        },
+    );
     if max_bytes == 0 || max_bytes > hard_cap {
         return Err(CoreError::Config(format!(
             "maxResponseBytes must be in 1..={hard_cap}"
@@ -1603,6 +1609,115 @@ impl PriceSourceAdapter for TonstakersAdapter {
 }
 
 // ============================================================================
+// DefiLlama current coins price
+// ============================================================================
+
+/// Validates a DefiLlama coin id (`chain:address` / `coingecko:slug` style):
+/// non-empty, at most 128 bytes, restricted to `[A-Za-z0-9:._-]`.
+pub fn validate_defillama_coin_id(raw: &str) -> CoreResult<String> {
+    if raw.is_empty()
+        || raw.len() > MAX_DEFILLAMA_COIN_ID_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+    {
+        return Err(CoreError::Config(format!(
+            "Invalid DefiLlama coinId (expected 1..={MAX_DEFILLAMA_COIN_ID_LEN} chars in [A-Za-z0-9:._-])"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_defillama_confidence(raw: &Value, field: &str) -> CoreResult<()> {
+    let confidence = match raw {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| CoreError::invalid(format!("{field}: invalid confidence")))?;
+    if !confidence.is_finite() || confidence < 0.0 {
+        return Err(CoreError::invalid(format!(
+            "{field}: confidence must be finite and non-negative"
+        )));
+    }
+    if confidence < 0.5 {
+        return Err(CoreError::invalid(format!(
+            "{field}: confidence {confidence} below minimum 0.5"
+        )));
+    }
+    Ok(())
+}
+
+pub struct DefiLlamaAdapter {
+    http: Arc<dyn HttpTransport>,
+    opts: AdapterOptions,
+    coin_id: String,
+    base_url: String,
+}
+
+impl DefiLlamaAdapter {
+    pub fn new(
+        http: Arc<dyn HttpTransport>,
+        opts: AdapterOptions,
+        coin_id: &str,
+        base_url: Option<&str>,
+    ) -> CoreResult<Self> {
+        opts.validate()?;
+        let coin_id = validate_defillama_coin_id(coin_id)?;
+        let base_url = validate_base_url(
+            base_url.unwrap_or(DEFAULT_DEFILLAMA_BASE_URL),
+            "DEFILLAMA_BASE_URL",
+        )?;
+        Ok(Self {
+            http,
+            opts,
+            coin_id,
+            base_url,
+        })
+    }
+}
+
+#[async_trait]
+impl PriceSourceAdapter for DefiLlamaAdapter {
+    fn source_id(&self) -> &str {
+        &self.opts.source_id
+    }
+
+    async fn fetch_quote(&self) -> CoreResult<PriceQuote> {
+        let source_id = self.opts.source_id.clone();
+        let encoded = utf8_percent_encode(&self.coin_id, NON_ALPHANUMERIC);
+        let url = format!("{}/prices/current/{}", self.base_url, encoded);
+        let json = fetch_json(&self.http, &url, &self.opts, Vec::new(), None).await?;
+        let obj = is_record(&json)
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: malformed response")))?;
+        let coins = obj
+            .get("coins")
+            .and_then(is_record)
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing coins object")))?;
+        let coin = coins
+            .get(&self.coin_id)
+            .and_then(is_record)
+            .ok_or_else(|| {
+                CoreError::invalid(format!("{source_id}: missing coin {}", self.coin_id))
+            })?;
+        let price_raw = coin
+            .get("price")
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing price")))?;
+        let price_wad =
+            parse_positive_decimal_to_wad(price_raw, &format!("{source_id}.price"))?;
+        let ts_raw = coin
+            .get("timestamp")
+            .ok_or_else(|| CoreError::invalid(format!("{source_id}: missing timestamp")))?;
+        let sample_ts =
+            parse_timestamped_number_to_sec(ts_raw, &format!("{source_id}.timestamp"))?;
+        if let Some(confidence) = coin.get("confidence") {
+            parse_defillama_confidence(confidence, &format!("{source_id}.confidence"))?;
+        }
+        finalize_quote(&source_id, price_wad, 0, sample_ts, &self.opts)
+    }
+}
+
+// ============================================================================
 // Kraken public ticker
 // ============================================================================
 
@@ -1932,7 +2047,7 @@ impl PriceSourceAdapter for ProductPriceAdapter {
         let a = a?;
         let b = b?;
         let price_wad = mul_div_floor_u128(a.price_wad, b.price_wad, WAD)?;
-        if price_wad == 0 || price_wad > MAX_U128 {
+        if price_wad == 0 {
             return Err(CoreError::invalid(format!(
                 "{}: product price out of range",
                 self.source_id
@@ -3313,4 +3428,194 @@ mod tests {
         assert!(err.to_string().contains("fragment"));
     }
 
+    #[test]
+    fn timestamped_number_parser_accepts_float_seconds_and_milliseconds() {
+        assert_eq!(
+            parse_timestamped_number_to_sec(
+                &Value::Number(serde_json::Number::from_f64(1798580027.0).unwrap()),
+                "ts"
+            )
+            .unwrap(),
+            1_798_580_027
+        );
+        assert_eq!(
+            parse_timestamped_number_to_sec(&serde_json::json!(1798580027), "ts").unwrap(),
+            1_798_580_027
+        );
+        assert_eq!(
+            parse_timestamped_number_to_sec(&serde_json::json!(1798580027000u64), "ts").unwrap(),
+            1_798_580_027
+        );
+        assert_eq!(
+            parse_timestamped_number_to_sec(
+                &Value::Number(serde_json::Number::from_f64(1798580027000.0).unwrap()),
+                "ts"
+            )
+            .unwrap(),
+            1_798_580_027
+        );
+        assert_eq!(
+            parse_timestamped_number_to_sec(
+                &Value::Number(serde_json::Number::from_f64(1798580027.9).unwrap()),
+                "ts"
+            )
+            .unwrap(),
+            1_798_580_027
+        );
+        assert_eq!(
+            parse_timestamped_number_to_sec(&Value::String("1700000000".to_string()), "ts")
+                .unwrap(),
+            1_700_000_000
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(-1.5),
+            serde_json::json!(4_294_967_296u64),
+            serde_json::json!(4_294_967_295_999u64),
+            Value::String("0".to_string()),
+            Value::String("-5".to_string()),
+            Value::String("NaN".to_string()),
+            Value::String("Infinity".to_string()),
+            Value::String("1e30".to_string()),
+            Value::String("".to_string()),
+            Value::Null,
+        ] {
+            assert!(
+                parse_timestamped_number_to_sec(&bad, "ts").is_err(),
+                "expected reject for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn defillama_adapter_parses_price_timestamp_and_confidence() {
+        let http = Arc::new(MockHttp::default());
+        let coin_id = "ton:EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+        http.push_json(
+            200,
+            serde_json::json!({
+                "coins": {
+                    coin_id: {
+                        "price": 2.5,
+                        "timestamp": 1798580027.0,
+                        "confidence": 0.99
+                    }
+                }
+            }),
+        );
+        let adapter = DefiLlamaAdapter::new(
+            http.clone(),
+            opts("defillama-ton-usd", 1_798_580_037),
+            coin_id,
+            None,
+        )
+        .unwrap();
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 2_500_000_000_000_000_000);
+        assert_eq!(q.sample_ts, 1_798_580_027);
+        assert_eq!(q.sigma_wad, 0);
+        let req = http.last_request();
+        assert!(req.url.starts_with("https://coins.llama.fi/prices/current/"));
+        assert!(req.url.contains("ton%3AEQ"));
+        assert!(!req.url.contains("ton:EQ"));
+
+        // Missing confidence is allowed; confidence at the 0.5 floor is allowed.
+        http.push_json(
+            200,
+            serde_json::json!({
+                "coins": { coin_id: { "price": "2.25", "timestamp": 1798580027u64, "confidence": 0.5 } }
+            }),
+        );
+        let q = adapter.fetch_quote().await.unwrap();
+        assert_eq!(q.price_wad, 2_250_000_000_000_000_000);
+
+        // Low, negative, non-finite or malformed confidence is rejected.
+        for confidence in [serde_json::json!(0.49), serde_json::json!(-0.1), serde_json::json!("NaN"), serde_json::json!("oops"), serde_json::json!(null)] {
+            http.push_json(
+                200,
+                serde_json::json!({
+                    "coins": { coin_id: { "price": 2.5, "timestamp": 1798580027u64, "confidence": confidence } }
+                }),
+            );
+            assert!(adapter.fetch_quote().await.is_err());
+        }
+
+        // Missing coin entry / price / timestamp and malformed timestamps are rejected.
+        for body in [
+            serde_json::json!({"coins": {}}),
+            serde_json::json!({"coins": {coin_id: {"timestamp": 1798580027u64}}}),
+            serde_json::json!({"coins": {coin_id: {"price": 2.5}}}),
+            serde_json::json!({"coins": {coin_id: {"price": 0, "timestamp": 1798580027u64}}}),
+            serde_json::json!({"coins": {coin_id: {"price": 2.5, "timestamp": 0}}}),
+            serde_json::json!({"coins": {coin_id: {"price": 2.5, "timestamp": 99999999999999999u64}}}),
+            serde_json::json!({}),
+        ] {
+            http.push_json(200, body);
+            assert!(adapter.fetch_quote().await.is_err());
+        }
+    }
+
+    #[test]
+    fn defillama_adapter_validates_coin_id_and_base_url() {
+        let http = Arc::new(MockHttp::default());
+        for bad in [
+            "",
+            " ",
+            "ton:has space",
+            "ton/Bad",
+            "ton:evil?x=1",
+            "ton:evil#frag",
+            &"a".repeat(MAX_DEFILLAMA_COIN_ID_LEN + 1),
+        ] {
+            assert!(
+                DefiLlamaAdapter::new(http.clone(), opts("llama", 1_700_000_010), bad, None)
+                    .is_err(),
+                "expected reject for {bad:?}"
+            );
+        }
+        assert!(
+            DefiLlamaAdapter::new(
+                http.clone(),
+                opts("llama", 1_700_000_010),
+                "ton:EQAAA",
+                Some("http://coins.llama.fi"),
+            )
+            .is_err()
+        );
+        assert!(
+            DefiLlamaAdapter::new(
+                http,
+                opts("llama", 1_700_000_010),
+                "ton:EQAAA",
+                Some("https://coins.llama.fi?x=1"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn kraken_accepts_tonusd_and_coinbase_accepts_ton_usd() {
+        let http = Arc::new(MockHttp::default());
+        let kraken = KrakenAdapter::new(
+            http.clone(),
+            opts("kraken-ton-usd", 1_700_000_010),
+            "TONUSD",
+            None,
+        )
+        .unwrap();
+        assert_eq!(kraken.source_id(), "kraken-ton-usd");
+        let coinbase = CoinbaseAdapter::new(
+            http.clone(),
+            opts("coinbase-ton-usd", 1_700_000_010),
+            "TON-USD",
+            None,
+        )
+        .unwrap();
+        assert_eq!(coinbase.source_id(), "coinbase-ton-usd");
+        assert_eq!(
+            normalize_coinbase_product_id("ton-usd").unwrap(),
+            "TON-USD"
+        );
+    }
 }

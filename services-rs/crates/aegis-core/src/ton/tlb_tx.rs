@@ -434,7 +434,7 @@ fn encode_leaf_body_boc(data: &[u8], bit_len: usize) -> Vec<u8> {
     };
     let total_cell_size = 2 + data.len();
     let size_bytes = 1usize;
-    let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+    let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
     let mut out = Vec::with_capacity(total_cell_size + 16);
     out.extend_from_slice(&0xb5ee_9c72u32.to_be_bytes());
     out.push((1u8 << 6) | (size_bytes as u8 & 0x07));
@@ -461,12 +461,12 @@ fn encode_body_boc(cells: &[BocCellData<'_>]) -> Vec<u8> {
             (usize::BITS - v.leading_zeros()) as usize
         }
     };
-    let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+    let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
     let mut total_cell_size = 0usize;
     for c in cells {
         total_cell_size += 2 + c.data.len() + c.refs.len() * size_bytes;
     }
-    let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+    let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
     let mut out = Vec::with_capacity(total_cell_size + 64);
     out.extend_from_slice(&0xb5ee_9c72u32.to_be_bytes());
     out.push((1u8 << 6) | (size_bytes as u8 & 0x07)); // CRC32C on, no idx/cache
@@ -582,7 +582,7 @@ fn extract_inline_body_data(cell: &ProofCell, bit_pos: usize, rem_bits: usize) -
         return Vec::new();
     }
     let data = cell.data();
-    let out_len = (rem_bits + 7) / 8;
+    let out_len = rem_bits.div_ceil(8);
     let mut out = vec![0u8; out_len];
     let start_byte = bit_pos >> 3;
     let bit_off = bit_pos & 7;
@@ -1003,7 +1003,7 @@ fn parse_compute_phase(s: &mut TlbSlice<'_>) -> CoreResult<ParsedTlbComputePhase
         // tr_compute_phase_skipped$0 reason:ComputeSkipReason
         let reason = s.read_uint(2)?;
         match reason {
-            0 | 1 | 2 => {} // cskip_no_state$00, cskip_bad_state$01, cskip_no_gas$10
+            0..=2 => {} // cskip_no_state$00, cskip_bad_state$01, cskip_no_gas$10
             3 => {
                 // cskip_suspended$110: third bit must be 0
                 let third = s.read_uint(1)?;
@@ -1476,16 +1476,16 @@ mod tests {
                 (usize::BITS - v.leading_zeros()) as usize
             }
         };
-        let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+        let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
         let mut total_cell_size = 0usize;
         for node in &nodes {
             total_cell_size += 2 + node.data.len() + node.refs.len() * size_bytes;
         }
-        let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+        let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
 
         let mut out = Vec::new();
         out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
-        out.push(0x00 | (size_bytes as u8 & 0x07)); // no idx, no crc, no cache
+        out.push(size_bytes as u8 & 0x07); // no idx, no crc, no cache
         out.push(offset_bytes as u8);
         write_be_var(&mut out, cells_num, size_bytes);
         write_be_var(&mut out, roots.len(), size_bytes);
@@ -1751,6 +1751,7 @@ mod tests {
         b.build().unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_transaction_cell(
         account: &[u8; 32],
         lt: u64,
@@ -2529,7 +2530,7 @@ mod tests {
             &descr,
         );
         assert!(parse_transaction_cell(&bad_tx_cell).is_err());
-        let bad_tx_boc = boc_from_roots(&[bad_tx_cell.clone()]);
+        let bad_tx_boc = boc_from_roots(std::slice::from_ref(&bad_tx_cell));
         assert!(verify_and_parse_transaction_list(
             &bad_tx_boc,
             &expected_account,
@@ -2929,13 +2930,18 @@ mod tests {
 
         // Root cell trailing bit / ref.
         assert!(parse_transaction_cell(&clone_cell_with_extra(&tx, &[true], &[])).is_err());
-        assert!(parse_transaction_cell(&clone_cell_with_extra(&tx, &[], &[ext.clone()])).is_err());
+        assert!(parse_transaction_cell(&clone_cell_with_extra(
+            &tx,
+            &[],
+            std::slice::from_ref(&ext)
+        ))
+        .is_err());
 
         // r1 cell trailing bit / ref.
         let r1 = tx.refs()[0].clone();
         let r1_bits = clone_cell_with_extra(&r1, &[true], &[]);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 0, &r1_bits)).is_err());
-        let r1_ref = clone_cell_with_extra(&r1, &[], &[ext.clone()]);
+        let r1_ref = clone_cell_with_extra(&r1, &[], std::slice::from_ref(&ext));
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 0, &r1_ref)).is_err());
 
         // Description cell refs: [compute_detail, action].
@@ -2947,7 +2953,7 @@ mod tests {
         let detail_bits = clone_cell_with_extra(&detail, &[true], &[]);
         let desc_bad = replace_cell_ref(&desc_cell, 0, &detail_bits);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_bad)).is_err());
-        let detail_ref = clone_cell_with_extra(&detail, &[], &[ext.clone()]);
+        let detail_ref = clone_cell_with_extra(&detail, &[], std::slice::from_ref(&ext));
         let desc_bad = replace_cell_ref(&desc_cell, 0, &detail_ref);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_bad)).is_err());
 
@@ -2955,14 +2961,14 @@ mod tests {
         let action_bits = clone_cell_with_extra(&action, &[true], &[]);
         let desc_bad = replace_cell_ref(&desc_cell, 1, &action_bits);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_bad)).is_err());
-        let action_ref = clone_cell_with_extra(&action, &[], &[ext.clone()]);
+        let action_ref = clone_cell_with_extra(&action, &[], std::slice::from_ref(&ext));
         let desc_bad = replace_cell_ref(&desc_cell, 1, &action_ref);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_bad)).is_err());
 
         // trans_ord description trailing bit / ref.
         let desc_bits = clone_cell_with_extra(&desc_cell, &[true], &[]);
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_bits)).is_err());
-        let desc_ref = clone_cell_with_extra(&desc_cell, &[], &[ext.clone()]);
+        let desc_ref = clone_cell_with_extra(&desc_cell, &[], std::slice::from_ref(&ext));
         assert!(parse_transaction_cell(&replace_cell_ref(&tx, 2, &desc_ref)).is_err());
 
         // out_msgs leaf trailing bit / ref.
@@ -2983,7 +2989,7 @@ mod tests {
             &descr,
         );
         assert!(parse_transaction_cell(&tx_leaf_bits).is_err());
-        let leaf_ref = clone_cell_with_extra(&leaf, &[], &[ext.clone()]);
+        let leaf_ref = clone_cell_with_extra(&leaf, &[], std::slice::from_ref(&ext));
         let tx_leaf_ref = build_transaction_cell(
             &account,
             100,
@@ -3157,7 +3163,7 @@ mod tests {
 
         // expected_start_lt == 0 rejected.
         let tx = success_tx_cell(100, [0x01; 32], 90);
-        let boc = boc_from_roots(&[tx.clone()]);
+        let boc = boc_from_roots(std::slice::from_ref(&tx));
         assert!(verify_and_parse_transaction_list(
             &boc,
             &expected_account,
@@ -3169,7 +3175,7 @@ mod tests {
 
         // Last root with prev_trans_lt >= lt rejected (single root case).
         let bad_single = success_tx_cell(100, [0x01; 32], 100);
-        let boc = boc_from_roots(&[bad_single.clone()]);
+        let boc = boc_from_roots(std::slice::from_ref(&bad_single));
         assert!(verify_and_parse_transaction_list(
             &boc,
             &expected_account,
@@ -3236,7 +3242,7 @@ mod tests {
             let d2 = boc[pos + 1];
             pos += 2;
             let refs_count = (d1 & 0x07) as usize;
-            let data_len = (d2 as usize + 1) / 2;
+            let data_len = (d2 as usize).div_ceil(2);
             pos += data_len;
             for _ in 0..refs_count {
                 let child_idx = read_be(pos, size_bytes);
@@ -3467,7 +3473,7 @@ mod tests {
     fn verify_tx_list_rejects_non_basechain_expected_account() {
         let account = [0xAB; 32];
         let tx = success_tx_cell(100, [0x01; 32], 90);
-        let boc = boc_from_roots(&[tx.clone()]);
+        let boc = boc_from_roots(std::slice::from_ref(&tx));
         for bad_workchain in [-1i8, 1, 2, i8::MIN, i8::MAX] {
             let expected = TonAddress::new(bad_workchain, account);
             let err = verify_and_parse_transaction_list(

@@ -105,21 +105,14 @@ fn bigint_median(values: &[u128]) -> CoreResult<u128> {
 }
 
 fn abs_diff(a: u128, b: u128) -> u128 {
-    if a >= b {
-        a - b
-    } else {
-        b - a
-    }
+    a.abs_diff(b)
 }
 
 fn scale_outlier_k(k: u128, scale: u128) -> u128 {
-    match U256::from_u128(k)
+    U256::from_u128(k)
         .checked_mul(U256::from_u128(scale))
         .and_then(|v| v.to_u128().map_err(|_| CoreError::overflow("k")))
-    {
-        Ok(v) => v,
-        Err(_) => u128::MAX,
-    }
+        .unwrap_or(u128::MAX)
 }
 
 pub fn aggregate_feed(

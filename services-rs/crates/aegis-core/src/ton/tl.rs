@@ -885,7 +885,7 @@ mod tests {
         w.write_u64(0x0102_0304_0506_0708);
         w.write_i64(-123_456_789_012);
         w.write_int256([0xab; 32]);
-        w.write_int256(&[0xcd; 32]);
+        w.write_int256([0xcd; 32]);
         w.write_bool(true);
         w.write_bool(false);
         w.write_string("hello").unwrap();
@@ -912,7 +912,7 @@ mod tests {
         let mut w1 = TlWriter::new();
         w1.write_int256([7u8; 32]);
         let mut w2 = TlWriter::new();
-        w2.write_int256(&[7u8; 32]);
+        w2.write_int256([7u8; 32]);
         assert_eq!(w1.into_bytes(), w2.into_bytes());
     }
 
@@ -963,7 +963,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.push(0xfe);
         bytes.extend_from_slice(&[254u8, 0, 0]);
-        bytes.extend(std::iter::repeat(0x11).take(254));
+        bytes.extend(std::iter::repeat_n(0x11, 254));
         bytes.push(0);
         bytes.push(1);
         let mut r = TlReader::new(&bytes);
@@ -981,8 +981,8 @@ mod tests {
     fn bytes_rejects_noncanonical_fe_short_length() {
         for len in [0u8, 1, 253] {
             let mut bytes = vec![0xfe, len, 0, 0];
-            bytes.extend(std::iter::repeat(0xaa).take(usize::from(len)));
-            bytes.extend(std::iter::repeat(0).take(4));
+            bytes.extend(std::iter::repeat_n(0xaa, usize::from(len)));
+            bytes.extend(std::iter::repeat_n(0, 4));
             let mut r = TlReader::new(&bytes);
             let err = r.read_bytes().unwrap_err();
             assert!(matches!(err, CoreError::Protocol(_)), "len {len}");
@@ -999,7 +999,7 @@ mod tests {
         // Claimed length exceeds MAX_TL_BYTES; must fail before allocation.
         let oversized = MAX_TL_BYTES + 1;
         let l = oversized as u32;
-        bytes.truncate(0);
+        bytes.clear();
         bytes.push(0xfe);
         bytes.push((l & 0xff) as u8);
         bytes.push(((l >> 8) & 0xff) as u8);
@@ -1396,7 +1396,7 @@ mod tests {
         // Non-zero long-form padding.
         let mut bytes = vec![0xfe];
         bytes.extend_from_slice(&[254u8, 0, 0]);
-        bytes.extend(std::iter::repeat(0x11).take(254));
+        bytes.extend(std::iter::repeat_n(0x11, 254));
         bytes.extend_from_slice(&[0, 1]);
         let mut r = TlReader::new(&bytes);
         assert!(matches!(r.skip_bytes(), Err(CoreError::Protocol(_))));

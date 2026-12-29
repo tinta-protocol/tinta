@@ -2711,8 +2711,10 @@ mod tests {
         };
         let from_ep = GlobalConfig::from_endpoints(vec![endpoint, endpoint_alias]);
         assert_eq!(from_ep.liteservers.len(), 1);
-        let mut single_cfg = LiteClientPoolConfig::default();
-        single_cfg.mc_info_quorum = 1;
+        let single_cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let second_endpoint = LiteServerEndpoint {
             ip: Ipv4Addr::LOCALHOST,
             port: 29949,
@@ -3043,13 +3045,17 @@ mod tests {
             pubkey: valid_pubkey_bytes(),
         };
         let cfg = GlobalConfig::from_endpoints(vec![endpoint.clone()]);
-        let mut bad_pool_cfg = LiteClientPoolConfig::default();
-        bad_pool_cfg.max_active_connections = 0;
+        let bad_pool_cfg = LiteClientPoolConfig {
+            max_active_connections: 0,
+            ..Default::default()
+        };
         assert!(LiteClientPool::new(cfg.clone(), bad_pool_cfg).is_err());
         // Default mc_info_quorum = 2 requires at least 2 distinct pubkeys.
         assert!(LiteClientPool::new(cfg.clone(), LiteClientPoolConfig::default()).is_err());
-        let mut single_cfg = LiteClientPoolConfig::default();
-        single_cfg.mc_info_quorum = 1;
+        let single_cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         assert!(LiteClientPool::new(cfg.clone(), single_cfg).is_ok());
         assert!(LiteClientPool::new(
             GlobalConfig {
@@ -3140,7 +3146,7 @@ mod tests {
         TxList(TransactionListRaw),
         SendMsgStatus(i32),
         SendMsgError { code: i32, message: String },
-        RunMethod(tl::RunMethodResultRaw),
+        RunMethod(Box<tl::RunMethodResultRaw>),
         RunMethodError { code: i32, message: String },
         Stall,
     }
@@ -3282,7 +3288,7 @@ mod tests {
         hs_cipher.apply_keystream(&mut params[..]);
 
         let computed_digest = Sha256::digest(&params[..]);
-        if !bool::from((&computed_digest[..]).ct_eq(&digest[..])) {
+        if !bool::from(computed_digest[..].ct_eq(&digest[..])) {
             return Err(CoreError::Protocol(
                 "mock: handshake parameter digest mismatch".into(),
             ));
@@ -3523,7 +3529,7 @@ mod tests {
             read_exact_stream(&stream, &mut body).await?;
             rx_cipher.apply_keystream(&mut body);
             let digest = Sha256::digest(&body[..len - 32]);
-            if !bool::from((&digest[..]).ct_eq(&body[len - 32..])) {
+            if !bool::from(digest[..].ct_eq(&body[len - 32..])) {
                 return Err(CoreError::Protocol("mock: frame checksum mismatch".into()));
             }
             let payload = &body[32..len - 32];
@@ -3592,19 +3598,14 @@ mod tests {
         let base = Arc::new(base);
         let accept_stats = Arc::clone(&stats);
         let task = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        accept_stats.connections.fetch_add(1, Ordering::SeqCst);
-                        let behavior = behavior.clone();
-                        let base = Arc::clone(&base);
-                        let stats = Arc::clone(&accept_stats);
-                        tokio::spawn(async move {
-                            let _ = mock_connection(stream, &seed, &behavior, &base, &stats).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                accept_stats.connections.fetch_add(1, Ordering::SeqCst);
+                let behavior = behavior.clone();
+                let base = Arc::clone(&base);
+                let stats = Arc::clone(&accept_stats);
+                tokio::spawn(async move {
+                    let _ = mock_connection(stream, &seed, &behavior, &base, &stats).await;
+                });
             }
         });
         (endpoint, stats, task)
@@ -3619,11 +3620,8 @@ mod tests {
             pubkey: mock_server_public_key(&seed),
         };
         let task = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => drop(stream),
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
             }
         });
         (endpoint, task)
@@ -3647,7 +3645,7 @@ mod tests {
         }
 
         fn store_bit(&mut self, bit: bool) {
-            if self.bit_len % 8 == 0 {
+            if self.bit_len.is_multiple_of(8) {
                 self.data.push(0);
             }
             if bit {
@@ -3665,7 +3663,7 @@ mod tests {
 
         fn finish(mut self) -> (Vec<u8>, usize) {
             let bit_len = self.bit_len;
-            if bit_len % 8 != 0 {
+            if !bit_len.is_multiple_of(8) {
                 let idx = bit_len / 8;
                 if idx >= self.data.len() {
                     self.data.push(0);
@@ -3961,16 +3959,16 @@ mod tests {
                 (usize::BITS - v.leading_zeros()) as usize
             }
         };
-        let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+        let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
         let mut total_cell_size = 0usize;
         for node in &nodes {
             total_cell_size += 2 + node.data.len() + node.refs.len() * size_bytes;
         }
-        let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+        let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
 
         let mut out = Vec::new();
         out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
-        out.push(0x00 | (size_bytes as u8 & 0x07));
+        out.push(size_bytes as u8 & 0x07);
         out.push(offset_bytes as u8);
         write_be_var(&mut out, cells_num, size_bytes);
         write_be_var(&mut out, roots.len(), size_bytes);
@@ -4448,8 +4446,10 @@ mod tests {
             spawn_lite_mock([0x82; 32], MockBehavior::Honest, base.clone()).await;
         let (ep2, st2, task2) =
             spawn_lite_mock([0x83; 32], MockBehavior::Honest, base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.max_active_connections = 2;
+        let cfg = LiteClientPoolConfig {
+            max_active_connections: 2,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![ep0, ep1, ep2]),
             cfg,
@@ -4546,9 +4546,11 @@ mod tests {
         };
         let (ep, stats, task) =
             spawn_lite_mock([0xA1; 32], MockBehavior::Honest, base.clone()).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_cache_ttl_ms = 5_000;
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_cache_ttl_ms: 5_000,
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![ep.clone()]),
             cfg,
@@ -4569,9 +4571,11 @@ mod tests {
         pool.close_all();
 
         // TTL expiry forces a refresh.
-        let mut ttl_cfg = LiteClientPoolConfig::default();
-        ttl_cfg.mc_info_cache_ttl_ms = 50;
-        ttl_cfg.mc_info_quorum = 1;
+        let ttl_cfg = LiteClientPoolConfig {
+            mc_info_cache_ttl_ms: 50,
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let ttl_pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![ep.clone()]),
             ttl_cfg,
@@ -4599,8 +4603,10 @@ mod tests {
             spawn_lite_mock([0xA3; 32], MockBehavior::Honest, base.clone()).await;
         let (honest2_ep, honest2_stats, honest2_task) =
             spawn_lite_mock([0xA4; 32], MockBehavior::Honest, base).await;
-        let mut byz_cfg = LiteClientPoolConfig::default();
-        byz_cfg.mc_info_cache_ttl_ms = 5_000;
+        let byz_cfg = LiteClientPoolConfig {
+            mc_info_cache_ttl_ms: 5_000,
+            ..Default::default()
+        };
         let byz_pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![byz_ep, honest_ep, honest2_ep]),
             byz_cfg,
@@ -4633,8 +4639,10 @@ mod tests {
         };
         let (ep, stats, task) =
             spawn_lite_mock([0xB1; 32], MockBehavior::Honest, base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![ep]),
             cfg,
@@ -4726,8 +4734,10 @@ mod tests {
         };
         let (forged_ep, forged_stats, forged_task) =
             spawn_lite_mock([0xC1; 32], MockBehavior::Honest, forged_base.clone()).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![forged_ep]),
             cfg,
@@ -4944,9 +4954,11 @@ mod tests {
             },
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
-        cfg.mc_info_cache_ttl_ms = 0;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            mc_info_cache_ttl_ms: 0,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![honest_ep]),
             cfg,
@@ -5022,8 +5034,10 @@ mod tests {
             },
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let wrong_pin = ZeroStateIdExt {
             workchain: -1,
             root_hash: [0xAA; 32],
@@ -5104,8 +5118,10 @@ mod tests {
         };
         let (ep, st, task) =
             spawn_lite_mock([0xCB; 32], MockBehavior::Honest, mismatch_base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(GlobalConfig::from_endpoints(vec![ep]), cfg).unwrap();
         assert!(pool
             .get_account_state(&mc_info.last, &account)
@@ -5265,8 +5281,10 @@ mod tests {
             base,
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool =
             LiteClientPool::new(GlobalConfig::from_endpoints(vec![zero_ep]), cfg).unwrap();
         let result = pool.get_transactions(&account, 1, 7, [0x22; 32]).await;
@@ -5292,10 +5310,12 @@ mod tests {
             port,
             pubkey: mock_server_public_key(&[0xE1; 32]),
         };
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
-        cfg.connect_timeout_ms = 5_000;
-        cfg.handshake_timeout_ms = 5_000;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            connect_timeout_ms: 5_000,
+            handshake_timeout_ms: 5_000,
+            ..Default::default()
+        };
         let pool = Arc::new(
             LiteClientPool::new(GlobalConfig::from_endpoints(vec![endpoint]), cfg).unwrap(),
         );
@@ -5341,8 +5361,10 @@ mod tests {
             spawn_lite_mock([0xE2; 32], MockBehavior::Honest, base.clone()).await;
         let (ep1, _st1, task1) =
             spawn_lite_mock([0xE3; 32], MockBehavior::Honest, base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.max_active_connections = 1;
+        let cfg = LiteClientPoolConfig {
+            max_active_connections: 1,
+            ..Default::default()
+        };
         let pool = Arc::new(
             LiteClientPool::new(
                 GlobalConfig::from_endpoints(vec![ep0, ep1]),
@@ -5382,9 +5404,11 @@ mod tests {
         };
         let (ep, _st, task) =
             spawn_lite_mock([0xE4; 32], MockBehavior::Stall, base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
-        cfg.query_timeout_ms = 100;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            query_timeout_ms: 100,
+            ..Default::default()
+        };
         let pool =
             LiteClientPool::new(GlobalConfig::from_endpoints(vec![ep]), cfg).unwrap();
         let conn = pool.ensure_connection(0).await.unwrap();
@@ -5528,8 +5552,10 @@ mod tests {
             base,
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let err_pool = LiteClientPool::new(GlobalConfig::from_endpoints(vec![ep_err]), cfg).unwrap();
         let err = err_pool.send_message(&valid_boc).await.unwrap_err();
         assert!(err.to_string().contains("cannot apply external message"));
@@ -5575,21 +5601,23 @@ mod tests {
         };
         let (good_ep, good_st, good_task) = spawn_lite_mock(
             [0xA1; 32],
-            MockBehavior::RunMethod(good_result.clone()),
+            MockBehavior::RunMethod(Box::new(good_result.clone())),
             base.clone(),
         )
         .await;
         let (missing_res_ep, missing_res_st, missing_res_task) = spawn_lite_mock(
             [0xA2; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 result: None,
                 ..good_result.clone()
-            }),
+            })),
             base.clone(),
         )
         .await;
-        let mut single_vote_cfg = LiteClientPoolConfig::default();
-        single_vote_cfg.smc_method_quorum = Some(1);
+        let single_vote_cfg = LiteClientPoolConfig {
+            smc_method_quorum: Some(1),
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![missing_res_ep, good_ep]),
             single_vote_cfg.clone(),
@@ -5615,16 +5643,16 @@ mod tests {
         // Corrupt result stack on exit_code=0 -> Byzantine ban + failover.
         let (corrupt_ep, corrupt_st, corrupt_task) = spawn_lite_mock(
             [0xA3; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 result: Some(vec![0xde, 0xad, 0xbe, 0xef]),
                 ..good_result.clone()
-            }),
+            })),
             base.clone(),
         )
         .await;
         let (good_ep2, good_st2, good_task2) = spawn_lite_mock(
             [0xA4; 32],
-            MockBehavior::RunMethod(good_result.clone()),
+            MockBehavior::RunMethod(Box::new(good_result.clone())),
             base.clone(),
         )
         .await;
@@ -5653,15 +5681,17 @@ mod tests {
         forged_id.seqno += 1;
         let (forged_ep, _forged_st, forged_task) = spawn_lite_mock(
             [0xA5; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 id: forged_id,
                 ..good_result.clone()
-            }),
+            })),
             base.clone(),
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(GlobalConfig::from_endpoints(vec![forged_ep]), cfg.clone())
             .unwrap();
         pool.lock_state()
@@ -5678,13 +5708,13 @@ mod tests {
         // Negative shardblk.seqno -> Byzantine ban.
         let (bad_shard_ep, _bad_shard_st, bad_shard_task) = spawn_lite_mock(
             [0xA6; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 shardblk: BlockIdExt {
                     seqno: -1,
                     ..shardblk.clone()
                 },
                 ..good_result.clone()
-            }),
+            })),
             base.clone(),
         )
         .await;
@@ -5703,13 +5733,13 @@ mod tests {
         // Negative shardblk.seqno on a trusted block -> Byzantine ban.
         let (bad_shard_ep2, _bad_shard_st2, bad_shard_task2) = spawn_lite_mock(
             [0xA9; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 shardblk: BlockIdExt {
                     seqno: -1,
                     ..shardblk.clone()
                 },
                 ..good_result.clone()
-            }),
+            })),
             base.clone(),
         )
         .await;
@@ -5730,12 +5760,12 @@ mod tests {
         // Non-zero exit code returned without banning honest node.
         let (nz_ep, _nz_st, nz_task) = spawn_lite_mock(
             [0xA7; 32],
-            MockBehavior::RunMethod(tl::RunMethodResultRaw {
+            MockBehavior::RunMethod(Box::new(tl::RunMethodResultRaw {
                 mode: 0,
                 exit_code: 11,
                 result: None,
                 ..good_result
-            }),
+            })),
             base.clone(),
         )
         .await;
@@ -5825,34 +5855,34 @@ mod tests {
 
         let (forged_ep, forged_st, forged_task) = spawn_lite_mock(
             [0xF8; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 0,
                 Some(forged_boc),
-            )),
+            ))),
             base.clone(),
         )
         .await;
         let (honest1_ep, honest1_st, honest1_task) = spawn_lite_mock(
             [0xF9; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 0,
                 Some(honest_boc.clone()),
-            )),
+            ))),
             base.clone(),
         )
         .await;
         let (honest2_ep, honest2_st, honest2_task) = spawn_lite_mock(
             [0xFA; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 0,
                 Some(honest_boc),
-            )),
+            ))),
             base,
         )
         .await;
@@ -5899,23 +5929,23 @@ mod tests {
         let stack_b = encode_vm_stack(&[StackValue::int(2)]).unwrap();
         let (ep0, st0, task0) = spawn_lite_mock(
             [0xFB; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 0,
                 Some(stack_a),
-            )),
+            ))),
             base.clone(),
         )
         .await;
         let (ep1, st1, task1) = spawn_lite_mock(
             [0xFC; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk,
                 0,
                 Some(stack_b),
-            )),
+            ))),
             base,
         )
         .await;
@@ -5954,28 +5984,30 @@ mod tests {
         let good_boc = encode_vm_stack(&[StackValue::int(7)]).unwrap();
         let (bad_ep, bad_st, bad_task) = spawn_lite_mock(
             [0xFD; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 11,
                 Some(vec![0xde, 0xad, 0xbe, 0xef]),
-            )),
+            ))),
             base.clone(),
         )
         .await;
         let (good_ep, good_st, good_task) = spawn_lite_mock(
             [0xFE; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk,
                 11,
                 Some(good_boc),
-            )),
+            ))),
             base,
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![bad_ep, good_ep]),
             cfg,
@@ -6015,28 +6047,30 @@ mod tests {
         // runSmcMethod: mismatched response id on an untrusted block fails over.
         let (mismatch_ep, mismatch_st, mismatch_task) = spawn_lite_mock(
             [0xE5; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 forged_id,
                 shardblk.clone(),
                 0,
                 Some(result_boc.clone()),
-            )),
+            ))),
             base.clone(),
         )
         .await;
         let (good_ep, good_st, good_task) = spawn_lite_mock(
             [0xE6; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk.clone(),
                 0,
                 Some(result_boc.clone()),
-            )),
+            ))),
             base.clone(),
         )
         .await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 1;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![mismatch_ep, good_ep]),
             cfg.clone(),
@@ -6066,12 +6100,12 @@ mod tests {
         .await;
         let (good2_ep, good2_st, good2_task) = spawn_lite_mock(
             [0xE8; 32],
-            MockBehavior::RunMethod(smc_run_method_result(
+            MockBehavior::RunMethod(Box::new(smc_run_method_result(
                 mc_info.last.clone(),
                 shardblk,
                 0,
                 Some(result_boc),
-            )),
+            ))),
             base.clone(),
         )
         .await;
@@ -6134,9 +6168,11 @@ mod tests {
             spawn_lite_mock([0xEB; 32], MockBehavior::Honest, base.clone()).await;
         let (ep1, st1, task1) =
             spawn_lite_mock([0xEC; 32], MockBehavior::Honest, base).await;
-        let mut cfg = LiteClientPoolConfig::default();
-        cfg.mc_info_quorum = 2;
-        cfg.mc_info_cache_ttl_ms = 5_000;
+        let cfg = LiteClientPoolConfig {
+            mc_info_quorum: 2,
+            mc_info_cache_ttl_ms: 5_000,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(
             GlobalConfig::from_endpoints(vec![ep0, ep1]),
             cfg,
@@ -6317,8 +6353,10 @@ mod tests {
             pubkey: valid_pubkey_bytes(),
         };
         let cfg = GlobalConfig::from_endpoints(vec![endpoint]);
-        let mut pcfg = LiteClientPoolConfig::default();
-        pcfg.mc_info_quorum = 1;
+        let pcfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            ..Default::default()
+        };
         let pool = LiteClientPool::new(cfg, pcfg).unwrap();
         let pre_ban_generation = pool.lock_state().nodes[0].quarantine_generation;
         pool.record_byzantine_failure(0, "unit-test byzantine behavior");

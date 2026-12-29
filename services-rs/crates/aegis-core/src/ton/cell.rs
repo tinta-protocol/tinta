@@ -44,7 +44,7 @@ impl Cell {
                 refs.len()
             )));
         }
-        let expected_bytes = (bit_len + 7) / 8;
+        let expected_bytes = bit_len.div_ceil(8);
         if data.len() < expected_bytes {
             return Err(CoreError::Protocol(
                 "cell data shorter than bit length".to_string(),
@@ -249,7 +249,7 @@ impl Cell {
                 (usize::BITS - v.leading_zeros()) as usize
             }
         };
-        let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+        let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
         let mut cell_sizes = Vec::with_capacity(cells_num);
         let mut total_cell_size = 0usize;
         for (cell, _) in &sorted {
@@ -257,14 +257,12 @@ impl Cell {
             total_cell_size += sz;
             cell_sizes.push(total_cell_size);
         }
-        let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+        let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
 
         let mut out = Vec::with_capacity(total_cell_size + 64);
         out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
         let flags_byte = ((has_idx as u8) << 7)
             | ((has_crc32c as u8) << 6)
-            | (0u8 << 5)
-            | (0u8 << 3)
             | (size_bytes as u8 & 0x07);
         out.push(flags_byte);
         out.push(offset_bytes as u8);
@@ -445,7 +443,7 @@ impl Cell {
                     return Err(CoreError::Protocol("truncated BOC cell hashes".to_string()));
                 }
             }
-            let data_bytesize = (d2 as usize + 1) / 2;
+            let data_bytesize = (d2 as usize).div_ceil(2);
             let padding_added = (d2 & 1) != 0;
             let data_end = cursor
                 .checked_add(data_bytesize)
@@ -601,7 +599,7 @@ fn unpad_bit_len(padded: &[u8]) -> usize {
     for i in (0..padded.len()).rev() {
         let byte = padded[i];
         if byte != 0 {
-            let lowbit = byte & byte.wrapping_neg();
+            let lowbit = byte.isolate_lowest_one();
             let bit_pos = if (lowbit & 1) == 0 {
                 lowbit.trailing_zeros() as usize + 1
             } else {
@@ -768,7 +766,7 @@ impl CellBuilder {
 
     pub fn store_bit(&mut self, value: bool) -> CoreResult<&mut Self> {
         self.ensure_capacity(1)?;
-        if self.bit_len % 8 == 0 {
+        if self.bit_len.is_multiple_of(8) {
             self.data.push(0);
         }
         if value {
@@ -857,7 +855,7 @@ impl CellBuilder {
         if amount == 0 {
             return self.store_uint_u64(0, 4);
         }
-        let bytes_needed = ((128 - amount.leading_zeros() as usize) + 7) / 8;
+        let bytes_needed = (128 - amount.leading_zeros() as usize).div_ceil(8);
         if bytes_needed > 15 {
             return Err(CoreError::Protocol(
                 "coins amount exceeds 15-byte varuint".to_string(),

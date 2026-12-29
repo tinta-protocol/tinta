@@ -34,10 +34,11 @@ use crate::ton::registry::{
 use crate::ton::stack::{
     decode_cap_state, decode_circuit_breaker_state, decode_epoch_state, decode_escrow_counts,
     decode_gov_state, decode_irm_state, decode_oracle_state, decode_pool_state,
-    decode_position_state, decode_pq_state, decode_refund_balances, encode_vm_stack,
-    parse_stack_json, parse_tvm_method_id, CapState, EpochState, GetMethodResult, GovState,
-    PoolCircuitBreakerState, PoolEscrowCounts, PoolIrmState, PoolOracleState, PoolState,
-    PositionState, PqState, SendBocResult, StackValue,
+    decode_position_state, decode_pq_state, decode_refund_balances, decode_risk_params,
+    encode_vm_stack, parse_stack_json, parse_tvm_method_id, CapState, EpochState,
+    GetMethodResult, GovState, PoolCircuitBreakerState, PoolEscrowCounts, PoolIrmState,
+    PoolOracleState, PoolRiskParams, PoolState, PositionState, PqState, SendBocResult,
+    StackValue,
 };
 use crate::ton::tlb_tx::{ParsedTlbMessage, ParsedTlbTransaction};
 use crate::u256::U256;
@@ -745,7 +746,10 @@ fn decode_body_string(raw: &str) -> Option<Vec<u8>> {
         return Some(b);
     }
     let hexpart = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
-    if !hexpart.is_empty() && hexpart.len() % 2 == 0 && hexpart.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !hexpart.is_empty()
+        && hexpart.len().is_multiple_of(2)
+        && hexpart.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return hex::decode(hexpart).ok();
     }
     None
@@ -831,22 +835,23 @@ fn parse_transaction_boc_from_data(raw: &str) -> Option<ParsedTlbTransaction> {
         return None;
     }
     let mut candidates: Vec<Vec<u8>> = Vec::new();
-    for decoded in [
+    for bytes in [
         base64::engine::general_purpose::STANDARD.decode(trimmed),
         base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed),
         base64::engine::general_purpose::URL_SAFE.decode(trimmed),
         base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
-    ] {
-        if let Ok(bytes) = decoded {
-            candidates.push(bytes);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(bytes);
     }
     let hexpart = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     if !hexpart.is_empty()
-        && hexpart.len() % 2 == 0
+        && hexpart.len().is_multiple_of(2)
         && hexpart.chars().all(|c| c.is_ascii_hexdigit())
     {
         if let Ok(bytes) = hex::decode(hexpart) {
@@ -955,16 +960,17 @@ fn normalize_transaction_hash(raw: &str) -> String {
             }
         }
     }
-    for decoded in [
+    for bytes in [
         base64::engine::general_purpose::STANDARD.decode(trimmed),
         base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed),
         base64::engine::general_purpose::URL_SAFE.decode(trimmed),
         base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
-    ] {
-        if let Ok(bytes) = decoded {
-            if bytes.len() == 32 {
-                return hex::encode(bytes);
-            }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if bytes.len() == 32 {
+            return hex::encode(bytes);
         }
     }
     raw.to_string()
@@ -1214,7 +1220,17 @@ impl TonRpcTransport for ToncenterTransport {
                 self.sanitize_error(&err.to_string())
             )));
         }
+        if resp.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(CoreError::RpcTransport(
+                "sendBoc rejected: response returned ok=false".to_string(),
+            ));
+        }
         let result = resp.get("result").unwrap_or(&resp);
+        if result.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(CoreError::RpcTransport(
+                "sendBoc rejected: result returned ok=false".to_string(),
+            ));
+        }
         let hash = result
             .get("hash")
             .or_else(|| result.get("message_hash"))
@@ -1524,8 +1540,7 @@ impl TonRpcTransport for ToncenterTransport {
                     }
                     let req_limit = remaining
                         .saturating_add(1)
-                        .min(MAX_TRANSACTIONS_PAGE_SIZE)
-                        .max(1);
+                        .clamp(1, MAX_TRANSACTIONS_PAGE_SIZE);
                     let q_hash = utf8_percent_encode(
                         &encode_hash_for_v2_query(&cursor_hash),
                         NON_ALPHANUMERIC,
@@ -3098,7 +3113,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
         let address = *address;
         let method = method.to_string();
         self.execute(|transport| {
-            let address = address;
             let method = method.clone();
             let stack = stack.clone();
             Box::pin(async move {
@@ -3122,7 +3136,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
     async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
         let address = *address;
         self.execute(|transport| {
-            let address = address;
             Box::pin(async move { transport.get_address_balance(&address).await })
         })
         .await
@@ -3131,7 +3144,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
     async fn get_account_active(&self, address: &TonAddress) -> CoreResult<Option<bool>> {
         let address = *address;
         self.execute(|transport| {
-            let address = address;
             Box::pin(async move { transport.get_account_active(&address).await })
         })
         .await
@@ -3147,7 +3159,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
         let address = *address;
         let after_hash = after_hash.map(str::to_string);
         self.execute(|transport| {
-            let address = address;
             let after_hash = after_hash.clone();
             Box::pin(async move {
                 transport
@@ -3168,7 +3179,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
         let address = *address;
         let before_hash = before_hash.to_string();
         self.execute(|transport| {
-            let address = address;
             let before_hash = before_hash.clone();
             Box::pin(async move {
                 transport
@@ -3186,7 +3196,6 @@ impl TonRpcTransport for FailoverTonRpcTransport {
     ) -> CoreResult<Vec<TonTransaction>> {
         let address = *address;
         self.execute(|transport| {
-            let address = address;
             Box::pin(async move { transport.get_latest_transactions(&address, limit).await })
         })
         .await
@@ -3286,6 +3295,11 @@ impl AegisTonRpc {
 
     pub async fn get_escrow_counts(&self) -> CoreResult<PoolEscrowCounts> {
         decode_escrow_counts(&self.run_get(&self.pool_address, "getEscrowCounts").await?)
+    }
+
+    /// `IsolatedPool.getRiskParams()` 13-tuple.
+    pub async fn get_risk_params(&self, pool: &TonAddress) -> CoreResult<PoolRiskParams> {
+        decode_risk_params(&self.run_get(pool, "getRiskParams").await?)
     }
 
     pub async fn get_position_state(&self, position: &TonAddress) -> CoreResult<PositionState> {
@@ -3712,6 +3726,56 @@ mod tests {
         assert!(matches!(err, CoreError::Rpc { exit_code: 11, .. }));
     }
 
+    #[tokio::test]
+    async fn rpc_decodes_risk_params_via_get_risk_params() {
+        let mock = Arc::new(MockTransport::default());
+        let stack = vec![
+            StackValue::int(9),
+            StackValue::int(6),
+            StackValue::int(0),
+            StackValue::int(1),
+            StackValue::int(760_000_000_000_000_000),
+            StackValue::int(1_060_000_000_000_000_000),
+            StackValue::int(1_000_000_000_000_000_000),
+            StackValue::int(1_050_000_000_000_000_000),
+            StackValue::int(3_000_000_000_000_000_000),
+            StackValue::int(1_000_000_000_000_000),
+            StackValue::int(50_000_000_000_000_000),
+            StackValue::int(10_000),
+            StackValue::int(86_400),
+        ];
+        *mock.responses.lock().unwrap() = vec![Ok(GetMethodResult {
+            exit_code: 0,
+            stack,
+            gas_used: None,
+        })];
+        let base = base_addr();
+        let other_pool = TonAddress::new(
+            0,
+            hex::decode("11".repeat(32)).unwrap().try_into().unwrap(),
+        );
+        let rpc = AegisTonRpc::new(mock.clone(), base, None, None).unwrap();
+        let params = rpc.get_risk_params(&other_pool).await.unwrap();
+        assert_eq!(params.col_decimals, 9);
+        assert_eq!(params.loan_decimals, 6);
+        assert_eq!(params.col_feed_id, 0);
+        assert_eq!(params.loan_feed_id, 1);
+        assert_eq!(params.lltv_wad, 760_000_000_000_000_000);
+        assert_eq!(params.hf_target_wad, 1_060_000_000_000_000_000);
+        assert_eq!(params.hf_crit_wad, 1_000_000_000_000_000_000);
+        assert_eq!(params.lif_min_wad, 1_050_000_000_000_000_000);
+        assert_eq!(params.lif_max_wad, 3_000_000_000_000_000_000);
+        assert_eq!(params.epsilon_wad, 1_000_000_000_000_000);
+        assert_eq!(params.phi_liq_wad, 50_000_000_000_000_000);
+        assert_eq!(params.dust_loan_units, 10_000);
+        assert_eq!(params.t_lock_sec, 86_400);
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, other_pool.to_raw_string());
+        assert_eq!(calls[0].1, "getRiskParams");
+        assert!(calls[0].2.is_empty());
+    }
+
     #[derive(Default)]
     struct MockHttp {
         requests: Mutex<Vec<HttpRequest>>,
@@ -3820,6 +3884,33 @@ mod tests {
         assert_eq!(body0["address"], addr.to_raw_string());
         let body1: Value = serde_json::from_slice(reqs[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body1["boc"], "AQID");
+    }
+
+    #[tokio::test]
+    async fn toncenter_send_boc_rejects_ok_false_without_error_field() {
+        let http = Arc::new(MockHttp::default());
+        *http.responses.lock().unwrap() = vec![
+            json_response(200, json!({ "ok": false })),
+            json_response(200, json!({ "ok": false, "result": {} })),
+        ];
+        let v3 = ToncenterTransport::new(
+            http.clone(),
+            ToncenterConfig::v3("https://toncenter.example.com", None).unwrap(),
+        );
+        let err = v3.send_boc(&[1, 2, 3]).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::RpcTransport(msg) if msg.contains("ok=false")),
+            "{err:?}"
+        );
+        let v2 = ToncenterTransport::new(
+            http,
+            ToncenterConfig::v2("https://toncenter.example.com", None).unwrap(),
+        );
+        let err = v2.send_boc(&[1, 2, 3]).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::RpcTransport(msg) if msg.contains("ok=false")),
+            "{err:?}"
+        );
     }
     #[tokio::test]
     async fn balance_polling_parses_v2_and_v3_and_truncates_utf8_errors_safely() {
@@ -4629,11 +4720,13 @@ mod tests {
         assert_eq!(http.request_count(), 2);
     }
 
+    type TxCall = (TonAddress, u32, u64, [u8; 32]);
+
     struct MockLiteClient {
         mc_info: crate::ton::tl::MasterchainInfo,
         account_state: Mutex<CoreResult<VerifiedAccountState>>,
         tx_pages: Mutex<std::collections::VecDeque<CoreResult<LiteTxResult>>>,
-        tx_calls: Mutex<Vec<(TonAddress, u32, u64, [u8; 32])>>,
+        tx_calls: Mutex<Vec<TxCall>>,
         run_method_calls: Mutex<Vec<(TonAddress, i64, Vec<u8>)>>,
         run_method_result: Mutex<CoreResult<GetMethodResult>>,
         send_calls: Mutex<Vec<Vec<u8>>>,
@@ -4730,6 +4823,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_tlb_tx(
         hash_byte: u8,
         lt: u64,
@@ -6713,7 +6807,7 @@ mod tests {
         );
         assert!(
             reqs[1].url.contains("limit=2")
-                && reqs[1].url.contains(&format!("lt=745"))
+                && reqs[1].url.contains("lt=745")
                 && reqs[1].url.contains(&format!("hash={:064x}", 745u64)),
             "{}",
             reqs[1].url

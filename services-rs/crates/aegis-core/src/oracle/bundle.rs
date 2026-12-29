@@ -110,6 +110,24 @@ fn field<'a>(
     names.iter().find_map(|n| obj.get(*n))
 }
 
+fn parse_epoch_id_value(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn epoch_id_from_obj(obj: &serde_json::Map<String, Value>, names: &[&str]) -> Option<u64> {
+    field(obj, names).and_then(parse_epoch_id_value)
+}
+
+fn first_array<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Option<&'a Vec<Value>> {
+    names
+        .iter()
+        .find_map(|n| obj.get(*n).and_then(|v| v.as_array()))
+}
+
 fn read_limited_regular_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         let hint = if e.kind() == std::io::ErrorKind::NotFound {
@@ -150,7 +168,8 @@ fn read_limited_regular_file(path: &Path, max_bytes: usize, label: &str) -> Core
 }
 
 /// Reads the optional epoch metadata + feed snapshots from a relayer checkpoint
-/// (`last_unsigned_bundle.leaves`) or standalone oracle bundle file.
+/// (`lastUnsignedBundle` / `last_unsigned_bundle` with `leaves`, `feeds` or
+/// `proofs`) or a standalone oracle proof bundle file.
 pub fn load_feed_snapshots_with_epoch(
     path: &Path,
 ) -> CoreResult<(Option<u64>, Vec<FeedSnapshot>)> {
@@ -160,37 +179,31 @@ pub fn load_feed_snapshots_with_epoch(
     let arr = if let Some(a) = value.as_array() {
         a.clone()
     } else if let Some(obj) = value.as_object() {
-        if let Some(epoch) = obj
-            .get("epochId")
-            .or_else(|| obj.get("epoch_id"))
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        {
-            epoch_id = Some(epoch);
-        }
-        if let Some(a) = obj.get("feeds").and_then(|v| v.as_array()) {
-            a.clone()
-        } else if let Some(a) = obj.get("leaves").and_then(|v| v.as_array()) {
-            a.clone()
-        } else if let Some(bundle) = obj
-            .get("last_unsigned_bundle")
-            .or_else(|| obj.get("lastUnsignedBundle"))
-        {
-            if let Some(epoch) = bundle
-                .get("epochId")
-                .or_else(|| bundle.get("epoch_id"))
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            {
+        // OracleCheckpointV1 camelCase and snake_case top-level metadata.
+        epoch_id = epoch_id_from_obj(obj, &["epochId", "epoch_id", "lastEpochId", "last_epoch_id"]);
+        let bundle = field(
+            obj,
+            &[
+                "lastUnsignedBundle",
+                "last_unsigned_bundle",
+                "lastSignedBundle",
+                "last_signed_bundle",
+            ],
+        )
+        .and_then(Value::as_object);
+        if let Some(bundle) = bundle {
+            if let Some(epoch) = epoch_id_from_obj(bundle, &["epochId", "epoch_id"]) {
                 epoch_id = Some(epoch);
             }
-            bundle
-                .get("leaves")
-                .and_then(|v| v.as_array())
+            first_array(bundle, &["leaves", "feeds", "proofs"])
                 .ok_or_else(|| {
                     CoreError::invalid(
                         "relayer checkpoint last_unsigned_bundle is missing leaves array",
                     )
                 })?
                 .clone()
+        } else if let Some(a) = first_array(obj, &["feeds", "leaves", "proofs"]) {
+            a.clone()
         } else {
             return Err(CoreError::invalid(
                 "feed snapshot file must contain a feeds array or relayer bundle leaves",
@@ -259,4 +272,110 @@ fn parse_feed_snapshots_value(arr: &[Value]) -> CoreResult<Vec<FeedSnapshot>> {
         });
     }
     Ok(feeds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn loads_oracle_checkpoint_v1_and_proof_bundle_shapes() {
+        let dir = tempdir().unwrap();
+
+        // OracleCheckpointV1 camelCase: epoch id at lastEpochId and bundle
+        // fields under lastUnsignedBundle with `feeds`.
+        let checkpoint = dir.path().join("oracle-state.json");
+        std::fs::write(
+            &checkpoint,
+            r#"{
+                "version": 1,
+                "cycleCount": 7,
+                "lastEpochId": 42,
+                "lastEpochTs": 1700000000,
+                "lastRootHex": "aa",
+                "lastPayloadHashHex": "bb",
+                "feeds": [],
+                "lastUnsignedBundle": {
+                    "epochId": 42,
+                    "epochTs": 1700000000,
+                    "priceRootHex": "aa",
+                    "feeds": [
+                        {
+                            "feedId": 1,
+                            "symbol": "TON/USD",
+                            "medianPriceWad": "2500000000000000000",
+                            "sigma0Wad": "5000000000000000",
+                            "sampleTs": 1700000001,
+                            "usedSources": 3,
+                            "rejectedSources": []
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let (epoch, feeds) = load_feed_snapshots_with_epoch(&checkpoint).unwrap();
+        assert_eq!(epoch, Some(42));
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].feed_id, 1);
+        assert_eq!(feeds[0].price_wad, 2_500_000_000_000_000_000);
+        assert_eq!(feeds[0].sigma0_wad, 5_000_000_000_000_000);
+        assert_eq!(feeds[0].sample_ts, 1_700_000_001);
+
+        // OracleCheckpointV1 snake_case with proofs inside the bundle and no
+        // top-level epoch id: epochId comes from last_unsigned_bundle.
+        let snake = dir.path().join("snake.json");
+        std::fs::write(
+            &snake,
+            r#"{
+                "version": 1,
+                "last_unsigned_bundle": {
+                    "epoch_id": 77,
+                    "epoch_ts": 1700000000,
+                    "price_root_hex": "cc",
+                    "proofs": [
+                        {
+                            "feedId": 2,
+                            "priceWad": "1000000000000000000",
+                            "sigmaWad": "1000000000000000",
+                            "sampleTs": 1700000002,
+                            "leafHashHex": "dd",
+                            "steps": []
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let (epoch, feeds) = load_feed_snapshots_with_epoch(&snake).unwrap();
+        assert_eq!(epoch, Some(77));
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].feed_id, 2);
+
+        // Standalone proof bundle shape with epochId + proofs.
+        let standalone = dir.path().join("standalone.json");
+        std::fs::write(
+            &standalone,
+            r#"{
+                "epochId": 9,
+                "epochTs": 1700000000,
+                "priceRootHex": "ee",
+                "proofs": [
+                    {
+                        "feedId": 0,
+                        "priceWad": "3000000000000000000",
+                        "sigmaWad": "2000000000000000",
+                        "sampleTs": 1700000003
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (epoch, feeds) = load_feed_snapshots_with_epoch(&standalone).unwrap();
+        assert_eq!(epoch, Some(9));
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].price_wad, 3_000_000_000_000_000_000);
+        assert_eq!(feeds, load_feed_snapshots_from_file(&standalone).unwrap());
+    }
 }

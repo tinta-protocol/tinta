@@ -421,11 +421,7 @@ pub fn simulate_liquidation(
         };
         let repay_val = value_in_wad(actual_repay, loan_band.p_high_wad, market.loan_decimals)?;
         let repay_in_col = mul_div_floor_u128(repay_val, col_scale, col_band.p_low_wad)?;
-        let bonus_col = if seize_amt > repay_in_col {
-            seize_amt - repay_in_col
-        } else {
-            0
-        };
+        let bonus_col = seize_amt.saturating_sub(repay_in_col);
         let fee_col = mul_div_floor_u128(bonus_col, market.phi_liq_wad, WAD18)?;
         let remaining_col_shares = actual_col_shares
             .checked_sub(seize_cs)
@@ -440,11 +436,7 @@ pub fn simulate_liquidation(
         }
         let seized_net = seize_amt.saturating_sub(fee_col);
         let seized_net_usd = value_in_wad(seized_net, col_band.p_low_wad, market.col_decimals)?;
-        let expected_profit = if seized_net_usd > repay_val {
-            seized_net_usd - repay_val
-        } else {
-            0
-        };
+        let expected_profit = seized_net_usd.saturating_sub(repay_val);
         sim.is_full_liquidation = exact.is_full_close && actual_repay >= debt_amt;
         sim.repay_value_wad = repay_val;
         sim.dsb = dsb;

@@ -145,11 +145,7 @@ fn shuffle<T>(slice: &mut [T], rng: &mut SplitMix64) {
 }
 
 fn abs_diff_u128(a: u128, b: u128) -> u128 {
-    if a >= b {
-        a - b
-    } else {
-        b - a
-    }
+    a.abs_diff(b)
 }
 
 // ============================================================================
@@ -226,9 +222,9 @@ fn shl128_ref(u: U256) -> [u64; 8] {
 fn add256_ref(a: U256, b: U256) -> (U256, bool) {
     let mut out = [0u64; 4];
     let mut carry: u128 = 0;
-    for i in 0..4 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let s = a.0[i] as u128 + b.0[i] as u128 + carry;
-        out[i] = s as u64;
+        *slot = s as u64;
         carry = s >> 64;
     }
     (U256(out), carry != 0)
@@ -1531,7 +1527,7 @@ fn math_lif_exact_repay_oracle_band_and_ewma_invariants() {
                     prev
                 };
                 let total = decayed + out;
-                let expected = if total > credit { total - credit } else { 0 };
+                let expected = total.saturating_sub(credit);
                 assert_eq!(e, expected, "case={case}: EWMA formula");
 
                 let prev2 = prev + rng.below_u128(one_e24 + 1);
@@ -2155,11 +2151,7 @@ fn liquidation_conservation_and_bounds() {
 
         let repay_in_col =
             mul_div_floor_u128(sim.repay_value_wad, col_scale, sim.p_col_low_wad).unwrap();
-        let bonus_col = if sim.seize_amt > repay_in_col {
-            sim.seize_amt - repay_in_col
-        } else {
-            0
-        };
+        let bonus_col = sim.seize_amt.saturating_sub(repay_in_col);
         assert_eq!(
             sim.fee_col,
             mul_div_floor_u128(bonus_col, market.phi_liq_wad, WAD).unwrap(),
@@ -2169,11 +2161,7 @@ fn liquidation_conservation_and_bounds() {
         let seized_net = sim.seize_amt.saturating_sub(sim.fee_col);
         let seized_net_usd =
             value_in_wad(seized_net, sim.p_col_low_wad, col_dec).unwrap();
-        let expected_profit = if seized_net_usd > sim.repay_value_wad {
-            seized_net_usd - sim.repay_value_wad
-        } else {
-            0
-        };
+        let expected_profit = seized_net_usd.saturating_sub(sim.repay_value_wad);
         assert_eq!(
             sim.expected_profit_usd_wad, expected_profit,
             "case={case}: expected profit formula"
@@ -2869,9 +2857,9 @@ fn oracle_aggregator_staleness_future_zero_and_extreme_prices() {
 /// - now_ts = 9223372036854775808 (i64::MAX + 1):
 ///   HF = 754752475247524 (about 3.34x higher), p_col_low = 990000000000000000,
 ///   p_loan_high = 1010000000000000000
-/// Expected: HF(now+1) <= HF(now) (band saturates at max expansion).
-/// Suggested fix: clamp age to `i64::MAX` before casting:
-/// `col_age.min(i64::MAX as u64) as i64` (same for loan_age).
+///   Expected: HF(now+1) <= HF(now) (band saturates at max expansion).
+///   Suggested fix: clamp age to `i64::MAX` before casting:
+///   `col_age.min(i64::MAX as u64) as i64` (same for loan_age).
 ///
 /// C14 is fixed in production `liquidation.rs`; this regression test is active
 /// and runs as part of the default suite.

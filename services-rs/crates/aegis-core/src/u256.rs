@@ -25,20 +25,20 @@ impl U256 {
 
     pub fn from_be_bytes(bytes: [u8; 32]) -> Self {
         let mut limbs = [0u64; 4];
-        for i in 0..4 {
+        for (i, limb) in limbs.iter_mut().enumerate() {
             let start = (3 - i) * 8;
             let mut chunk = [0u8; 8];
             chunk.copy_from_slice(&bytes[start..start + 8]);
-            limbs[i] = u64::from_be_bytes(chunk);
+            *limb = u64::from_be_bytes(chunk);
         }
         Self(limbs)
     }
 
     pub fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for i in 0..4 {
+        for (i, limb) in self.0.iter().enumerate() {
             let start = (3 - i) * 8;
-            out[start..start + 8].copy_from_slice(&self.0[i].to_be_bytes());
+            out[start..start + 8].copy_from_slice(&limb.to_be_bytes());
         }
         out
     }
@@ -86,9 +86,9 @@ impl U256 {
     pub fn checked_add(self, rhs: Self) -> CoreResult<Self> {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let sum = self.0[i] as u128 + rhs.0[i] as u128 + carry;
-            out[i] = sum as u64;
+            *slot = sum as u64;
             carry = sum >> 64;
         }
         if carry != 0 {
@@ -103,13 +103,13 @@ impl U256 {
         }
         let mut out = [0u64; 4];
         let mut borrow = 0i128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let diff = self.0[i] as i128 - rhs.0[i] as i128 - borrow;
             if diff < 0 {
-                out[i] = (diff + (1i128 << 64)) as u64;
+                *slot = (diff + (1i128 << 64)) as u64;
                 borrow = 1;
             } else {
-                out[i] = diff as u64;
+                *slot = diff as u64;
                 borrow = 0;
             }
         }
@@ -148,8 +148,8 @@ impl U256 {
     fn shl1_wrapping(self) -> Self {
         let mut out = [0u64; 4];
         let mut carry = 0u64;
-        for i in 0..4 {
-            out[i] = (self.0[i] << 1) | carry;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (self.0[i] << 1) | carry;
             carry = self.0[i] >> 63;
         }
         Self(out)
@@ -164,14 +164,14 @@ impl U256 {
     fn wrapping_sub(self, rhs: Self) -> Self {
         let mut out = [0u64; 4];
         let mut borrow = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let a = self.0[i] as u128;
             let b = rhs.0[i] as u128 + borrow;
             if a >= b {
-                out[i] = (a - b) as u64;
+                *slot = (a - b) as u64;
                 borrow = 0;
             } else {
-                out[i] = ((1u128 << 64) + a - b) as u64;
+                *slot = ((1u128 << 64) + a - b) as u64;
                 borrow = 1;
             }
         }
@@ -186,7 +186,7 @@ impl U256 {
         let mut q = Self::ZERO;
         let mut r = Self::ZERO;
         for bit in (0..256).rev() {
-            let next_bit = ((self.0[bit / 64] >> (bit % 64)) & 1) as u64;
+            let next_bit = (self.0[bit / 64] >> (bit % 64)) & 1;
             let overflow = (r.0[3] >> 63) != 0;
             r = r.shl1_wrapping().bitor_bit(next_bit);
             if overflow || r >= rhs {
@@ -246,7 +246,7 @@ impl U256 {
         let mut q = Self::ZERO;
         let mut r = Self::ZERO;
         for bit in (0..512).rev() {
-            let next_bit = ((prod[bit / 64] >> (bit % 64)) & 1) as u64;
+            let next_bit = (prod[bit / 64] >> (bit % 64)) & 1;
             let overflow = (r.0[3] >> 63) != 0;
             r = r.shl1_wrapping().bitor_bit(next_bit);
             if overflow || r >= divisor {

@@ -891,11 +891,13 @@ fn message_counterparty(pool: &TonAddress, msg: &TonMessage) -> (Option<TonAddre
     }
 }
 
+type ExtractedTransactionCandidate = (u16, TonAddress, Option<TonAddress>, u64);
+
 fn extract_transaction_candidates(
     market_id: u16,
     pool: &TonAddress,
     tx: &TonTransaction,
-) -> (Vec<(u16, TonAddress, Option<TonAddress>, u64)>, usize) {
+) -> (Vec<ExtractedTransactionCandidate>, usize) {
     let mut out = Vec::new();
     let mut rejected = 0usize;
     let messages: Vec<&TonMessage> = tx
@@ -1038,9 +1040,11 @@ mod tests {
         }
     }
 
+    type ScriptedCall = (TonAddress, usize, Option<u64>, Option<String>);
+
     struct ScriptedTransport {
         responses: Mutex<VecDeque<CoreResult<Vec<TonTransaction>>>>,
-        calls: Mutex<Vec<(TonAddress, usize, Option<u64>, Option<String>)>>,
+        calls: Mutex<Vec<ScriptedCall>>,
     }
 
     impl ScriptedTransport {

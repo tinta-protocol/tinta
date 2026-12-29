@@ -314,7 +314,7 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
                 )));
             }
             return Ok(HttpResponse {
-                status: code as u16,
+                status: code,
                 body: buf,
                 headers,
             });
@@ -578,8 +578,8 @@ mod tests {
         assert!(mk(&|r| r.method = "get".to_string()).is_err());
         assert!(mk(&|r| r.method = "BAD METHOD".to_string()).is_err());
         assert!(mk(&|r| r.url = "http://api.example.com/x".to_string()).is_err());
-        assert!(mk(&|r| r.url = format!("https://u:p@api.example.com/x")).is_err());
-        assert!(mk(&|r| r.url = format!("https://api.example.com/x#frag")).is_err());
+        assert!(mk(&|r| r.url = "https://u:p@api.example.com/x".to_string()).is_err());
+        assert!(mk(&|r| r.url = "https://api.example.com/x#frag".to_string()).is_err());
         assert!(mk(&|r| r.url = format!("https://api.example.com/{}", "a".repeat(3000))).is_err());
         assert!(mk(&|r| r.headers = vec![("bad name".to_string(), "x".to_string())]).is_err());
         assert!(mk(&|r| r.headers = vec![("x-test".to_string(), "a\r\nInjected: 1".to_string())]).is_err());

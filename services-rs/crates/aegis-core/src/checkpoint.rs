@@ -856,7 +856,7 @@ mod tests {
         let recovered = store.load().unwrap().unwrap();
         assert_eq!(recovered.label, "old");
         // Corrupting the backup as well surfaces the malformed JSON error.
-        fs::write(&backup_path_for(&path), "{also not json").unwrap();
+        fs::write(backup_path_for(&path), "{also not json").unwrap();
         let err = store.load().unwrap_err();
         assert!(err.to_string().contains("Malformed checkpoint JSON"), "{err}");
     }

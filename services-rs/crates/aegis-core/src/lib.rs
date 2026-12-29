@@ -53,6 +53,7 @@ pub use oracle::bundle::{
     load_feed_snapshots_from_file, load_feed_snapshots_with_epoch, OracleBundle,
     MAX_FEED_BUNDLE_BYTES,
 };
+pub use oracle::sources::{DefiLlamaAdapter, DEFAULT_DEFILLAMA_BASE_URL};
 pub use ton::discovery::{
     DiscoveredPosition, DiscoveryConfig, DiscoveryCursor, DiscoveryPollResult, DiscoveryState,
     PoolSubscription, PositionDiscovery,
@@ -81,7 +82,17 @@ pub use ton::rpc::{
     MAX_TON_ADNL_MAX_CONNECTIONS, MAX_TON_ADNL_TIMEOUT_MS, MAX_TRANSACTIONS_PAGE_SIZE,
     MIN_TON_ADNL_MAX_CONNECTIONS, MIN_TON_ADNL_TIMEOUT_MS,
 };
-pub use ton::stack::{decode_vm_stack, encode_vm_stack, parse_tvm_method_id, tvm_method_id};
+pub use ton::stack::{
+    decode_risk_params, decode_vm_stack, encode_vm_stack, parse_tvm_method_id, tvm_method_id,
+    PoolRiskParams,
+};
+pub use ton::wallet::{
+    build_wallet_v4r2_state_init, ed25519_public_key_from_seed, ed25519_sign_rfc8032,
+    fetch_wallet_seqno, load_wallet_seed_file, parse_wallet_seed_base64,
+    parse_wallet_seed_hex, parse_wallet_seed_text, validate_signed_wallet_external_boc,
+    wallet_v4r2_code_boc, wallet_v4r2_code_cell, WalletV4R2Signer,
+    WALLET_V4R2_DEFAULT_SUBWALLET_ID,
+};
 pub use ton::registry::{
     build_gov_instant_pause_body, build_gov_instant_pause_proposal,
     build_gov_instant_pause_unsigned_body, build_gov_pause_preimage_cell,

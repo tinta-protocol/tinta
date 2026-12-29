@@ -352,9 +352,9 @@ impl StackValue {
 fn u256_twos_complement(v: U256) -> U256 {
     let mut out = [0u64; 4];
     let mut carry = 1u128;
-    for i in 0..4 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let sum = (!v.0[i]) as u128 + carry;
-        out[i] = sum as u64;
+        *slot = sum as u64;
         carry = sum >> 64;
     }
     U256(out)
@@ -838,7 +838,7 @@ fn encode_ordinary_or_library_boc(root: &ProofCell) -> CoreResult<Vec<u8>> {
             (usize::BITS - v.leading_zeros()) as usize
         }
     };
-    let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+    let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
     let mut total_cell_size = 0usize;
     for &idx in &order {
         let cell = all[idx];
@@ -855,7 +855,7 @@ fn encode_ordinary_or_library_boc(root: &ProofCell) -> CoreResult<Vec<u8>> {
             .checked_add(sz)
             .ok_or_else(|| CoreError::Protocol("TVM stack BOC total size overflow".to_string()))?;
     }
-    let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+    let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
 
     let root_pos = pos_by_all_idx
         .first()
@@ -981,7 +981,7 @@ fn extract_slice_cell(
         )));
     }
     let bit_len = end_bits - st_bits;
-    let byte_len = (bit_len + 7) / 8;
+    let byte_len = bit_len.div_ceil(8);
     let src = pcell.data();
     let mut out_data = vec![0u8; byte_len];
     for i in 0..bit_len {
@@ -1689,6 +1689,24 @@ pub struct PositionState {
     pub active_op_deadline: u32,
 }
 
+/// Decoded `getRiskParams()` 13-tuple matching `isolated_pool.tolk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolRiskParams {
+    pub col_decimals: u8,
+    pub loan_decimals: u8,
+    pub col_feed_id: u16,
+    pub loan_feed_id: u16,
+    pub lltv_wad: u128,
+    pub hf_target_wad: u128,
+    pub hf_crit_wad: u128,
+    pub lif_min_wad: u128,
+    pub lif_max_wad: u128,
+    pub epsilon_wad: u128,
+    pub phi_liq_wad: u128,
+    pub dust_loan_units: u128,
+    pub t_lock_sec: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapState {
     pub max_supply_cap: u128,
@@ -1920,6 +1938,27 @@ pub fn decode_position_state(stack: &[StackValue]) -> CoreResult<PositionState> 
     };
     r.finish()?;
     Ok(state)
+}
+
+pub fn decode_risk_params(stack: &[StackValue]) -> CoreResult<PoolRiskParams> {
+    let mut r = StackCursor::new("getRiskParams", stack);
+    let params = PoolRiskParams {
+        col_decimals: r.u8()?,
+        loan_decimals: r.u8()?,
+        col_feed_id: r.u16()?,
+        loan_feed_id: r.u16()?,
+        lltv_wad: r.u128()?,
+        hf_target_wad: r.u128()?,
+        hf_crit_wad: r.u128()?,
+        lif_min_wad: r.u128()?,
+        lif_max_wad: r.u128()?,
+        epsilon_wad: r.u128()?,
+        phi_liq_wad: r.u128()?,
+        dust_loan_units: r.u128()?,
+        t_lock_sec: r.u32()?,
+    };
+    r.finish()?;
+    Ok(params)
 }
 
 pub fn decode_cap_state(stack: &[StackValue]) -> CoreResult<CapState> {
@@ -3175,5 +3214,60 @@ mod tests {
             decode_vm_stack(&stack_lib_cons),
             Err(CoreError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn decodes_get_risk_params_13_tuple_strictly() {
+        let valid = vec![
+            StackValue::int(9),
+            StackValue::int(6),
+            StackValue::int(0),
+            StackValue::int(1),
+            StackValue::int(760_000_000_000_000_000),
+            StackValue::int(1_060_000_000_000_000_000),
+            StackValue::int(1_000_000_000_000_000_000),
+            StackValue::int(1_050_000_000_000_000_000),
+            StackValue::int(3_000_000_000_000_000_000),
+            StackValue::int(1_000_000_000_000_000),
+            StackValue::int(50_000_000_000_000_000),
+            StackValue::int(10_000),
+            StackValue::int(86_400),
+        ];
+        let params = decode_risk_params(&valid).unwrap();
+        assert_eq!(params.col_decimals, 9);
+        assert_eq!(params.loan_decimals, 6);
+        assert_eq!(params.col_feed_id, 0);
+        assert_eq!(params.loan_feed_id, 1);
+        assert_eq!(params.lltv_wad, 760_000_000_000_000_000);
+        assert_eq!(params.hf_target_wad, 1_060_000_000_000_000_000);
+        assert_eq!(params.hf_crit_wad, 1_000_000_000_000_000_000);
+        assert_eq!(params.lif_min_wad, 1_050_000_000_000_000_000);
+        assert_eq!(params.lif_max_wad, 3_000_000_000_000_000_000);
+        assert_eq!(params.epsilon_wad, 1_000_000_000_000_000);
+        assert_eq!(params.phi_liq_wad, 50_000_000_000_000_000);
+        assert_eq!(params.dust_loan_units, 10_000);
+        assert_eq!(params.t_lock_sec, 86_400);
+
+        // Wrong tuple length / trailing items rejected.
+        assert!(decode_risk_params(&valid[..12]).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(StackValue::int(1));
+        assert!(decode_risk_params(&trailing).is_err());
+
+        // Overflowing field widths rejected.
+        let mut bad_u8 = valid.clone();
+        bad_u8[0] = StackValue::int(256);
+        assert!(decode_risk_params(&bad_u8).is_err());
+        let mut bad_u16 = valid.clone();
+        bad_u16[2] = StackValue::int(u16::MAX as u128 + 1);
+        assert!(decode_risk_params(&bad_u16).is_err());
+        let mut bad_u128 = valid.clone();
+        bad_u128[4] = StackValue::Int(TonInt::parse(
+            "340282366920938463463374607431768211456",
+        ).unwrap());
+        assert!(decode_risk_params(&bad_u128).is_err());
+        let mut bad_u32 = valid;
+        bad_u32[12] = StackValue::int(u32::MAX as u128 + 1);
+        assert!(decode_risk_params(&bad_u32).is_err());
     }
 }

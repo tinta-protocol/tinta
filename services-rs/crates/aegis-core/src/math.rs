@@ -21,8 +21,6 @@ pub const HF_INFINITE_WAD: u128 = 1_000_000_000_000_000_000_000_000_000_000; // 
 pub fn clamp_uint128_i128(x: i128) -> u128 {
     if x <= 0 {
         0
-    } else if (x as u128) > MAX_UINT128 {
-        MAX_UINT128
     } else {
         x as u128
     }
@@ -250,22 +248,22 @@ fn mul_div_floor_wide_u256(a: U256, b: U256, c: U256) -> CoreResult<U256> {
         let overflow = (r.0[3] >> 63) != 0;
         let mut nr = [0u64; 4];
         let mut carry = next_bit;
-        for limb in 0..4 {
-            nr[limb] = (r.0[limb] << 1) | carry;
+        for (limb, dst) in nr.iter_mut().enumerate() {
+            *dst = (r.0[limb] << 1) | carry;
             carry = r.0[limb] >> 63;
         }
         r = U256(nr);
         if overflow || r >= c {
             let mut borrow: u128 = 0;
             let mut out = [0u64; 4];
-            for limb in 0..4 {
+            for (limb, dst) in out.iter_mut().enumerate() {
                 let ai = r.0[limb] as u128;
                 let bi = c.0[limb] as u128 + borrow;
                 if ai >= bi {
-                    out[limb] = (ai - bi) as u64;
+                    *dst = (ai - bi) as u64;
                     borrow = 0;
                 } else {
-                    out[limb] = ((1u128 << 64) + ai - bi) as u64;
+                    *dst = ((1u128 << 64) + ai - bi) as u64;
                     borrow = 1;
                 }
             }

@@ -861,7 +861,7 @@ fn extract_risk_level(obj: &Map<String, Value>) -> CoreResult<Option<KytRiskLeve
                         "KYT provider reported an unavailable risk level in field {key}"
                     ))
                 })?;
-                if best.map_or(true, |(_, best_rank)| rank > best_rank) {
+                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                     best = Some((level, rank));
                 }
             }
@@ -1619,17 +1619,15 @@ impl KytGateway {
             return None;
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let expired = match cache.entries.get_mut(canonical_address) {
-            Some(entry) => {
-                if now_sec >= entry.expires_at {
-                    true
-                } else {
-                    let mut result = entry.result.clone();
-                    result.cached = true;
-                    return Some(result);
-                }
+        let expired = {
+            let entry = cache.entries.get_mut(canonical_address)?;
+            if now_sec >= entry.expires_at {
+                true
+            } else {
+                let mut result = entry.result.clone();
+                result.cached = true;
+                return Some(result);
             }
-            None => return None,
         };
         if expired {
             cache.remove_address(canonical_address);
@@ -2249,9 +2247,10 @@ mod tests {
                 }],
                 "sanctioned": true
             })),
-            Err(CoreError::Http(format!(
+            Err(CoreError::Http(
                 "upstream failed with key test-secret-key-12345 encoded test-secret-key-12345"
-            ))),
+                    .to_string(),
+            )),
         ]));
         let gateway = KytGateway::new(
             remote_config(KytProviderKind::Chainalysis, KytFailMode::Closed),

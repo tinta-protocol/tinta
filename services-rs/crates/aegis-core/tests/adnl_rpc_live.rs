@@ -33,13 +33,14 @@ fn unix_now_sec() -> u64 {
 }
 
 fn pool_config() -> LiteClientPoolConfig {
-    let mut cfg = LiteClientPoolConfig::default();
-    cfg.max_active_connections = 6;
-    cfg.query_timeout_ms = 10_000;
-    cfg.connect_timeout_ms = 5_000;
-    cfg.handshake_timeout_ms = 5_000;
-    cfg.mc_info_quorum = 2;
-    cfg
+    LiteClientPoolConfig {
+        max_active_connections: 6,
+        query_timeout_ms: 10_000,
+        connect_timeout_ms: 5_000,
+        handshake_timeout_ms: 5_000,
+        mc_info_quorum: 2,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]

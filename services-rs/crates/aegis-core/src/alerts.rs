@@ -1185,7 +1185,7 @@ mod tests {
         assert!(!exported.contains_key("future"));
         assert!(!exported.keys().any(|k| k.len() > 512));
         // Time moving backwards must not panic or crash.
-        let _ = dispatcher.dispatch(&sample_alert("k2"), Some(1));
+        drop(dispatcher.dispatch(&sample_alert("k2"), Some(1)));
     }
 
     #[tokio::test]

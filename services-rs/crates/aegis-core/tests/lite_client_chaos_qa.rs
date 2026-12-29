@@ -179,7 +179,7 @@ async fn mock_handshake(
     hs_cipher.apply_keystream(&mut params[..]);
 
     let computed_digest = Sha256::digest(&params[..]);
-    if !bool::from((&computed_digest[..]).ct_eq(&digest[..])) {
+    if !bool::from(computed_digest[..].ct_eq(&digest[..])) {
         return Err(CoreError::Protocol(
             "mock: handshake parameter digest mismatch".into(),
         ));
@@ -210,7 +210,7 @@ async fn read_mock_frame(
     read_exact_stream(stream, &mut body).await?;
     rx_cipher.apply_keystream(&mut body);
     let digest = Sha256::digest(&body[..len - 32]);
-    if !bool::from((&digest[..]).ct_eq(&body[len - 32..])) {
+    if !bool::from(digest[..].ct_eq(&body[len - 32..])) {
         return Err(CoreError::Protocol("mock: frame checksum mismatch".into()));
     }
     Ok(body[32..len - 32].to_vec())
@@ -244,7 +244,7 @@ impl Tb {
     }
 
     fn store_bit(&mut self, bit: bool) {
-        if self.bit_len % 8 == 0 {
+        if self.bit_len.is_multiple_of(8) {
             self.data.push(0);
         }
         if bit {
@@ -262,7 +262,7 @@ impl Tb {
 
     fn finish(mut self) -> (Vec<u8>, usize) {
         let bit_len = self.bit_len;
-        if bit_len % 8 != 0 {
+        if !bit_len.is_multiple_of(8) {
             let idx = bit_len / 8;
             if idx >= self.data.len() {
                 self.data.push(0);
@@ -549,16 +549,16 @@ fn boc_from_roots(roots: &[Cell]) -> Vec<u8> {
             (usize::BITS - v.leading_zeros()) as usize
         }
     };
-    let size_bytes = std::cmp::max((bits_for(cells_num) + 7) / 8, 1);
+    let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
     let mut total_cell_size = 0usize;
     for node in &nodes {
         total_cell_size += 2 + node.data.len() + node.refs.len() * size_bytes;
     }
-    let offset_bytes = std::cmp::max((bits_for(total_cell_size) + 7) / 8, 1);
+    let offset_bytes = std::cmp::max(bits_for(total_cell_size).div_ceil(8), 1);
 
     let mut out = Vec::new();
     out.extend_from_slice(&0xb5ee9c72u32.to_be_bytes());
-    out.push(0x00 | (size_bytes as u8 & 0x07));
+    out.push(size_bytes as u8 & 0x07);
     out.push(offset_bytes as u8);
     write_be_var(&mut out, cells_num, size_bytes);
     write_be_var(&mut out, roots.len(), size_bytes);
@@ -842,17 +842,12 @@ async fn spawn_mock(
     let shared = MockShared::new(&fixture, role);
     let accept_shared = Arc::clone(&shared);
     let task = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    accept_shared.connections.fetch_add(1, Ordering::SeqCst);
-                    let conn_shared = Arc::clone(&accept_shared);
-                    tokio::spawn(async move {
-                        let _ = mock_connection(stream, &seed, &conn_shared).await;
-                    });
-                }
-                Err(_) => break,
-            }
+        while let Ok((stream, _)) = listener.accept().await {
+            accept_shared.connections.fetch_add(1, Ordering::SeqCst);
+            let conn_shared = Arc::clone(&accept_shared);
+            tokio::spawn(async move {
+                let _ = mock_connection(stream, &seed, &conn_shared).await;
+            });
         }
     });
     MockServer {
@@ -1059,17 +1054,17 @@ async fn mock_flaky_connection(
 ) -> CoreResult<()> {
     let seq = shared.flaky_seq.fetch_add(1, Ordering::SeqCst);
     match seq % 4 {
-        0 => return Ok(()),
+        0 => Ok(()),
         1 => {
             let mut partial = [0u8; 37];
             let _ = read_exact_stream(&stream, &mut partial).await;
-            return Ok(());
+            Ok(())
         }
         2 => {
             let (_rx_cipher, _tx_cipher) = mock_handshake(&stream, seed).await?;
             let mut partial = [0u8; 13];
             let _ = read_exact_stream(&stream, &mut partial).await;
-            return Ok(());
+            Ok(())
         }
         _ => {
             let (mut rx_cipher, mut tx_cipher) = mock_handshake(&stream, seed).await?;
@@ -1078,7 +1073,7 @@ async fn mock_flaky_connection(
             let mut frame = build_mock_frame(&[]);
             tx_cipher.apply_keystream(&mut frame);
             write_all_stream(&stream, &frame[..17]).await?;
-            return Ok(());
+            Ok(())
         }
     }
 }

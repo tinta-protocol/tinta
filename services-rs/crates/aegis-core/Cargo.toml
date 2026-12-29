@@ -38,3 +38,13 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# The frozen golden hill-climb benchmark (`tests/core_hotpath_hill_climb_bench.rs`)
+# must remain byte-for-byte untouched; these style lints are the only ones it
+# still triggers under clippy --all-targets. All other crate targets were
+# fixed in-place.
+[lints.clippy]
+manual_div_ceil = "allow"
+manual_is_multiple_of = "allow"
+manual_repeat_n = "allow"
+unnecessary_cast = "allow"

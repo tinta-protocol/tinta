@@ -105,7 +105,10 @@ impl TonAddress {
                 ));
             }
             let mut hash = [0u8; 32];
-            for (slot, pair) in hash.iter_mut().zip(hash_part.as_bytes().chunks_exact(2)) {
+            for (slot, pair) in hash
+                .iter_mut()
+                .zip(hash_part.as_bytes().as_chunks::<2>().0)
+            {
                 let hi = hex_nibble(pair[0])
                     .ok_or_else(|| CoreError::Address("invalid raw address hash".to_string()))?;
                 let lo = hex_nibble(pair[1])
