@@ -26,7 +26,7 @@
     <main>
       <p class="eyebrow">Tinta Protocol</p>
       <h1>Privacy Policy</h1>
-      <p class="meta">Last updated: December 25, 2026</p>
+      <p class="meta">Last updated: December 29, 2026</p>
 
       <p>
         This Privacy Policy explains how the Tinta Protocol Interface handles
@@ -48,11 +48,14 @@
       <p>
         Your post-quantum WOTS+C signing key is created and stored locally in
         your browser using WebAssembly. The encrypted keystore and leaf-tracker
-        metadata are kept in your browser's local storage on your device. Your
-        passphrase is used only in memory to derive encryption keys; it is never
-        sent to our servers and is never stored by the Interface. We cannot
-        access, recover, or decrypt your keystore. If you lose your passphrase
-        or backup, the key cannot be recovered.
+        metadata are kept in browser local and session storage on your device.
+        Your passphrase is used only in memory to derive decryption material;
+        the decryption key is held in memory only as a non-extractable WebCrypto key,
+        is never sent to our servers, and is never stored by the Interface.
+        The unlocked key automatically locks after 15 minutes of inactivity or
+        when you hide the tab or change the network state. We cannot access,
+        recover, or decrypt your keystore. If you lose your passphrase or
+        backup, the key cannot be recovered.
       </p>
 
       <h2>3. Public API calls, KYT screening, and third-party services</h2>
@@ -62,16 +65,18 @@
         network metadata such as your IP address. To display market data,
         perform fail-closed KYT address screening, and process user-initiated
         actions, your browser may make direct requests to the first-party
-        self-hosted Tinta Indexer API, including OHLCV chart endpoints
-        (<code>/api/v1/ohlcv/*</code>), and independent third-party services
-        including <strong>TonAPI</strong>, <strong>STON.fi</strong>, and
-        <strong>DeFiLlama</strong>. When you
-        connect a wallet, your wallet
-        provider and <strong>TON Connect</strong> bridge process connection data
-        and public blockchain addresses. These services receive standard
-        technical request data (such as IP address, user agent, and requested
-        public address or market parameters) and are governed by their own
-        privacy policies.
+        self-hosted Tinta Indexer API, including
+        <code>/api/v1/markets</code>, <code>/api/v1/account/*</code>,
+        <code>/api/v1/registry</code>, <code>/api/v1/oracle/*</code>,
+        <code>/api/v1/ton/*</code>, <code>/api/v1/kyt/*</code>, and
+        <code>/api/v1/ohlcv/*</code>, and independent third-party services
+        including <strong>TonAPI</strong>, <strong>Toncenter</strong>,
+        <strong>STON.fi</strong>, and <strong>DeFiLlama</strong>. When you
+        connect a wallet, your wallet provider and <strong>TON Connect</strong>
+        bridge process connection data and public blockchain addresses. These
+        services receive standard technical request data (such as IP address,
+        user agent, and requested public address or market parameters) and are
+        governed by their own privacy policies.
       </p>
 
       <h2>4. Public blockchain data</h2>

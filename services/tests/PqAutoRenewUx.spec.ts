@@ -22,6 +22,11 @@ import {
   createKeystoreAutoLock,
   KEYSTORE_IDLE_LOCK_MS,
 } from '../src/tma/src/app/keystoreAutoLock';
+import { DEMO_MARKETS } from '../src/tma/src/apiClient';
+import {
+  buildTerminalBuilderCard,
+  type TradeViewContext,
+} from '../src/tma/src/app/tradeView';
 
 class FakeTextNode {
   constructor(readonly text: string) {}
@@ -1114,5 +1119,308 @@ describe('createKeystoreAutoLock timer wiring', () => {
     win.emit('pointerdown');
     jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS * 2);
     expect(lock).not.toHaveBeenCalled();
+  });
+});
+
+function makeTradeMetrics(overrides: Record<string, unknown> = {}) {
+  return {
+    tvlUsd: 1_000_000,
+    borrowedUsd: 200_000,
+    supplyAprPct: 3.5,
+    borrowAprPct: 5.4,
+    utilizationPct: 50,
+    maxLtvPct: 77,
+    colPriceUsd: 0.74,
+    loanPriceUsd: 1.0,
+    oracleColPriceUsd: 0.74,
+    oracleLoanPriceUsd: 1.0,
+    oracleAgeSec: 10,
+    freshness: 'fresh',
+    ...overrides,
+  };
+}
+
+function makeTradeCardCtx(
+  overrides: Partial<TradeViewContext> = {},
+  stateOverrides: Record<string, any> = {}
+): TradeViewContext {
+  const market = DEMO_MARKETS[0]!;
+  return {
+    state: {
+      lang: 'en',
+      mode: 'demo',
+      selectedMarketId: 0,
+      action: 'borrow',
+      amountInput: '',
+      guardInput: '0',
+      recipientInput: '',
+      userPositionAddressInput: '',
+      userJettonWalletAddressInput: '',
+      wtonMasterInput: '',
+      oneClickDepositCol: false,
+      exitIsCol: true,
+      claimIsCol: true,
+      selectedSlot: 0,
+      terminalMoreOpen: false,
+      inlinePqPrompt: false,
+      openPanels: new Set<string>(),
+      busy: null,
+      built: null,
+      buildError: null,
+      signError: null,
+      hasStoredKeystore: false,
+      unlockedKeystore: null,
+      unlockedPassphrase: '',
+      ksStatus: '',
+      ksStatusKind: 'info',
+      lastSign: null,
+      account: null,
+      pairDropdownOpen: false,
+      chartMetric: 'price',
+      tradeChartMode: 'price',
+      chartTimeframe: '7d',
+      chartLineStyle: 'area',
+      chartLogScale: false,
+      chartShowVolume: true,
+      chartShowGrid: true,
+      chartShowLastLine: true,
+      chartShowMa7: false,
+      chartShowEma20: false,
+      chartViewStart: null,
+      chartViewEnd: null,
+      chartOpenPopover: null,
+      chartHoverNormX: null,
+      tradeBottomTab: 'position',
+      kytScreening: null,
+      livePrices: null,
+      livePriceHistory: {},
+      realPoolHistory: {},
+      sessionFlowsUsd: {},
+      sessionTxHistory: [],
+      lastTxSent: false,
+      pendingTradeTx: null,
+      localTestApplied: false,
+      irmUtilPct: null,
+      localLedger: { ton: 0, usdt: 0, tston: 0, ston: 0, positions: {} },
+      walletBalances: null,
+      devModeUnlocked: true,
+      ...stateOverrides,
+    } as any,
+    t: (k: string) => k,
+    tr: (_ru: string, en: string) => en,
+    sortedMarkets: () => DEMO_MARKETS,
+    currentMarket: () => market,
+    currentMetrics: () => makeTradeMetrics() as any,
+    resolveActivePositionRecord: () => null,
+    resolveSelectedPoolAddress: () => null,
+    ownerRaw: () => null,
+    fetchOracleDualProof: async () => {
+      throw new Error('unused');
+    },
+    currentNetworkId: () => -3,
+    hasLiveStoredKeystore: () => false,
+    copyText: async () => true,
+    showToast: jest.fn(),
+    rerender: jest.fn(),
+    invalidateDraft: jest.fn(),
+    actionDisplayLabel: (a) => a,
+    onActionSelect: jest.fn(),
+    onMoreToggle: jest.fn(),
+    onPanelToggle: jest.fn(),
+    onPrimaryAction: jest.fn(),
+    onInlinePqSubmit: jest.fn(),
+    onCancelInlinePq: jest.fn(),
+    onClaimRefund: jest.fn(),
+    onResetDraft: jest.fn(),
+    onTxHistoryLink: jest.fn(),
+    onOpenTrade: jest.fn(),
+    onPairDropdownToggle: jest.fn(),
+    onChartModeSelect: jest.fn(),
+    onTimeframeSelect: jest.fn(),
+    onBottomTabSelect: jest.fn(),
+    onSelectSlot: jest.fn(),
+    slotLeafNext: () => 0,
+    modalMaxAmount: () => '100',
+    presetAmountFor: () => '25',
+    primaryActionLabel: () => 'Borrow 145.655 USDT',
+    buildPostTradeHfDelta: () => '—',
+    onOpenSettings: jest.fn(),
+    onOpenPqModal: jest.fn(),
+    keystoreVault: null,
+    runKytScreenedAction: async (_a, _l, fn) =>
+      ({ allowed: true, result: await fn() } as any),
+    fetchAccount: async () => undefined,
+    nextOpId: () => 1n,
+    syncLeafTrackerFromKeystore: jest.fn(),
+    reconcileKeystoreFromVault: () => null,
+    setPendingFocus: jest.fn(),
+    openWalletModal: jest.fn(),
+    createEncryptedKeystore: async () => undefined,
+    unlockKeystore: async () => undefined,
+    walletAddressRaw: () => null,
+    walletMode: null,
+    walletSendTransaction: null,
+    isTestWallet: () => false,
+    isLocalLoopback: () => false,
+    isLocalTestMode: () => false,
+    applyLocalTestAction: () => ({ applied: false, reason: 'stub' } as any),
+    refreshWalletAfterSend: async () => undefined,
+    onChartPopoverToggle: jest.fn(),
+    onChartLineStyleSelect: jest.fn(),
+    onChartOptionToggle: jest.fn(),
+    onChartResetView: jest.fn(),
+    ...overrides,
+  };
+}
+
+describe('Trade action card single-primary-blocker UX', () => {
+  it('borrow with zero collateral shows only the guard, suppresses oracle/isolated noise, and calms PQ status', () => {
+    withFakeDom(() => {
+      const ctx = makeTradeCardCtx(
+        {
+          walletAddressRaw: () => `0:${'11'.repeat(32)}`,
+          walletMode: 'tonconnect',
+          currentMetrics: () => makeTradeMetrics({ oracleAgeSec: 120 }) as any,
+        },
+        {
+          mode: 'testnet',
+          action: 'borrow',
+          amountInput: '',
+        }
+      );
+      const card = buildTerminalBuilderCard(ctx) as unknown as FakeElement;
+
+      const guard = byId(card, 'orderUnsafeGuard');
+      expect(guard).not.toBeNull();
+      expect(guard!.hidden).toBe(false);
+      expect(collectText(guard)).toContain('Insufficient collateral for borrow');
+      expect(byId(card, 'orderAddCollateralBtn')).not.toBeNull();
+
+      expect(byId(card, 'pos-init-prompt')).toBeNull();
+      expect(byId(card, 'oracleRefreshNotice')).toBeNull();
+      expect(collectText(card)).not.toContain('Isolated market:');
+
+      const pqCard = byId(card, 'tradePqStatusCard');
+      expect(pqCard).not.toBeNull();
+      const pqClasses = pqCard!.className.split(/\s+/);
+      expect(pqClasses).toContain('muted');
+      expect(pqClasses).not.toContain('warn');
+      expect(collectText(pqCard)).toContain('Required · Set up');
+      const pqStrong = walk(pqCard).find(
+        (node): node is FakeElement =>
+          node instanceof FakeElement && node.tagName === 'strong'
+      );
+      expect(pqStrong).toBeTruthy();
+      expect(pqStrong!.className.split(/\s+/)).not.toContain('warn');
+
+      const status = byId(card, 'orderStatusLine');
+      expect(status).not.toBeNull();
+      expect(status!.hidden).toBe(true);
+      expect(status!.textContent).toBe('');
+    });
+  });
+
+  it('renders deposit-first prompt with quick-switch actions and hides idle status when the guard is clear', () => {
+    withFakeDom(() => {
+      const onWithdrawActionSelect = jest.fn();
+      const withdrawCtx = makeTradeCardCtx(
+        {
+          walletAddressRaw: () => `0:${'11'.repeat(32)}`,
+          onActionSelect: onWithdrawActionSelect,
+        },
+        {
+          mode: 'testnet',
+          action: 'withdraw_sup',
+          amountInput: '',
+          pendingTradeTx: { marketId: 99 } as any,
+        }
+      );
+      const withdrawCard = buildTerminalBuilderCard(withdrawCtx) as unknown as FakeElement;
+      expect(byId(withdrawCard, 'orderUnsafeGuard')!.hidden).toBe(true);
+      const withdrawPrompt = byId(withdrawCard, 'pos-init-prompt');
+      expect(withdrawPrompt).not.toBeNull();
+      expect(byClass(withdrawPrompt, 'pos-init-actions')).toHaveLength(1);
+      const withdrawQuick = byId(withdrawPrompt, 'btn-pos-init-quick-switch');
+      expect(withdrawQuick).not.toBeNull();
+      expect(collectText(withdrawQuick)).toContain('Supply →');
+      withdrawQuick!.click();
+      expect(withdrawCtx.state.pendingTradeTx).toBeNull();
+      expect(onWithdrawActionSelect).toHaveBeenCalledWith('supply');
+      const withdrawStatus = byId(withdrawCard, 'orderStatusLine');
+      expect(withdrawStatus!.hidden).toBe(true);
+      expect(withdrawStatus!.textContent).toBe('');
+
+      const onBorrowActionSelect = jest.fn();
+      const collateralRecord = {
+        marketId: 0,
+        isSunset: false,
+        colAmount: '1000000000000',
+        supAmount: '0',
+        debtAmount: '0',
+        pendingWdCol: '0',
+        pendingWdSup: '0',
+      };
+      const borrowCtx = makeTradeCardCtx(
+        {
+          walletAddressRaw: () => `0:${'11'.repeat(32)}`,
+          resolveActivePositionRecord: () => collateralRecord as any,
+          onActionSelect: onBorrowActionSelect,
+        },
+        {
+          mode: 'testnet',
+          action: 'borrow',
+          amountInput: '10',
+        }
+      );
+      const borrowCard = buildTerminalBuilderCard(borrowCtx) as unknown as FakeElement;
+      expect(byId(borrowCard, 'orderUnsafeGuard')!.hidden).toBe(true);
+      const borrowPrompt = byId(borrowCard, 'pos-init-prompt');
+      expect(borrowPrompt).not.toBeNull();
+      const borrowQuick = byId(borrowPrompt, 'btn-pos-init-quick-switch');
+      expect(borrowQuick).not.toBeNull();
+      expect(collectText(borrowQuick)).toContain('Add collateral →');
+      borrowQuick!.click();
+      expect(onBorrowActionSelect).toHaveBeenCalledWith('deposit_col');
+      const borrowStatus = byId(borrowCard, 'orderStatusLine');
+      expect(borrowStatus!.hidden).toBe(true);
+      expect(borrowStatus!.textContent).toBe('');
+    });
+  });
+});
+
+describe('Legal pages: PQ key slots, rotation reserve, and first-party indexer', () => {
+  it('updates Terms of Use and Privacy Policy disclosures and moves Tinta Indexer out of the third-party list', () => {
+    const tmaRoot = path.resolve(__dirname, '../src/tma');
+    const terms = fs.readFileSync(path.join(tmaRoot, 'public/terms-of-use.html'), 'utf8');
+    const privacy = fs.readFileSync(path.join(tmaRoot, 'public/privacy-policy.html'), 'utf8');
+
+    expect(terms).toContain('Last updated: December 29, 2026');
+    expect(privacy).toContain('Last updated: December 29, 2026');
+    expect(terms).toContain('Toncenter');
+    expect(privacy).toContain('Toncenter');
+    expect(terms).toContain('D1–D4');
+    expect(terms).toContain('4,096-signature key tree');
+    expect(terms).toContain('8-signature safety reserve');
+    expect(privacy).toContain('15 minutes');
+    expect(privacy).toContain('session storage');
+    expect(privacy).toContain('non-extractable WebCrypto key');
+
+    const firstPartyApis = [
+      '/api/v1/markets',
+      '/api/v1/account',
+      '/api/v1/registry',
+      '/api/v1/oracle',
+      '/api/v1/ton',
+      '/api/v1/kyt',
+      '/api/v1/ohlcv',
+    ];
+    for (const apiPath of firstPartyApis) {
+      expect(terms).toContain(apiPath);
+      expect(privacy).toContain(apiPath);
+    }
+
+    const lists = terms.match(/<ul>[\s\S]*?<\/ul>/g) ?? [];
+    expect(lists.length).toBeGreaterThan(0);
+    for (const list of lists) expect(list).not.toContain('Tinta Indexer');
   });
 });

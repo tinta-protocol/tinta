@@ -3157,6 +3157,8 @@ export function fillTradePreview(
     kyt.kind === 'neutral' ? '' : kyt.kind
   );
   const previewAction = ctx.state.action;
+  const guardBlocked = evaluateUnsafeActionGuard(ctx, market) !== null;
+  const depositBlocked = evaluatePosInitRequirement(ctx, market).needsDepositFirst;
   if (actionRequiresPqSignature(previewAction)) {
     const unlocked = ctx.state.unlockedKeystore;
     const hasStored = Boolean(unlocked) || ctx.hasLiveStoredKeystore();
@@ -3183,10 +3185,20 @@ export function fillTradePreview(
       pqValue = ctx.tr('Нужен ключ · Настроить', 'Required · Set up');
       pqKind = 'warn';
     }
-    const pqBtn = button('', `sim-card preview-item preview-item-btn preview-item-pq ${pqKind}`, 'tradePqStatusCard');
+    const calmPqStatus = (guardBlocked || depositBlocked) && !rootMismatch;
+    const pqBtn = button(
+      '',
+      calmPqStatus
+        ? 'sim-card preview-item preview-item-btn preview-item-pq muted'
+        : `sim-card preview-item preview-item-btn preview-item-pq ${pqKind}`,
+      'tradePqStatusCard'
+    );
     pqBtn.setAttribute('aria-label', `Quantum Key — ${pqValue}`);
     const pqMeta = el('span', 'preview-pq-meta');
-    pqMeta.append(el('strong', pqKind, pqValue), buildArrowSvg('right'));
+    pqMeta.append(
+      el('strong', calmPqStatus ? undefined : pqKind, pqValue),
+      buildArrowSvg('right')
+    );
     pqBtn.append(el('span', 'micro-label', 'Quantum Key'), pqMeta);
     pqBtn.addEventListener('click', () => {
       if (typeof ctx.onOpenPqModal === 'function') ctx.onOpenPqModal();
@@ -3196,6 +3208,8 @@ export function fillTradePreview(
   }
   const oracleAgeSec = ctx.currentMetrics(market)?.oracleAgeSec;
   if (
+    !guardBlocked &&
+    !depositBlocked &&
     (previewAction === 'borrow' ||
       previewAction === 'withdraw_col' ||
       previewAction === 'withdraw_sup') &&
@@ -3206,10 +3220,7 @@ export function fillTradePreview(
     const oracleNotice = el(
       'div',
       'sim-note hint oracle-refresh-notice',
-      ctx.tr(
-        'Цена оракула обновляется — займы и выводы могут ненадолго приостановиться между обновлениями',
-        'Oracle price refreshing — borrows pause briefly between updates'
-      )
+      ctx.tr('Цена оракула обновляется — займы на паузе', 'Oracle updating — borrows paused briefly')
     );
     oracleNotice.id = 'oracleRefreshNotice';
     host.append(oracleNotice);
@@ -3224,16 +3235,6 @@ export function fillTradePreview(
     hint.id = 'orderYieldHint';
     host.append(hint);
   }
-  host.append(
-    el(
-      'div',
-      'sim-note hint',
-      ctx.tr(
-        'Изолированный рынок: залог не связан с другими пулами',
-        'Isolated market: collateral stays separate from other pools'
-      )
-    )
-  );
 }
 
 export function refreshTradePreview(ctx: TradeViewContext): void {
@@ -6189,8 +6190,40 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   if (ctx.state.inlinePqPrompt && !ctx.state.unlockedKeystore) {
     card.append(buildInlinePqPrompt(ctx));
   }
-  const posInitPrompt = buildPosInitPrompt(ctx, market);
-  if (posInitPrompt) card.append(posInitPrompt);
+  const posInitGate = evaluatePosInitRequirement(ctx, market);
+  let renderedPosInitPrompt: HTMLElement | null = null;
+  if (guardInfo === null && posInitGate.required) {
+    const posInitPrompt = buildPosInitPrompt(ctx, market);
+    if (posInitPrompt) {
+      if (posInitGate.needsDepositFirst) {
+        let posInitActions =
+          typeof posInitPrompt.querySelector === 'function'
+            ? (posInitPrompt.querySelector('.pos-init-actions') as HTMLElement | null)
+            : null;
+        if (!posInitActions) {
+          posInitActions = el('div', 'pos-init-actions');
+          posInitPrompt.append(posInitActions);
+        }
+        const quickSwitchTarget: TxAction =
+          ctx.state.action === 'withdraw_sup' ? 'supply' : 'deposit_col';
+        const quickSwitchBtn = button(
+          quickSwitchTarget === 'supply'
+            ? ctx.tr('Внести →', 'Supply →')
+            : ctx.tr('Добавить залог →', 'Add collateral →'),
+          'btn ghost sm pos-init-quick-switch',
+          'btn-pos-init-quick-switch'
+        );
+        quickSwitchBtn.addEventListener('click', () => {
+          ctx.state.pendingTradeTx = null;
+          ctx.onActionSelect(quickSwitchTarget);
+        });
+        posInitActions.append(quickSwitchBtn);
+      }
+      card.append(posInitPrompt);
+      renderedPosInitPrompt = posInitPrompt;
+    }
+  }
+  const hasBlockingPrompt = Boolean(guardInfo || renderedPosInitPrompt);
 
   const inlineStatus = el(
     'div',
@@ -6234,6 +6267,9 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     inlineStatus.append(document.createTextNode(' '), historyBtn);
   } else if (ctx.state.buildError || ctx.state.signError) {
     inlineStatus.textContent = ctx.tr('Исправьте ошибку и повторите.', 'Fix the error and try again.');
+  } else if (hasBlockingPrompt) {
+    inlineStatus.hidden = true;
+    inlineStatus.textContent = '';
   } else {
     const idle = resolveIdleOrderStatusMessage(ctx);
     inlineStatus.hidden = idle.hidden;

@@ -26,7 +26,7 @@
     <main>
       <p class="eyebrow">Tinta Protocol</p>
       <h1>Terms of Use</h1>
-      <p class="meta">Last updated: December 25, 2026</p>
+      <p class="meta">Last updated: December 29, 2026</p>
 
       <p>
         These Terms of Use govern your access to and use of the Tinta Protocol
@@ -89,8 +89,25 @@
         one-time signature leaf can weaken or compromise that key. Always keep
         current encrypted backups and never sign with an outdated state.
       </p>
+      <p>
+        Each browser-based post-quantum key is a 4,096-signature key tree.
+        Sharing an encrypted backup across multiple devices uses separate
+        device signing slots (D1–D4). The Interface may automatically rotate or
+        let you manually rotate the key on-chain using an 8-signature safety reserve;
+        once remaining signatures are depleted to 0, the key can no longer
+        rotate on-chain and must be replaced or restored from a newer backup.
+      </p>
 
       <h2>5. Third-party protocols and services</h2>
+      <p>
+        <strong>Tinta Indexer (self-hosted, first-party)</strong> — a
+        first-party service operated for the Interface that serves market,
+        account, registry, oracle, TON, KYT, and chart data through
+        <code>/api/v1/markets</code>, <code>/api/v1/account/*</code>,
+        <code>/api/v1/registry</code>, <code>/api/v1/oracle/*</code>,
+        <code>/api/v1/ton/*</code>, <code>/api/v1/kyt/*</code>, and
+        <code>/api/v1/ohlcv/*</code>.
+      </p>
       <p>
         Certain features of the Interface route or read data through independent
         third-party protocols, infrastructure, and wallets that are not owned,
@@ -106,17 +123,14 @@
           <code>tsTON</code>;
         </li>
         <li>
-          <strong>TON Connect</strong> wallets and bridges (such as Tonkeeper or
-          Telegram Wallet) used to connect accounts and sign transactions;
+          <strong>TON Connect</strong> wallets and bridges (Tonkeeper,
+          MyTonWallet, and Telegram Wallet) used to connect accounts and sign
+          transactions;
         </li>
         <li>
-          <strong>Tinta Indexer (self-hosted, first-party)</strong> — serves
-          historical pool OHLCV charts via <code>/api/v1/ohlcv/*</code>;
-        </li>
-        <li>
-          <strong>TonAPI</strong> and <strong>DeFiLlama</strong> —
-          third-party data providers used for wallet balances, on-chain
-          status, and spot price feeds;
+          <strong>TonAPI</strong>, <strong>Toncenter</strong>, and
+          <strong>DeFiLlama</strong> — third-party data providers used for
+          wallet balances, on-chain status, and spot price feeds;
         </li>
         <li>
           <strong>Cloudflare</strong> — network delivery, DNS, and security
