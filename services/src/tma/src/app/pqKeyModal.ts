@@ -13,7 +13,7 @@
  * external URLs. Every helper is Node-import-safe.
  */
 
-import { el, button, buildChevronSvg } from './dom';
+import { el, button, buildChevronSvg, buildCloseSvg } from './dom';
 import {
   isPqKeyExhausted,
   isPqKeyLowSignatures,
@@ -158,7 +158,8 @@ function buildHeader(
   const tag = el('span', `pq-status-tag ${tagClass}`, tagLabel);
   head.append(title, tag);
 
-  const closeBtn = button('×', 'pq-modal-close', 'pqKeyModalClose');
+  const closeBtn = button('', 'pq-modal-close', 'pqKeyModalClose');
+  closeBtn.append(buildCloseSvg());
   closeBtn.setAttribute('aria-label', tr('Закрыть', 'Close'));
   closeBtn.title = tr('Закрыть', 'Close');
   closeBtn.disabled = busy;

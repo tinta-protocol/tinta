@@ -279,6 +279,9 @@ img, svg, canvas { max-width: 100%; }
 .wallet-popover-error-dismiss,
 .wallet-error-dismiss {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: inherit;
@@ -455,6 +458,7 @@ img, svg, canvas { max-width: 100%; }
 }
 .settings-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .settings-head .card-sub { margin-top: 4px; }
+#settingsCloseBtn { display: inline-flex; align-items: center; justify-content: center; }
 .settings-tabs { width: 100%; display: flex; flex-wrap: wrap; }
 .settings-tabs .seg-tab { flex: 1 1 auto; padding: 8px 10px; text-align: center; }
 .settings-body { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
@@ -606,6 +610,13 @@ img, svg, canvas { max-width: 100%; }
 .ink-arrow.ink-arrow-right {
   transform: rotate(40deg);
 }
+.ink-close {
+  width: 12px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+  color: currentColor;
+}
 .module-link {
   display: inline-flex; align-items: center; gap: 6px;
 }
@@ -719,7 +730,8 @@ img, svg, canvas { max-width: 100%; }
   min-width: 0; overflow-wrap: anywhere;
 }
 .pending-tx-banner-dismiss {
-  flex: 0 0 auto; border: none; background: transparent; color: var(--muted);
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  border: none; background: transparent; color: var(--muted);
   font-family: var(--mono); font-size: 14px; line-height: 1; padding: 2px 4px; cursor: pointer;
 }
 .pending-tx-banner-dismiss:hover { color: #ffffff; }

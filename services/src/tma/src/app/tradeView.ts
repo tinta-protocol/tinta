@@ -100,7 +100,7 @@ import {
   type RecoveryModalMode,
 } from './recoveryModal';
 import { buildTokenPairIcon } from '../tokenIcons';
-import { buildArrowSvg, buildChevronSvg, buildSettingsGearSvg, el, button } from './dom';
+import { buildArrowSvg, buildChevronSvg, buildCloseSvg, buildSettingsGearSvg, el, button } from './dom';
 import {
   displayPairLabel,
   displayTokenSubtitle,
@@ -5918,7 +5918,8 @@ function buildPendingTradeBanner(ctx: TradeViewContext, pending: PendingTradeTx)
       )
     )
   );
-  const dismissBtn = button('×', 'pending-tx-banner-dismiss', 'btnDismissPendingTradeTx');
+  const dismissBtn = button('', 'pending-tx-banner-dismiss', 'btnDismissPendingTradeTx');
+  dismissBtn.append(buildCloseSvg());
   dismissBtn.setAttribute('aria-label', ctx.tr('Скрыть уведомление', 'Dismiss notification'));
   dismissBtn.addEventListener('click', () => {
     ctx.state.pendingTradeTx = null;

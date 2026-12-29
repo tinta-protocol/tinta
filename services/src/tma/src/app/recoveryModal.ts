@@ -15,7 +15,7 @@
  * import time.
  */
 
-import { el, button } from './dom';
+import { el, button, buildCloseSvg } from './dom';
 
 export const RECOVERY_CODE_PREFIX = 'tinta-rk1:';
 
@@ -449,7 +449,8 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
   head.append(title);
 
   if (!mandatory) {
-    const closeBtn = button('×', 'recovery-modal-close', 'recoveryCloseBtn');
+    const closeBtn = button('', 'recovery-modal-close', 'recoveryCloseBtn');
+    closeBtn.append(buildCloseSvg());
     closeBtn.setAttribute('aria-label', tr('Закрыть', 'Close'));
     closeBtn.title = tr('Закрыть', 'Close');
     closeBtn.addEventListener('click', () => props.onCompleteOrClose());

@@ -49,7 +49,7 @@ import {
   type WotsSignatureInput,
 } from './txBuilder';
 import {
-  el, button, buildArrowSvg, buildChevronSvg,
+  el, button, buildArrowSvg, buildChevronSvg, buildCloseSvg,
 } from './app/dom';
 import { displayPairLabel, displayTokenSymbol, fmtPriceUsd, shortAddr } from './app/format';
 import { MIN_KEYSTORE_PASSWORD_LENGTH } from './passwordPolicy';
@@ -3287,7 +3287,8 @@ function buildWalletPopover(): HTMLElement {
     const errRow = el('div', 'wallet-popover-error');
     errRow.setAttribute('role', 'alert');
     errRow.append(el('span', 'wallet-popover-error-text', walletErrorLabel()));
-    const dismissErr = button('×', 'wallet-popover-error-dismiss', 'walletErrorDismissBtn');
+    const dismissErr = button('', 'wallet-popover-error-dismiss', 'walletErrorDismissBtn');
+    dismissErr.append(buildCloseSvg());
     dismissErr.setAttribute('aria-label', tr('Скрыть', 'Dismiss'));
     dismissErr.addEventListener('click', () => {
       state.walletError = null;
@@ -4041,7 +4042,8 @@ function buildSettingsDrawer(): HTMLElement {
     el('h2', 'card-title display', t('settings_title')),
     el('p', 'card-sub', t('settings_drawer_sub'))
   );
-  const closeBtn = button('✕', 'btn ghost sm', 'settingsCloseBtn');
+  const closeBtn = button('', 'btn ghost sm', 'settingsCloseBtn');
+  closeBtn.append(buildCloseSvg());
   closeBtn.setAttribute('aria-label', t('settings_close'));
   closeBtn.addEventListener('click', () => closeSettings());
   head.append(titleWrap, closeBtn);
@@ -4754,7 +4756,8 @@ function render(): void {
     walletErrorBanner.append(
       el('span', 'banner-copy wallet-error-copy', walletErrorLabel())
     );
-    const dismissWalletError = button('×', 'wallet-error-dismiss', 'walletErrorDismissBtn');
+    const dismissWalletError = button('', 'wallet-error-dismiss', 'walletErrorDismissBtn');
+    dismissWalletError.append(buildCloseSvg());
     dismissWalletError.setAttribute('aria-label', tr('Скрыть', 'Dismiss'));
     dismissWalletError.addEventListener('click', () => {
       state.walletError = null;

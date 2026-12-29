@@ -143,6 +143,32 @@ export function buildSettingsGearSvg(className?: string): SVGSVGElement {
   return svg;
 }
 
+export function buildCloseSvg(className?: string): SVGSVGElement {
+  const resolvedClass = className
+    ? className.split(/\s+/).includes('ink-close')
+      ? className
+      : `ink-close ${className}`
+    : 'ink-close';
+  const attrs: Record<string, string> = {
+    viewBox: '40 36 1000 1000',
+    width: '12',
+    height: '12',
+    fill: 'currentColor',
+    class: resolvedClass,
+    'aria-hidden': 'true',
+  };
+  const svg = svgNode('svg', attrs);
+  svg.append(
+    svgNode('path', {
+      d: 'M759.052 908.887 C535.515 676.494 547.312 676.949 535.515 676.494 C524.305 676.06 535.515 676.494 313.402 908.887 C29.079 1206.37 219.205 403.506 521.743 403.506 C837.861 403.506 1058.058 1219.739 759.052 908.887 Z',
+    }),
+    svgNode('path', {
+      d: 'M318.119 159.555 C541.656 391.948 529.859 391.492 541.656 391.948 C552.866 392.382 541.656 391.948 763.769 159.555 C1048.092 -137.929 857.966 664.935 555.429 664.935 C239.311 664.935 19.114 -151.297 318.119 159.555 Z',
+    })
+  );
+  return svg;
+}
+
 export function buildArrowSvg(
   direction: 'up-right' | 'right' = 'up-right',
   className?: string

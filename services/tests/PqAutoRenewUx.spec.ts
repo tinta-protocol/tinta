@@ -20,6 +20,11 @@ import {
   scorePasswordStrength,
   type PqKeyModalProps,
 } from '../src/tma/src/app/pqKeyModal';
+import { buildCloseSvg } from '../src/tma/src/app/dom';
+import {
+  buildRecoveryModal,
+  type RecoveryModalProps,
+} from '../src/tma/src/app/recoveryModal';
 import {
   createKeystoreAutoLock,
   KEYSTORE_IDLE_LOCK_MS,
@@ -512,6 +517,104 @@ describe('Quantum Key modal UX simplification', () => {
     ]) {
       expect(src).not.toContain(forbidden);
     }
+  });
+});
+
+describe('Branded close icon', () => {
+  const svgClassTokens = (node: FakeElement): string[] =>
+    (node.getAttribute('class') ?? node.className).split(/\s+/).filter(Boolean);
+  const findInkCloseSvg = (root: unknown): FakeElement | null => {
+    for (const node of walk(root)) {
+      if (
+        node instanceof FakeElement &&
+        node.tagName.toLowerCase() === 'svg' &&
+        svgClassTokens(node).includes('ink-close')
+      ) {
+        return node;
+      }
+    }
+    return null;
+  };
+
+  it('buildCloseSvg renders the exact kr.svg paths without style tags and dedupes class', () => {
+    withFakeDom(() => {
+      const svg = buildCloseSvg() as unknown as FakeElement;
+      expect(svg.tagName.toLowerCase()).toBe('svg');
+      expect(svg.getAttribute('viewBox')).toBe('40 36 1000 1000');
+      expect(svg.getAttribute('width')).toBe('12');
+      expect(svg.getAttribute('height')).toBe('12');
+      expect(svg.getAttribute('fill')).toBe('currentColor');
+      expect(svg.getAttribute('class')).toBe('ink-close');
+      expect(svg.getAttribute('aria-hidden')).toBe('true');
+      const nodes = walk(svg).filter((node): node is FakeElement => node instanceof FakeElement);
+      expect(nodes.some((node) => node.tagName.toLowerCase() === 'style')).toBe(false);
+      const paths = nodes.filter((node) => node.tagName.toLowerCase() === 'path');
+      expect(paths).toHaveLength(2);
+      expect(paths[0]!.getAttribute('d')).toBe(
+        'M759.052 908.887 C535.515 676.494 547.312 676.949 535.515 676.494 C524.305 676.06 535.515 676.494 313.402 908.887 C29.079 1206.37 219.205 403.506 521.743 403.506 C837.861 403.506 1058.058 1219.739 759.052 908.887 Z'
+      );
+      expect(paths[1]!.getAttribute('d')).toBe(
+        'M318.119 159.555 C541.656 391.948 529.859 391.492 541.656 391.948 C552.866 392.382 541.656 391.948 763.769 159.555 C1048.092 -137.929 857.966 664.935 555.429 664.935 C239.311 664.935 19.114 -151.297 318.119 159.555 Z'
+      );
+      expect((buildCloseSvg('custom-cls') as unknown as FakeElement).getAttribute('class')).toBe(
+        'ink-close custom-cls'
+      );
+      expect((buildCloseSvg('ink-close') as unknown as FakeElement).getAttribute('class')).toBe(
+        'ink-close'
+      );
+      expect(
+        (buildCloseSvg('foo ink-close bar') as unknown as FakeElement).getAttribute('class')
+      ).toBe('foo ink-close bar');
+    });
+  });
+
+  it('pq and recovery close buttons contain svg.ink-close, no cross text, and keep aria-label', () => {
+    withFakeDom(() => {
+      const pqModal = buildPqKeyModal(makeProps());
+      const pqClose = byId(pqModal, 'pqKeyModalClose');
+      expect(pqClose).not.toBeNull();
+      expect(pqClose!.className.split(/\s+/)).toContain('pq-modal-close');
+      expect(pqClose!.getAttribute('aria-label')).toBe('Close');
+      expect(collectText(pqClose)).not.toContain('×');
+      expect(collectText(pqClose)).not.toContain('✕');
+      const pqSvg = findInkCloseSvg(pqClose);
+      expect(pqSvg).not.toBeNull();
+      expect(pqSvg!.tagName.toLowerCase()).toBe('svg');
+      expect(pqSvg!.children.filter((child) => child instanceof FakeElement)).toHaveLength(2);
+
+      const recoveryProps: RecoveryModalProps = {
+        lang: 'en',
+        mode: 'backup',
+        keystoreJson: null,
+        rootHex: null,
+        savedMethod: 'none',
+        confirmed: false,
+        codeRevealed: false,
+        restoreInput: '',
+        restoreError: null,
+        busy: false,
+        onDownloadFile: jest.fn(),
+        onCopyCode: jest.fn(),
+        onToggleRevealCode: jest.fn(),
+        onToggleConfirm: jest.fn(),
+        onRestoreInput: jest.fn(),
+        onRestoreFileSelected: jest.fn(),
+        onSubmitRestore: jest.fn(),
+        onSwitchMode: jest.fn(),
+        onCompleteOrClose: jest.fn(),
+      };
+      const recoveryModal = buildRecoveryModal(recoveryProps);
+      const recoveryClose = byId(recoveryModal, 'recoveryCloseBtn');
+      expect(recoveryClose).not.toBeNull();
+      expect(recoveryClose!.className.split(/\s+/)).toContain('recovery-modal-close');
+      expect(recoveryClose!.getAttribute('aria-label')).toBe('Close');
+      expect(collectText(recoveryClose)).not.toContain('×');
+      expect(collectText(recoveryClose)).not.toContain('✕');
+      const recoverySvg = findInkCloseSvg(recoveryClose);
+      expect(recoverySvg).not.toBeNull();
+      expect(recoverySvg!.tagName.toLowerCase()).toBe('svg');
+      expect(recoverySvg!.children.filter((child) => child instanceof FakeElement)).toHaveLength(2);
+    });
   });
 });
 
