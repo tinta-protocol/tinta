@@ -11,6 +11,7 @@ import "common/opcodes"
 
 const MIN_TONS_FOR_STORAGE: coins = 10000000; // 0.01 TON
 const GAS_CONSUMPTION: coins      = 15000000; // 0.015 TON
+const MIN_WTON_BURN_OUTBOUND_GAS: coins = 10000000; // 0.01 TON (covers master compute + MIN_OP_GAS_BOUNCE 0.002 TON)
 
 struct WtonWalletStorage {
     balance: coins
@@ -319,7 +320,7 @@ fun onInternalMessage(in: InMessage) {
         val minStor = MIN_TONS_FOR_STORAGE as int;
         val storageFee = balanceBefore < minStor ? (minStor - balanceBefore) : 0;
         val remaining = msgValueInit - storageFee - (GAS_CONSUMPTION as int);
-        assert(remaining >= (MIN_OP_GAS_WTON_BURN_NOTIFY as int)) throw 709;
+        assert(remaining >= (MIN_WTON_BURN_OUTBOUND_GAS as int)) throw 709;
 
         st.balance -= amount;
         st.save();

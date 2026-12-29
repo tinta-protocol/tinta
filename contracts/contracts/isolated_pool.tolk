@@ -696,6 +696,24 @@ fun loadRiskCore(params: PoolAllParams): (int, int, int) {
 }
 
 @inline
+fun clearGhostBorrowDebt(mutate st: PoolStorage, mutate ledgers: PoolLedgers) {
+    val d = ledgers.bTotal as int;
+    if (d <= 0) { return; }
+    ledgers.bTotal = 0;
+    val dR = minInt(d, ledgers.rReserve as int);
+    ledgers.rReserve = ((ledgers.rReserve as int) - dR) as uint128;
+    val dS = d - dR;
+    if (dS > 0) {
+        val dSActual = minInt(dS, ledgers.sTotal as int);
+        ledgers.sTotal = ((ledgers.sTotal as int) - dSActual) as uint128;
+        ledgers.badDebtSocialized = ((ledgers.badDebtSocialized as int) + dSActual) as uint128;
+        if (ledgers.sTotal == 0) {
+            st.haltedInsolvent = true;
+        }
+    }
+}
+
+@inline
 fun accrueIrm(
     mutate ledgers: PoolLedgers,
     mutate dyn: PoolDynamic,
@@ -1332,6 +1350,9 @@ fun onBouncedMessage(in: InMessageBounced) {
         esc.escrowOut.delete(key);
         ledgers.bTotal = ((ledgers.bTotal as int) - (e.amount as int)) as uint128;
         ledgers.bShares = ((ledgers.bShares as int) - (e.shares as int)) as uint128;
+        if (ledgers.bShares == 0 && (ledgers.bTotal as int) > 0) {
+            clearGhostBorrowDebt(mutate st, mutate ledgers);
+        }
         extra.accountedLExtra = ((extra.accountedLExtra as int) - (e.amount as int)) as uint128;
         rollbackCbOutflow(mutate dyn, e.amount as int);
         saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2910,6 +2931,9 @@ fun onInternalMessage(in: InMessage) {
             esc.escrowOut.delete(opKey);
             ledgers.bTotal = ((ledgers.bTotal as int) - (e.amount as int)) as uint128;
             ledgers.bShares = ((ledgers.bShares as int) - (e.shares as int)) as uint128;
+            if (ledgers.bShares == 0 && (ledgers.bTotal as int) > 0) {
+                clearGhostBorrowDebt(mutate st, mutate ledgers);
+            }
             extra.accountedLExtra = ((extra.accountedLExtra as int) - (e.amount as int)) as uint128;
             rollbackCbOutflow(mutate dyn, e.amount as int);
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
@@ -2942,7 +2966,18 @@ fun onInternalMessage(in: InMessage) {
             val bDrop = minInt(ledgers.bTotal as int, actualPay);
             ledgers.bTotal = ((ledgers.bTotal as int) - bDrop) as uint128;
             ledgers.rReserve = ((ledgers.rReserve as int) + (actualPay - bDrop)) as uint128;
-            addRefund(mutate aux, mutate extra, false, liqEntry.payerHash, excess);
+            var remExcess = excess;
+            if (ledgers.bShares == 0 && (ledgers.bTotal as int) > 0) {
+                if (remExcess > 0) {
+                    val extraCover = minInt(ledgers.bTotal as int, remExcess);
+                    ledgers.bTotal = ((ledgers.bTotal as int) - extraCover) as uint128;
+                    remExcess -= extraCover;
+                }
+                if ((ledgers.bTotal as int) > 0) {
+                    clearGhostBorrowDebt(mutate st, mutate ledgers);
+                }
+            }
+            addRefund(mutate aux, mutate extra, false, liqEntry.payerHash, remExcess);
             saveAllState(mutate st, ledgers, extra, dyn, esc, aux);
             return;
         }
@@ -3039,6 +3074,9 @@ fun onInternalMessage(in: InMessage) {
                         }
                     }
                 }
+            }
+            if (ledgers.bShares == 0 && (ledgers.bTotal as int) > 0) {
+                clearGhostBorrowDebt(mutate st, mutate ledgers);
             }
 
             // Collateral seize + protocol bonus cut -> Guardian pull-claimable refundC

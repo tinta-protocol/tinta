@@ -235,7 +235,9 @@ fun processChunkCell(
     val v0 = cs.loadUint(256);
     val v1 = cs.loadUint(256);
     val v2 = cs.loadUint(256);
-    cs = cs.loadRef().beginParse();
+    val nextCell = cs.loadRef();
+    cs.assertEnd();
+    cs = nextCell.beginParse();
     val d0 = dig.loadUint(2);
     val d1 = dig.loadUint(2);
     val d2 = dig.loadUint(2);
@@ -347,7 +349,8 @@ fun verifyMerklePathAsm(
         "0 GTINT"
         "IF:<{"
             "s4 PUSH"
-            "PLDREF"
+            "LDREF"
+            "ENDS"
             "CTOS"
             "s5 POP"
         "}>"
@@ -385,6 +388,8 @@ fun verifyMerklePathAsm(
         "DEC"
         "s2 POP"
     "}>"
+    "s4 PUSH"
+    "ENDS"
     "NIP"
     "NIP"
     "NIP"
@@ -408,6 +413,7 @@ fun verifyWotsC256(
     val counter = sigSlice.loadUint(32);
     var cs = sigSlice.loadRef().beginParse();
     var authCell: cell? = height > 0 ? sigSlice.loadRef() : null;
+    sigSlice.assertEnd();
 
     // 1. Single HASHEXTA_SHA512 digest -> BTOS
     var dig = btos(sha512_1b_to_builder(
@@ -450,6 +456,7 @@ fun verifyWotsC256(
     // 5. Final 2 chunks: c = 44 (3 chains) and c = 45 (1 chain) -> g[11] -> h[2] -> leaf
     val ch44 = processChunkCell(mutate cs, mutate dig, chainPfxB, chunkPfxB, 44);
     val vLast = cs.loadUint(256);
+    cs.assertEnd();
     val dLast = dig.loadUint(2);
     val eLast = finishChain(chainPfxB, 135, dLast, vLast);
     val ch45 = hashChunk1(chunkPfxB, 45, eLast);
@@ -481,6 +488,7 @@ struct VerifiedOraclePrice {
 fun verifyOracleProof(proofCell: cell, expectedRoot: uint256): VerifiedOraclePrice {
     var s = proofCell.beginParse();
     val feedId = s.loadUint(16);
+    assert(feedId != 0xffff) throw ERR_ORACLE_PROOF_INVALID;
     val priceWad = s.loadUint(128);
     val sigmaWad = s.loadUint(128);
     val sampleTs = s.loadUint(32);
