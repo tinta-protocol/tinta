@@ -68,8 +68,8 @@ x-oracle-env: &oracle-env
   RPC_FALLBACK_ENDPOINTS: "${RPC_FALLBACK_ENDPOINTS:-}"
   CHECKPOINT_PATH: "/app/data/oracle-state.json"
   HEALTHCHECK_PATH: "/tmp/aegis-oracle.healthy"
-  ORACLE_POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
-  POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
+  ORACLE_POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-}"
+  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-30000}"
   MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   MAX_SOURCE_AGE_SEC: "${MAX_SOURCE_AGE_SEC:-60}"
   SOURCE_FUTURE_SKEW_SEC: "${SOURCE_FUTURE_SKEW_SEC:-5}"
@@ -88,6 +88,15 @@ x-oracle-env: &oracle-env
   ORACLE_SIGNER_ID: "${ORACLE_SIGNER_ID:-1}"
   ORACLE_NETWORK_ID: "${ORACLE_NETWORK_ID:-}"
   ORACLE_VALID_UNTIL_SEC: "${ORACLE_VALID_UNTIL_SEC:-300}"
+  ORACLE_DRY_RUN: "${ORACLE_DRY_RUN:-false}"
+  ORACLE_DRY_RUN_SIGN: "${ORACLE_DRY_RUN_SIGN:-false}"
+  ORACLE_WALLET_SEED_FILE: "${ORACLE_WALLET_SEED_FILE:-}"
+  ORACLE_WALLET_SEED_ENV: "${ORACLE_WALLET_SEED_ENV:-}"
+  ORACLE_WALLET_SUBWALLET_ID: "${ORACLE_WALLET_SUBWALLET_ID:-}"
+  ORACLE_CONFIRM_TIMEOUT_MS: "${ORACLE_CONFIRM_TIMEOUT_MS:-60000}"
+  ORACLE_CONFIRM_POLL_MS: "${ORACLE_CONFIRM_POLL_MS:-2000}"
+  ORACLE_MAX_CYCLE_JUMP_BPS: "${ORACLE_MAX_CYCLE_JUMP_BPS:-1500}"
+  ORACLE_LEAF_WARNING_THRESHOLD: "${ORACLE_LEAF_WARNING_THRESHOLD:-256}"
   ORACLE_INLINE_POOLS: "${ORACLE_INLINE_POOLS:-}"
   ORACLE_EXTRA_FEED_IDS: "${ORACLE_EXTRA_FEED_IDS:-}"
   ORACLE_SIGNER_HOOK_PATH: "${ORACLE_SIGNER_HOOK_PATH:-}"
@@ -96,7 +105,7 @@ x-oracle-env: &oracle-env
   # nanoTON; 0.40 TON covers 3-of-5 quorum + 3 canonical pools plus safety margin
   # (unused value is refunded on-chain via mode 128|2).
   ORACLE_FORWARD_TON_AMOUNT_TON: "${ORACLE_FORWARD_TON_AMOUNT_TON:-0.40}"
-  ORACLE_BUNDLE_OUT_PATH: "${ORACLE_BUNDLE_OUT_PATH:-}"
+  ORACLE_BUNDLE_OUT_PATH: "${ORACLE_BUNDLE_OUT_PATH:-/app/oracle-bundle/oracle-bundle.json}"
   ORACLE_QUORUM_SIGNERS_JSON: "${ORACLE_QUORUM_SIGNERS_JSON:-}"
   ORACLE_COSIGNER_SIGNATURES_DIR: "${ORACLE_COSIGNER_SIGNATURES_DIR:-}"
   # Optional comma-separated 64-hex allowlists for distributed cosigner
@@ -119,8 +128,10 @@ x-oracle-env: &oracle-env
   OKX_USDT_INST_ID: "${OKX_USDT_INST_ID:-USDT-USDC}"
   KRAKEN_BASE_URL: "${KRAKEN_BASE_URL:-https://api.kraken.com}"
   KRAKEN_USDT_PAIR: "${KRAKEN_USDT_PAIR:-USDTUSD}"
+  KRAKEN_TON_PAIR: "${KRAKEN_TON_PAIR:-TONUSD}"
   COINBASE_BASE_URL: "${COINBASE_BASE_URL:-https://api.exchange.coinbase.com}"
   COINBASE_USDT_PRODUCT_ID: "${COINBASE_USDT_PRODUCT_ID:-USDT-USD}"
+  COINBASE_TON_PRODUCT_ID: "${COINBASE_TON_PRODUCT_ID:-TON-USD}"
   STONFI_BASE_URL: "${STONFI_BASE_URL:-https://api.ston.fi}"
   STONFI_TON_ASSET: "${STONFI_TON_ASSET:-EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c}"
   STONFI_USDT_ASSET: "${STONFI_USDT_ASSET:-EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs}"
@@ -129,15 +140,17 @@ x-oracle-env: &oracle-env
   DEDUST_TON_USDT_POOL: "${DEDUST_TON_USDT_POOL:-}"
   DEDUST_TSTON_TON_POOL: "${DEDUST_TSTON_TON_POOL:-}"
   TONSTAKERS_BASE_URL: "${TONSTAKERS_BASE_URL:-https://api.tonstakers.com}"
+  DEFILLAMA_BASE_URL: "${DEFILLAMA_BASE_URL:-https://coins.llama.fi}"
 
 x-liquidator-env: &liquidator-env
   <<: *alert-env
   PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
   LIQUIDATOR_DRY_RUN: "${LIQUIDATOR_DRY_RUN:-true}"
+  LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP: "${LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP:-false}"
   CHECKPOINT_PATH: "/app/data/liquidator-state.json"
   HEALTHCHECK_PATH: "/tmp/aegis-liquidator.healthy"
-  LIQUIDATOR_POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
-  POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
+  LIQUIDATOR_POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-}"
+  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-15000}"
   MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   POLICY_COOLDOWN_SEC: "${POLICY_COOLDOWN_SEC:-30}"
   POLICY_MIN_MARGIN_USD: "${POLICY_MIN_MARGIN_USD:-1.0}"
@@ -158,10 +171,17 @@ x-liquidator-env: &liquidator-env
   RPC_API_KEY: "${RPC_API_KEY:-}"
   RPC_FALLBACK_ENDPOINTS: "${RPC_FALLBACK_ENDPOINTS:-}"
   POOL_ADDRESS: "${POOL_ADDRESS:-}"
+  # Canonical markets 0..2 use POOL_ADDRESS_MARKET_0..2 /
+  # LIQUIDATOR_JETTON_WALLET_MARKET_0..2; optional markets 3..=31 are
+  # discovered via PROTOCOL_REGISTRY_ADDRESS (operators adding optional
+  # markets can supply the matching *_MARKET_{i} addresses).
   POOL_ADDRESS_MARKET_0: "${POOL_ADDRESS_MARKET_0:-}"
   POOL_ADDRESS_MARKET_1: "${POOL_ADDRESS_MARKET_1:-}"
   POOL_ADDRESS_MARKET_2: "${POOL_ADDRESS_MARKET_2:-}"
   LIQUIDATOR_WALLET_ADDRESS: "${LIQUIDATOR_WALLET_ADDRESS:-}"
+  LIQUIDATOR_WALLET_SEED_FILE: "${LIQUIDATOR_WALLET_SEED_FILE:-}"
+  LIQUIDATOR_WALLET_SEED_ENV: "${LIQUIDATOR_WALLET_SEED_ENV:-}"
+  LIQUIDATOR_WALLET_SUBWALLET_ID: "${LIQUIDATOR_WALLET_SUBWALLET_ID:-}"
   # Legacy alias for LIQUIDATOR_WALLET_ADDRESS (parsed by aegis-liquidator).
   LIQUIDATOR_SENDER_ADDRESS: "${LIQUIDATOR_SENDER_ADDRESS:-}"
   LIQUIDATOR_JETTON_WALLET_ADDRESS: "${LIQUIDATOR_JETTON_WALLET_ADDRESS:-}"
@@ -173,12 +193,25 @@ x-liquidator-env: &liquidator-env
   LIQUIDATOR_SIGNER_HOOK: "${LIQUIDATOR_SIGNER_HOOK:-}"
   LIQUIDATOR_SIGNER_HOOK_TIMEOUT_MS: "${LIQUIDATOR_SIGNER_HOOK_TIMEOUT_MS:-10000}"
   LIQUIDATOR_FORWARD_TON_AMOUNT_TON: "${LIQUIDATOR_FORWARD_TON_AMOUNT_TON:-0.25}"
-  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  LIQUIDATOR_MIN_REFUND_SWEEP_UNITS: "${LIQUIDATOR_MIN_REFUND_SWEEP_UNITS:-1000000}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-/app/oracle-bundle/oracle-bundle.json}"
   ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
   LIQUIDATOR_WATCHLIST_PATH: "${LIQUIDATOR_WATCHLIST_PATH:-}"
   DISCOVERY_PAGE_SIZE: "${DISCOVERY_PAGE_SIZE:-100}"
   DISCOVERY_MAX_PAGES_PER_POLL: "${DISCOVERY_MAX_PAGES_PER_POLL:-4}"
   MAX_TRACKED_POSITIONS: "${MAX_TRACKED_POSITIONS:-10000}"
+  # KYT address screening gateway (same fail-closed defaults as indexer)
+  KYT_ENABLED: "${KYT_ENABLED:-true}"
+  KYT_PROVIDER: "${KYT_PROVIDER:-local_denylist}"
+  KYT_API_KEY: "${KYT_API_KEY:-}"
+  KYT_ENDPOINT_URL: "${KYT_ENDPOINT_URL:-}"
+  KYT_DENYLIST_PATH: "${KYT_DENYLIST_PATH:-}"
+  KYT_FAIL_MODE: "${KYT_FAIL_MODE:-closed}"
+  KYT_BLOCK_SEVERITY: "${KYT_BLOCK_SEVERITY:-severe}"
+  KYT_CACHE_TTL_SEC: "${KYT_CACHE_TTL_SEC:-300}"
+  KYT_TIMEOUT_MS: "${KYT_TIMEOUT_MS:-5000}"
+  KYT_REQUIRE_NONEMPTY_DENYLIST: "${KYT_REQUIRE_NONEMPTY_DENYLIST:-true}"
+  KYT_ALLOW_DEMO_DENYLIST: "${KYT_ALLOW_DEMO_DENYLIST:-false}"
 
 x-indexer-env: &indexer-env
   <<: *alert-env
@@ -207,8 +240,8 @@ x-indexer-env: &indexer-env
   TRUSTED_PROXY_HOPS: "${TRUSTED_PROXY_HOPS:-1}"
   MAX_URL_LENGTH: "${MAX_URL_LENGTH:-2048}"
   CHECKPOINT_PATH: "/app/data/indexer-state.json"
-  INDEXER_POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
-  POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
+  INDEXER_POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-}"
+  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-15000}"
   MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   HEALTHCHECK_PATH: "/tmp/aegis-indexer.healthy"
   EPOCH_MAX_AGE_SEC: "${EPOCH_MAX_AGE_SEC:-120}"
@@ -225,6 +258,10 @@ x-indexer-env: &indexer-env
   RPC_ENDPOINT: "${RPC_ENDPOINT:-}"
   RPC_API_KEY: "${RPC_API_KEY:-}"
   RPC_FALLBACK_ENDPOINTS: "${RPC_FALLBACK_ENDPOINTS:-}"
+  # Canonical markets 0..2 use POOL_ADDRESS_MARKET_0..2 /
+  # LIQUIDATOR_JETTON_WALLET_MARKET_0..2; optional markets 3..=31 are
+  # discovered via PROTOCOL_REGISTRY_ADDRESS (operators adding optional
+  # markets can supply the matching *_MARKET_{i} addresses).
   POOL_ADDRESS_MARKET_0: "${POOL_ADDRESS_MARKET_0:-}"
   POOL_ADDRESS_MARKET_1: "${POOL_ADDRESS_MARKET_1:-}"
   POOL_ADDRESS_MARKET_2: "${POOL_ADDRESS_MARKET_2:-}"
@@ -237,7 +274,7 @@ x-indexer-env: &indexer-env
   LIQUIDATOR_ADDRESS: "${LIQUIDATOR_ADDRESS:-}"
   # Legacy alias for LIQUIDATOR_ADDRESS (parsed by aegis-indexer).
   LIQUIDATOR_WALLET_ADDRESS: "${LIQUIDATOR_WALLET_ADDRESS:-}"
-  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-/app/oracle-bundle/oracle-bundle.json}"
   ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
   # Legacy alias for ORACLE_BUNDLE_PATH (parsed by aegis-indexer).
   ORACLE_FEEDS_PATH: "${ORACLE_FEEDS_PATH:-}"
@@ -307,7 +344,7 @@ x-sentinel-env: &sentinel-env
   SENTINEL_PRICE_MODE: "${SENTINEL_PRICE_MODE:-}"
   SENTINEL_PRICE_FEEDS_FILE: "${SENTINEL_PRICE_FEEDS_FILE:-}"
   SENTINEL_FEED_SNAPSHOTS_PATH: "${SENTINEL_FEED_SNAPSHOTS_PATH:-}"
-  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-}"
+  ORACLE_BUNDLE_PATH: "${ORACLE_BUNDLE_PATH:-/app/oracle-bundle/oracle-bundle.json}"
   ORACLE_CHECKPOINT_PATH: "${ORACLE_CHECKPOINT_PATH:-}"
   TSTON_TON_ANCHOR: "${TSTON_TON_ANCHOR:-auto}"
   USDT_USD_ANCHOR: "${USDT_USD_ANCHOR:-1.0}"
@@ -328,11 +365,14 @@ x-sentinel-env: &sentinel-env
   MAX_LST_DEPEG_BPS: "${SENTINEL_MAX_LST_DEPEG_BPS:-200}"
   MAX_STABLE_DEPEG_BPS: "${SENTINEL_MAX_STABLE_DEPEG_BPS:-100}"
   MAX_PRICE_JUMP_BPS: "${SENTINEL_MAX_PRICE_JUMP_BPS:-1500}"
-  SENTINEL_POLL_INTERVAL_MS: "${SENTINEL_POLL_INTERVAL_MS:-30000}"
-  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-}"
+  SENTINEL_POLL_INTERVAL_MS: "${SENTINEL_POLL_INTERVAL_MS:-}"
+  POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-30000}"
   HEALTHCHECK_PATH: "/tmp/aegis-sentinel.healthy"
   MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   MAX_ORACLE_AGE_SEC: "${MAX_ORACLE_AGE_SEC:-120}"
+  SENTINEL_ORACLE_STALE_MAX_AGE_SEC: "${SENTINEL_ORACLE_STALE_MAX_AGE_SEC:-120}"
+  SENTINEL_ALLOW_STALE_ORACLE: "${SENTINEL_ALLOW_STALE_ORACLE:-false}"
+  SENTINEL_ALLOW_LOG_ONLY_ALERTS: "${SENTINEL_ALLOW_LOG_ONLY_ALERTS:-false}"
   TON_NETWORK: "${TON_NETWORK:-}"
   TON_RPC_SOURCE: "${TON_RPC_SOURCE:-}"
   TON_LITESERVER_CONFIG_PATH: "${TON_LITESERVER_CONFIG_PATH:-}"
@@ -356,6 +396,7 @@ services:
     environment: *indexer-env
     volumes:
       - indexer-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:ro
     expose:
       - "8080"
     healthcheck:
@@ -373,6 +414,7 @@ services:
     environment: *oracle-env
     volumes:
       - oracle-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:rw
     healthcheck:
       test:
         [
@@ -390,6 +432,7 @@ services:
     environment: *liquidator-env
     volumes:
       - liquidator-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:ro
     healthcheck:
       test:
         [
@@ -408,6 +451,7 @@ services:
     volumes:
       # Writable volume for atomic 0600 incident bundles; rootfs stays read-only.
       - sentinel-incidents:/app/sentinel
+      - oracle-bundle:/app/oracle-bundle:ro
     healthcheck:
       test:
         [
@@ -428,6 +472,7 @@ services:
     environment: *indexer-env
     volumes:
       - indexer-ts-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:ro
     expose:
       - "8080"
     healthcheck:
@@ -449,6 +494,7 @@ services:
     environment: *oracle-env
     volumes:
       - oracle-ts-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:rw
     healthcheck:
       test:
         [
@@ -468,6 +514,7 @@ services:
     environment: *liquidator-env
     volumes:
       - liquidator-ts-data:/app/data
+      - oracle-bundle:/app/oracle-bundle:ro
     healthcheck:
       test:
         [
@@ -524,6 +571,7 @@ services:
 volumes:
   indexer-data:
   oracle-data:
+  oracle-bundle:
   liquidator-data:
   sentinel-incidents:
   indexer-ts-data:

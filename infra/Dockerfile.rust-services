@@ -44,7 +44,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 aegis \
     && useradd --system --uid 10001 --gid aegis --home-dir /app --shell /usr/sbin/nologin aegis \
-    && mkdir -p /app/data /app/sentinel /app/tmp \
+    && mkdir -p /app/data /app/oracle-bundle /app/sentinel /app/tmp \
     && chown -R aegis:aegis /app
 
 WORKDIR /app
@@ -58,7 +58,9 @@ USER 10001:10001
 
 EXPOSE 8080
 
+# PID-1-aware probe: indexer checks /health; oracle/liquidator/sentinel write
+# HEALTHCHECK_PATH heartbeats (fresh within 120s).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["curl", "-fsS", "http://127.0.0.1:8080/health"]
+  CMD case "$(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null)" in *aegis-indexer*) curl -fsS "http://127.0.0.1:${PORT:-8080}/health" ;; *) test -n "${HEALTHCHECK_PATH:-}" && test -f "$HEALTHCHECK_PATH" && [ $(( $(date +%s) - $(stat -c %Y "$HEALTHCHECK_PATH") )) -lt 120 ] ;; esac
 
 CMD ["aegis-indexer"]
