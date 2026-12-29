@@ -204,6 +204,10 @@ pub struct SentinelIncident {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_timelock: Option<String>,
     pub network_id: i32,
+    /// Quorum threshold fetched from `GuardianTimelock.getGovState()` when
+    /// available (SENT-15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_threshold: Option<u8>,
     pub payload_hash_hex: String,
     pub payload_preimage_hex: String,
     pub preimage_boc_base64: String,

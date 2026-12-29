@@ -64,6 +64,7 @@ pub fn monitoring_degraded_finding(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finding(
     key: String,
     kind: AlertKind,
@@ -418,6 +419,44 @@ pub fn evaluate_pool_accounting(
     out
 }
 
+/// Returns true when a pool is completely empty (zero supply and zero debt):
+/// oracle staleness on an empty pool cannot hide user funds and must not page
+/// as a Critical incident.
+pub fn pool_is_empty(obs: &PoolObservation) -> bool {
+    obs.pool_state.s_total == 0 && obs.pool_state.b_total == 0
+}
+
+/// True when the latest real on-chain oracle epoch is older than
+/// `cfg.max_oracle_age_sec` (e.g. a manual testnet epoch that has not advanced
+/// for days). In that frozen-epoch regime price-jump detection rolls on fresh
+/// off-chain feed samples instead of comparing against a stale epoch baseline.
+pub fn onchain_oracle_epoch_is_stale(
+    observations: &[PoolObservation],
+    cfg: &SentinelConfig,
+    now_ts: u64,
+) -> bool {
+    let Some(max_epoch) = observations
+        .iter()
+        .map(|o| o.oracle_state.epoch_id)
+        .filter(|id| *id > 0)
+        .max()
+    else {
+        return false;
+    };
+    let Some(latest_ts) = observations
+        .iter()
+        .filter(|o| o.oracle_state.epoch_id == max_epoch)
+        .map(|o| o.oracle_state.epoch_ts)
+        .max()
+    else {
+        return false;
+    };
+    if latest_ts == 0 {
+        return true;
+    }
+    now_ts.saturating_sub(latest_ts as u64) > cfg.max_oracle_age_sec
+}
+
 /// Oracle epoch staleness for each pool.
 pub fn evaluate_oracle_staleness(
     observations: &[PoolObservation],
@@ -425,21 +464,25 @@ pub fn evaluate_oracle_staleness(
     now_ts: u64,
 ) -> Vec<SentinelFinding> {
     let mut out = Vec::new();
+    let max_age = cfg.oracle_stale_max_age_sec;
     for obs in observations {
         let pool_raw = obs.pool_address.to_raw_string();
         let oracle = &obs.oracle_state;
         let age_sec = if oracle.epoch_ts == 0 {
-            cfg.max_oracle_age_sec.saturating_add(1)
+            max_age.saturating_add(1)
         } else {
             now_ts.saturating_sub(oracle.epoch_ts as u64)
         };
-        let stale = oracle.epoch_ts == 0 || age_sec > cfg.max_oracle_age_sec;
+        let stale = oracle.epoch_ts == 0 || age_sec > max_age;
         if !stale {
             continue;
         }
-        let severe = oracle.epoch_ts == 0
-            || age_sec > cfg.max_oracle_age_sec.saturating_mul(2);
-        let severity = if severe {
+        let empty_pool = pool_is_empty(obs);
+        let downgraded = cfg.allow_stale_oracle || empty_pool;
+        let severe = oracle.epoch_ts == 0 || age_sec > max_age.saturating_mul(2);
+        let severity = if downgraded {
+            AlertSeverity::Warning
+        } else if severe {
             AlertSeverity::Critical
         } else {
             AlertSeverity::Warning
@@ -449,17 +492,27 @@ pub fn evaluate_oracle_staleness(
         details.insert("epochId".to_string(), json!(oracle.epoch_id.to_string()));
         details.insert("epochTs".to_string(), json!(oracle.epoch_ts));
         details.insert("oracleAgeSec".to_string(), json!(age_sec));
+        details.insert("maxOracleAgeSec".to_string(), json!(max_age));
         details.insert(
-            "maxOracleAgeSec".to_string(),
-            json!(cfg.max_oracle_age_sec),
+            "allowStaleOracle".to_string(),
+            json!(cfg.allow_stale_oracle),
         );
+        details.insert("emptyPool".to_string(), json!(empty_pool));
         out.push(finding(
             format!("oracle-stale:{pool_raw}"),
             AlertKind::OracleEpochStale,
             severity,
             format!(
-                "Market {} oracle epoch {} is stale (age {}s, max {}s)",
-                obs.market_id, oracle.epoch_id, age_sec, cfg.max_oracle_age_sec
+                "Market {} oracle epoch {} is stale (age {}s, max {}s){}",
+                obs.market_id,
+                oracle.epoch_id,
+                age_sec,
+                max_age,
+                if downgraded {
+                    " — downgraded (SENTINEL_ALLOW_STALE_ORACLE or empty pool)"
+                } else {
+                    ""
+                }
             ),
             now_ts,
             Some(obs.market_id),
@@ -471,26 +524,102 @@ pub fn evaluate_oracle_staleness(
     out
 }
 
-/// Sanity bounds for a healthy tsTON/TON LST exchange rate.
-pub const LST_ANCHOR_SANITY_MIN_WAD: u128 = 900_000_000_000_000_000; // 0.90
-pub const LST_ANCHOR_SANITY_MAX_WAD: u128 = 1_500_000_000_000_000_000; // 1.50
+/// Conservative sanity bounds for a healthy tsTON/TON LST exchange rate used
+/// when auto-bootstrapping the depeg anchor. A ratio outside this range is
+/// treated as already-depegged (rejected, never silently pinned).
+pub const LST_ANCHOR_SANITY_MIN_WAD: u128 = 950_000_000_000_000_000; // 0.95
+pub const LST_ANCHOR_SANITY_MAX_WAD: u128 = 1_250_000_000_000_000_000; // 1.25
 
-/// Returns the tsTON/TON ratio `tsTON * WAD / TON` when both canonical feeds
-/// are present and the ratio lies within sanity bounds `[0.90, 1.50]`.
-pub fn compute_healthy_lst_ratio(feeds: &[FeedSnapshot]) -> Option<u128> {
+/// Unbounded tsTON/TON ratio `tsTON * WAD / TON` when both canonical feeds
+/// are present and non-zero.
+pub fn compute_raw_lst_ratio(feeds: &[FeedSnapshot]) -> Option<u128> {
     let ton = feeds.iter().find(|f| f.feed_id == 0)?.price_wad;
     let tston = feeds.iter().find(|f| f.feed_id == 2)?.price_wad;
     if ton == 0 || tston == 0 {
         return None;
     }
-    mul_div_floor_u128(tston, WAD, ton)
-        .ok()
-        .filter(|r| *r >= LST_ANCHOR_SANITY_MIN_WAD && *r <= LST_ANCHOR_SANITY_MAX_WAD)
+    mul_div_floor_u128(tston, WAD, ton).ok()
 }
 
-/// Resolves the active Market 2 `SecurityGuards` anchor ratio
-/// (`anchor_col_price_wad / anchor_loan_price_wad`) when present and valid.
-pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u128> {
+/// Returns the tsTON/TON ratio `tsTON * WAD / TON` when both canonical feeds
+/// are present and the ratio lies within the conservative bootstrap sanity
+/// bounds `[0.95, 1.25]`.
+pub fn compute_healthy_lst_ratio(feeds: &[FeedSnapshot]) -> Option<u128> {
+    compute_raw_lst_ratio(feeds).filter(|r| {
+        *r >= LST_ANCHOR_SANITY_MIN_WAD && *r <= LST_ANCHOR_SANITY_MAX_WAD
+    })
+}
+
+/// One-time Info notice emitted when the auto LST anchor is successfully
+/// bootstrapped from a healthy observed ratio.
+pub fn lst_anchor_bootstrapped_finding(
+    ratio_wad: u128,
+    source: &str,
+    now_ts: u64,
+) -> SentinelFinding {
+    let mut details = BTreeMap::new();
+    details.insert("ratioWad".to_string(), json!(ratio_wad.to_string()));
+    details.insert("source".to_string(), json!(source));
+    details.insert(
+        "sanityMinWad".to_string(),
+        json!(LST_ANCHOR_SANITY_MIN_WAD.to_string()),
+    );
+    details.insert(
+        "sanityMaxWad".to_string(),
+        json!(LST_ANCHOR_SANITY_MAX_WAD.to_string()),
+    );
+    finding(
+        "lst-anchor-bootstrapped".to_string(),
+        AlertKind::MonitoringDegraded,
+        AlertSeverity::Info,
+        format!(
+            "Auto tsTON/TON LST anchor bootstrapped from {} at ratio {} WAD (sanity bounds [{}, {}]); anchor is pinned until operator override",
+            source, ratio_wad, LST_ANCHOR_SANITY_MIN_WAD, LST_ANCHOR_SANITY_MAX_WAD
+        ),
+        now_ts,
+        None,
+        details,
+        None,
+        false,
+    )
+}
+
+/// Warning emitted when the initial auto LST anchor ratio lies outside the
+/// conservative healthy bounds and is therefore rejected instead of pinned.
+pub fn lst_anchor_bootstrap_rejected_finding(
+    observed_ratio_wad: Option<u128>,
+    message: String,
+    now_ts: u64,
+) -> SentinelFinding {
+    let mut details = BTreeMap::new();
+    if let Some(ratio) = observed_ratio_wad {
+        details.insert("observedRatioWad".to_string(), json!(ratio.to_string()));
+    }
+    details.insert(
+        "sanityMinWad".to_string(),
+        json!(LST_ANCHOR_SANITY_MIN_WAD.to_string()),
+    );
+    details.insert(
+        "sanityMaxWad".to_string(),
+        json!(LST_ANCHOR_SANITY_MAX_WAD.to_string()),
+    );
+    finding(
+        "lst-anchor-bootstrap-rejected".to_string(),
+        AlertKind::MonitoringDegraded,
+        AlertSeverity::Warning,
+        message,
+        now_ts,
+        None,
+        details,
+        None,
+        false,
+    )
+}
+
+/// Raw Market 2 `SecurityGuards` anchor ratio
+/// (`anchor_col_price_wad / anchor_loan_price_wad`) before sanity filtering,
+/// when present and both prices are non-zero.
+pub fn compute_guarded_lst_anchor_raw(observations: &[PoolObservation]) -> Option<u128> {
     observations
         .iter()
         .find(|o| {
@@ -506,10 +635,15 @@ pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u1
                 o.security_guards.anchor_loan_price_wad,
             )
             .ok()
-            .filter(|v| {
-                *v >= LST_ANCHOR_SANITY_MIN_WAD && *v <= LST_ANCHOR_SANITY_MAX_WAD
-            })
         })
+}
+
+/// Resolves the active Market 2 `SecurityGuards` anchor ratio
+/// (`anchor_col_price_wad / anchor_loan_price_wad`) when present and valid.
+pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u128> {
+    compute_guarded_lst_anchor_raw(observations).filter(|v| {
+        *v >= LST_ANCHOR_SANITY_MIN_WAD && *v <= LST_ANCHOR_SANITY_MAX_WAD
+    })
 }
 
 /// Shared feed freshness/skew predicate (W1A F-14 / W3A-D2): a feed sample is
@@ -557,8 +691,58 @@ pub fn evaluate_price_anomalies(
         }
     }
 
+    // SENT-11: zero/missing canonical feed prices must never be turned into
+    // fake 10,000 bps LST/stable depegs or pause-all incidents. Emit a single
+    // critical monitoring-degraded finding instead.
+    let ton_feed = by_id.get(&0).copied();
+    let tston_feed = by_id.get(&2).copied();
+    let usdt_feed = by_id.get(&1).copied();
+    let mut feed_issues: Vec<String> = Vec::new();
+    if ton_feed.map(|f| f.price_wad == 0).unwrap_or(true) {
+        feed_issues.push("TON/USD feed 0 is missing or zero".to_string());
+    }
+    if tston_feed.map(|f| f.price_wad == 0).unwrap_or(true) {
+        feed_issues.push("tsTON/USD feed 2 is missing or zero".to_string());
+    }
+    if usdt_feed.map(|f| f.price_wad == 0).unwrap_or(true) {
+        feed_issues.push("USDT/USD feed 1 is missing or zero".to_string());
+    }
+    if !feed_issues.is_empty() {
+        let mut details = BTreeMap::new();
+        details.insert("issues".to_string(), json!(feed_issues));
+        details.insert("tonPresent".to_string(), json!(ton_feed.is_some()));
+        details.insert("usdtPresent".to_string(), json!(usdt_feed.is_some()));
+        details.insert("tstonPresent".to_string(), json!(tston_feed.is_some()));
+        details.insert(
+            "tonPriceWad".to_string(),
+            json!(ton_feed.map(|f| f.price_wad.to_string())),
+        );
+        details.insert(
+            "usdtPriceWad".to_string(),
+            json!(usdt_feed.map(|f| f.price_wad.to_string())),
+        );
+        details.insert(
+            "tstonPriceWad".to_string(),
+            json!(tston_feed.map(|f| f.price_wad.to_string())),
+        );
+        out.push(finding(
+            "monitoring-degraded:price-feed".to_string(),
+            AlertKind::MonitoringDegraded,
+            AlertSeverity::Critical,
+            format!(
+                "Price feed anomaly checks degraded: {}; skipping affected depeg/anomaly calculations",
+                feed_issues.join("; ")
+            ),
+            now_ts,
+            None,
+            details,
+            None,
+            false,
+        ));
+    }
+
     // Stable depeg: USDT/USD (feed 1) vs anchor (default 1.0 WAD).
-    if let Some(usdt) = by_id.get(&1) {
+    if let Some(usdt) = usdt_feed.filter(|f| f.price_wad > 0) {
         if let Ok(dev_bps) = deviation_bps(usdt.price_wad, cfg.stable_anchor_wad) {
             if dev_bps > cfg.max_stable_depeg_bps as u128 {
                 let mut details = BTreeMap::new();
@@ -629,62 +813,54 @@ pub fn evaluate_price_anomalies(
             .or(from_current)
             .unwrap_or(cfg.lst_anchor_ratio_wad)
     };
-    if let (Some(ton), Some(tston)) = (by_id.get(&0), by_id.get(&2)) {
-        if ton.price_wad == 0 {
-            let mut details = BTreeMap::new();
-            details.insert("tonPriceWad".to_string(), json!("0"));
-            details.insert("tstonPriceWad".to_string(), json!(tston.price_wad.to_string()));
-            out.push(monitoring_degraded_finding(
-                "ton-feed-zero",
-                format!(
-                    "TON/USD feed price is zero (tsTON/USD {}); LST depeg ratio check unavailable — treating as critical feed anomaly",
-                    tston.price_wad
-                ),
-                now_ts,
-                None,
-                None,
-            ));
-        } else if let Ok(ratio) = mul_div_floor_u128(tston.price_wad, WAD, ton.price_wad) {
-                if let Ok(dev_bps) = deviation_bps(ratio, lst_anchor) {
-                    if dev_bps > cfg.max_lst_depeg_bps as u128 {
-                        let mut details = BTreeMap::new();
-                        details.insert("tonPriceWad".to_string(), json!(ton.price_wad.to_string()));
-                        details.insert(
-                            "tstonPriceWad".to_string(),
-                            json!(tston.price_wad.to_string()),
-                        );
-                        details.insert("ratioWad".to_string(), json!(ratio.to_string()));
-                        details.insert(
-                            "anchorRatioWad".to_string(),
-                            json!(lst_anchor.to_string()),
-                        );
-                        details.insert("deviationBps".to_string(), json!(dev_bps.to_string()));
-                        details.insert(
-                            "thresholdBps".to_string(),
-                            json!(cfg.max_lst_depeg_bps),
-                        );
-                        out.push(finding(
-                            "lst-depeg:tston-ton".to_string(),
-                            AlertKind::LstDepeg,
-                            AlertSeverity::Critical,
-                            format!(
-                                "tsTON/TON LST depeg: ratio {} deviates {} bps from anchor {} (> {} bps)",
-                                ratio, dev_bps, lst_anchor, cfg.max_lst_depeg_bps
-                            ),
-                            now_ts,
-                            None,
-                            details,
-                            None,
-                            true,
-                        ));
-                    }
+    if let (Some(ton), Some(tston)) = (
+        ton_feed.filter(|f| f.price_wad > 0),
+        tston_feed.filter(|f| f.price_wad > 0),
+    ) {
+        if let Ok(ratio) = mul_div_floor_u128(tston.price_wad, WAD, ton.price_wad) {
+            if let Ok(dev_bps) = deviation_bps(ratio, lst_anchor) {
+                if dev_bps > cfg.max_lst_depeg_bps as u128 {
+                    let mut details = BTreeMap::new();
+                    details.insert("tonPriceWad".to_string(), json!(ton.price_wad.to_string()));
+                    details.insert(
+                        "tstonPriceWad".to_string(),
+                        json!(tston.price_wad.to_string()),
+                    );
+                    details.insert("ratioWad".to_string(), json!(ratio.to_string()));
+                    details.insert(
+                        "anchorRatioWad".to_string(),
+                        json!(lst_anchor.to_string()),
+                    );
+                    details.insert("deviationBps".to_string(), json!(dev_bps.to_string()));
+                    details.insert("thresholdBps".to_string(), json!(cfg.max_lst_depeg_bps));
+                    out.push(finding(
+                        "lst-depeg:tston-ton".to_string(),
+                        AlertKind::LstDepeg,
+                        AlertSeverity::Critical,
+                        format!(
+                            "tsTON/TON LST depeg: ratio {} deviates {} bps from anchor {} (> {} bps)",
+                            ratio, dev_bps, lst_anchor, cfg.max_lst_depeg_bps
+                        ),
+                        now_ts,
+                        None,
+                        details,
+                        None,
+                        true,
+                    ));
                 }
+            }
         }
     }
 
     // Sudden epoch-to-epoch price jumps across all feeds.
+    // SENT-04: when the on-chain epoch itself is stale for longer than
+    // max_oracle_age_sec (manual testnet epochs), do NOT anchor jumps to a
+    // days-old epoch baseline; roll on fresh off-chain sample timestamps.
     let jump_threshold = effective_price_jump_bps(cfg, observations) as u128;
-    let real_epoch = current_epoch_id.filter(|e| *e > 0);
+    let stale_onchain_epoch = onchain_oracle_epoch_is_stale(observations, cfg, now_ts);
+    let real_epoch = current_epoch_id
+        .filter(|e| *e > 0)
+        .filter(|_| !stale_onchain_epoch);
     let mut ordered: Vec<&FeedSnapshot> = by_id.values().copied().collect();
     ordered.sort_by_key(|f| f.feed_id);
     for feed in ordered {
@@ -757,6 +933,11 @@ pub fn evaluate_wton_backing(
     min_wton_reserve: u128,
     now_ts: u64,
 ) -> Option<SentinelFinding> {
+    // SENT-12: an initialized but empty wTON jetton (total_supply == 0) with
+    // zero backing balance is healthy, not a Critical reserve deficit.
+    if total_supply == 0 && backing_balance == 0 {
+        return None;
+    }
     let required = total_supply.saturating_add(min_wton_reserve);
     if backing_balance >= required {
         return None;
@@ -824,7 +1005,32 @@ pub fn update_feed_prev_with_max_age(
     max_oracle_age_sec: u64,
     now_ts: u64,
 ) {
-    let real_epoch = current_epoch_id.filter(|e| *e > 0);
+    update_feed_prev_with_epoch_policy(
+        prev_feeds,
+        feeds,
+        current_epoch_id,
+        max_oracle_age_sec,
+        now_ts,
+        false,
+    );
+}
+
+/// Like [`update_feed_prev_with_max_age`], but when `rolling_offchain_baseline`
+/// is true (stale/frozen on-chain epoch, SENT-04) it stores/advances the
+/// baseline in the fresh off-chain `sample_ts` domain every tick, replacing
+/// any prior real-epoch marker so no days-old price is ever compared against
+/// the next epoch.
+pub fn update_feed_prev_with_epoch_policy(
+    prev_feeds: &mut BTreeMap<u16, FeedPrevState>,
+    feeds: &[FeedSnapshot],
+    current_epoch_id: Option<u64>,
+    max_oracle_age_sec: u64,
+    now_ts: u64,
+    rolling_offchain_baseline: bool,
+) {
+    let real_epoch = current_epoch_id
+        .filter(|e| *e > 0)
+        .filter(|_| !rolling_offchain_baseline);
     for feed in feeds {
         // W3A-D2: stale/future-skewed feeds must never poison the persisted
         // baseline/marker; reuse the exact anomaly freshness predicate.
@@ -842,12 +1048,23 @@ pub fn update_feed_prev_with_max_age(
         // never overwrite the prior-epoch price baseline.
         if let Some(prev) = prev_feeds.get(&feed.feed_id) {
             let prev_is_real = prev.is_real_epoch_marker();
-            match (prev_is_real, epoch_is_real) {
-                (true, true) if epoch_marker <= prev.epoch_id => continue,
-                (false, true) => {}
-                (true, false) => continue,
-                (false, false) if epoch_marker <= prev.epoch_id => continue,
-                _ => {}
+            if rolling_offchain_baseline {
+                // Rolling baseline: replace real/legacy markers and advance on
+                // strictly newer off-chain samples.
+                if !prev_is_real && epoch_marker <= prev.epoch_id {
+                    continue;
+                }
+                if prev_is_real && prev.sample_ts == feed.sample_ts {
+                    continue;
+                }
+            } else {
+                match (prev_is_real, epoch_is_real) {
+                    (true, true) if epoch_marker <= prev.epoch_id => continue,
+                    (false, true) => {}
+                    (true, false) => continue,
+                    (false, false) if epoch_marker <= prev.epoch_id => continue,
+                    _ => {}
+                }
             }
         }
         prev_feeds.insert(
@@ -987,6 +1204,8 @@ mod tests {
     fn wton_backing_requires_balance_ge_supply_plus_reserve() {
         let master = addr(0x77);
         let now = 1_700_000_000;
+        // SENT-12: initialized empty wTON (zero supply, zero backing) is healthy.
+        assert!(evaluate_wton_backing(&master, 0, 0, 50_000, now).is_none());
         assert!(evaluate_wton_backing(&master, 1_000_000, 1_050_000, 50_000, now).is_none());
         let f = evaluate_wton_backing(&master, 1_000_000, 1_049_999, 50_000, now).unwrap();
         assert_eq!(f.alert.kind, AlertKind::WtonBackingDeficit);
@@ -1666,4 +1885,216 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sent02_bootstrap_bounds_conservative_and_raw_ratio_preserved() {
+        let feeds_out = vec![
+            feed(0, WAD, 1),
+            feed(2, 1_400_000_000_000_000_000, 1),
+        ];
+        assert_eq!(
+            compute_raw_lst_ratio(&feeds_out),
+            Some(1_400_000_000_000_000_000)
+        );
+        assert_eq!(compute_healthy_lst_ratio(&feeds_out), None);
+        let feeds_ok = vec![
+            feed(0, WAD, 1),
+            feed(2, 1_150_000_000_000_000_000, 1),
+        ];
+        assert_eq!(
+            compute_healthy_lst_ratio(&feeds_ok),
+            Some(1_150_000_000_000_000_000)
+        );
+        let feeds_low = vec![
+            feed(0, WAD, 1),
+            feed(2, 800_000_000_000_000_000, 1),
+        ];
+        assert_eq!(compute_healthy_lst_ratio(&feeds_low), None);
+        let rejected = lst_anchor_bootstrap_rejected_finding(
+            Some(800_000_000_000_000_000),
+            "outside bounds".to_string(),
+            1_700_000_000,
+        );
+        assert_eq!(rejected.alert.key, "lst-anchor-bootstrap-rejected");
+        assert_eq!(rejected.alert.severity, AlertSeverity::Warning);
+        assert!(!rejected.pause_worthy);
+        let notice =
+            lst_anchor_bootstrapped_finding(1_080_000_000_000_000_000, "canonical-feeds", 1);
+        assert_eq!(notice.alert.key, "lst-anchor-bootstrapped");
+        assert_eq!(notice.alert.severity, AlertSeverity::Info);
+        assert!(!notice.pause_worthy);
+    }
+
+    #[test]
+    fn sent03_04_stale_oracle_downgrades_empty_pool_and_allow_flag() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let mut o = obs(0, 0x11);
+        o.oracle_state.epoch_ts = 1_700_000_000;
+        let now = 1_700_000_000u64 + 3 * 86_400;
+
+        // Configurable stale max age up to 7 days avoids false stale alerts.
+        cfg.oracle_stale_max_age_sec = 604_800;
+        assert!(evaluate_oracle_staleness(&[o.clone()], &cfg, now).is_empty());
+        cfg.oracle_stale_max_age_sec = 120;
+        let crit = evaluate_oracle_staleness(&[o.clone()], &cfg, now);
+        assert_eq!(crit.len(), 1);
+        assert_eq!(crit[0].alert.severity, AlertSeverity::Critical);
+        assert!(!crit[0].pause_worthy);
+
+        // SENTINEL_ALLOW_STALE_ORACLE=true downgrades to Warning and never pauses.
+        cfg.allow_stale_oracle = true;
+        let allowed = evaluate_oracle_staleness(&[o.clone()], &cfg, now);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].alert.severity, AlertSeverity::Warning);
+        assert!(!allowed[0].pause_worthy);
+        assert_eq!(
+            allowed[0].alert.details.as_ref().unwrap()["allowStaleOracle"],
+            json!(true)
+        );
+
+        // Completely empty pool (zero supply & zero debt) downgrades too.
+        cfg.allow_stale_oracle = false;
+        let mut empty = o.clone();
+        empty.pool_state.s_total = 0;
+        empty.pool_state.b_total = 0;
+        let empty_f = evaluate_oracle_staleness(&[empty], &cfg, now);
+        assert_eq!(empty_f.len(), 1);
+        assert_eq!(empty_f[0].alert.severity, AlertSeverity::Warning);
+        assert_eq!(
+            empty_f[0].alert.details.as_ref().unwrap()["emptyPool"],
+            json!(true)
+        );
+        assert!(!empty_f[0].pause_worthy);
+
+        // Frozen on-chain epoch predicate (SENT-04).
+        assert!(onchain_oracle_epoch_is_stale(&[o.clone()], &cfg, 1_700_000_500));
+        assert!(!onchain_oracle_epoch_is_stale(&[o], &cfg, 1_700_000_100));
+    }
+
+    #[test]
+    fn sent04_rolling_offchain_price_baseline_when_epoch_is_stale() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        cfg.lst_anchor_ratio_wad = WAD;
+        let observations = vec![obs(0, 0x11)];
+        let mut prev = BTreeMap::new();
+        let now1 = 1_700_000_500u64;
+        let tick1 = vec![
+            feed(0, WAD, (now1 - 1) as u32),
+            feed(1, WAD, (now1 - 1) as u32),
+            feed(2, WAD, (now1 - 1) as u32),
+        ];
+        update_feed_prev_with_epoch_policy(&mut prev, &tick1, Some(100), 120, now1, true);
+        assert_eq!(prev[&0].epoch_id, now1 - 1);
+        assert!(!prev[&0].is_real_epoch_marker());
+        assert_eq!(prev[&0].price_wad, WAD);
+
+        // Off-chain price jumps 20% while on-chain epoch remains frozen: the
+        // rolling baseline detects it once (relative to the prior tick).
+        let now2 = now1 + 30;
+        let tick2 = vec![
+            feed(0, 1_200_000_000_000_000_000, (now2 - 1) as u32),
+            feed(1, WAD, (now2 - 1) as u32),
+            feed(2, WAD, (now2 - 1) as u32),
+        ];
+        let found = evaluate_price_anomalies(
+            &tick2,
+            &prev,
+            Some(100),
+            &cfg,
+            &observations,
+            0,
+            now2,
+        );
+        assert!(found.iter().any(|f| f.alert.kind == AlertKind::PriceJump));
+        update_feed_prev_with_epoch_policy(&mut prev, &tick2, Some(100), 120, now2, true);
+        assert_eq!(prev[&0].price_wad, 1_200_000_000_000_000_000);
+        assert!(!prev[&0].is_real_epoch_marker());
+
+        // Next fresh tick at the same price does not repeat the alert.
+        let now3 = now2 + 30;
+        let tick3 = vec![
+            feed(0, 1_200_000_000_000_000_000, (now3 - 1) as u32),
+            feed(1, WAD, (now3 - 1) as u32),
+            feed(2, WAD, (now3 - 1) as u32),
+        ];
+        let found3 = evaluate_price_anomalies(
+            &tick3,
+            &prev,
+            Some(100),
+            &cfg,
+            &observations,
+            0,
+            now3,
+        );
+        assert!(found3.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+
+        // When the real epoch finally advances, the fallback->real domain
+        // switch emits no false PriceJump against the old baseline.
+        let now4 = now3 + 30;
+        let mut fresh_obs = obs(0, 0x11);
+        fresh_obs.oracle_state.epoch_id = 101;
+        fresh_obs.oracle_state.epoch_ts = now4 as u32;
+        let tick4 = vec![
+            feed(0, 1_200_000_000_000_000_000, (now4 - 1) as u32),
+            feed(1, WAD, (now4 - 1) as u32),
+            feed(2, WAD, (now4 - 1) as u32),
+        ];
+        let found4 = evaluate_price_anomalies(
+            &tick4,
+            &prev,
+            Some(101),
+            &cfg,
+            &[fresh_obs],
+            0,
+            now4,
+        );
+        assert!(found4.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+        update_feed_prev_with_epoch_policy(&mut prev, &tick4, Some(101), 120, now4, false);
+        assert_eq!(prev[&0].epoch_id, 101);
+        assert!(prev[&0].is_real_epoch_marker());
+        assert_eq!(prev[&0].price_wad, 1_200_000_000_000_000_000);
+    }
+
+    #[test]
+    fn sent11_zero_or_missing_canonical_feed_emits_degraded_not_depeg() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        cfg.lst_anchor_ratio_wad = WAD;
+        let observations = vec![obs(0, 0x11)];
+        let now = 1_700_000_100u64;
+        let prev = BTreeMap::new();
+        let cases: Vec<Vec<FeedSnapshot>> = vec![
+            vec![
+                feed(0, WAD, 1_700_000_000),
+                feed(1, WAD, 1_700_000_000),
+                feed(2, 0, 1_700_000_000),
+            ],
+            vec![
+                feed(0, 0, 1_700_000_000),
+                feed(1, WAD, 1_700_000_000),
+                feed(2, WAD, 1_700_000_000),
+            ],
+            vec![feed(0, WAD, 1_700_000_000), feed(1, WAD, 1_700_000_000)],
+        ];
+        for feeds in cases {
+            let found = evaluate_price_anomalies(
+                &feeds,
+                &prev,
+                Some(100),
+                &cfg,
+                &observations,
+                0,
+                now,
+            );
+            assert!(found
+                .iter()
+                .any(|f| f.alert.key == "monitoring-degraded:price-feed"
+                    && f.alert.kind == AlertKind::MonitoringDegraded));
+            assert!(found.iter().all(|f| f.alert.kind != AlertKind::LstDepeg));
+            assert!(found.iter().all(|f| !f.pause_worthy));
+        }
+    }
 }

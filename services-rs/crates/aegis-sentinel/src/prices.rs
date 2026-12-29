@@ -19,11 +19,16 @@ use aegis_core::oracle::bundle::load_feed_snapshots_from_file;
 use aegis_core::oracle::sources::{
     collapse_correlated_usdc_crosses, collect_quotes, is_inverted_usdt_symbol,
     is_usdc_quoted_inst_id, is_usdt_quoted_inst_id, is_usdt_quoted_symbol, AdapterOptions,
-    BinanceAdapter, BinancePriceField, CoinbaseAdapter, KrakenAdapter, OkxAdapter,
-    PriceSourceAdapter, ProductPriceAdapter, PythHermesAdapter, QuoteCurrency,
+    BinanceAdapter, BinancePriceField, CoinbaseAdapter, DefiLlamaAdapter, KrakenAdapter,
+    OkxAdapter, PriceSourceAdapter, ProductPriceAdapter, PythHermesAdapter, QuoteCurrency,
     StonFiSpotAdapter, TonstakersAdapter, DEFAULT_COINBASE_USDT_PRODUCT_ID,
     DEFAULT_PYTH_TON_PRICE_ID, DEFAULT_PYTH_USDT_PRICE_ID,
 };
+
+/// DefiLlama DefiLlama coin ids for the three canonical Aegis price feeds.
+pub const DEFILLAMA_TON_COIN_ID: &str = "coingecko:the-open-network";
+pub const DEFILLAMA_USDT_COIN_ID: &str = "coingecko:tether";
+pub const DEFILLAMA_TSTON_COIN_ID: &str = "coingecko:tonstakers";
 use aegis_core::u256::mul_div_floor_u128;
 use async_trait::async_trait;
 
@@ -74,8 +79,9 @@ impl SentinelPriceProvider for FilePriceProvider {
 }
 
 /// Live independent multi-source aggregation (Pyth + Binance + OKX + STON.fi +
-/// Tonstakers), matching the production relayer source set and H-8 aggregator
-/// defaults (median/MAD with min_sources = 3).
+/// Kraken + Coinbase + DefiLlama + Tonstakers), matching the production
+/// relayer source set and H-8 aggregator defaults (median/MAD with
+/// min_sources = 3).
 pub struct LivePriceProvider {
     http: Arc<dyn HttpTransport>,
     min_sources: usize,
@@ -157,11 +163,32 @@ impl LivePriceProvider {
             )?
             .with_quote_currency(QuoteCurrency::Usdt),
         );
+        let kraken_ton: Arc<dyn PriceSourceAdapter> = Arc::new(KrakenAdapter::new(
+            self.http.clone(),
+            opts("kraken-ton-usd"),
+            "TONUSD",
+            None,
+        )?);
+        let coinbase_ton: Arc<dyn PriceSourceAdapter> = Arc::new(CoinbaseAdapter::new(
+            self.http.clone(),
+            opts("coinbase-ton-usd"),
+            "TON-USD",
+            None,
+        )?);
+        let defillama_ton: Arc<dyn PriceSourceAdapter> = Arc::new(DefiLlamaAdapter::new(
+            self.http.clone(),
+            opts("defillama-ton-usd"),
+            DEFILLAMA_TON_COIN_ID,
+            None,
+        )?);
         let ton_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
             pyth_ton.clone(),
             binance_ton.clone(),
             okx_ton.clone(),
             stonfi_ton,
+            kraken_ton.clone(),
+            coinbase_ton.clone(),
+            defillama_ton.clone(),
         ];
 
         let usdt_adapters: Vec<Arc<dyn PriceSourceAdapter>> = vec![
@@ -212,6 +239,12 @@ impl LivePriceProvider {
                 DEFAULT_COINBASE_USDT_PRODUCT_ID,
                 None,
             )?),
+            Arc::new(DefiLlamaAdapter::new(
+                self.http.clone(),
+                opts("defillama-usdt-usd"),
+                DEFILLAMA_USDT_COIN_ID,
+                None,
+            )?),
         ];
 
         let tonstakers: Arc<dyn PriceSourceAdapter> = Arc::new(TonstakersAdapter::new(
@@ -247,9 +280,27 @@ impl LivePriceProvider {
             ),
             Arc::new(ProductPriceAdapter::new(
                 "tonstakers-x-okx-ton",
-                tonstakers,
+                tonstakers.clone(),
                 okx_ton,
                 opts("tonstakers-x-okx-ton"),
+            )?),
+            Arc::new(ProductPriceAdapter::new(
+                "tonstakers-x-kraken-ton",
+                tonstakers.clone(),
+                kraken_ton,
+                opts("tonstakers-x-kraken-ton"),
+            )?),
+            Arc::new(ProductPriceAdapter::new(
+                "tonstakers-x-coinbase-ton",
+                tonstakers.clone(),
+                coinbase_ton,
+                opts("tonstakers-x-coinbase-ton"),
+            )?),
+            Arc::new(DefiLlamaAdapter::new(
+                self.http.clone(),
+                opts("defillama-tston-usd"),
+                DEFILLAMA_TSTON_COIN_ID,
+                None,
             )?),
         ];
 
@@ -461,9 +512,9 @@ mod tests {
         let http = Arc::new(RecordingHttp::default());
         let provider = LivePriceProvider::new(http.clone());
         let adapters = provider.build_adapters(1_700_000_010).unwrap();
-        assert_eq!(adapters[&FEED_ID_TON].len(), 4);
-        assert_eq!(adapters[&FEED_ID_USDT].len(), 5);
-        assert_eq!(adapters[&FEED_ID_TSTON].len(), 4);
+        assert_eq!(adapters[&FEED_ID_TON].len(), 7);
+        assert_eq!(adapters[&FEED_ID_USDT].len(), 6);
+        assert_eq!(adapters[&FEED_ID_TSTON].len(), 7);
         let ids = |feed: u16| -> Vec<String> {
             adapters[&feed]
                 .iter()
@@ -477,10 +528,27 @@ mod tests {
                 "binance-usdt-usd",
                 "okx-usdt-usd",
                 "kraken-usdt-usd",
-                "coinbase-usdt-usd"
+                "coinbase-usdt-usd",
+                "defillama-usdt-usd"
             ]
         );
-        assert!(ids(FEED_ID_TSTON).contains(&"tonstakers-x-okx-ton".to_string()));
+        let ton_ids = ids(FEED_ID_TON);
+        for expected in [
+            "kraken-ton-usd",
+            "coinbase-ton-usd",
+            "defillama-ton-usd",
+        ] {
+            assert!(ton_ids.contains(&expected.to_string()), "{ton_ids:?}");
+        }
+        let tston_ids = ids(FEED_ID_TSTON);
+        for expected in [
+            "tonstakers-x-okx-ton",
+            "tonstakers-x-kraken-ton",
+            "tonstakers-x-coinbase-ton",
+            "defillama-tston-usd",
+        ] {
+            assert!(tston_ids.contains(&expected.to_string()), "{tston_ids:?}");
+        }
         let currency = |feed: u16, id: &str| {
             adapters[&feed]
                 .iter()
@@ -519,7 +587,26 @@ mod tests {
             currency(FEED_ID_TSTON, "stonfi-tston-usd"),
             QuoteCurrency::Usdt
         );
-        let _ = collect_quotes(&adapters[&FEED_ID_USDT]).await;
+        assert_eq!(currency(FEED_ID_TON, "kraken-ton-usd"), QuoteCurrency::Usd);
+        assert_eq!(
+            currency(FEED_ID_TON, "coinbase-ton-usd"),
+            QuoteCurrency::Usd
+        );
+        assert_eq!(
+            currency(FEED_ID_TON, "defillama-ton-usd"),
+            QuoteCurrency::Usd
+        );
+        assert_eq!(
+            currency(FEED_ID_USDT, "defillama-usdt-usd"),
+            QuoteCurrency::Usd
+        );
+        assert_eq!(
+            currency(FEED_ID_TSTON, "defillama-tston-usd"),
+            QuoteCurrency::Usd
+        );
+        for feed in [FEED_ID_TON, FEED_ID_USDT, FEED_ID_TSTON] {
+            let _ = collect_quotes(&adapters[&feed]).await;
+        }
         let urls: Vec<String> = http
             .requests
             .lock()
@@ -532,6 +619,27 @@ mod tests {
                 .any(|u| u == "https://api.kraken.com/0/public/Ticker?pair=USDTUSD"),
             "{urls:?}"
         );
+        assert!(
+            urls.iter()
+                .any(|u| u == "https://api.kraken.com/0/public/Ticker?pair=TONUSD"),
+            "{urls:?}"
+        );
+        assert!(
+            urls.iter()
+                .any(|u| u.ends_with("/products/TON-USD/ticker")),
+            "{urls:?}"
+        );
+        for coin in [
+            "coingecko%3Athe%2Dopen%2Dnetwork",
+            "coingecko%3Atether",
+            "coingecko%3Atonstakers",
+        ] {
+            assert!(
+                urls.iter()
+                    .any(|u| u.contains("coins.llama.fi/prices/current/") && u.ends_with(coin)),
+                "missing DefiLlama URL for {coin}: {urls:?}"
+            );
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -542,6 +650,7 @@ mod tests {
         pyth_ton_price: &'static str,
         ton_usdt: &'static str,
         tston_ton: &'static str,
+        ton_usd: &'static str,
         ton_pool_usdt_reserve: &'static str,
         tston_pool_usdt_reserve: &'static str,
         expected_usdt_wad: u128,
@@ -559,8 +668,15 @@ mod tests {
         async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
             let url = request.url.as_str();
             let s = &self.scenario;
-            if s.offline_source == Some("kraken") && url.contains("api.kraken.com") {
+            if matches!(s.offline_source, Some("kraken"))
+                && url.contains("api.kraken.com")
+            {
                 return Err(CoreError::Http("kraken offline".to_string()));
+            }
+            if matches!(s.offline_source, Some("kraken-and-defillama"))
+                && (url.contains("api.kraken.com") || url.contains("coins.llama.fi"))
+            {
+                return Err(CoreError::Http("anchor sources offline".to_string()));
             }
             let body = if url.contains("hermes.pyth.network") {
                 let is_ton = url.contains(DEFAULT_PYTH_TON_PRICE_ID);
@@ -598,15 +714,47 @@ mod tests {
                     }]
                 })
             } else if url.contains("api.kraken.com") {
-                serde_json::json!({
-                    "error": [],
-                    "result": { "USDTZUSD": { "c": [s.usdt_usd, s.usdt_usd] } }
-                })
+                if url.contains("pair=TONUSD") {
+                    serde_json::json!({
+                        "error": [],
+                        "result": { "TONUSD": { "c": [s.ton_usd, s.ton_usd] } }
+                    })
+                } else {
+                    serde_json::json!({
+                        "error": [],
+                        "result": { "USDTZUSD": { "c": [s.usdt_usd, s.usdt_usd] } }
+                    })
+                }
             } else if url.contains("api.exchange.coinbase.com/products/USDT-USD/ticker") {
                 serde_json::json!({
                     "price": s.usdt_usd,
                     "time": "2023-11-14T22:13:28Z",
                 })
+            } else if url.contains("api.exchange.coinbase.com/products/TON-USD/ticker") {
+                serde_json::json!({
+                    "price": s.ton_usd,
+                    "time": "2023-11-14T22:13:28Z",
+                })
+            } else if url.contains("coins.llama.fi/prices/current/") {
+                let (coin_id, price) = if url.contains("tonstakers") {
+                    let tston_usd = s.tston_ton.parse::<f64>().unwrap()
+                        * s.ton_usd.parse::<f64>().unwrap();
+                    ("coingecko:tonstakers", format!("{tston_usd:.8}"))
+                } else if url.contains("tether") {
+                    ("coingecko:tether", s.usdt_usd.to_string())
+                } else {
+                    ("coingecko:the-open-network", s.ton_usd.to_string())
+                };
+                let mut coins = serde_json::Map::new();
+                coins.insert(
+                    coin_id.to_string(),
+                    serde_json::json!({
+                        "price": price,
+                        "timestamp": self.now_ts - 6,
+                        "confidence": 0.99,
+                    }),
+                );
+                serde_json::json!({ "coins": coins })
             } else if url.contains("api.tonstakers.com") {
                 serde_json::json!({
                     "status": 0,
@@ -649,6 +797,7 @@ mod tests {
                 pyth_ton_price: "500000000",
                 ton_usdt: "5.010020",
                 tston_ton: "1.08",
+                ton_usd: "5.00",
                 ton_pool_usdt_reserve: "5010020000",
                 tston_pool_usdt_reserve: "5410820000",
                 expected_usdt_wad: 998_000_000_000_000_000u128,
@@ -662,6 +811,7 @@ mod tests {
                 pyth_ton_price: "500000000",
                 ton_usdt: "5.5556",
                 tston_ton: "1.08",
+                ton_usd: "5.00",
                 ton_pool_usdt_reserve: "5555555556",
                 tston_pool_usdt_reserve: "6000000000",
                 expected_usdt_wad: 900_000_000_000_000_000u128,
@@ -684,6 +834,7 @@ mod tests {
             pyth_ton_price: "500000000",
             ton_usdt: "5.00",
             tston_ton: "1.08",
+            ton_usd: "5.00",
             ton_pool_usdt_reserve: "5000000000",
             tston_pool_usdt_reserve: "5400000000",
             expected_usdt_wad: 1_000_000_000_000_000_000u128,
@@ -803,17 +954,17 @@ mod tests {
     #[tokio::test]
     async fn live_provider_collapses_correlated_usdc_crosses_during_usdc_depeg() {
         let now_ts = 1_700_000_010u64;
-        for offline in [None, Some("kraken")] {
+        for offline in [None, Some("kraken-and-defillama")] {
             let mut scenario = live_usdc_depeg_scenario();
             scenario.offline_source = offline;
             let http = Arc::new(LiveProviderMockHttp { now_ts, scenario });
             let provider = LivePriceProvider::new(http);
             let adapters = provider.build_adapters(now_ts).unwrap();
             if offline.is_some() {
-                // With Kraken offline, collapse leaves 3 effective votes
-                // (2 true-USD + 1 depegged USDC composite). Rejecting the
-                // composite leaves 2 inliers < min_sources=3 => fail closed
-                // (W1A F-01; no 2-of-3 bypass).
+                // With Kraken + DefiLlama offline, collapse leaves 3 effective
+                // votes (2 true-USD + 1 depegged USDC composite). Rejecting
+                // the composite leaves 2 inliers < min_sources=3 => fail
+                // closed (W1A F-01; no 2-of-3 bypass).
                 let err = provider.feed_snapshots(now_ts).await.unwrap_err();
                 assert!(err.to_string().contains("(2 < 3)"), "{err}");
 
@@ -884,7 +1035,7 @@ mod tests {
             );
             let agg = aggregate_feed(FEED_ID_USDT, &collapsed, &opts).unwrap();
             assert_eq!(agg.median_price_wad, WAD);
-            assert_eq!(agg.used_sources, 3);
+            assert_eq!(agg.used_sources, 4);
         }
     }
 
@@ -955,5 +1106,75 @@ mod tests {
         assert!(expected_sigma > 0);
         assert_eq!(normalized[0].sigma_wad, expected_sigma);
         assert_eq!(normalized[0].sample_ts, ts);
+    }
+
+    #[tokio::test]
+    async fn live_provider_2026_sources_healthy_and_aggregate_three_feeds() {
+        let now_ts = 1_700_000_010u64;
+        let scenario = live_depeg_scenarios()[0];
+        let http = Arc::new(LiveProviderMockHttp { now_ts, scenario });
+        let provider = LivePriceProvider::new(http);
+        let adapters = provider.build_adapters(now_ts).unwrap();
+        let find = |feed: u16, id: &str| {
+            adapters[&feed]
+                .iter()
+                .find(|a| a.source_id() == id)
+                .unwrap_or_else(|| panic!("missing adapter {id} on feed {feed}"))
+                .clone()
+        };
+        assert_eq!(
+            find(FEED_ID_TON, "kraken-ton-usd")
+                .fetch_quote()
+                .await
+                .unwrap()
+                .price_wad,
+            5 * WAD
+        );
+        assert_eq!(
+            find(FEED_ID_TON, "coinbase-ton-usd")
+                .fetch_quote()
+                .await
+                .unwrap()
+                .price_wad,
+            5 * WAD
+        );
+        assert_eq!(
+            find(FEED_ID_TON, "defillama-ton-usd")
+                .fetch_quote()
+                .await
+                .unwrap()
+                .price_wad,
+            5 * WAD
+        );
+        assert_eq!(
+            find(FEED_ID_USDT, "defillama-usdt-usd")
+                .fetch_quote()
+                .await
+                .unwrap()
+                .price_wad,
+            998_000_000_000_000_000
+        );
+        assert_eq!(
+            find(FEED_ID_TSTON, "defillama-tston-usd")
+                .fetch_quote()
+                .await
+                .unwrap()
+                .price_wad,
+            5_400_000_000_000_000_000
+        );
+        // TonstakersAdapter returns the tsTON/TON rate (1.08) multiplied by
+        // TON/USD through the ProductPriceAdapter (1.08 * 5.00 = 5.40).
+        let tonstakers = find(FEED_ID_TSTON, "tonstakers-x-pyth-ton");
+        assert_eq!(
+            tonstakers.fetch_quote().await.unwrap().price_wad,
+            5_400_000_000_000_000_000
+        );
+
+        let snapshots = provider.feed_snapshots(now_ts).await.unwrap();
+        assert_eq!(snapshots.len(), 3);
+        let snap = |id: u16| snapshots.iter().find(|s| s.feed_id == id).unwrap();
+        assert_eq!(snap(0).price_wad, 5 * WAD);
+        assert_eq!(snap(1).price_wad, 998_000_000_000_000_000);
+        assert_eq!(snap(2).price_wad, 5_400_000_000_000_000_000);
     }
 }

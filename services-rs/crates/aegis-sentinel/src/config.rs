@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use aegis_core::address::TonAddress;
 use aegis_core::env::{
-    optional_env, parse_checkpoint_path_env, parse_healthcheck_path_env, parse_integer_env,
-    parse_ton_to_nano_env, parse_u64_env, parse_wad_decimal_env, validate_path_env, EnvMap,
+    optional_env, parse_boolean_env, parse_checkpoint_path_env, parse_healthcheck_path_env,
+    parse_integer_env, parse_ton_to_nano_env, parse_u64_env, parse_wad_decimal_env,
+    validate_path_env, EnvMap,
 };
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::math::WAD;
@@ -23,6 +24,11 @@ pub const DEFAULT_STABLE_DEPEG_BPS: u16 = 100; // 1%
 pub const DEFAULT_PRICE_JUMP_BPS: u16 = 1500; // 15% Moonwell-class anomaly
 pub const DEFAULT_S_TOTAL_DROP_BPS: u16 = 500; // 5%
 pub const DEFAULT_MAX_ORACLE_AGE_SEC: u64 = 120;
+/// Maximum age used for `ORACLE_EPOCH_STALE` evaluation. Defaults to the
+/// 120s feed-freshness threshold but can be raised (up to 7 days) for manual
+/// testnet epochs that do not advance frequently.
+pub const DEFAULT_ORACLE_STALE_MAX_AGE_SEC: u64 = DEFAULT_MAX_ORACLE_AGE_SEC;
+pub const MAX_ORACLE_STALE_MAX_AGE_SEC: u64 = 604_800;
 pub const DEFAULT_MAX_ESCROW_IN: u64 = 32;
 pub const DEFAULT_MAX_ESCROW_OUT: u64 = 32;
 pub const DEFAULT_GOV_PAGE_SIZE: usize = 50;
@@ -65,6 +71,9 @@ pub struct SentinelConfig {
     pub wton_master_address: Option<TonAddress>,
     pub network_id: i32,
     pub max_oracle_age_sec: u64,
+    pub oracle_stale_max_age_sec: u64,
+    pub allow_stale_oracle: bool,
+    pub allow_log_only_alerts: bool,
     pub max_lst_depeg_bps: u16,
     pub max_stable_depeg_bps: u16,
     pub max_price_jump_bps: u16,
@@ -112,6 +121,9 @@ impl fmt::Debug for SentinelConfig {
             .field("wton_master_address", &self.wton_master_address)
             .field("network_id", &self.network_id)
             .field("max_oracle_age_sec", &self.max_oracle_age_sec)
+            .field("oracle_stale_max_age_sec", &self.oracle_stale_max_age_sec)
+            .field("allow_stale_oracle", &self.allow_stale_oracle)
+            .field("allow_log_only_alerts", &self.allow_log_only_alerts)
             .field("max_lst_depeg_bps", &self.max_lst_depeg_bps)
             .field("max_stable_depeg_bps", &self.max_stable_depeg_bps)
             .field("max_price_jump_bps", &self.max_price_jump_bps)
@@ -145,6 +157,18 @@ impl SentinelConfig {
         if self.max_oracle_age_sec == 0 || self.max_oracle_age_sec > 86_400 {
             return Err(CoreError::config(
                 "MAX_ORACLE_AGE_SEC must be in [1, 86400]",
+            ));
+        }
+        if self.oracle_stale_max_age_sec == 0
+            || self.oracle_stale_max_age_sec > MAX_ORACLE_STALE_MAX_AGE_SEC
+        {
+            return Err(CoreError::config(format!(
+                "SENTINEL_ORACLE_STALE_MAX_AGE_SEC must be in [1, {MAX_ORACLE_STALE_MAX_AGE_SEC}]"
+            )));
+        }
+        if !self.has_any_monitored_target() {
+            return Err(CoreError::config(
+                "No monitored targets configured: set POOL_ADDRESS_MARKET_0..2 (or legacy POOL_ADDRESS), PROTOCOL_REGISTRY_ADDRESS, GUARDIAN_TIMELOCK_ADDRESS, or WTON_MASTER_ADDRESS",
             ));
         }
         if !self.lst_anchor_auto && self.lst_anchor_ratio_wad == 0 {
@@ -317,6 +341,16 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         1,
         86_400,
     )?;
+    let oracle_stale_max_age_sec = parse_u64_env(
+        env,
+        "SENTINEL_ORACLE_STALE_MAX_AGE_SEC",
+        max_oracle_age_sec,
+        1,
+        MAX_ORACLE_STALE_MAX_AGE_SEC,
+    )?;
+    let allow_stale_oracle = parse_boolean_env(env, "SENTINEL_ALLOW_STALE_ORACLE", false)?;
+    let allow_log_only_alerts =
+        parse_boolean_env(env, "SENTINEL_ALLOW_LOG_ONLY_ALERTS", false)?;
     let max_lst_depeg_bps = parse_bps_env(
         env,
         "MAX_LST_DEPEG_BPS",
@@ -412,25 +446,34 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         .map(|s| s.trim())
         .unwrap_or("");
     let ton_network_raw = env.get("TON_NETWORK").map(|s| s.trim()).unwrap_or("");
-    let network_id = if !sentinel_network_id_raw.is_empty() {
-        parse_integer_env(
+    let explicit_network_id = if !sentinel_network_id_raw.is_empty() {
+        Some(parse_integer_env(
             env,
             "SENTINEL_NETWORK_ID",
             -239,
             i32::MIN as i64,
             i32::MAX as i64,
-        )? as i32
-    } else if !ton_network_raw.is_empty() {
-        TonNetwork::parse(ton_network_raw)?.network_id()
+        )? as i32)
     } else {
-        -239
+        None
     };
-
-    let parsed_rpc_env = parse_daemon_rpc_env(env, Some(network_id))?;
+    let ton_network_hint = if !ton_network_raw.is_empty() {
+        Some(TonNetwork::parse(ton_network_raw)?)
+    } else {
+        None
+    };
+    // SENT-05: when both TON_NETWORK and SENTINEL_NETWORK_ID are blank, pass
+    // `None` so parse_daemon_rpc_env can auto-detect the network from the RPC
+    // endpoint host (e.g. testnet.toncenter.com => testnet/-3) instead of
+    // forcing the mainnet -239 hint and failing closed on testnet endpoints.
+    let network_id_hint = explicit_network_id
+        .or_else(|| ton_network_hint.map(|n| n.network_id()));
+    let parsed_rpc_env = parse_daemon_rpc_env(env, network_id_hint)?;
     let rpc_endpoint = parsed_rpc_env.rpc_endpoint.clone();
     let rpc_api_key = parsed_rpc_env.rpc_api_key.clone();
     let explicit_adnl = parsed_rpc_env.explicit_adnl;
     let rpc_stack_cfg = parsed_rpc_env.stack_config;
+    let network_id = explicit_network_id.unwrap_or_else(|| rpc_stack_cfg.network.network_id());
 
     let price_feed_file = optional_path(
         env,
@@ -500,6 +543,9 @@ pub fn load_sentinel_config(env: &EnvMap) -> CoreResult<SentinelConfig> {
         wton_master_address,
         network_id,
         max_oracle_age_sec,
+        oracle_stale_max_age_sec,
+        allow_stale_oracle,
+        allow_log_only_alerts,
         max_lst_depeg_bps,
         max_stable_depeg_bps,
         max_price_jump_bps,
@@ -552,6 +598,9 @@ pub fn default_test_config(dir: &std::path::Path) -> SentinelConfig {
         wton_master_address: None,
         network_id: -239,
         max_oracle_age_sec: DEFAULT_MAX_ORACLE_AGE_SEC,
+        oracle_stale_max_age_sec: DEFAULT_ORACLE_STALE_MAX_AGE_SEC,
+        allow_stale_oracle: false,
+        allow_log_only_alerts: false,
         max_lst_depeg_bps: DEFAULT_LST_DEPEG_BPS,
         max_stable_depeg_bps: DEFAULT_STABLE_DEPEG_BPS,
         max_price_jump_bps: DEFAULT_PRICE_JUMP_BPS,
@@ -563,7 +612,7 @@ pub fn default_test_config(dir: &std::path::Path) -> SentinelConfig {
         lst_anchor_ratio_wad: WAD,
         stable_anchor_wad: WAD,
         price_feed_file: None,
-        price_mode: PriceMode::None,
+        price_mode: PriceMode::Live,
         gov_page_size: DEFAULT_GOV_PAGE_SIZE,
         gov_max_pages_per_poll: DEFAULT_GOV_MAX_PAGES_PER_POLL,
     }
@@ -582,7 +631,11 @@ mod tests {
 
     #[test]
     fn config_defaults_thresholds_and_redacts_secrets() {
-        let cfg = load_sentinel_config(&EnvMap::new()).unwrap();
+        let defaults = env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("PROTOCOL_REGISTRY_ADDRESS", "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c"),
+        ]);
+        let cfg = load_sentinel_config(&defaults).unwrap();
         assert_eq!(cfg.max_lst_depeg_bps, 200);
         assert!(cfg.lst_anchor_auto, "TSTON_TON_ANCHOR defaults to auto");
         assert_eq!(cfg.max_stable_depeg_bps, 100);
@@ -590,6 +643,9 @@ mod tests {
         assert_eq!(cfg.max_s_total_drop_bps, 500);
         assert_eq!(cfg.min_wton_reserve_nano, 50_000_000);
         assert_eq!(cfg.network_id, -239);
+        assert_eq!(cfg.oracle_stale_max_age_sec, 120);
+        assert!(!cfg.allow_stale_oracle);
+        assert!(!cfg.allow_log_only_alerts);
         assert_eq!(cfg.incident_dir, PathBuf::from(DEFAULT_INCIDENT_DIR));
 
         let e = env(&[
@@ -652,9 +708,9 @@ mod tests {
         assert!(load_sentinel_config(&e).is_err());
         let e = env(&[
             ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
-            ("POOL_ADDRESS_MARKET_0", &format!("{}", base.replace("{}", &"11".repeat(32)))),
-            ("POOL_ADDRESS_MARKET_1", &format!("{}", base.replace("{}", &"22".repeat(32)))),
-            ("POOL_ADDRESS_MARKET_2", &format!("{}", base.replace("{}", &"33".repeat(32)))),
+            ("POOL_ADDRESS_MARKET_0", &base.replace("{}", &"11".repeat(32))),
+            ("POOL_ADDRESS_MARKET_1", &base.replace("{}", &"22".repeat(32))),
+            ("POOL_ADDRESS_MARKET_2", &base.replace("{}", &"33".repeat(32))),
         ]);
         let cfg = load_sentinel_config(&e).unwrap();
         assert_eq!(cfg.static_pools().len(), 3);
@@ -779,6 +835,7 @@ mod tests {
             ("SENTINEL_NETWORK_ID", "-3"),
             ("TON_RPC_SOURCE", "adnl_with_http_fallback"),
             ("RPC_ENDPOINT", "https://testnet.toncenter.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &format!("0:{}", "44".repeat(32))),
             (
                 "RPC_FALLBACK_ENDPOINTS",
                 "https://fallback.example.com/api/v2/jsonRPC/, http://127.0.0.1:8081/jsonRPC",
@@ -801,6 +858,8 @@ mod tests {
         assert_eq!(cfg.ton_adnl_timeout_ms, 1_000);
 
         let upper_cfg = load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &format!("0:{}", "44".repeat(32))),
             ("TON_ADNL_MAX_CONNECTIONS", "20"),
             ("TON_ADNL_TIMEOUT_MS", "60000"),
         ]))
@@ -821,19 +880,30 @@ mod tests {
 
     #[test]
     fn ton_network_testnet_auto_aligns_blank_sentinel_network_id() {
-        let default_cfg = load_sentinel_config(&env(&[])).unwrap();
+        let wton = format!("0:{}", "44".repeat(32));
+        let default_cfg = load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &wton),
+        ]))
+        .unwrap();
         assert_eq!(default_cfg.network_id, -239);
         assert_eq!(default_cfg.ton_network, TonNetwork::Mainnet);
 
         // TON_NETWORK=testnet with blank/unset SENTINEL_NETWORK_ID derives -3.
-        let auto_unset =
-            load_sentinel_config(&env(&[("TON_NETWORK", "testnet")])).unwrap();
+        let auto_unset = load_sentinel_config(&env(&[
+            ("TON_NETWORK", "testnet"),
+            ("TON_RPC_SOURCE", "adnl"),
+            ("WTON_MASTER_ADDRESS", &wton),
+        ]))
+        .unwrap();
         assert_eq!(auto_unset.network_id, -3);
         assert_eq!(auto_unset.ton_network, TonNetwork::Testnet);
 
         let auto_blank = load_sentinel_config(&env(&[
             ("TON_NETWORK", "testnet"),
             ("SENTINEL_NETWORK_ID", ""),
+            ("TON_RPC_SOURCE", "adnl"),
+            ("WTON_MASTER_ADDRESS", &wton),
         ]))
         .unwrap();
         assert_eq!(auto_blank.network_id, -3);
@@ -842,10 +912,23 @@ mod tests {
         let auto_whitespace = load_sentinel_config(&env(&[
             ("TON_NETWORK", "testnet"),
             ("SENTINEL_NETWORK_ID", "   "),
+            ("TON_RPC_SOURCE", "adnl"),
+            ("WTON_MASTER_ADDRESS", &wton),
         ]))
         .unwrap();
         assert_eq!(auto_whitespace.network_id, -3);
         assert_eq!(auto_whitespace.ton_network, TonNetwork::Testnet);
+
+        // SENT-05: both TON_NETWORK and SENTINEL_NETWORK_ID blank => pass None
+        // hint so the testnet RPC endpoint host is auto-detected and network_id
+        // aligns to -3 instead of forcing mainnet -239.
+        let auto_endpoint = load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://testnet.toncenter.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &wton),
+        ]))
+        .unwrap();
+        assert_eq!(auto_endpoint.network_id, -3);
+        assert_eq!(auto_endpoint.ton_network, TonNetwork::Testnet);
 
         // Explicit SENTINEL_NETWORK_ID=-239 + TON_NETWORK=testnet still fails closed.
         let err = load_sentinel_config(&env(&[
@@ -854,5 +937,42 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("conflicts"), "{err}");
+    }
+
+    #[test]
+    fn config_parses_stale_oracle_and_log_only_controls() {
+        let wton = format!("0:{}", "44".repeat(32));
+        let cfg = load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &wton),
+            ("SENTINEL_ORACLE_STALE_MAX_AGE_SEC", "604800"),
+            ("SENTINEL_ALLOW_STALE_ORACLE", "true"),
+            ("SENTINEL_ALLOW_LOG_ONLY_ALERTS", "1"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.oracle_stale_max_age_sec, 604_800);
+        assert!(cfg.allow_stale_oracle);
+        assert!(cfg.allow_log_only_alerts);
+        assert!(load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &wton),
+            ("SENTINEL_ORACLE_STALE_MAX_AGE_SEC", "604801"),
+        ]))
+        .is_err());
+        assert!(load_sentinel_config(&env(&[
+            ("RPC_ENDPOINT", "https://toncenter.example.com/api/v2/jsonRPC"),
+            ("WTON_MASTER_ADDRESS", &wton),
+            ("SENTINEL_ALLOW_STALE_ORACLE", "maybe"),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn sent10_empty_env_with_zero_targets_fails_closed() {
+        let err = load_sentinel_config(&EnvMap::new()).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("no monitored targets"),
+            "{err}"
+        );
     }
 }

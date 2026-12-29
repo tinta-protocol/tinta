@@ -58,7 +58,7 @@ pub struct GovEvent {
 }
 
 fn read_u64(cell: &Cell, offset: usize, bits: usize) -> CoreResult<u64> {
-    Ok(cell.read_uint_bits(offset, bits)?.to_u64()?)
+    cell.read_uint_bits(offset, bits)?.to_u64()
 }
 
 /// Reads TON `Coins` varuint (4-bit byte length prefix + bytes) at a bit offset.
@@ -486,6 +486,34 @@ fn event_finding(event: &GovEvent, now_ts: u64) -> SentinelFinding {
     }
 }
 
+/// Snapshot of `getGovState()` metadata used by governance polling and
+/// incident bundle generation (`quorumThreshold`, SENT-15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GovStateSummary {
+    pub delay_sec: u32,
+    pub threshold: u8,
+    pub signer_count: u8,
+}
+
+/// Fetches `getGovState()` (`delaySec`, `threshold`, `signerCount`); returns
+/// `None` when the getter is unavailable so callers can fail safe.
+pub async fn fetch_gov_state(
+    transport: &Arc<dyn TonRpcTransport>,
+    guardian: &TonAddress,
+) -> Option<GovStateSummary> {
+    match transport
+        .run_get_method(guardian, "getGovState", Vec::new())
+        .await
+    {
+        Ok(res) if res.exit_code == 0 => decode_gov_state(&res.stack).ok().map(|s| GovStateSummary {
+            delay_sec: s.delay_sec,
+            threshold: s.threshold,
+            signer_count: s.signer_count,
+        }),
+        _ => None,
+    }
+}
+
 /// Fetches `getGovState().delaySec` for default ETA computation; falls back to
 /// `DEFAULT_TIMELOCK_DELAY_SEC` (24h) when unavailable so governance alerts
 /// are never suppressed by a metadata getter failure.
@@ -493,15 +521,10 @@ pub async fn fetch_gov_delay_sec(
     transport: &Arc<dyn TonRpcTransport>,
     guardian: &TonAddress,
 ) -> u32 {
-    match transport
-        .run_get_method(guardian, "getGovState", Vec::new())
+    fetch_gov_state(transport, guardian)
         .await
-    {
-        Ok(res) if res.exit_code == 0 => decode_gov_state(&res.stack)
-            .map(|s| s.delay_sec)
-            .unwrap_or(DEFAULT_TIMELOCK_DELAY_SEC),
-        _ => DEFAULT_TIMELOCK_DELAY_SEC,
-    }
+        .map(|s| s.delay_sec)
+        .unwrap_or(DEFAULT_TIMELOCK_DELAY_SEC)
 }
 
 /// Incrementally polls GuardianTimelock transactions from the persisted

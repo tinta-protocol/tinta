@@ -37,12 +37,15 @@ use crate::config::{
     load_sentinel_config, PriceMode, SentinelConfig, MAX_MARKET_COUNT,
 };
 use crate::evaluate::{
-    compute_healthy_lst_ratio, evaluate_oracle_staleness, evaluate_pool_accounting,
+    compute_guarded_lst_anchor_raw, compute_raw_lst_ratio, evaluate_oracle_staleness,
+    evaluate_pool_accounting,
     evaluate_price_anomalies, evaluate_wton_backing, feed_sample_is_fresh,
-    monitoring_degraded_finding, resolve_guarded_lst_anchor, update_feed_prev_with_max_age,
-    PoolObservation, SentinelFinding, LST_ANCHOR_SANITY_MAX_WAD, LST_ANCHOR_SANITY_MIN_WAD,
+    lst_anchor_bootstrap_rejected_finding, lst_anchor_bootstrapped_finding,
+    monitoring_degraded_finding, onchain_oracle_epoch_is_stale, resolve_guarded_lst_anchor,
+    update_feed_prev_with_epoch_policy, PoolObservation, SentinelFinding,
+    LST_ANCHOR_SANITY_MAX_WAD, LST_ANCHOR_SANITY_MIN_WAD,
 };
-use crate::gov::{fetch_gov_delay_sec, poll_gov_transactions};
+use crate::gov::{fetch_gov_state, poll_gov_transactions, DEFAULT_TIMELOCK_DELAY_SEC};
 use crate::prices::{
     default_live_provider, FilePriceProvider, SentinelPriceProvider, StaticPriceProvider,
 };
@@ -215,6 +218,7 @@ impl SentinelDaemon {
         &self.config.incident_dir
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_incident_artifacts(
         &self,
         finding: &SentinelFinding,
@@ -222,6 +226,7 @@ impl SentinelDaemon {
         target: &TonAddress,
         proposal: &InstantPauseProposal,
         now: u64,
+        quorum_threshold: Option<u8>,
     ) -> CoreResult<IncidentRef> {
         let incident_dir = self.incident_dir();
         ensure_incident_dir(incident_dir)?;
@@ -241,10 +246,10 @@ impl SentinelDaemon {
         // binds the real GuardianTimelock contract hash (AUD2-L12).
         let cli_sign_hint = match self.config.guardian_timelock_address {
             Some(g) => format!(
-                "aegis-cli sign --keystore <guardian-keystore.json> --slot <0..3> --workchain 0 --contract-addr {} --network-id {} --valid-until <unix_ts> --payload-hash {}",
-                hex::encode(g.hash),
-                self.config.network_id,
-                payload_hash_hex
+                "aegis-cli sign-incident --incident {} --keystore <guardian-keystore.json> --guardian-addr {} --network-id {} --slot <0..3> --valid-until-sec 600 --out <cosigner.json>",
+                json_path.display(),
+                g.to_raw_string(),
+                self.config.network_id
             ),
             None => "refused: GUARDIAN_TIMELOCK_ADDRESS is not configured; incident bundle cannot be signed until the GuardianTimelock contract hash is known".to_string(),
         };
@@ -262,6 +267,7 @@ impl SentinelDaemon {
             op_id: proposal.op_id,
             guardian_timelock: guardian,
             network_id: self.config.network_id,
+            quorum_threshold,
             payload_hash_hex: payload_hash_hex.clone(),
             payload_preimage_hex,
             preimage_boc_base64: base64::engine::general_purpose::STANDARD
@@ -370,6 +376,11 @@ impl SentinelDaemon {
         ));
 
         // 2) Price feed anomalies: LST / stable depeg and epoch-to-epoch jumps.
+        // SENT-07: PriceMode::None cleanly disables price monitoring instead
+        // of emitting MONITORING_DEGRADED (empty provider) on every tick.
+        if self.config.price_mode == PriceMode::None {
+            // Price monitoring explicitly disabled by operator.
+        } else {
         match self.price_provider.feed_snapshots(now).await {
             Ok(feeds) if !feeds.is_empty() => {
                 let missing: Vec<u16> = [0u16, 1, 2]
@@ -399,6 +410,8 @@ impl SentinelDaemon {
                     .map(|o| o.oracle_state.epoch_id)
                     .max()
                     .filter(|e| *e > 0);
+                let rolling_offchain_baseline =
+                    onchain_oracle_epoch_is_stale(&observations, &self.config, now);
                 findings.extend(evaluate_price_anomalies(
                     &feeds,
                     &prev.feed_prev,
@@ -408,19 +421,23 @@ impl SentinelDaemon {
                     prev.bootstrapped_lst_anchor_wad,
                     now,
                 ));
-                update_feed_prev_with_max_age(
+                update_feed_prev_with_epoch_policy(
                     &mut next.feed_prev,
                     &feeds,
                     current_epoch,
                     self.config.max_oracle_age_sec,
                     now,
+                    rolling_offchain_baseline,
                 );
                 // Pin the auto LST anchor once from the first healthy observed
                 // ratio; never overwrite it on subsequent ticks (R2-M2/L5):
                 // - Prefer an active Market 2 SecurityGuards anchor so the
                 //   persisted anchor can never be poisoned by off-guard feeds.
                 // - Otherwise only pin from feeds when ALL 3 canonical feeds
-                //   are present and those feeds are fresh at `now`.
+                //   are present and those feeds are fresh at `now`, inside the
+                //   conservative healthy sanity bounds (SENT-02). Ratios outside
+                //   those bounds are rejected with an explicit warning instead
+                //   of silently hiding a first-boot depeg.
                 if self.config.lst_anchor_auto
                     && next.bootstrapped_lst_anchor_wad != 0
                     && (next.bootstrapped_lst_anchor_wad < LST_ANCHOR_SANITY_MIN_WAD
@@ -438,8 +455,36 @@ impl SentinelDaemon {
                     next.bootstrapped_lst_anchor_wad = 0;
                 }
                 if self.config.lst_anchor_auto && next.bootstrapped_lst_anchor_wad == 0 {
-                    if let Some(guard_anchor) = resolve_guarded_lst_anchor(&observations) {
-                        next.bootstrapped_lst_anchor_wad = guard_anchor;
+                    if let Some(raw_guard_anchor) =
+                        compute_guarded_lst_anchor_raw(&observations)
+                    {
+                        if (LST_ANCHOR_SANITY_MIN_WAD..=LST_ANCHOR_SANITY_MAX_WAD)
+                            .contains(&raw_guard_anchor)
+                        {
+                            let guard_anchor =
+                                resolve_guarded_lst_anchor(&observations).unwrap_or(raw_guard_anchor);
+                            next.bootstrapped_lst_anchor_wad = guard_anchor;
+                            let notice = lst_anchor_bootstrapped_finding(
+                                guard_anchor,
+                                "market2-security-guards",
+                                now,
+                            );
+                            log_info("aegis-sentinel", &format_alert_text(&notice.alert));
+                            findings.push(notice);
+                        } else {
+                            let message = format!(
+                                "First-boot Market 2 SecurityGuards tsTON/TON anchor ratio {} WAD is outside conservative healthy sanity bounds [{}, {}]; refusing to pin a potentially depegged anchor (anchor remains unset)",
+                                raw_guard_anchor,
+                                LST_ANCHOR_SANITY_MIN_WAD,
+                                LST_ANCHOR_SANITY_MAX_WAD
+                            );
+                            log_warn("aegis-sentinel", &message);
+                            findings.push(lst_anchor_bootstrap_rejected_finding(
+                                Some(raw_guard_anchor),
+                                message,
+                                now,
+                            ));
+                        }
                     } else if missing.is_empty() {
                         let feed_is_fresh = |feed_id: u16| {
                             feeds
@@ -456,8 +501,37 @@ impl SentinelDaemon {
                                 .unwrap_or(false)
                         };
                         if feed_is_fresh(0) && feed_is_fresh(2) {
-                            if let Some(healthy_ratio) = compute_healthy_lst_ratio(&feeds) {
-                                next.bootstrapped_lst_anchor_wad = healthy_ratio;
+                            if let Some(observed_ratio) = compute_raw_lst_ratio(&feeds) {
+                                if (LST_ANCHOR_SANITY_MIN_WAD..=LST_ANCHOR_SANITY_MAX_WAD)
+                                    .contains(&observed_ratio)
+                                {
+                                    next.bootstrapped_lst_anchor_wad = observed_ratio;
+                                    let notice = lst_anchor_bootstrapped_finding(
+                                        observed_ratio,
+                                        "canonical-feeds",
+                                        now,
+                                    );
+                                    log_info(
+                                        "aegis-sentinel",
+                                        &format_alert_text(&notice.alert),
+                                    );
+                                    findings.push(notice);
+                                } else {
+                                    let message = format!(
+                                        "First-boot tsTON/TON ratio {} WAD is outside conservative healthy sanity bounds [{}, {}]; refusing to pin a potentially depegged anchor (anchor remains unset)",
+                                        observed_ratio,
+                                        LST_ANCHOR_SANITY_MIN_WAD,
+                                        LST_ANCHOR_SANITY_MAX_WAD
+                                    );
+                                    log_warn("aegis-sentinel", &message);
+                                    findings.push(
+                                        lst_anchor_bootstrap_rejected_finding(
+                                            Some(observed_ratio),
+                                            message,
+                                            now,
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -486,6 +560,7 @@ impl SentinelDaemon {
                     None,
                 ));
             }
+        }
         }
 
         // 3) wTON 1:1 backing verification (fail-closed degraded alerts).
@@ -559,8 +634,13 @@ impl SentinelDaemon {
         }
 
         // 4) Governance / timelock queue watchdog with persisted cursor.
+        let mut quorum_threshold: Option<u8> = None;
         if let Some(guardian) = self.config.guardian_timelock_address {
-            let delay = fetch_gov_delay_sec(&self.transport, &guardian).await;
+            let gov_state = fetch_gov_state(&self.transport, &guardian).await;
+            quorum_threshold = gov_state.map(|s| s.threshold);
+            let delay = gov_state
+                .map(|s| s.delay_sec)
+                .unwrap_or(DEFAULT_TIMELOCK_DELAY_SEC);
             match poll_gov_transactions(
                 &self.transport,
                 &guardian,
@@ -595,7 +675,12 @@ impl SentinelDaemon {
         }
 
         // 5) Fail-safe emergency pause incident bundles for CRITICAL breaches.
+        // SENT-01: artifact write failures are isolated per finding/target and
+        // surfaced as `monitoring-degraded:incident-write` findings; they must
+        // never abort the tick before alert dispatch (read-only/full/symlink
+        // SENTINEL_INCIDENT_DIR must never silence Telegram/webhook alerts).
         let mut incidents_written: Vec<IncidentRef> = Vec::new();
+        let mut incident_write_failures: Vec<SentinelFinding> = Vec::new();
         for finding in &findings {
             if !finding.pause_worthy {
                 continue;
@@ -619,19 +704,55 @@ impl SentinelDaemon {
                     .unwrap_or(0);
                 let op_id = next.next_pause_op_id.max(1);
                 next.next_pause_op_id = op_id.saturating_add(1);
-                let proposal = build_gov_instant_pause_proposal(op_id, &target)?;
-                let incident_ref = self.write_incident_artifacts(
+                let proposal = match build_gov_instant_pause_proposal(op_id, &target) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let message = format!(
+                            "Failed to build OP_GOV_INSTANT_PAUSE proposal for {} (market {}, target {}): {err} — alert delivery continues",
+                            finding.alert.key, market_id, target_raw
+                        );
+                        log_warn("aegis-sentinel", &message);
+                        incident_write_failures.push(monitoring_degraded_finding(
+                            "incident-write",
+                            message,
+                            now,
+                            Some(market_id),
+                            Some(target),
+                        ));
+                        continue;
+                    }
+                };
+                match self.write_incident_artifacts(
                     finding,
                     market_id,
                     &target,
                     &proposal,
                     now,
-                )?;
-                next.incident_markers.insert(marker_key, now);
-                next.incidents.push(incident_ref.clone());
-                incidents_written.push(incident_ref);
+                    quorum_threshold,
+                ) {
+                    Ok(incident_ref) => {
+                        next.incident_markers.insert(marker_key, now);
+                        next.incidents.push(incident_ref.clone());
+                        incidents_written.push(incident_ref);
+                    }
+                    Err(err) => {
+                        let message = format!(
+                            "Failed to write incident artifacts for {} (market {}, opId {}, target {}): {err} — alert delivery continues",
+                            finding.alert.key, market_id, op_id, target_raw
+                        );
+                        log_warn("aegis-sentinel", &message);
+                        incident_write_failures.push(monitoring_degraded_finding(
+                            "incident-write",
+                            message,
+                            now,
+                            Some(market_id),
+                            Some(target),
+                        ));
+                    }
+                }
             }
         }
+        findings.extend(incident_write_failures);
         next.bound();
         next.tick_count = prev.tick_count.saturating_add(1);
         next.last_run_ts = now;
@@ -881,11 +1002,18 @@ pub fn build_price_provider_from_config(
 pub async fn run_daemon_from_env(env: &EnvMap) -> CoreResult<()> {
     let config = load_sentinel_config(env)?;
     let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport);
+    // SENT-06: fail closed before any RPC/disk activity when no external alert
+    // sink is configured unless the operator explicitly opts into log-only.
+    let dispatcher = create_alert_dispatcher_from_env(env, http.clone())?;
+    if dispatcher.is_none() && !config.allow_log_only_alerts {
+        return Err(CoreError::Config(
+            "No external alert sink configured (set TELEGRAM_BOT_TOKEN+TELEGRAM_CHAT_ID or ALERT_WEBHOOK_URL), or explicitly opt in with SENTINEL_ALLOW_LOG_ONLY_ALERTS=true".to_string(),
+        ));
+    }
     let rpc_stack = build_transport_from_config(&config, http.clone())?;
     let transport = rpc_stack.transport;
     let lite_pool = rpc_stack.lite_pool;
     let price_provider = build_price_provider_from_config(&config)?;
-    let dispatcher = create_alert_dispatcher_from_env(env, http)?;
     let poll_interval_ms = config.poll_interval_ms;
     let max_errors = config.max_consecutive_errors;
     let healthcheck = config.healthcheck_path.clone();
@@ -1208,7 +1336,7 @@ mod tests {
                         }
                     }
                 }
-                "get_jetton_data" => match self.wton.lock().unwrap().clone() {
+                "get_jetton_data" => match *self.wton.lock().unwrap() {
                     Some((total_supply, _)) => {
                         let empty = CellBuilder::new().build().unwrap();
                         Ok(GetMethodResult {
@@ -1247,7 +1375,7 @@ mod tests {
 
         async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
             let key = address.to_raw_string();
-            if let Some((_, balance)) = self.wton.lock().unwrap().clone() {
+            if let Some((_, balance)) = *self.wton.lock().unwrap() {
                 if self.pools.lock().unwrap().get(&key).is_none() {
                     return Ok(balance);
                 }
@@ -1267,7 +1395,7 @@ mod tests {
                 .unwrap()
                 .push((after_lt, after_hash.map(|s| s.to_string())));
             let mut txs = self.gov_txs.lock().unwrap().clone();
-            txs.sort_by(|a, b| a.lt.cmp(&b.lt));
+            txs.sort_by_key(|a| a.lt);
             if let Some(lt) = after_lt {
                 txs.retain(|t| t.lt > lt);
             }
@@ -1371,6 +1499,7 @@ mod tests {
         let pool = addr(0x11);
         cfg.pool_addresses[0] = Some(pool);
         cfg.guardian_timelock_address = Some(addr(0x77));
+        cfg.lst_anchor_auto = false;
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(
             pool,
@@ -1416,6 +1545,32 @@ mod tests {
         assert_eq!(incident.target_pool, pool.to_raw_string());
         assert_eq!(incident.guardian_timelock.as_deref(), Some(addr(0x77).to_raw_string().as_str()));
         assert_eq!(incident.reasons[0].kind, "SOLVENCY_BREACH");
+        // SENT-15: incident JSON includes quorumThreshold from getGovState()
+        // and points cosigners at `aegis-cli sign-incident --network-id`.
+        assert_eq!(incident.quorum_threshold, Some(2));
+        assert!(
+            incident.cli_sign_hint.contains("aegis-cli sign-incident"),
+            "{}",
+            incident.cli_sign_hint
+        );
+        assert!(
+            incident.cli_sign_hint.contains("--network-id -239"),
+            "{}",
+            incident.cli_sign_hint
+        );
+        assert!(
+            incident
+                .cli_sign_hint
+                .contains(&format!("--guardian-addr {}", addr(0x77).to_raw_string())),
+            "{}",
+            incident.cli_sign_hint
+        );
+        assert!(!incident.cli_sign_hint.contains("aegis-cli sign --"));
+        let raw_incident = fs::read_to_string(&inc_ref.json_path).unwrap();
+        assert!(
+            raw_incident.contains("\"quorumThreshold\":2"),
+            "{raw_incident}"
+        );
         // Unsigned BOC decodes and matches the exact OP_GOV_INSTANT_PAUSE body layout.
         let unsigned = base64::engine::general_purpose::STANDARD
             .decode(&incident.unsigned_boc_base64)
@@ -1465,6 +1620,7 @@ mod tests {
         let master = addr(0x77);
         cfg.pool_addresses[0] = Some(pool);
         cfg.wton_master_address = Some(master);
+        cfg.lst_anchor_auto = false;
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(pool, PoolMock::default());
         *transport.wton.lock().unwrap() = Some((1_000_000_000, Some(1_049_999_999)));
@@ -1505,6 +1661,7 @@ mod tests {
         let mut cfg = default_test_config(dir.path());
         let pool = addr(0x21);
         cfg.pool_addresses[2] = Some(pool);
+        cfg.lst_anchor_auto = false;
         let transport = Arc::new(SentinelMockTransport::new());
         let mut pm = PoolMock {
             market_id: 2,
@@ -1683,9 +1840,10 @@ mod tests {
         let active1 = addr(0x21);
         let active2 = addr(0x31);
         let pool = |market_id| {
-            let mut p = PoolMock::default();
-            p.market_id = market_id;
-            p
+            PoolMock {
+                market_id,
+                ..PoolMock::default()
+            }
         };
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(active0, pool(0));
@@ -1804,9 +1962,10 @@ mod tests {
         // Explicit optional market 3 in static config -> polled as optional.
         cfg.pool_addresses[3] = Some(addr(0x43));
         let pool = |market_id| {
-            let mut p = PoolMock::default();
-            p.market_id = market_id;
-            p
+            PoolMock {
+                market_id,
+                ..PoolMock::default()
+            }
         };
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(active0, pool(0));
@@ -1922,9 +2081,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn symlink_incident_dir_and_symlink_checkpoint_are_rejected() {
+    async fn symlink_incident_dir_isolated_and_symlink_checkpoint_rejected() {
         let dir = tempdir().unwrap();
         let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
         let pool = addr(0x11);
         cfg.pool_addresses[0] = Some(pool);
         let real_dir = dir.path().join("real-incidents");
@@ -1944,15 +2104,38 @@ mod tests {
                 ..PoolMock::default()
             },
         );
+        let sender = Arc::new(RecordingSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
         let mut daemon = SentinelDaemon::new(
             cfg.clone(),
             transport.clone(),
             Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
-            None,
+            Some(dispatcher),
         )
         .unwrap();
-        let err = daemon.run_tick(Some(1_700_000_010)).await.unwrap_err();
-        assert!(err.to_string().contains("symlink"), "{err}");
+        // SENT-01: symlink incident dir must not fail the tick or silence
+        // alerts; it emits monitoring-degraded:incident-write per target.
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.incidents.is_empty());
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.key == "monitoring-degraded:incident-write"
+                && a.kind == AlertKind::MonitoringDegraded));
+        assert!(sender
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.kind == AlertKind::SolvencyBreach));
+        assert!(sender
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.key == "monitoring-degraded:incident-write"));
 
         // Symlink checkpoint path rejected on load.
         let real_cp = dir.path().join("real.json");
@@ -1990,6 +2173,7 @@ mod tests {
         let master = addr(0x77);
         cfg.pool_addresses[0] = Some(pool);
         cfg.wton_master_address = Some(master);
+        cfg.lst_anchor_auto = false;
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(pool, PoolMock::default());
         *transport.wton.lock().unwrap() = Some((1_000_000_000, None));
@@ -2032,7 +2216,7 @@ mod tests {
         let zero = report2
             .findings
             .iter()
-            .find(|a| a.key == "monitoring-degraded:ton-feed-zero")
+            .find(|a| a.key == "monitoring-degraded:price-feed")
             .expect("zero TON feed degraded alert");
         assert_eq!(zero.kind, AlertKind::MonitoringDegraded);
         assert_eq!(zero.severity, AlertSeverity::Critical);
@@ -2115,6 +2299,7 @@ mod tests {
             assert!(!raw.contains("<GUARDIAN_TIMELOCK_HASH>"), "{raw}");
             let incident: SentinelIncident = serde_json::from_str(&raw).unwrap();
             assert!(incident.guardian_timelock.is_none());
+            assert!(incident.quorum_threshold.is_none());
             assert!(incident.cli_sign_hint.contains("refused"));
         }
     }
@@ -2219,7 +2404,9 @@ mod tests {
         let mut daemon =
             SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
         let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
-        assert!(r1.findings.is_empty(), "{:?}", r1.findings);
+        assert_eq!(r1.findings.len(), 1, "{:?}", r1.findings);
+        assert_eq!(r1.findings[0].key, "lst-anchor-bootstrapped");
+        assert_eq!(r1.findings[0].severity, AlertSeverity::Info);
         let cp1 = daemon.state().unwrap().clone();
         assert_eq!(cp1.bootstrapped_lst_anchor_wad, pinned);
         let prev = cp1.pool_prev.get(&pool.to_raw_string()).unwrap();
@@ -2627,6 +2814,7 @@ mod tests {
     async fn w1a_f15_severity_escalation_bypasses_alert_cooldown_on_same_key() {
         let dir = tempdir().unwrap();
         let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
         let pool = addr(0x11);
         cfg.pool_addresses[0] = Some(pool);
         let transport = Arc::new(SentinelMockTransport::new());
@@ -2775,6 +2963,7 @@ mod tests {
     async fn w3a_d2_daemon_stale_and_future_skewed_feeds_do_not_mutate_feed_prev() {
         let dir = tempdir().unwrap();
         let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
         let pool = addr(0x11);
         cfg.pool_addresses[0] = Some(pool);
         let transport = Arc::new(SentinelMockTransport::new());
@@ -2860,6 +3049,7 @@ mod tests {
     async fn w3a_d3_failed_escalation_preserves_original_cooldown_and_suppresses_retry() {
         let dir = tempdir().unwrap();
         let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
         let pool = addr(0x11);
         cfg.pool_addresses[0] = Some(pool);
         let transport = Arc::new(SentinelMockTransport::new());
@@ -3002,8 +3192,10 @@ mod tests {
         cfg.lst_anchor_auto = true;
         let transport = Arc::new(SentinelMockTransport::new());
         transport.set_pool(pool, PoolMock::default());
-        let mut seeded = SentinelCheckpointV1::default();
-        seeded.bootstrapped_lst_anchor_wad = 2_000_000_000_000_000_000;
+        let seeded = SentinelCheckpointV1 {
+            bootstrapped_lst_anchor_wad: 2_000_000_000_000_000_000,
+            ..Default::default()
+        };
         CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
             .save(&seeded)
             .unwrap();
@@ -3028,4 +3220,337 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sent01_unwritable_incident_dir_still_dispatches_alerts() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let not_a_dir = dir.path().join("incident-dir-is-a-file");
+        fs::write(&not_a_dir, b"blocks directory creation").unwrap();
+        cfg.incident_dir = not_a_dir;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            pool,
+            PoolMock {
+                market_id: 0,
+                s_total: 1_000_000,
+                b_total: 2_000_000,
+                r_reserve: 0,
+                ..PoolMock::default()
+            },
+        );
+        let sender = Arc::new(RecordingSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(WAD, WAD, WAD, 1_700_000_000))),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.incidents.is_empty());
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.key == "monitoring-degraded:incident-write"
+                && a.kind == AlertKind::MonitoringDegraded));
+        let sent = sender.sent.lock().unwrap();
+        assert!(sent.iter().any(|a| a.kind == AlertKind::SolvencyBreach));
+        assert!(sent.iter().any(|a| a.kind == AlertKind::UtilizationBreach));
+        assert!(sent
+            .iter()
+            .any(|a| a.key == "monitoring-degraded:incident-write"));
+        // Tick still checkpointed despite incident write failures.
+        let saved = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.tick_count, 1);
+    }
+
+    #[tokio::test]
+    async fn sent02_bootstrap_notice_once_and_rejects_out_of_bounds_ratio() {
+        // Accepted healthy ratio emits one Info notice, then stays quiet.
+        {
+            let dir = tempdir().unwrap();
+            let mut cfg = default_test_config(dir.path());
+            let pool = addr(0x11);
+            cfg.pool_addresses[0] = Some(pool);
+            cfg.lst_anchor_auto = true;
+            let transport = Arc::new(SentinelMockTransport::new());
+            transport.set_pool(pool, PoolMock::default());
+            let prices = Arc::new(MutablePriceFeed {
+                feeds: Mutex::new(feeds(
+                    WAD,
+                    WAD,
+                    1_080_000_000_000_000_000,
+                    1_700_000_000,
+                )),
+            });
+            let mut daemon =
+                SentinelDaemon::new(cfg, transport, prices.clone(), None).unwrap();
+            let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+            let notice = r1
+                .findings
+                .iter()
+                .find(|a| a.key == "lst-anchor-bootstrapped")
+                .expect("bootstrap notice");
+            assert_eq!(notice.severity, AlertSeverity::Info);
+            let details = notice.details.as_ref().unwrap();
+            assert_eq!(
+                details["ratioWad"],
+                serde_json::json!("1080000000000000000")
+            );
+            *prices.feeds.lock().unwrap() = feeds(
+                WAD,
+                WAD,
+                1_080_000_000_000_000_000,
+                1_700_000_030,
+            );
+            let r2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+            assert!(r2
+                .findings
+                .iter()
+                .all(|a| a.key != "lst-anchor-bootstrapped"));
+            assert_eq!(
+                daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+                1_080_000_000_000_000_000
+            );
+        }
+        // Out-of-bounds first-boot ratio (0.80 = already depegged) is rejected.
+        {
+            let dir = tempdir().unwrap();
+            let mut cfg = default_test_config(dir.path());
+            let pool = addr(0x11);
+            cfg.pool_addresses[0] = Some(pool);
+            cfg.lst_anchor_auto = true;
+            let transport = Arc::new(SentinelMockTransport::new());
+            transport.set_pool(pool, PoolMock::default());
+            let mut daemon = SentinelDaemon::new(
+                cfg,
+                transport,
+                Arc::new(StaticPriceProvider::new(feeds(
+                    WAD,
+                    WAD,
+                    800_000_000_000_000_000,
+                    1_700_000_000,
+                ))),
+                None,
+            )
+            .unwrap();
+            let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+            let rejected = report
+                .findings
+                .iter()
+                .find(|a| a.key == "lst-anchor-bootstrap-rejected")
+                .expect("bootstrap rejection warning");
+            assert_eq!(rejected.severity, AlertSeverity::Warning);
+            assert!(report
+                .findings
+                .iter()
+                .all(|a| a.key != "lst-anchor-bootstrapped"));
+            assert_eq!(daemon.state().unwrap().bootstrapped_lst_anchor_wad, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sent03_04_allow_stale_oracle_downgrades_without_incident() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        cfg.allow_stale_oracle = true;
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(
+            pool,
+            PoolMock {
+                epoch_id: 100,
+                epoch_ts: 1_700_000_000,
+                ..PoolMock::default()
+            },
+        );
+        let now = 1_700_000_000u64 + 86_400;
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(
+                WAD,
+                WAD,
+                WAD,
+                (now - 1) as u32,
+            ))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(now)).await.unwrap();
+        let stale = report
+            .findings
+            .iter()
+            .find(|a| a.kind == AlertKind::OracleEpochStale)
+            .expect("stale oracle finding");
+        assert_eq!(stale.severity, AlertSeverity::Warning);
+        assert!(report.incidents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sent04_daemon_rolls_offchain_baseline_for_stale_epoch() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        cfg.allow_stale_oracle = true;
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let mut pm = PoolMock {
+            epoch_id: 100,
+            epoch_ts: 1_700_000_000,
+            ..PoolMock::default()
+        };
+        transport.set_pool(pool, pm.clone());
+        let now1 = 1_700_000_500u64;
+        let prices = Arc::new(MutablePriceFeed {
+            feeds: Mutex::new(feeds(WAD, WAD, WAD, (now1 - 1) as u32)),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
+        let r1 = daemon.run_tick(Some(now1)).await.unwrap();
+        assert!(r1
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+        let cp = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(!cp.feed_prev[&0].is_real_epoch_marker());
+
+        // Off-chain price jumps 20% while on-chain epoch is still frozen.
+        let now2 = now1 + 30;
+        *prices.feeds.lock().unwrap() = feeds(
+            1_200_000_000_000_000_000,
+            WAD,
+            WAD,
+            (now2 - 1) as u32,
+        );
+        let r2 = daemon.run_tick(Some(now2)).await.unwrap();
+        assert!(r2.findings.iter().any(|a| a.kind == AlertKind::PriceJump));
+
+        // Next tick same price on frozen epoch: rolling baseline rolled, no
+        // repeated permanent PriceJump.
+        let now3 = now2 + 30;
+        *prices.feeds.lock().unwrap() = feeds(
+            1_200_000_000_000_000_000,
+            WAD,
+            WAD,
+            (now3 - 1) as u32,
+        );
+        let r3 = daemon.run_tick(Some(now3)).await.unwrap();
+        assert!(r3
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+
+        // Real epoch finally advances: no false jump from old epoch baseline.
+        let now4 = now3 + 30;
+        pm.epoch_id = 101;
+        pm.epoch_ts = now4 as u32;
+        transport.set_pool(pool, pm);
+        *prices.feeds.lock().unwrap() = feeds(
+            1_200_000_000_000_000_000,
+            WAD,
+            WAD,
+            (now4 - 1) as u32,
+        );
+        let r4 = daemon.run_tick(Some(now4)).await.unwrap();
+        assert!(r4
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+    }
+
+    #[tokio::test]
+    async fn sent06_log_only_gate_and_empty_env_fail_closed() {
+        let empty_err = run_daemon_from_env(&EnvMap::new()).await.unwrap_err();
+        assert!(
+            empty_err.to_string().to_lowercase().contains("no monitored targets"),
+            "{empty_err}"
+        );
+        let mut env = EnvMap::new();
+        env.insert(
+            "RPC_ENDPOINT".to_string(),
+            "https://toncenter.example.com/api/v2/jsonRPC".to_string(),
+        );
+        env.insert(
+            "WTON_MASTER_ADDRESS".to_string(),
+            format!("0:{}", "44".repeat(32)),
+        );
+        let gate_err = run_daemon_from_env(&env).await.unwrap_err();
+        assert!(
+            gate_err
+                .to_string()
+                .contains("SENTINEL_ALLOW_LOG_ONLY_ALERTS"),
+            "{gate_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sent07_price_mode_none_skips_price_monitoring() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        cfg.price_mode = PriceMode::None;
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(Vec::new())),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert!(report.incidents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sent11_zero_tston_feed_emits_degraded_without_pause_incident() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = false;
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(
+                WAD,
+                WAD,
+                0,
+                1_700_000_000,
+            ))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.findings.iter().any(|a| {
+            a.key == "monitoring-degraded:price-feed"
+                && a.kind == AlertKind::MonitoringDegraded
+        }));
+        assert!(report
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::LstDepeg));
+        assert!(report.incidents.is_empty());
+    }
 }
