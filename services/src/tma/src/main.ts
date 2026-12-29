@@ -6516,6 +6516,7 @@ function scrollToLandingSection(sectionId: string): void {
 function navigate(route: UiRoute): void {
   state.navMenuOpen = false;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   state.route = route;
   render();
   if (typeof window !== 'undefined') {
@@ -6541,6 +6542,7 @@ function syncRouteFromHash(): void {
   state.route = next;
   state.navMenuOpen = false;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   if (changed) render();
   try {
     window.scrollTo(0, 0);
@@ -6824,6 +6826,7 @@ function buildNav(): HTMLElement {
     statusBtn.addEventListener('click', () => {
       state.navMenuOpen = !state.navMenuOpen;
       state.walletMenuOpen = false;
+      state.terminalMoreOpen = false;
       render();
     });
     controls.append(statusBtn);
@@ -6835,6 +6838,7 @@ function buildNav(): HTMLElement {
     walletCta.addEventListener('click', () => {
       state.walletMenuOpen = !state.walletMenuOpen;
       state.navMenuOpen = false;
+      state.terminalMoreOpen = false;
       render();
     });
     controls.append(walletCta);
@@ -7966,6 +7970,7 @@ function selectMarket(marketId: number): void {
   if (list.length > 0 && !list.some((m) => m.marketId === marketId)) return;
   state.selectedMarketId = marketId;
   state.heroMarketId = marketId;
+  state.terminalMoreOpen = false;
   state.irmUtilPct = null;
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
@@ -8001,8 +8006,8 @@ function openTerminalModal(
   if (opts.action && TX_ACTIONS.includes(opts.action)) {
     state.action = opts.action;
     state.guardInput = '0';
-    state.terminalMoreOpen = false;
   }
+  state.terminalMoreOpen = false;
   if (opts.amount !== undefined) {
     const clean = sanitizeAmountInput(opts.amount);
     state.amountInput = clean;
@@ -8295,7 +8300,13 @@ function buildTerminalBuilderCard(): HTMLElement {
     );
     actionBtn.dataset.action = action;
     actionBtn.addEventListener('click', () => {
-      if (state.action === action) return;
+      if (state.action === action) {
+        if (state.terminalMoreOpen) {
+          state.terminalMoreOpen = false;
+          render();
+        }
+        return;
+      }
       state.action = action;
       state.terminalMoreOpen = false;
       state.guardInput = '0';
@@ -8324,8 +8335,13 @@ function buildTerminalBuilderCard(): HTMLElement {
     'btn-terminal-more-actions'
   );
   moreToggle.setAttribute('aria-expanded', state.terminalMoreOpen ? 'true' : 'false');
-  moreToggle.addEventListener('click', () => {
+  moreToggle.addEventListener('click', (event) => {
+    event.stopPropagation();
     state.terminalMoreOpen = !state.terminalMoreOpen;
+    if (state.terminalMoreOpen) {
+      state.navMenuOpen = false;
+      state.walletMenuOpen = false;
+    }
     render();
   });
   tabsRow.append(primaryTabs, moreToggle);
@@ -10240,30 +10256,57 @@ window.addEventListener('pagehide', () => {
 });
 
 window.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && (state.navMenuOpen || state.walletMenuOpen)) {
+  if (event.key !== 'Escape') return;
+  if (state.navMenuOpen || state.walletMenuOpen) {
     event.preventDefault();
     closeNavMenus(true);
+  }
+  if (state.terminalMoreOpen) {
+    event.preventDefault();
+    state.terminalMoreOpen = false;
+    render();
+    document.getElementById('btn-terminal-more-actions')?.focus();
   }
 });
 
 document.addEventListener('pointerdown', (event) => {
-  if (!state.navMenuOpen && !state.walletMenuOpen) return;
+  if (!state.navMenuOpen && !state.walletMenuOpen && !state.terminalMoreOpen) return;
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
-  if (target.closest('#navSettingsPopover, #navWalletMenu, #navStatusBtn, #navWalletCta')) {
-    return;
+  if (
+    (state.navMenuOpen || state.walletMenuOpen) &&
+    !target.closest('#navSettingsPopover, #navWalletMenu, #navStatusBtn, #navWalletCta')
+  ) {
+    closeNavMenus(false);
   }
-  closeNavMenus(false);
+  if (
+    state.terminalMoreOpen &&
+    !target.closest('#btn-terminal-more-actions') &&
+    !target.closest('.secondary-actions')
+  ) {
+    state.terminalMoreOpen = false;
+    render();
+  }
 });
 
 document.addEventListener('click', (event) => {
-  if (!state.navMenuOpen && !state.walletMenuOpen) return;
+  if (!state.navMenuOpen && !state.walletMenuOpen && !state.terminalMoreOpen) return;
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
-  if (target.closest('#navSettingsPopover, #navWalletMenu, #navStatusBtn, #navWalletCta')) {
-    return;
+  if (
+    (state.navMenuOpen || state.walletMenuOpen) &&
+    !target.closest('#navSettingsPopover, #navWalletMenu, #navStatusBtn, #navWalletCta')
+  ) {
+    closeNavMenus(false);
   }
-  closeNavMenus(false);
+  if (
+    state.terminalMoreOpen &&
+    !target.closest('#btn-terminal-more-actions') &&
+    !target.closest('.secondary-actions')
+  ) {
+    state.terminalMoreOpen = false;
+    render();
+  }
 });
 
 window.addEventListener('hashchange', () => {

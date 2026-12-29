@@ -3430,12 +3430,14 @@ summary::-webkit-details-marker { display: none; }
 .pq-more-title { flex: 1 1 auto; min-width: 0; }
 .pq-more-chevron {
   flex: 0 0 auto;
-  font-size: 10px;
-  line-height: 1;
+  width: 11px;
+  height: 11px;
   color: var(--muted);
-  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease;
+  opacity: 0.78;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease, opacity 0.18s ease;
 }
-.pq-more-details[open] .pq-more-chevron { transform: rotate(180deg); }
+.pq-more-summary:hover .pq-more-chevron { color: var(--fg-soft); opacity: 1; }
+.pq-more-details[open] .pq-more-chevron { transform: rotate(180deg); opacity: 1; }
 @keyframes pqMoreReveal {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: translateY(0); }

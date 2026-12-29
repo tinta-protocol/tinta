@@ -1,5 +1,7 @@
 import fs from 'fs';
 import path from 'path';
+import * as ts from 'typescript';
+import * as vm from 'vm';
 import {
   executePqKeyRenewalWorkflow,
   isPqKeyExhausted,
@@ -1520,6 +1522,913 @@ describe('More actions stays collapsed for secondary actions', () => {
     expect(mainSrc).not.toMatch(/terminalMoreOpen\s*=\s*true/);
     expect(appMainSrc).toContain("action !== 'deposit_col'");
     expect(appMainSrc).toContain('state.terminalMoreOpen = false;');
+  });
+});
+
+describe('More actions close UX', () => {
+  const tmaRoot = path.resolve(__dirname, '../src/tma/src');
+  const appMainSrc = fs.readFileSync(path.join(tmaRoot, 'appMain.ts'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(tmaRoot, 'main.ts'), 'utf8');
+  const tradeSrc = fs.readFileSync(path.join(tmaRoot, 'app/tradeView.ts'), 'utf8');
+
+  class ClassListFakeElement extends FakeElement {
+    readonly classList = {
+      add: (...names: string[]) => {
+        const current = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const name of names) current.add(name);
+        this.className = [...current].join(' ');
+      },
+    };
+  }
+
+  const makeStubElement = (tag: string, className?: string, text?: string): FakeElement => {
+    const node = new ClassListFakeElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const makeStubButton = (text: string, className?: string, id?: string): FakeElement => {
+    const node = makeStubElement('button', className, text);
+    if (id) node.id = id;
+    return node;
+  };
+
+  const extractFunction = (src: string, signature: string): string => {
+    const start = src.indexOf(signature);
+    expect(start).toBeGreaterThan(-1);
+    const end = src.indexOf('\n}', start);
+    expect(end).toBeGreaterThan(start);
+    return src.slice(start, end + 2);
+  };
+
+  const extractListener = (src: string, target: string, type: string): string => {
+    const marker = `${target}.addEventListener('${type}', (event) => {`;
+    const start = src.indexOf(marker);
+    expect(start).toBeGreaterThan(-1);
+    const end = src.indexOf('\n});', start);
+    expect(end).toBeGreaterThan(start);
+    return src.slice(start, end + 4);
+  };
+
+  const runSnippet = <T>(body: string, sandbox: Record<string, unknown>): T => {
+    const js = ts.transpileModule(`(function () {\n${body}\n})()`, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.None,
+      },
+    }).outputText;
+    return vm.runInNewContext(js, sandbox) as T;
+  };
+
+  it('runtime DOM: stops moreToggle propagation, routes primary/secondary clicks, and never opens More actions from tabs', () => {
+    withFakeDom(() => {
+      const calls: string[] = [];
+      const stopPropagation = jest.fn(() => calls.push('stop'));
+      const onMoreToggle = jest.fn(() => calls.push('toggle'));
+      const toggleCtx = makeTradeCardCtx({ onMoreToggle });
+      const toggleCard = buildTerminalBuilderCard(toggleCtx) as unknown as FakeElement;
+      const moreToggle = byId(toggleCard, 'btn-terminal-more-actions');
+      expect(moreToggle).not.toBeNull();
+      moreToggle!.dispatchEvent('click', { stopPropagation });
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(['stop', 'toggle']);
+      expect(toggleCtx.state.terminalMoreOpen).toBe(false);
+
+      const onPrimarySelect = jest.fn();
+      const primaryCtx = makeTradeCardCtx(
+        { onActionSelect: onPrimarySelect },
+        { action: 'borrow', terminalMoreOpen: false }
+      );
+      const primaryCard = buildTerminalBuilderCard(primaryCtx) as unknown as FakeElement;
+      const primaryActions: Array<[string, string]> = [
+        ['modal-action-supply', 'supply'],
+        ['modal-action-deposit_col', 'deposit_col'],
+        ['modal-action-borrow', 'borrow'],
+      ];
+      for (const [id, action] of primaryActions) {
+        const tab = byId(primaryCard, id);
+        expect(tab).not.toBeNull();
+        tab!.click();
+        expect(onPrimarySelect).toHaveBeenLastCalledWith(action);
+        expect(primaryCtx.state.terminalMoreOpen).toBe(false);
+      }
+      expect(onPrimarySelect).toHaveBeenCalledTimes(3);
+      expect(byClass(primaryCard, 'secondary-actions')).toHaveLength(0);
+
+      const onSecondarySelect = jest.fn();
+      const secondaryCtx = makeTradeCardCtx(
+        { onActionSelect: onSecondarySelect },
+        { action: 'repay', terminalMoreOpen: true }
+      );
+      const secondaryCard = buildTerminalBuilderCard(secondaryCtx) as unknown as FakeElement;
+      const secondaryGrids = byClass(secondaryCard, 'secondary-actions');
+      expect(secondaryGrids).toHaveLength(1);
+      const secondaryButtons = walk(secondaryGrids[0]).filter(
+        (node): node is FakeElement =>
+          node instanceof FakeElement && typeof node.dataset.action === 'string'
+      );
+      expect(secondaryButtons.length).toBeGreaterThan(0);
+      for (const buttonNode of secondaryButtons) {
+        const action = buttonNode.dataset.action;
+        buttonNode.click();
+        expect(onSecondarySelect).toHaveBeenLastCalledWith(action);
+      }
+      const activeSecondary = byId(secondaryCard, 'modal-action-repay');
+      expect(activeSecondary).not.toBeNull();
+      expect(activeSecondary!.className.split(/\s+/)).toContain('active');
+      activeSecondary!.click();
+      expect(onSecondarySelect).toHaveBeenLastCalledWith('repay');
+      expect(secondaryCtx.state.terminalMoreOpen).toBe(true);
+      expect(tradeSrc).not.toMatch(/terminalMoreOpen\s*=\s*true/);
+    });
+  });
+
+  it('appMain handleActionSelect closes on same-action click even while busy (branch ordering verified)', () => {
+    const handleSrc = extractFunction(appMainSrc, 'function handleActionSelect');
+    const sameActionIndex = handleSrc.indexOf('if (state.action === action)');
+    const busyIndex = handleSrc.indexOf('if (state.busy !== null)');
+    expect(sameActionIndex).toBeGreaterThan(-1);
+    expect(busyIndex).toBeGreaterThan(-1);
+    expect(sameActionIndex).toBeLessThan(busyIndex);
+
+    const state: Record<string, any> = {
+      action: 'supply',
+      terminalMoreOpen: true,
+      busy: 'Building transaction…',
+      guardInput: '25',
+      built: { id: 'tx' },
+      lastTxSent: false,
+      localTestApplied: false,
+      buildError: 'err',
+      signError: 'err2',
+      inlinePqPrompt: true,
+      pendingPqActionResume: true,
+    };
+    const render = jest.fn();
+    const normalizeActiveTradeAction = jest.fn();
+    const getVisibleSecondaryActions = jest.fn(() => ['repay', 'withdraw_sup']);
+    const tradeCtx = jest.fn(() => ({}));
+    const currentMarket = jest.fn(() => ({ marketId: 0 }));
+    const harness = runSnippet<{ handleActionSelect: (action: string) => void }>(
+      `${handleSrc}\nreturn { handleActionSelect };`,
+      { state, render, normalizeActiveTradeAction, getVisibleSecondaryActions, tradeCtx, currentMarket }
+    );
+
+    harness.handleActionSelect('supply');
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(state.busy).toBe('Building transaction…');
+    expect(state.action).toBe('supply');
+    expect(state.guardInput).toBe('25');
+    expect(state.built).toEqual({ id: 'tx' });
+    expect(normalizeActiveTradeAction).not.toHaveBeenCalled();
+    expect(tradeCtx).not.toHaveBeenCalled();
+
+    state.terminalMoreOpen = true;
+    render.mockClear();
+    harness.handleActionSelect('repay');
+    expect(state.action).toBe('supply');
+    expect(state.terminalMoreOpen).toBe(true);
+    expect(render).not.toHaveBeenCalled();
+    expect(normalizeActiveTradeAction).not.toHaveBeenCalled();
+
+    state.busy = null;
+    state.terminalMoreOpen = true;
+    render.mockClear();
+    harness.handleActionSelect('repay');
+    expect(state.action).toBe('repay');
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(normalizeActiveTradeAction).toHaveBeenCalledTimes(1);
+    expect(render).toHaveBeenCalledTimes(1);
+
+    state.action = 'repay';
+    state.terminalMoreOpen = false;
+    render.mockClear();
+    harness.handleActionSelect('repay');
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('appMain openRecoveryModal and openMandatoryRecoveryBackup close More actions', () => {
+    const recoverySrc = extractFunction(appMainSrc, 'function openRecoveryModal');
+    const mandatorySrc = extractFunction(appMainSrc, 'function openMandatoryRecoveryBackup');
+    const state: Record<string, any> = {
+      terminalMoreOpen: true,
+      walletMenuOpen: true,
+      recoveryModalOpen: false,
+      recoveryModalMode: 'none',
+      recoverySavedMethod: 'none',
+      recoveryConfirmed: false,
+      recoveryCodeRevealed: false,
+      recoveryRestoreInput: 'x',
+      recoveryRestoreError: 'x',
+      recoveryBackupError: 'x',
+      confirmOverwriteRestore: true,
+      recoveryKeystoreJson: null,
+    };
+    const render = jest.fn();
+    const hideToast = jest.fn();
+    const readStoredKeystoreJson = jest.fn(() => '{"stored":true}');
+    const harness = runSnippet<{
+      openRecoveryModal: (mode: string) => void;
+      openMandatoryRecoveryBackup: (ks: string, opts?: Record<string, unknown>) => void;
+      getPendingFocusId: () => string | null;
+    }>(
+      `let pendingFocusId = 'stale';\n${recoverySrc}\n${mandatorySrc}\nreturn { openRecoveryModal, openMandatoryRecoveryBackup, getPendingFocusId: () => pendingFocusId };`,
+      { state, render, hideToast, readStoredKeystoreJson }
+    );
+
+    harness.openRecoveryModal('restore');
+    expect(hideToast).toHaveBeenCalledTimes(1);
+    expect(state.recoveryModalOpen).toBe(true);
+    expect(state.recoveryModalMode).toBe('restore');
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(harness.getPendingFocusId()).toBeNull();
+    expect(render).toHaveBeenCalledTimes(1);
+
+    state.terminalMoreOpen = true;
+    state.walletMenuOpen = true;
+    state.recoveryModalOpen = false;
+    render.mockClear();
+    readStoredKeystoreJson.mockClear();
+    harness.openMandatoryRecoveryBackup('{"ks":1}', { preserveProgress: false, error: 'backup required' });
+    expect(state.recoveryModalOpen).toBe(true);
+    expect(state.recoveryModalMode).toBe('mandatory-backup');
+    expect(state.recoveryKeystoreJson).toBe('{"ks":1}');
+    expect(state.recoveryBackupError).toBe('backup required');
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(harness.getPendingFocusId()).toBeNull();
+    expect(readStoredKeystoreJson).not.toHaveBeenCalled();
+  });
+
+  it('appMain openWalletModal closes More actions in demo and connector paths', () => {
+    const walletSrc = extractFunction(appMainSrc, 'function openWalletModal');
+    const state: Record<string, any> = {
+      mode: 'demo',
+      walletMenuOpen: true,
+      terminalMoreOpen: true,
+      walletError: 'old',
+    };
+    const connectDemoTestWallet = jest.fn();
+    const render = jest.fn();
+    const walletAdapter = {
+      openOfficialTonConnectModal: jest.fn(() => Promise.resolve()),
+    };
+    const showWalletErrorToast = jest.fn();
+    const errorMessage = jest.fn((err: unknown) => String(err));
+    const tr = jest.fn((_ru: string, en: string) => en);
+    const harness = runSnippet<{ openWalletModal: () => void }>(
+      `${walletSrc}\nreturn { openWalletModal };`,
+      {
+        state,
+        connectDemoTestWallet,
+        render,
+        walletAdapter,
+        showWalletErrorToast,
+        errorMessage,
+        tr,
+        walletRequestGen: 0,
+      }
+    );
+
+    harness.openWalletModal();
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(connectDemoTestWallet).toHaveBeenCalledTimes(1);
+
+    state.mode = 'testnet';
+    state.walletMenuOpen = true;
+    state.terminalMoreOpen = true;
+    state.walletError = 'old';
+    harness.openWalletModal();
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.walletError).toBeNull();
+    expect(walletAdapter.openOfficialTonConnectModal).toHaveBeenCalledWith('en');
+  });
+
+  it('appMain buildTopBar walletCta closes More actions before openWalletModal and when toggling the wallet menu', () => {
+    const topBarSrc = extractFunction(appMainSrc, 'function buildTopBar');
+    const state: Record<string, any> = {
+      route: 'trade',
+      mode: 'testnet',
+      walletMenuOpen: false,
+      networkMenuOpen: true,
+      pairDropdownOpen: true,
+      chartOpenPopover: 'tf',
+      terminalMoreOpen: true,
+    };
+    const walletAdapter: { address: null | { friendly: string; raw: string } } = { address: null };
+    const openWalletModal = jest.fn();
+    const render = jest.fn();
+    const navigate = jest.fn();
+    const shortFriendly = jest.fn((friendly: string) => `short:${friendly}`);
+    const harness = runSnippet<{ buildTopBar: () => FakeElement }>(
+      `${topBarSrc}\nreturn { buildTopBar };`,
+      {
+        state,
+        render,
+        navigate,
+        openWalletModal,
+        walletAdapter,
+        shortFriendly,
+        el: makeStubElement,
+        button: makeStubButton,
+        resolveCanonicalSiteHref: () => './',
+        tr: (_ru: string, en: string) => en,
+        t: (key: string) => key,
+        routeHref: (route: string) => `#/${route}`,
+        buildBrandLogoImg: () => new ClassListFakeElement('img'),
+        buildWalletPopover: () => new ClassListFakeElement('div'),
+      }
+    );
+
+    const disconnectedBar = harness.buildTopBar();
+    const disconnectedCta = byId(disconnectedBar, 'navWalletCta');
+    expect(disconnectedCta).not.toBeNull();
+    const stopPropagation = jest.fn();
+    disconnectedCta!.dispatchEvent('click', { stopPropagation });
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(openWalletModal).toHaveBeenCalledTimes(1);
+    expect(render).not.toHaveBeenCalled();
+
+    walletAdapter.address = { friendly: 'UQ-test', raw: '0:abc' };
+    state.terminalMoreOpen = true;
+    state.walletMenuOpen = false;
+    state.networkMenuOpen = true;
+    state.pairDropdownOpen = true;
+    state.chartOpenPopover = 'tf';
+    const connectedBar = harness.buildTopBar();
+    const connectedCta = byId(connectedBar, 'navWalletCta');
+    expect(connectedCta).not.toBeNull();
+    connectedCta!.click();
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(true);
+    expect(state.networkMenuOpen).toBe(false);
+    expect(state.pairDropdownOpen).toBe(false);
+    expect(state.chartOpenPopover).toBeNull();
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('appMain Escape closes More actions and restores focus through pendingFocusId', () => {
+    const focusSrc = extractFunction(appMainSrc, 'function focusById');
+    const keydownBlock = extractListener(appMainSrc, 'window', 'keydown');
+    class TestHTMLElement {
+      id = '';
+      focus = jest.fn();
+    }
+    class TestHTMLInputElement extends TestHTMLElement {}
+    class TestHTMLTextAreaElement extends TestHTMLElement {}
+    const moreBtn = new TestHTMLElement();
+    moreBtn.id = 'btn-terminal-more-actions';
+    const elements = new Map<string, TestHTMLElement>([
+      ['btn-terminal-more-actions', moreBtn],
+    ]);
+    const documentStub = {
+      getElementById: (id: string) => elements.get(id) ?? null,
+    };
+    const winListeners: Record<string, Array<(event: any) => void>> = {};
+    const windowStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (winListeners[type] ||= []).push(fn);
+      },
+    };
+    const state: Record<string, any> = {
+      recoveryModalOpen: false,
+      pqModalOpen: false,
+      settingsOpen: false,
+      chartOpenPopover: null,
+      pairDropdownOpen: false,
+      networkMenuOpen: false,
+      walletMenuOpen: false,
+      terminalMoreOpen: true,
+    };
+    const renderCalls: Array<string | null> = [];
+    runSnippet(
+      `
+      let pendingFocusId: string | null = null;
+      ${focusSrc}
+      const render = () => {
+        const pending = pendingFocusId;
+        pendingFocusId = null;
+        onRenderRef(pending);
+        if (pending) focusById(pending, null);
+      };
+      ${keydownBlock}
+      `,
+      {
+        state,
+        window: windowStub,
+        document: documentStub,
+        HTMLElement: TestHTMLElement,
+        HTMLInputElement: TestHTMLInputElement,
+        HTMLTextAreaElement: TestHTMLTextAreaElement,
+        onRenderRef: (id: string | null) => renderCalls.push(id),
+      }
+    );
+    const keydown = winListeners.keydown?.[0];
+    expect(keydown).toBeDefined();
+    keydown!({ key: 'Escape', preventDefault: jest.fn() });
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(renderCalls).toEqual(['btn-terminal-more-actions']);
+    expect(moreBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('appMain document click closes More actions outside and preserves clicks inside the toggle and secondary actions', () => {
+    class TestElement {
+      constructor(private readonly selectors: Set<string>) {}
+      matches(selector: string): boolean {
+        return this.selectors.has(selector);
+      }
+      closest(selector: string): TestElement | null {
+        return this.selectors.has(selector) ? this : null;
+      }
+    }
+    const docListeners: Record<string, Array<(event: any) => void>> = {};
+    const documentStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (docListeners[type] ||= []).push(fn);
+      },
+    };
+    const state: Record<string, any> = {
+      chartOpenPopover: null,
+      pairDropdownOpen: false,
+      walletMenuOpen: false,
+      networkMenuOpen: false,
+      terminalMoreOpen: true,
+    };
+    const render = jest.fn();
+    runSnippet(
+      `let pendingFocusId: string | null = null;\n${extractListener(appMainSrc, 'document', 'click')}`,
+      { state, render, document: documentStub, Element: TestElement }
+    );
+    const click = docListeners.click?.[0];
+    expect(click).toBeDefined();
+    const dispatch = (selectors: string[], path: TestElement[] = []): void => {
+      const target = new TestElement(new Set(selectors));
+      click!({ target, composedPath: () => path });
+    };
+    dispatch(['#btn-terminal-more-actions']);
+    expect(state.terminalMoreOpen).toBe(true);
+    expect(render).not.toHaveBeenCalled();
+    dispatch(['.secondary-actions']);
+    expect(state.terminalMoreOpen).toBe(true);
+    expect(render).not.toHaveBeenCalled();
+    dispatch([], [new TestElement(new Set(['#btn-terminal-more-actions']))]);
+    expect(state.terminalMoreOpen).toBe(true);
+    expect(render).not.toHaveBeenCalled();
+    dispatch(['.somewhere-else']);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('main.ts navigate, syncRouteFromHash, and selectMarket close More actions', () => {
+    const navigateSrc = extractFunction(mainSrc, 'function navigate');
+    const syncSrc = extractFunction(mainSrc, 'function syncRouteFromHash');
+    const selectMarketSrc = extractFunction(mainSrc, 'function selectMarket');
+    const state: Record<string, any> = {
+      route: 'home',
+      navMenuOpen: true,
+      walletMenuOpen: true,
+      terminalMoreOpen: true,
+      selectedMarketId: 0,
+      heroMarketId: 0,
+      irmUtilPct: 42,
+      poolAddressInput: 'pool',
+      userPositionAddressInput: 'pos',
+      userJettonWalletAddressInput: 'jw',
+      wtonMasterInput: 'wton',
+      recipientInput: 'rcpt',
+      oneClickDepositCol: true,
+      built: { id: 1 },
+      buildError: 'e',
+      signError: 'e2',
+    };
+    const render = jest.fn();
+    const windowStub = {
+      location: { hash: '#/home' },
+      scrollTo: jest.fn(),
+    };
+    const harness = runSnippet<{
+      navigate: (route: string) => void;
+      syncRouteFromHash: () => void;
+      selectMarket: (marketId: number) => void;
+    }>(
+      `${navigateSrc}\n${syncSrc}\n${selectMarketSrc}\nreturn { navigate, syncRouteFromHash, selectMarket };`,
+      {
+        state,
+        render,
+        window: windowStub,
+        routeHref: (route: string) => `#/${route}`,
+        parseRouteFromHash: (hash: string) => hash.replace(/^#\//, '').split('?')[0] || 'home',
+        sortedMarkets: () => [],
+        MAX_MARKET_ID: 31,
+      }
+    );
+
+    harness.navigate('terminal');
+    expect(state.route).toBe('terminal');
+    expect(state.navMenuOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(windowStub.location.hash).toBe('#/terminal');
+    expect(windowStub.scrollTo).toHaveBeenCalledWith(0, 0);
+
+    state.route = 'terminal';
+    state.navMenuOpen = true;
+    state.walletMenuOpen = true;
+    state.terminalMoreOpen = true;
+    render.mockClear();
+    windowStub.location.hash = '#/swap';
+    harness.syncRouteFromHash();
+    expect(state.route).toBe('swap');
+    expect(state.navMenuOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(windowStub.scrollTo).toHaveBeenCalledWith(0, 0);
+
+    state.route = 'swap';
+    state.navMenuOpen = false;
+    state.walletMenuOpen = false;
+    state.terminalMoreOpen = true;
+    render.mockClear();
+    harness.syncRouteFromHash();
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).not.toHaveBeenCalled();
+
+    state.selectedMarketId = 0;
+    state.heroMarketId = 0;
+    state.terminalMoreOpen = true;
+    state.built = { id: 99 };
+    render.mockClear();
+    harness.selectMarket(1);
+    expect(state.selectedMarketId).toBe(1);
+    expect(state.heroMarketId).toBe(1);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(state.built).toBeNull();
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('main.ts nav status and wallet popover toggles close More actions and are mutually exclusive', () => {
+    const buildNavSrc = extractFunction(mainSrc, 'function buildNav():');
+    const state: Record<string, any> = {
+      route: 'terminal',
+      navMenuOpen: false,
+      walletMenuOpen: false,
+      terminalMoreOpen: true,
+    };
+    const render = jest.fn();
+    const harness = runSnippet<{ buildNav: () => FakeElement }>(
+      `${buildNavSrc}\nreturn { buildNav };`,
+      {
+        state,
+        render,
+        navigate: jest.fn(),
+        scrollToLandingSection: jest.fn(),
+        resolveAppHref: (href: string) => href,
+        walletAdapter: { address: null },
+        el: makeStubElement,
+        button: makeStubButton,
+        t: (key: string) => key,
+        ui: (_ru: string, en: string) => en,
+        routeHref: (route: string) => `#/${route}`,
+        buildBrandLogoImg: () => new ClassListFakeElement('img'),
+        navStatusInfo: () => ({ label: 'TESTNET', kind: 'ok', detail: '' }),
+        walletCtaLabel: () => 'Connect',
+        buildNavPopover: () => new ClassListFakeElement('div'),
+        buildWalletMenuPopover: () => new ClassListFakeElement('div'),
+      }
+    );
+    const nav = harness.buildNav();
+    const statusBtn = byId(nav, 'navStatusBtn');
+    const walletCta = byId(nav, 'navWalletCta');
+    expect(statusBtn).not.toBeNull();
+    expect(walletCta).not.toBeNull();
+
+    statusBtn!.click();
+    expect(state.navMenuOpen).toBe(true);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+
+    state.navMenuOpen = true;
+    state.walletMenuOpen = false;
+    state.terminalMoreOpen = true;
+    render.mockClear();
+    walletCta!.click();
+    expect(state.walletMenuOpen).toBe(true);
+    expect(state.navMenuOpen).toBe(false);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('main.ts moreToggle closes nav and wallet popovers when opening More actions', () => {
+    const marker = "moreToggle.addEventListener('click', (event) => {";
+    const start = mainSrc.indexOf(marker);
+    expect(start).toBeGreaterThan(-1);
+    const end = mainSrc.indexOf('\n  });', start);
+    expect(end).toBeGreaterThan(start);
+    const listenerSrc = mainSrc.slice(start, end + 6);
+    class FakeButton {
+      private readonly clickListeners: Array<(event: any) => void> = [];
+      addEventListener(type: string, fn: (event: any) => void): void {
+        if (type === 'click') this.clickListeners.push(fn);
+      }
+      click(event: any): void {
+        for (const fn of this.clickListeners) fn(event);
+      }
+    }
+    const moreToggle = new FakeButton();
+    const state: Record<string, any> = {
+      terminalMoreOpen: false,
+      navMenuOpen: true,
+      walletMenuOpen: true,
+    };
+    const render = jest.fn();
+    runSnippet(listenerSrc, { moreToggle, state, render });
+    const stopPropagation = jest.fn();
+    moreToggle.click({ stopPropagation });
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(state.terminalMoreOpen).toBe(true);
+    expect(state.navMenuOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+
+    state.navMenuOpen = true;
+    state.walletMenuOpen = true;
+    render.mockClear();
+    moreToggle.click({ stopPropagation: jest.fn() });
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(state.navMenuOpen).toBe(true);
+    expect(state.walletMenuOpen).toBe(true);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('main.ts Escape closes More actions and nav/wallet menus with focus restoration', () => {
+    const closeNavSrc = extractFunction(mainSrc, 'function closeNavMenus');
+    const keydownBlock = extractListener(mainSrc, 'window', 'keydown');
+    class HarnessHTMLElement {
+      focus = jest.fn();
+      matches(_selector: string): boolean {
+        return false;
+      }
+      closest(_selector: string): HarnessHTMLElement | null {
+        return null;
+      }
+    }
+    const winListeners: Record<string, Array<(event: any) => void>> = {};
+    const docListeners: Record<string, Array<(event: any) => void>> = {};
+    const nodes = new Map<string, HarnessHTMLElement>();
+    const node = (id: string): HarnessHTMLElement => {
+      const next = new HarnessHTMLElement();
+      nodes.set(id, next);
+      return next;
+    };
+    const moreBtn = node('btn-terminal-more-actions');
+    const navStatusBtn = node('navStatusBtn');
+    const navWalletCta = node('navWalletCta');
+    const documentStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (docListeners[type] ||= []).push(fn);
+      },
+      getElementById: (id: string) => nodes.get(id) ?? null,
+    };
+    const windowStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (winListeners[type] ||= []).push(fn);
+      },
+    };
+    const state: Record<string, any> = {
+      navMenuOpen: false,
+      walletMenuOpen: false,
+      terminalMoreOpen: false,
+    };
+    const render = jest.fn();
+    runSnippet(`${closeNavSrc}\n${keydownBlock}`, {
+      state,
+      render,
+      window: windowStub,
+      document: documentStub,
+      HTMLElement: HarnessHTMLElement,
+      Element: HarnessHTMLElement,
+    });
+    const keydown = winListeners.keydown?.[0];
+    expect(keydown).toBeDefined();
+    const pressEscape = (): { preventDefault: jest.Mock } => {
+      const event = { key: 'Escape', preventDefault: jest.fn() };
+      keydown!(event);
+      return event;
+    };
+
+    state.terminalMoreOpen = true;
+    let event = pressEscape();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(state.terminalMoreOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(moreBtn.focus).toHaveBeenCalledTimes(1);
+    expect(moreBtn.focus.mock.calls[0]).toEqual([]);
+
+    moreBtn.focus.mockClear();
+    render.mockClear();
+    state.navMenuOpen = true;
+    state.walletMenuOpen = false;
+    state.terminalMoreOpen = false;
+    event = pressEscape();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(state.navMenuOpen).toBe(false);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(navStatusBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(moreBtn.focus).not.toHaveBeenCalled();
+
+    navWalletCta.focus.mockClear();
+    render.mockClear();
+    state.navMenuOpen = false;
+    state.walletMenuOpen = true;
+    state.terminalMoreOpen = false;
+    event = pressEscape();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(state.walletMenuOpen).toBe(false);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(navWalletCta.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(moreBtn.focus).not.toHaveBeenCalled();
+  });
+
+  it('main.ts pointerdown and click outside-close guard More actions toggle and secondary actions', () => {
+    const closeNavSrc = extractFunction(mainSrc, 'function closeNavMenus');
+    const pointerdownBlock = extractListener(mainSrc, 'document', 'pointerdown');
+    const clickBlock = extractListener(mainSrc, 'document', 'click');
+    class HarnessElement {
+      matched = new Set<string>();
+      focus = jest.fn();
+      private matchesAny(selector: string): boolean {
+        return selector
+          .split(',')
+          .map((part) => part.trim())
+          .some((part) => this.matched.has(part));
+      }
+      matches(selector: string): boolean {
+        return this.matchesAny(selector);
+      }
+      closest(selector: string): HarnessElement | null {
+        return this.matchesAny(selector) ? this : null;
+      }
+    }
+    const winListeners: Record<string, Array<(event: any) => void>> = {};
+    const docListeners: Record<string, Array<(event: any) => void>> = {};
+    const documentStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (docListeners[type] ||= []).push(fn);
+      },
+      getElementById: () => null,
+    };
+    const windowStub = {
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        (winListeners[type] ||= []).push(fn);
+      },
+    };
+    const state: Record<string, any> = {
+      navMenuOpen: false,
+      walletMenuOpen: false,
+      terminalMoreOpen: false,
+    };
+    const render = jest.fn();
+    runSnippet(`${closeNavSrc}\n${pointerdownBlock}\n${clickBlock}`, {
+      state,
+      render,
+      window: windowStub,
+      document: documentStub,
+      Element: HarnessElement,
+      HTMLElement: HarnessElement,
+    });
+    const handlers = [docListeners.pointerdown?.[0], docListeners.click?.[0]];
+    expect(handlers[0]).toBeDefined();
+    expect(handlers[1]).toBeDefined();
+    const makeTarget = (selectors: string[]): HarnessElement => {
+      const target = new HarnessElement();
+      for (const selector of selectors) target.matched.add(selector);
+      return target;
+    };
+    const dispatch = (
+      handler: (event: any) => void,
+      selectors: string[],
+      path: HarnessElement[] = []
+    ): void => {
+      handler({ target: makeTarget(selectors), composedPath: () => path });
+    };
+
+    for (const handler of handlers as Array<(event: any) => void>) {
+      state.navMenuOpen = false;
+      state.walletMenuOpen = false;
+      state.terminalMoreOpen = true;
+      render.mockClear();
+      dispatch(handler, ['#btn-terminal-more-actions']);
+      expect(state.terminalMoreOpen).toBe(true);
+      expect(render).not.toHaveBeenCalled();
+      dispatch(handler, ['.secondary-actions']);
+      expect(state.terminalMoreOpen).toBe(true);
+      expect(render).not.toHaveBeenCalled();
+      dispatch(handler, ['.unrelated']);
+      expect(state.terminalMoreOpen).toBe(false);
+      expect(render).toHaveBeenCalledTimes(1);
+
+      state.navMenuOpen = true;
+      state.walletMenuOpen = false;
+      state.terminalMoreOpen = false;
+      render.mockClear();
+      dispatch(handler, ['#navStatusBtn']);
+      expect(state.navMenuOpen).toBe(true);
+      expect(render).not.toHaveBeenCalled();
+      dispatch(handler, ['.unrelated']);
+      expect(state.navMenuOpen).toBe(false);
+      expect(render).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('closes More actions unconditionally on market switch, route change, and other overlay openers', () => {
+    const actionAwareClose = (src: string, fnName: string): void => {
+      const start = src.indexOf(`function ${fnName}`);
+      expect(start).toBeGreaterThan(-1);
+      const slice = src.slice(start, src.indexOf('\n}', start));
+      expect(slice).toMatch(
+        /if\s*\(opts\.action && TX_ACTIONS\.includes\(opts\.action\)\)\s*\{[^}]*\}\s*state\.terminalMoreOpen = false;/
+      );
+    };
+    actionAwareClose(appMainSrc, 'openTradeForMarket');
+    actionAwareClose(mainSrc, 'openTerminalModal');
+
+    for (const [src, label] of [
+      [appMainSrc, 'appMain'],
+      [mainSrc, 'main'],
+    ] as Array<[string, string]>) {
+      for (const fn of ['function navigate(', 'function syncRouteFromHash(']) {
+        const start = src.indexOf(fn);
+        expect({ label, fn, found: start > -1 }).toEqual({ label, fn, found: true });
+        expect(src.slice(start, src.indexOf('\n}', start))).toContain(
+          'state.terminalMoreOpen = false;'
+        );
+      }
+    }
+
+    const appMainSlice = (needle: string, len: number): string => {
+      const start = appMainSrc.indexOf(needle);
+      expect(start).toBeGreaterThan(-1);
+      return appMainSrc.slice(start, start + len);
+    };
+    expect(appMainSlice('walletCta.addEventListener', 500)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    expect(appMainSlice('const networkBtn = button', 900)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    expect(appMainSlice('onPairDropdownToggle:', 500)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    expect(appMainSlice('onChartPopoverToggle:', 600)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    expect(appMainSlice('function openSettings', 900)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    expect(appMainSlice('function openPqKeyModal', 700)).toContain(
+      'state.terminalMoreOpen = false;'
+    );
+    const onMoreStart = appMainSrc.indexOf('onMoreToggle: () =>');
+    expect(onMoreStart).toBeGreaterThan(-1);
+    expect(appMainSrc.slice(onMoreStart, onMoreStart + 400)).toMatch(
+      /state\.terminalMoreOpen = !state\.terminalMoreOpen;[\s\S]*if\s*\(state\.terminalMoreOpen\)\s*\{\s*state\.walletMenuOpen = false;\s*state\.networkMenuOpen = false;\s*state\.pairDropdownOpen = false;\s*state\.chartOpenPopover = null;\s*\}[\s\S]*render\(\);/
+    );
+  });
+
+  it('keeps More actions close UX free of CSP-unsafe DOM sinks', () => {
+    const banned = [
+      /innerHTML/i,
+      /outerHTML/i,
+      /insertAdjacentHTML/i,
+      /document\.write/i,
+      /eval\s*\(/,
+      /new\s+Function/i,
+      /setAttribute\s*\(\s*['"]style['"]/i,
+      /\.style\s*\./,
+    ];
+    for (const [label, src] of [
+      ['appMain.ts', appMainSrc],
+      ['main.ts', mainSrc],
+      ['tradeView.ts', tradeSrc],
+    ] as Array<[string, string]>) {
+      for (const pattern of banned) {
+        expect({ label, pattern: String(pattern), hit: pattern.test(src) }).toEqual({
+          label,
+          pattern: String(pattern),
+          hit: false,
+        });
+      }
+    }
   });
 });
 

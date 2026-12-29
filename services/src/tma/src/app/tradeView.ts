@@ -6000,7 +6000,10 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   );
   moreToggle.setAttribute('aria-expanded', ctx.state.terminalMoreOpen ? 'true' : 'false');
   moreToggle.append(buildChevronSvg('ink-chevron'));
-  moreToggle.addEventListener('click', () => ctx.onMoreToggle());
+  moreToggle.addEventListener('click', (event) => {
+    event.stopPropagation();
+    ctx.onMoreToggle();
+  });
   const tabsRow = el('div', 'modal-tabs-row');
   tabsRow.append(primaryTabs, moreToggle);
   controlsSection.append(tabsRow);

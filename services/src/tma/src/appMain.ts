@@ -1033,6 +1033,7 @@ function openRecoveryModal(mode: RecoveryModalMode): void {
   state.recoveryKeystoreJson = readStoredKeystoreJson();
   state.recoveryModalOpen = true;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   pendingFocusId = null;
   render();
 }
@@ -1052,6 +1053,7 @@ function openMandatoryRecoveryBackup(keystoreJson: string, opts?: { preserveProg
   state.recoveryBackupError = opts?.error ?? null;
   state.recoveryModalOpen = true;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   pendingFocusId = null;
 }
 
@@ -1120,6 +1122,7 @@ function closeRecoveryModal(): void {
           if (shouldReplace) {
             state.pendingPqReplaceAfterBackup = false;
             state.pqModalOpen = true;
+            state.terminalMoreOpen = false;
             state.pqModalNotice = null;
             pendingFocusId = 'navWalletCta';
             render();
@@ -1889,6 +1892,7 @@ function openPqKeyModal(): void {
   state.pqModalError = null;
   state.pqModalNotice = null;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   state.inlinePqPrompt = false;
   pendingFocusId = null;
   void reconcileAccountPqStateFromChain();
@@ -2284,6 +2288,7 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
     if (opts?.resumeAction && !state.recoveryModalOpen) {
       state.pqModalOpen = true;
       state.walletMenuOpen = false;
+      state.terminalMoreOpen = false;
       state.inlinePqPrompt = false;
     }
     render();
@@ -2454,6 +2459,7 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
     if (opts?.resumeAction && !state.recoveryModalOpen) {
       state.pqModalOpen = true;
       state.walletMenuOpen = false;
+      state.terminalMoreOpen = false;
       state.inlinePqPrompt = false;
     }
     return false;
@@ -2820,6 +2826,7 @@ let suppressNextDisconnectToast = false;
 
 function openWalletModal(): void {
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   if (state.mode === 'demo') {
     connectDemoTestWallet();
     return;
@@ -3502,6 +3509,7 @@ function openSettings(tab?: SettingsTab): void {
   if (tab) state.settingsTab = tab;
   state.walletMenuOpen = false;
   state.networkMenuOpen = false;
+  state.terminalMoreOpen = false;
   state.inlinePqPrompt = false;
   if (!canUseDevMode()) {
     if (
@@ -3671,6 +3679,7 @@ function navigate(route: AppRoute): void {
   state.walletConnecting = false;
   state.walletError = null;
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   state.settingsOpen = false;
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
@@ -3704,6 +3713,7 @@ function syncRouteFromHash(): void {
   lastSyncedHash = hash;
   state.route = parseRouteFromHash(hash);
   state.walletMenuOpen = false;
+  state.terminalMoreOpen = false;
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
   state.pendingPqInitMarketId = null;
@@ -3757,8 +3767,8 @@ function openTradeForMarket(
     state.guardInput = '0';
     state.inlinePqPrompt = false;
     state.pendingPqActionResume = false;
-    state.terminalMoreOpen = false;
   }
+  state.terminalMoreOpen = false;
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
   state.userJettonWalletAddressInput = '';
@@ -3796,8 +3806,12 @@ function openTradeForMarket(
 }
 
 function handleActionSelect(action: TxAction): void {
+  if (state.action === action) {
+    state.terminalMoreOpen = false;
+    render();
+    return;
+  }
   if (state.busy !== null) return;
-  if (state.action === action) return;
   const market = currentMarket();
   if (market && action !== 'supply' && action !== 'borrow' && action !== 'deposit_col') {
     const allowed = getVisibleSecondaryActions(tradeCtx(), market);
@@ -3890,6 +3904,7 @@ function buildTopBar(): HTMLElement {
   if (watched) walletCta.setAttribute('aria-controls', 'walletPopover');
   walletCta.addEventListener('click', (event) => {
     event.stopPropagation();
+    state.terminalMoreOpen = false;
     if (!walletAdapter.address) {
       openWalletModal();
       return;
@@ -3972,6 +3987,7 @@ function buildBottomBar(): HTMLElement {
       state.walletMenuOpen = false;
       state.pairDropdownOpen = false;
       state.chartOpenPopover = null;
+      state.terminalMoreOpen = false;
       render();
     });
   }
@@ -4169,7 +4185,16 @@ function tradeCtx(): TradeViewContext {
     currentNetworkId, hasLiveStoredKeystore, copyText, showToast, rerender: render,
     invalidateDraft, actionDisplayLabel, onActionSelect: handleActionSelect,
     devModeAvailable: canUseDevMode,
-    onMoreToggle: () => { state.terminalMoreOpen = !state.terminalMoreOpen; render(); },
+    onMoreToggle: () => {
+      state.terminalMoreOpen = !state.terminalMoreOpen;
+      if (state.terminalMoreOpen) {
+        state.walletMenuOpen = false;
+        state.networkMenuOpen = false;
+        state.pairDropdownOpen = false;
+        state.chartOpenPopover = null;
+      }
+      render();
+    },
     onPanelToggle: (key) => {
       if (state.openPanels.has(key)) state.openPanels.delete(key);
       else state.openPanels.add(key);
@@ -4198,6 +4223,7 @@ function tradeCtx(): TradeViewContext {
       state.pairDropdownOpen = !state.pairDropdownOpen;
       state.chartOpenPopover = null;
       state.walletMenuOpen = false;
+      state.terminalMoreOpen = false;
       render();
     },
     onChartModeSelect: (mode) => { setChartMode(mode); state.irmUtilPct = null; render(); },
@@ -4214,6 +4240,7 @@ function tradeCtx(): TradeViewContext {
       if (state.chartOpenPopover !== null) {
         state.pairDropdownOpen = false;
         state.walletMenuOpen = false;
+        state.terminalMoreOpen = false;
       }
       render();
     },
@@ -4927,6 +4954,10 @@ window.addEventListener('keydown', (event) => {
     render();
   } else if (state.walletMenuOpen) {
     closeWalletMenu(true);
+  } else if (state.terminalMoreOpen) {
+    state.terminalMoreOpen = false;
+    pendingFocusId = 'btn-terminal-more-actions';
+    render();
   }
 });
 
@@ -4956,6 +4987,14 @@ document.addEventListener('click', (event) => {
     !pathIncludes('#bottomNetworkBtn')
   ) {
     state.networkMenuOpen = false;
+    needsRender = true;
+  }
+  if (
+    state.terminalMoreOpen &&
+    !pathIncludes('#btn-terminal-more-actions') &&
+    !pathIncludes('.secondary-actions')
+  ) {
+    state.terminalMoreOpen = false;
     needsRender = true;
   }
   if (needsRender) render();

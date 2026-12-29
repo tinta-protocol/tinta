@@ -13,7 +13,7 @@
  * external URLs. Every helper is Node-import-safe.
  */
 
-import { el, button } from './dom';
+import { el, button, buildChevronSvg } from './dom';
 import {
   isPqKeyExhausted,
   isPqKeyLowSignatures,
@@ -377,7 +377,7 @@ function buildMoreSummary(tr: Translate): HTMLElement {
   const summary = el('summary', 'pq-more-summary');
   summary.append(
     el('span', 'pq-more-title', tr('Дополнительно', 'More options')),
-    el('span', 'pq-more-chevron', '▾')
+    buildChevronSvg('pq-more-chevron')
   );
   return summary;
 }
