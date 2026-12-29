@@ -93,6 +93,23 @@ pub struct MarketTelemetry {
     pub col_jetton_layout: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col_jetton_has_silent_bounce_flag: Option<bool>,
+    /// Optional live market enrichment fields emitted for `/api/v1/markets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_price_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_apr_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow_apr_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarded_tvl_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_decimals: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loan_decimals: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +321,14 @@ pub struct PositionTelemetry {
     pub refund_c: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq: Option<PqAccountMetadata>,
+    /// `Some(false)` when a transient `getRefundBalances` RPC error prevented
+    /// observing refunds; upsert preserves previously stored refund values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refunds_known: Option<bool>,
+    /// `Some(false)` when a transient `getPqState` RPC error prevented
+    /// observing PQ metadata; upsert preserves previous `pqInitialized` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_state_known: Option<bool>,
 }
 
 impl PositionTelemetry {
@@ -701,6 +726,14 @@ pub fn create_empty_market_telemetry(market_id: u16) -> MarketTelemetry {
     m.max_single_withdraw = None;
     m.bad_debt_auto_pause_bps = None;
     m.security_guards = None;
+    m.oracle_price_usd = None;
+    m.pair_price = None;
+    m.supply_apr_pct = None;
+    m.borrow_apr_pct = None;
+    m.guarded_tvl_cap_usd = None;
+    m.network_id = None;
+    m.col_decimals = None;
+    m.loan_decimals = None;
     m
 }
 
@@ -753,6 +786,14 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_wallet_code_boc_base64: None,
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
+            oracle_price_usd: None,
+            pair_price: None,
+            supply_apr_pct: None,
+            borrow_apr_pct: None,
+            guarded_tvl_cap_usd: None,
+            network_id: None,
+            col_decimals: None,
+            loan_decimals: None,
         },
         1 => MarketTelemetry {
             market_id: 1,
@@ -801,6 +842,14 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_wallet_code_boc_base64: None,
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
+            oracle_price_usd: None,
+            pair_price: None,
+            supply_apr_pct: None,
+            borrow_apr_pct: None,
+            guarded_tvl_cap_usd: None,
+            network_id: None,
+            col_decimals: None,
+            loan_decimals: None,
         },
         2 => MarketTelemetry {
             market_id: 2,
@@ -849,6 +898,14 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_wallet_code_boc_base64: None,
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
+            oracle_price_usd: None,
+            pair_price: None,
+            supply_apr_pct: None,
+            borrow_apr_pct: None,
+            guarded_tvl_cap_usd: None,
+            network_id: None,
+            col_decimals: None,
+            loan_decimals: None,
         },
         _ => MarketTelemetry {
             market_id,
@@ -897,6 +954,14 @@ fn default_market_telemetry(market_id: u16) -> MarketTelemetry {
             col_jetton_wallet_code_boc_base64: None,
             col_jetton_layout: None,
             col_jetton_has_silent_bounce_flag: None,
+            oracle_price_usd: None,
+            pair_price: None,
+            supply_apr_pct: None,
+            borrow_apr_pct: None,
+            guarded_tvl_cap_usd: None,
+            network_id: None,
+            col_decimals: None,
+            loan_decimals: None,
         },
     }
 }

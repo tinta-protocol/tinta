@@ -20,7 +20,7 @@ use crate::alerts::truncate_chars;
 use crate::env::{parse_u64_env, validate_path_env, EnvMap};
 use crate::error::{CoreError, CoreResult};
 use crate::http::{redact_secret, validate_https_url, HttpRequest, HttpTransport};
-use crate::ton::boc_proof::VerifiedAccountState;
+use crate::ton::boc_proof::{AccountStatusKind, VerifiedAccountState};
 use crate::ton::cell::Cell;
 use crate::ton::lite::{
     GlobalConfig, LiteClientPool, LiteClientPoolConfig, LiteClientTrait, LiteTxResult, TonNetwork,
@@ -268,6 +268,12 @@ impl TonRpcTransport for TelemetryTonRpcTransport {
         res
     }
 
+    async fn get_account_active(&self, address: &TonAddress) -> CoreResult<Option<bool>> {
+        let res = self.inner.get_account_active(address).await;
+        self.record_result(&res);
+        res
+    }
+
     async fn get_transactions(
         &self,
         address: &TonAddress,
@@ -278,6 +284,21 @@ impl TonRpcTransport for TelemetryTonRpcTransport {
         let res = self
             .inner
             .get_transactions(address, limit, after_lt, after_hash)
+            .await;
+        self.record_result(&res);
+        res
+    }
+
+    async fn get_transactions_before(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        before_lt: u64,
+        before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        let res = self
+            .inner
+            .get_transactions_before(address, limit, before_lt, before_hash)
             .await;
         self.record_result(&res);
         res
@@ -340,6 +361,13 @@ pub trait TonRpcTransport: Send + Sync {
         Ok(None)
     }
 
+    /// Optional Merkle-proven account activity lookup used to classify
+    /// uninitialized/frozen (non-UserPosition) accounts on non-zero getters.
+    /// Transports that cannot prove account state return `Ok(None)`.
+    async fn get_account_active(&self, _address: &TonAddress) -> CoreResult<Option<bool>> {
+        Ok(None)
+    }
+
     /// Optional transaction history lookup used for live position discovery.
     /// Returns up to `limit` newest transactions with `lt > after_lt`, sorted in
     /// ascending logical-time order and deduplicated by `(lt, hash)`.
@@ -353,6 +381,21 @@ pub trait TonRpcTransport: Send + Sync {
         _after_hash: Option<&str>,
     ) -> CoreResult<Vec<TonTransaction>> {
         Ok(Vec::new())
+    }
+
+    /// Optional backwards transaction history lookup used for bounded
+    /// cold-start backfill. Returns up to `limit` transactions strictly older
+    /// than `(before_lt, before_hash)`, sorted ascending by `(lt, hash)` and
+    /// deduplicated. Transports that do not implement it return `Ok(None)` so
+    /// callers never mistake an unsupported transport for empty history.
+    async fn get_transactions_before(
+        &self,
+        _address: &TonAddress,
+        _limit: usize,
+        _before_lt: u64,
+        _before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        Ok(None)
     }
 
     /// Fresh-cursor newest-first transaction seed (AUD2-M5). Default forwards
@@ -387,6 +430,10 @@ impl<T: TonRpcTransport + ?Sized> TonRpcTransport for Arc<T> {
         (**self).get_address_balance(address).await
     }
 
+    async fn get_account_active(&self, address: &TonAddress) -> CoreResult<Option<bool>> {
+        (**self).get_account_active(address).await
+    }
+
     async fn get_transactions(
         &self,
         address: &TonAddress,
@@ -396,6 +443,18 @@ impl<T: TonRpcTransport + ?Sized> TonRpcTransport for Arc<T> {
     ) -> CoreResult<Vec<TonTransaction>> {
         (**self)
             .get_transactions(address, limit, after_lt, after_hash)
+            .await
+    }
+
+    async fn get_transactions_before(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        before_lt: u64,
+        before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        (**self)
+            .get_transactions_before(address, limit, before_lt, before_hash)
             .await
     }
 
@@ -1407,6 +1466,122 @@ impl TonRpcTransport for ToncenterTransport {
         }
     }
 
+    async fn get_transactions_before(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        before_lt: u64,
+        before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        if !address.is_basechain() {
+            return Err(CoreError::Address(format!(
+                "Basechain-only (wc=0) required; rejected workchain {}",
+                address.workchain
+            )));
+        }
+        if limit == 0 || limit > MAX_TRANSACTIONS_PAGE_SIZE {
+            return Err(CoreError::invalid(format!(
+                "transactions limit must be in 1..={MAX_TRANSACTIONS_PAGE_SIZE}"
+            )));
+        }
+        if before_lt == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let raw_addr = address.to_raw_string();
+        let encoded_addr = utf8_percent_encode(&raw_addr, NON_ALPHANUMERIC).to_string();
+        match self.config.version {
+            ToncenterApiVersion::V3 => {
+                let end_lt = before_lt.saturating_sub(1);
+                let url = format!(
+                    "{}?account={encoded_addr}&limit={limit}&sort=desc&end_lt={end_lt}",
+                    self.endpoint("transactions")
+                );
+                let value = self.get_json(url).await?;
+                let txs =
+                    decode_transaction_page(&value, address, limit, self.config.version)?;
+                let filtered: Vec<TonTransaction> =
+                    txs.into_iter().filter(|tx| tx.lt < before_lt).collect();
+                let mut sorted = dedupe_sort_transactions(filtered);
+                if sorted.len() > limit {
+                    sorted.drain(..sorted.len() - limit);
+                }
+                Ok(Some(sorted))
+            }
+            ToncenterApiVersion::V2 => {
+                if before_hash.trim().is_empty() {
+                    return Err(CoreError::invalid("before_hash must not be empty"));
+                }
+                let endpoint = self.v2_rest_endpoint("getTransactions");
+                let mut cursor_lt = before_lt;
+                let mut cursor_hash = before_hash.to_string();
+                let mut collected: Vec<TonTransaction> = Vec::new();
+                let mut seen: std::collections::HashSet<(u64, String)> =
+                    std::collections::HashSet::new();
+                for page in 0..MAX_V2_CATCHUP_PAGES {
+                    let remaining = limit.saturating_sub(collected.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let req_limit = remaining
+                        .saturating_add(1)
+                        .min(MAX_TRANSACTIONS_PAGE_SIZE)
+                        .max(1);
+                    let q_hash = utf8_percent_encode(
+                        &encode_hash_for_v2_query(&cursor_hash),
+                        NON_ALPHANUMERIC,
+                    )
+                    .to_string();
+                    let url = format!(
+                        "{endpoint}?address={encoded_addr}&limit={req_limit}&to_lt=0&archival=true&lt={cursor_lt}&hash={q_hash}"
+                    );
+                    let value = self.get_json(url).await?;
+                    let page_txs = decode_transaction_page(
+                        &value,
+                        address,
+                        req_limit,
+                        self.config.version,
+                    )?;
+                    if page_txs.is_empty() {
+                        break;
+                    }
+                    let raw_page_len = page_txs.len();
+                    let oldest = page_txs
+                        .iter()
+                        .map(|tx| (tx.lt, tx.hash.clone()))
+                        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for tx in page_txs {
+                        if tx.lt < before_lt && seen.insert((tx.lt, tx.hash.clone())) {
+                            collected.push(tx);
+                        }
+                    }
+                    let Some((min_lt, min_hash)) = oldest else {
+                        break;
+                    };
+                    if collected.len() >= limit || raw_page_len < req_limit {
+                        break;
+                    }
+                    if min_lt >= cursor_lt {
+                        return Err(CoreError::RpcTransport(
+                            "v2 backfill pagination did not advance".to_string(),
+                        ));
+                    }
+                    if page + 1 == MAX_V2_CATCHUP_PAGES {
+                        return Err(CoreError::RpcTransport(format!(
+                            "v2 backfill pagination exceeded max {MAX_V2_CATCHUP_PAGES} pages"
+                        )));
+                    }
+                    cursor_lt = min_lt;
+                    cursor_hash = min_hash;
+                }
+                let mut sorted = dedupe_sort_transactions(collected);
+                if sorted.len() > limit {
+                    sorted.drain(..sorted.len() - limit);
+                }
+                Ok(Some(sorted))
+            }
+        }
+    }
+
     async fn get_latest_transactions(
         &self,
         address: &TonAddress,
@@ -1463,6 +1638,30 @@ fn map_tlb_transaction(account: &TonAddress, tx: ParsedTlbTransaction) -> TonTra
         success: tx.success,
         aborted: tx.aborted,
     }
+}
+
+fn decode_tx_hash_32(raw: &str) -> CoreResult<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 {
+        if let Ok(bytes) = hex::decode(trimmed) {
+            if let Ok(hash) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok(hash);
+            }
+        }
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed));
+    if let Ok(bytes) = decoded {
+        if let Ok(hash) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            return Ok(hash);
+        }
+    }
+    Err(CoreError::invalid(
+        "before_hash must be a 32-byte hex or base64 transaction hash",
+    ))
 }
 
 /// Direct ADNL liteserver implementation of [`TonRpcTransport`] backed by a
@@ -1539,6 +1738,22 @@ impl<L: LiteClientTrait + 'static> TonRpcTransport for AdnlTonRpcTransport<L> {
         match self.client.get_account_state(&mc.last, address).await? {
             VerifiedAccountState::Present { balance_nano, .. } => Ok(Some(balance_nano)),
             VerifiedAccountState::Absent => Ok(Some(0)),
+        }
+    }
+
+    async fn get_account_active(&self, address: &TonAddress) -> CoreResult<Option<bool>> {
+        if !address.is_basechain() {
+            return Err(CoreError::Address(format!(
+                "Basechain-only (wc=0) required; rejected workchain {}",
+                address.workchain
+            )));
+        }
+        let mc = self.client.get_masterchain_info().await?;
+        match self.client.get_account_state(&mc.last, address).await? {
+            VerifiedAccountState::Absent => Ok(Some(false)),
+            VerifiedAccountState::Present { status, .. } => {
+                Ok(Some(status == AccountStatusKind::Active))
+            }
         }
     }
 
@@ -1678,6 +1893,100 @@ impl<L: LiteClientTrait + 'static> TonRpcTransport for AdnlTonRpcTransport<L> {
         let mut sorted = dedupe_sort_transactions(collected);
         sorted.truncate(limit);
         Ok(sorted)
+    }
+
+    async fn get_transactions_before(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        before_lt: u64,
+        before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        if !address.is_basechain() {
+            return Err(CoreError::Address(format!(
+                "Basechain-only (wc=0) required; rejected workchain {}",
+                address.workchain
+            )));
+        }
+        if limit == 0 || limit > MAX_TRANSACTIONS_PAGE_SIZE {
+            return Err(CoreError::invalid(format!(
+                "transactions limit must be in 1..={MAX_TRANSACTIONS_PAGE_SIZE}"
+            )));
+        }
+        let hash_bytes = decode_tx_hash_32(before_hash)?;
+        if before_lt == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut cursor_lt = before_lt;
+        let mut cursor_hash = hash_bytes;
+        let mut collected: Vec<TonTransaction> = Vec::new();
+        let mut seen: std::collections::HashSet<(u64, [u8; 32])> =
+            std::collections::HashSet::new();
+        for page in 0..MAX_ADNL_RPC_TX_PAGES {
+            let remaining = limit.saturating_sub(collected.len());
+            if remaining == 0 {
+                break;
+            }
+            let page_count = if page == 0 {
+                remaining
+                    .saturating_add(1)
+                    .min(MAX_LITESERVER_TX_COUNT as usize)
+                    .max(1)
+            } else {
+                remaining
+                    .min(MAX_LITESERVER_TX_COUNT as usize)
+                    .max(1)
+            } as u32;
+            let txs = match self
+                .client
+                .get_transactions(address, page_count, cursor_lt, cursor_hash)
+                .await?
+            {
+                LiteTxResult::HistoryPruned => break,
+                LiteTxResult::Transactions(txs) => txs,
+            };
+            if txs.is_empty() {
+                break;
+            }
+            let mut oldest_lt = u64::MAX;
+            let mut oldest_prev: Option<(u64, [u8; 32])> = None;
+            for tx in txs {
+                let tx_lt = tx.lt;
+                if tx_lt <= oldest_lt {
+                    oldest_lt = tx_lt;
+                    oldest_prev = Some((tx.prev_trans_lt, tx.prev_trans_hash));
+                }
+                if tx.lt < before_lt && seen.insert((tx.lt, tx.hash)) {
+                    collected.push(map_tlb_transaction(address, tx));
+                }
+            }
+            if collected.len() >= limit {
+                break;
+            }
+            let Some((prev_lt, prev_hash)) = oldest_prev else {
+                break;
+            };
+            if prev_lt == 0 {
+                break;
+            }
+            if prev_lt >= cursor_lt {
+                return Err(CoreError::Protocol(
+                    "non-decreasing prev_trans_lt during ADNL backfill pagination".to_string(),
+                ));
+            }
+            if page + 1 == MAX_ADNL_RPC_TX_PAGES {
+                return Err(CoreError::RpcTransport(format!(
+                    "ADNL backfill pagination exceeded max {MAX_ADNL_RPC_TX_PAGES} pages"
+                )));
+            }
+            cursor_lt = prev_lt;
+            cursor_hash = prev_hash;
+        }
+        let mut sorted = dedupe_sort_transactions(collected);
+        if sorted.len() > limit {
+            sorted.drain(..sorted.len() - limit);
+        }
+        Ok(Some(sorted))
     }
 
     async fn get_latest_transactions(
@@ -2819,6 +3128,15 @@ impl TonRpcTransport for FailoverTonRpcTransport {
         .await
     }
 
+    async fn get_account_active(&self, address: &TonAddress) -> CoreResult<Option<bool>> {
+        let address = *address;
+        self.execute(|transport| {
+            let address = address;
+            Box::pin(async move { transport.get_account_active(&address).await })
+        })
+        .await
+    }
+
     async fn get_transactions(
         &self,
         address: &TonAddress,
@@ -2834,6 +3152,27 @@ impl TonRpcTransport for FailoverTonRpcTransport {
             Box::pin(async move {
                 transport
                     .get_transactions(&address, limit, after_lt, after_hash.as_deref())
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn get_transactions_before(
+        &self,
+        address: &TonAddress,
+        limit: usize,
+        before_lt: u64,
+        before_hash: &str,
+    ) -> CoreResult<Option<Vec<TonTransaction>>> {
+        let address = *address;
+        let before_hash = before_hash.to_string();
+        self.execute(|transport| {
+            let address = address;
+            let before_hash = before_hash.clone();
+            Box::pin(async move {
+                transport
+                    .get_transactions_before(&address, limit, before_lt, &before_hash)
                     .await
             })
         })
@@ -2994,24 +3333,41 @@ impl AegisTonRpc {
         })
     }
 
+    /// Variant of [`Self::get_cap_state`] that preserves transient transport
+    /// errors so callers can avoid overwriting previously observed caps:
+    ///   - missing getter / non-zero TVM exit code -> `Ok(None)`;
+    ///   - transport/RPC error -> `Err`;
+    ///   - malformed successful stack -> `Err`.
+    pub async fn get_cap_state_optional(&self) -> CoreResult<Option<CapState>> {
+        let res = self
+            .transport
+            .run_get_method(&self.pool_address, "getCapState", Vec::new())
+            .await?;
+        if res.exit_code != 0 {
+            return Ok(None);
+        }
+        decode_cap_state(&res.stack)
+            .map(Some)
+            .map_err(|e| {
+                CoreError::Protocol(format!("getCapState returned malformed stack: {e}"))
+            })
+    }
+
     /// Optional pull-claimable refund balances (`getRefundBalances(ownerHash)`).
     ///
     /// Returns `(refundL, refundC)` where `refundL` is loan-side and `refundC`
-    /// is collateral-side. Missing getter / transport error / non-zero TVM exit
-    /// code gracefully yields `(0, 0)`; a malformed successful stack is an
-    /// explicit protocol error.
+    /// is collateral-side. Missing getter / non-zero TVM exit code gracefully
+    /// yields `(0, 0)`; transport errors propagate as `Err` so callers can
+    /// distinguish a transient outage from a genuine zero balance; a malformed
+    /// successful stack is an explicit protocol error.
     pub async fn get_pending_refund(&self, owner_hash: U256) -> CoreResult<(u128, u128)> {
         let stack = vec![StackValue::Int(crate::ton::stack::TonInt::from_u256(
             owner_hash,
         ))];
-        let res = match self
+        let res = self
             .transport
             .run_get_method(&self.pool_address, "getRefundBalances", stack)
-            .await
-        {
-            Ok(res) => res,
-            Err(_) => return Ok((0, 0)),
-        };
+            .await?;
         if res.exit_code != 0 {
             return Ok((0, 0));
         }
@@ -5461,6 +5817,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adnl_get_transactions_before_paginates_multi_page_history_without_gaps() {
+        let addr = base_addr();
+        let hash_byte = |lt: u64| -> u8 { ((lt % 251) + 1) as u8 };
+        let chain_tx = |lt: u64| -> ParsedTlbTransaction {
+            let prev_lt = lt.saturating_sub(1);
+            make_tlb_tx(
+                hash_byte(lt),
+                lt,
+                prev_lt,
+                if prev_lt == 0 { 0 } else { hash_byte(prev_lt) },
+                lt,
+                Some(addr),
+                Some(addr),
+                Vec::new(),
+            )
+        };
+
+        // Build liteserver pages of at most 16 txs including the anchor tx.
+        let mut pages = std::collections::VecDeque::new();
+        let mut next_cursor = 1000u64;
+        let mut remaining_need = 100usize;
+        let mut page_idx = 0usize;
+        while remaining_need > 0 {
+            let count = if page_idx == 0 {
+                MAX_LITESERVER_TX_COUNT as usize
+            } else {
+                remaining_need
+                    .min(MAX_LITESERVER_TX_COUNT as usize)
+                    .max(1)
+            };
+            let page_txs: Vec<ParsedTlbTransaction> = (0..count)
+                .map(|i| chain_tx(next_cursor - i as u64))
+                .collect();
+            let collected_this = if page_idx == 0 { count - 1 } else { count };
+            remaining_need -= collected_this;
+            let oldest_lt = next_cursor - (count as u64 - 1);
+            next_cursor = oldest_lt - 1;
+            pages.push_back(Ok(LiteTxResult::Transactions(page_txs)));
+            page_idx += 1;
+        }
+        assert_eq!(page_idx, 7);
+
+        let client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
+            last_trans_lt: 1000,
+            last_trans_hash: [hash_byte(1000); 32],
+            balance_nano: 10,
+            status: crate::ton::boc_proof::AccountStatusKind::Active,
+        }));
+        *client.tx_pages.lock().unwrap() = pages;
+        let transport = AdnlTonRpcTransport::new(client.clone());
+        let before_hash = hex::encode([hash_byte(1000); 32]);
+        let txs = transport
+            .get_transactions_before(&addr, 100, 1000, &before_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(txs.len(), 100);
+        assert_eq!(
+            txs.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            (900..=999).collect::<Vec<_>>()
+        );
+        assert!(txs.windows(2).all(|w| w[0].lt < w[1].lt));
+        assert!(txs.iter().all(|t| t.lt < 1000));
+        {
+            let calls = client.tx_calls.lock().unwrap();
+            assert_eq!(calls.len(), 7, "must paginate past 16 txs/call");
+            assert_eq!(
+                calls.iter().map(|c| c.1).collect::<Vec<_>>(),
+                vec![16, 16, 16, 16, 16, 16, 5]
+            );
+            assert_eq!(
+                calls.iter().map(|c| c.2).collect::<Vec<_>>(),
+                vec![1000, 984, 968, 952, 936, 920, 904]
+            );
+            assert!(calls.iter().all(|c| c.1 <= MAX_LITESERVER_TX_COUNT));
+            assert!(calls.iter().all(|c| c.0 == addr));
+        }
+
+        // HistoryPruned mid-backfill returns already-collected strictly-older txs.
+        let pruned_client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
+            last_trans_lt: 50,
+            last_trans_hash: [hash_byte(50); 32],
+            balance_nano: 10,
+            status: crate::ton::boc_proof::AccountStatusKind::Active,
+        }));
+        *pruned_client.tx_pages.lock().unwrap() = vec![
+            Ok(LiteTxResult::Transactions(vec![
+                chain_tx(50),
+                chain_tx(49),
+                chain_tx(48),
+            ])),
+            Ok(LiteTxResult::HistoryPruned),
+        ]
+        .into();
+        let transport = AdnlTonRpcTransport::new(pruned_client.clone());
+        let pruned = transport
+            .get_transactions_before(&addr, 10, 50, &hex::encode([hash_byte(50); 32]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pruned.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            vec![48, 49]
+        );
+        assert_eq!(pruned_client.tx_calls.lock().unwrap().len(), 2);
+
+        // prev_trans_lt == 0 reaches genesis and stops cleanly.
+        let genesis_client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
+            last_trans_lt: 3,
+            last_trans_hash: [hash_byte(3); 32],
+            balance_nano: 10,
+            status: crate::ton::boc_proof::AccountStatusKind::Active,
+        }));
+        *genesis_client.tx_pages.lock().unwrap() = vec![Ok(LiteTxResult::Transactions(vec![
+            chain_tx(3),
+            chain_tx(2),
+            chain_tx(1),
+        ]))]
+        .into();
+        let transport = AdnlTonRpcTransport::new(genesis_client.clone());
+        let genesis = transport
+            .get_transactions_before(&addr, 10, 3, &hex::encode([hash_byte(3); 32]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            genesis.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(genesis_client.tx_calls.lock().unwrap().len(), 1);
+
+        // before_lt == 0 fast path and validation.
+        assert!(transport
+            .get_transactions_before(&addr, 10, 0, &hex::encode([hash_byte(0); 32]))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert_eq!(genesis_client.tx_calls.lock().unwrap().len(), 1);
+        assert!(transport
+            .get_transactions_before(&addr, 0, 3, &hex::encode([hash_byte(3); 32]))
+            .await
+            .is_err());
+        assert!(transport
+            .get_transactions_before(&addr, 10, 3, "not-a-32-byte-hash")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn adnl_get_transactions_before_rejects_non_decreasing_prev_lt() {
+        let addr = base_addr();
+        let client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
+            last_trans_lt: 40,
+            last_trans_hash: [0x04; 32],
+            balance_nano: 10,
+            status: crate::ton::boc_proof::AccountStatusKind::Active,
+        }));
+        *client.tx_pages.lock().unwrap() = vec![Ok(LiteTxResult::Transactions(vec![
+            make_tlb_tx(
+                0x04,
+                100,
+                100,
+                0x04,
+                100,
+                Some(addr),
+                Some(addr),
+                Vec::new(),
+            ),
+        ]))]
+        .into();
+        let err = AdnlTonRpcTransport::new(client)
+            .get_transactions_before(&addr, 5, 100, &hex::encode([0x04u8; 32]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("non-decreasing prev_trans_lt")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn failover_single_endpoint_telemetry_counts_each_attempt_once() {
         let addr = base_addr();
         let http = Arc::new(FailoverHttp::new(vec![
@@ -6015,4 +6553,221 @@ mod tests {
         }
     }
 
+
+    struct TxBeforeErrorTransport {
+        error: CoreError,
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for TxBeforeErrorTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn get_transactions_before(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _before_lt: u64,
+            _before_hash: &str,
+        ) -> CoreResult<Option<Vec<TonTransaction>>> {
+            *self.calls.lock().unwrap() += 1;
+            Err(self.error.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn toncenter_v3_get_transactions_before_uses_end_lt_and_drains_front() {
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let v3_tx = |lt: u64, hash: &str| {
+            json!({
+                "account": pool.to_raw_string(),
+                "hash": hash,
+                "lt": lt.to_string(),
+                "now": 1_700_000_000u64,
+                "in_msg": null,
+                "out_msgs": []
+            })
+        };
+        let http = Arc::new(MockHttp::default());
+        *http.responses.lock().unwrap() = vec![json_response(
+            200,
+            json!({
+                "transactions": [
+                    v3_tx(100, "h100"),
+                    v3_tx(99, "h99"),
+                    v3_tx(98, "h98"),
+                    v3_tx(97, "h97")
+                ]
+            }),
+        )];
+        let transport = ToncenterTransport::new(
+            http.clone(),
+            ToncenterConfig::v3("https://toncenter.example.com", None).unwrap(),
+        );
+        let txs = transport
+            .get_transactions_before(&pool, 2, 100, "ignored")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            txs.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            vec![98, 99]
+        );
+        {
+            let reqs = http.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(reqs[0].url.contains("limit=2"), "{}", reqs[0].url);
+            assert!(reqs[0].url.contains("sort=desc"), "{}", reqs[0].url);
+            assert!(reqs[0].url.contains("end_lt=99"), "{}", reqs[0].url);
+        }
+        assert!(transport
+            .get_transactions_before(&pool, 2, 0, "ignored")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert_eq!(http.requests.lock().unwrap().len(), 1);
+        assert!(transport
+            .get_transactions_before(&pool, 0, 100, "ignored")
+            .await
+            .is_err());
+        assert!(transport
+            .get_transactions_before(&TonAddress::new(-1, [0x01; 32]), 2, 100, "ignored")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn toncenter_v2_get_transactions_before_excludes_anchor_and_paginates() {
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let v2_tx = |lt: u64| {
+            json!({
+                "utime": 1_700_000_000u64 + lt,
+                "transaction_id": { "lt": lt.to_string(), "hash": format!("{lt:064x}") },
+                "in_msg": null,
+                "out_msgs": []
+            })
+        };
+        let http = Arc::new(MockHttp::default());
+        let transport = ToncenterTransport::new(
+            http.clone(),
+            ToncenterConfig::v2(
+                "https://toncenter.example.com/api/v2/jsonRPC",
+                None,
+            )
+            .unwrap(),
+        );
+
+        let err = transport
+            .get_transactions_before(&pool, 1, 100, "   ")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidInput(_)), "{err:?}");
+        assert!(http.requests.lock().unwrap().is_empty());
+
+        // Full max-size page including the anchor, then a second call for the
+        // last older tx (req_limit = 2 including the page-2 anchor).
+        let mut page1 = vec![v2_tx(1000)];
+        for lt in (745..=999).rev() {
+            page1.push(v2_tx(lt));
+        }
+        assert_eq!(page1.len(), MAX_TRANSACTIONS_PAGE_SIZE);
+        let page2 = vec![v2_tx(745), v2_tx(744)];
+        *http.responses.lock().unwrap() = vec![
+            json_response(200, json!({ "ok": true, "result": page1 })),
+            json_response(200, json!({ "ok": true, "result": page2 })),
+        ];
+        let before_hash = "AB".repeat(32);
+        let txs = transport
+            .get_transactions_before(&pool, MAX_TRANSACTIONS_PAGE_SIZE, 1000, &before_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(txs.len(), MAX_TRANSACTIONS_PAGE_SIZE);
+        assert_eq!(
+            txs.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            (744..=999).collect::<Vec<_>>()
+        );
+        assert!(txs.iter().all(|t| t.lt < 1000));
+        let reqs = http.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].url.contains("limit=256")
+                && reqs[0].url.contains("to_lt=0")
+                && reqs[0].url.contains("archival=true")
+                && reqs[0].url.contains("lt=1000")
+                && reqs[0].url.contains(&format!("hash={}", "ab".repeat(32))),
+            "{}",
+            reqs[0].url
+        );
+        assert!(
+            reqs[1].url.contains("limit=2")
+                && reqs[1].url.contains(&format!("lt=745"))
+                && reqs[1].url.contains(&format!("hash={:064x}", 745u64)),
+            "{}",
+            reqs[1].url
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_get_transactions_before_falls_back_from_adnl_error_to_toncenter() {
+        let addr = base_addr();
+        let adnl = Arc::new(TxBeforeErrorTransport {
+            error: CoreError::Timeout("adnl timeout".to_string()),
+            calls: Mutex::new(0),
+        });
+        let v3_tx = |lt: u64, hash: &str| {
+            json!({
+                "account": addr.to_raw_string(),
+                "hash": hash,
+                "lt": lt.to_string(),
+                "now": 1_700_000_000u64,
+                "in_msg": null,
+                "out_msgs": []
+            })
+        };
+        let http = Arc::new(FailoverHttp::new(vec![Ok(json_response(
+            200,
+            json!({
+                "transactions": [
+                    v3_tx(49, "h49"),
+                    v3_tx(48, "h48"),
+                    v3_tx(47, "h47")
+                ]
+            }),
+        ))]));
+        let tc = Arc::new(ToncenterTransport::new(
+            http.clone(),
+            ToncenterConfig::v3("https://fallback.example.com", None).unwrap(),
+        ));
+        let failover = FailoverTonRpcTransport::from_arc_transports(vec![
+            (adnl.clone(), TransportEndpointKind::Adnl),
+            (tc, TransportEndpointKind::Http),
+        ])
+        .unwrap();
+        let txs = failover
+            .get_transactions_before(&addr, 2, 50, &"11".repeat(32))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            txs.iter().map(|t| t.lt).collect::<Vec<_>>(),
+            vec![48, 49]
+        );
+        assert_eq!(*adnl.calls.lock().unwrap(), 1);
+        assert_eq!(http.request_count(), 1);
+        let reqs = http.requests.lock().unwrap();
+        assert!(reqs[0].url.contains("end_lt=49"), "{}", reqs[0].url);
+    }
 }

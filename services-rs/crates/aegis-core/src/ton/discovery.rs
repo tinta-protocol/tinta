@@ -50,6 +50,8 @@ pub const DEFAULT_MAX_TRACKED_POSITIONS: usize = 10_000;
 pub const DEFAULT_MAX_PAGES_PER_POLL: usize = 4;
 pub const HARD_MAX_TRACKED_POSITIONS: usize = 100_000;
 const MAX_PAGES_HARD_CAP: usize = 64;
+const BACKFILL_PAGES_PER_POLL: u32 = 2;
+const MAX_BACKFILL_PAGES_PER_POOL: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolSubscription {
@@ -105,11 +107,21 @@ impl DiscoveryConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryCursor {
     pub last_lt: u64,
     #[serde(default)]
     pub last_hash: String,
+    /// Anchor for bounded cold-start backwards backfill (`None` on legacy
+    /// checkpoints without a recorded anchor, so backfill does not run).
+    #[serde(default)]
+    pub backfill_lt: Option<u64>,
+    #[serde(default)]
+    pub backfill_hash: Option<String>,
+    #[serde(default)]
+    pub backfill_complete: bool,
+    #[serde(default)]
+    pub backfill_pages_scanned: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,7 +411,8 @@ impl PositionDiscovery {
             let mut cursor = self.state.cursors.get(&key).cloned();
             let mut pages = 0usize;
             while pages < self.config.max_pages_per_poll {
-                let txs = if cursor.is_none() {
+                let mut fresh_seed = cursor.is_none();
+                let txs = if fresh_seed {
                     // Fresh cursor: seed from the newest transactions so new
                     // deployments immediately observe recent positions instead
                     // of crawling from lt=0 (AUD2-M5).
@@ -431,6 +444,7 @@ impl PositionDiscovery {
                             if self.state.cursors.remove(&key).is_some() {
                                 state_changed = true;
                             }
+                            fresh_seed = true;
                             self.transport
                                 .get_latest_transactions(
                                     &pool.pool_address,
@@ -447,6 +461,22 @@ impl PositionDiscovery {
                 let raw_page_len = txs.len();
                 let mut sorted: Vec<TonTransaction> = txs;
                 sorted.sort_by(|a, b| a.lt.cmp(&b.lt).then_with(|| a.hash.cmp(&b.hash)));
+                let seed_oldest = if fresh_seed {
+                    sorted
+                        .first()
+                        .map(|tx| (tx.lt, tx.hash.clone()))
+                } else {
+                    None
+                };
+                let seed_backfill_complete = raw_page_len < self.config.page_size;
+                let existing_backfill = cursor.as_ref().map(|c| {
+                    (
+                        c.backfill_lt,
+                        c.backfill_hash.clone(),
+                        c.backfill_complete,
+                        c.backfill_pages_scanned,
+                    )
+                });
                 let mut advanced = false;
                 for tx in sorted {
                     if let Some(c) = &cursor {
@@ -477,9 +507,28 @@ impl PositionDiscovery {
                         );
                     }
                     result.scanned_transactions += 1;
+                    let (backfill_lt, backfill_hash, backfill_complete, backfill_pages_scanned) =
+                        match &existing_backfill {
+                            Some((lt, hash, complete, scanned)) => {
+                                (*lt, hash.clone(), *complete, *scanned)
+                            }
+                            None => {
+                                if seed_backfill_complete {
+                                    (None, None, true, 0)
+                                } else if let Some((lt, hash)) = &seed_oldest {
+                                    (Some(*lt), Some(hash.clone()), false, 0)
+                                } else {
+                                    (None, None, true, 0)
+                                }
+                            }
+                        };
                     cursor = Some(DiscoveryCursor {
                         last_lt: tx.lt,
                         last_hash: tx.hash.clone(),
+                        backfill_lt,
+                        backfill_hash,
+                        backfill_complete,
+                        backfill_pages_scanned,
                     });
                     advanced = true;
                 }
@@ -506,6 +555,120 @@ impl PositionDiscovery {
                     result.truncated = true;
                 }
             }
+            // Bounded backwards cold-start backfill: only runs when the fresh
+            // seed page filled `page_size` and recorded an older anchor.
+            let mut backfill_cursor = self.state.cursors.get(&key).cloned();
+            if let Some(cursor_ref) = backfill_cursor.as_mut() {
+                if !cursor_ref.backfill_complete {
+                    let mut backfill_changed = false;
+                    if let (Some(mut bf_lt), Some(mut bf_hash)) = (
+                        cursor_ref.backfill_lt,
+                        cursor_ref.backfill_hash.clone(),
+                    ) {
+                        for _ in 0..BACKFILL_PAGES_PER_POLL {
+                            if cursor_ref.backfill_complete {
+                                break;
+                            }
+                            if cursor_ref.backfill_pages_scanned >= MAX_BACKFILL_PAGES_PER_POOL {
+                                cursor_ref.backfill_complete = true;
+                                backfill_changed = true;
+                                break;
+                            }
+                            let page = match self
+                                .transport
+                                .get_transactions_before(
+                                    &pool.pool_address,
+                                    self.config.page_size,
+                                    bf_lt,
+                                    &bf_hash,
+                                )
+                                .await
+                            {
+                                Ok(Some(txs)) => txs,
+                                Ok(None) => break,
+                                Err(CoreError::CursorTooOld(reason)) => {
+                                    crate::daemon::log_warn(
+                                        "discovery",
+                                        &format!(
+                                            "backfill history pruned for pool {key} ({reason}); marking backfill complete"
+                                        ),
+                                    );
+                                    cursor_ref.backfill_complete = true;
+                                    backfill_changed = true;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            cursor_ref.backfill_pages_scanned = cursor_ref
+                                .backfill_pages_scanned
+                                .saturating_add(1);
+                            backfill_changed = true;
+                            if page.is_empty() {
+                                cursor_ref.backfill_complete = true;
+                                break;
+                            }
+                            let raw_len = page.len();
+                            let mut sorted_page = page;
+                            sorted_page.sort_by(|a, b| {
+                                a.lt.cmp(&b.lt).then_with(|| a.hash.cmp(&b.hash))
+                            });
+                            for tx in &sorted_page {
+                                if tx.account != pool.pool_address {
+                                    continue;
+                                }
+                                let (candidates, rejected) = extract_transaction_candidates(
+                                    pool.market_id,
+                                    &pool.pool_address,
+                                    tx,
+                                );
+                                result.rejected_messages += rejected;
+                                for (market_id, pos_addr, owner, lt) in candidates {
+                                    self.upsert_position(
+                                        market_id,
+                                        pos_addr,
+                                        Some(pool.pool_address),
+                                        owner,
+                                        lt,
+                                        now_ts,
+                                        now_ts,
+                                        &mut result.new_positions,
+                                        &mut result.updated_owners,
+                                    );
+                                }
+                                result.scanned_transactions += 1;
+                            }
+                            let Some(oldest) = sorted_page.first() else {
+                                cursor_ref.backfill_complete = true;
+                                break;
+                            };
+                            if oldest.lt >= bf_lt {
+                                // Non-advancing cursor: stop to avoid looping.
+                                cursor_ref.backfill_complete = true;
+                                break;
+                            }
+                            bf_lt = oldest.lt;
+                            bf_hash = oldest.hash.clone();
+                            cursor_ref.backfill_lt = Some(bf_lt);
+                            cursor_ref.backfill_hash = Some(bf_hash.clone());
+                            if raw_len < self.config.page_size
+                                || cursor_ref.backfill_pages_scanned
+                                    >= MAX_BACKFILL_PAGES_PER_POOL
+                            {
+                                cursor_ref.backfill_complete = true;
+                            }
+                        }
+                    }
+                    if backfill_changed {
+                        let prev = self.state.cursors.get(&key);
+                        if prev != Some(&*cursor_ref) {
+                            let updated = cursor_ref.clone();
+                            self.state.cursors.insert(key.clone(), updated);
+                            state_changed = true;
+                        }
+                    }
+                }
+            }
+            let _ = backfill_cursor;
         }
         if state_changed || result.new_positions > 0 || result.updated_owners > 0 {
             self.state.updated_at = now_ts;
@@ -770,10 +933,16 @@ fn extract_transaction_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ton::boc_proof::{AccountStatusKind, VerifiedAccountState};
     use crate::ton::cell::CellBuilder;
-    use crate::ton::rpc::TonMessage;
+    use crate::ton::lite::{LiteClientTrait, LiteTxResult};
+    use crate::ton::rpc::{
+        AdnlTonRpcTransport, FailoverTonRpcTransport, TonMessage, TransportEndpointKind,
+    };
     use crate::ton::stack::SendBocResult;
     use crate::ton::stack::{GetMethodResult, StackValue};
+    use crate::ton::tl::{BlockIdExt, MasterchainInfo, ZeroStateIdExt};
+    use crate::ton::tlb_tx::ParsedTlbTransaction;
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -976,7 +1145,9 @@ mod tests {
             disc.cursor_for_pool(&pool).unwrap(),
             &DiscoveryCursor {
                 last_lt: 10,
-                last_hash: "hash-10".to_string()
+                last_hash: "hash-10".to_string(),
+                backfill_complete: true,
+                ..DiscoveryCursor::default()
             }
         );
         // Deduplicate same positions on repeat poll with same tx should not grow.
@@ -1224,6 +1395,7 @@ mod tests {
             DiscoveryCursor {
                 last_lt: 10,
                 last_hash: "old-cursor".to_string(),
+                ..DiscoveryCursor::default()
             },
         );
         disc.restore_state(initial).unwrap();
@@ -1363,8 +1535,22 @@ mod tests {
 
         let persisted = DiscoveryState {
             cursors: [
-                (old_pool.to_raw_string(), DiscoveryCursor { last_lt: 1, last_hash: "a".into() }),
-                (active_pool.to_raw_string(), DiscoveryCursor { last_lt: 2, last_hash: "b".into() }),
+                (
+                    old_pool.to_raw_string(),
+                    DiscoveryCursor {
+                        last_lt: 1,
+                        last_hash: "a".into(),
+                        ..DiscoveryCursor::default()
+                    },
+                ),
+                (
+                    active_pool.to_raw_string(),
+                    DiscoveryCursor {
+                        last_lt: 2,
+                        last_hash: "b".into(),
+                        ..DiscoveryCursor::default()
+                    },
+                ),
             ]
             .into_iter()
             .collect(),
@@ -1430,5 +1616,521 @@ mod tests {
         disc3.set_pools(Vec::new()).unwrap();
         assert_eq!(disc3.positions().len(), 2);
         assert!(disc3.cursor_for_pool(&active_pool).is_some());
+    }
+
+    struct BackfillTransport {
+        latest: Vec<TonTransaction>,
+        before_pages: Mutex<VecDeque<Vec<TonTransaction>>>,
+        before_calls: Mutex<Vec<(u64, String)>>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for BackfillTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            Ok(Vec::new())
+        }
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            Ok(self.latest.clone())
+        }
+        async fn get_transactions_before(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            before_lt: u64,
+            before_hash: &str,
+        ) -> CoreResult<Option<Vec<TonTransaction>>> {
+            self.before_calls
+                .lock()
+                .unwrap()
+                .push((before_lt, before_hash.to_string()));
+            Ok(Some(
+                self.before_pages
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_default(),
+            ))
+        }
+    }
+
+    fn credit_tx_for_index(pool: TonAddress, idx: u8, lt: u64) -> TonTransaction {
+        tx(
+            pool,
+            lt,
+            None,
+            vec![msg(
+                Some(pool),
+                Some(user_pos(idx)),
+                body_boc(OP_CREDIT_SUP, Some(owner_for_pos(idx))),
+            )],
+        )
+    }
+
+    #[tokio::test]
+    async fn cold_start_seeds_newest_page_and_backfills_older_positions_boundedly() {
+        let pool = pool_addr();
+        let latest = vec![
+            credit_tx_for_index(pool, 30, 31),
+            credit_tx_for_index(pool, 31, 30),
+        ];
+        let pages = vec![
+            vec![
+                credit_tx_for_index(pool, 28, 29),
+                credit_tx_for_index(pool, 29, 28),
+            ],
+            vec![
+                credit_tx_for_index(pool, 26, 27),
+                credit_tx_for_index(pool, 27, 26),
+            ],
+            vec![
+                credit_tx_for_index(pool, 24, 25),
+                credit_tx_for_index(pool, 25, 24),
+            ],
+            vec![credit_tx_for_index(pool, 22, 22)],
+        ];
+        let transport = Arc::new(BackfillTransport {
+            latest,
+            before_pages: Mutex::new(pages.into()),
+            before_calls: Mutex::new(Vec::new()),
+        });
+        let mut disc = PositionDiscovery::new(
+            transport.clone(),
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            DiscoveryConfig {
+                page_size: 2,
+                max_tracked_positions: 100,
+                max_pages_per_poll: 2,
+            },
+        )
+        .unwrap();
+
+        // Poll 1: newest seed page + at most 2 backfill pages (bounded).
+        let res1 = disc.poll_once(1000).await.unwrap();
+        assert_eq!(res1.new_positions, 6);
+        let cursor1 = disc.cursor_for_pool(&pool).unwrap().clone();
+        assert_eq!(cursor1.last_lt, 31);
+        assert_eq!(cursor1.backfill_lt, Some(26));
+        assert_eq!(cursor1.backfill_hash.as_deref(), Some("hash-26"));
+        assert!(!cursor1.backfill_complete);
+        assert_eq!(cursor1.backfill_pages_scanned, 2);
+        {
+            let calls = transport.before_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "at most 2 backfill pages per poll");
+            assert_eq!(calls[0], (30, "hash-30".to_string()));
+            assert_eq!(calls[1], (28, "hash-28".to_string()));
+        }
+        for idx in [30u8, 31, 28, 29, 26, 27] {
+            assert!(disc
+                .positions()
+                .iter()
+                .any(|p| p.position_address == user_pos(idx).to_raw_string()));
+        }
+
+        // Poll 2: continues backfilling until reaching a short page.
+        let res2 = disc.poll_once(2000).await.unwrap();
+        assert_eq!(res2.new_positions, 3);
+        let cursor2 = disc.cursor_for_pool(&pool).unwrap().clone();
+        assert_eq!(cursor2.last_lt, 31);
+        assert_eq!(cursor2.backfill_lt, Some(22));
+        assert!(cursor2.backfill_complete);
+        assert_eq!(cursor2.backfill_pages_scanned, 4);
+        assert_eq!(transport.before_calls.lock().unwrap().len(), 4);
+        for idx in [24u8, 25, 22] {
+            assert!(disc
+                .positions()
+                .iter()
+                .any(|p| p.position_address == user_pos(idx).to_raw_string()));
+        }
+        assert_eq!(disc.positions().len(), 9);
+
+        // Poll 3: backfill is complete and makes no more backwards calls.
+        let _ = disc.poll_once(3000).await.unwrap();
+        assert_eq!(transport.before_calls.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn cold_start_backfill_hard_caps_at_32_pages_per_pool() {
+        let pool = pool_addr();
+        let mut pages = VecDeque::new();
+        for i in 0..40u8 {
+            let lt = 999u64 - u64::from(i);
+            // idx uses distinct positions; lt decreases monotonically.
+            pages.push_back(vec![tx(
+                pool,
+                lt,
+                None,
+                vec![msg(
+                    Some(pool),
+                    Some(user_pos(1)),
+                    body_boc(OP_CREDIT_SUP, Some(owner_for_pos(1))),
+                )],
+            )]);
+        }
+        let transport = Arc::new(BackfillTransport {
+            latest: vec![credit_tx_for_index(pool, 31, 1000)],
+            before_pages: Mutex::new(pages),
+            before_calls: Mutex::new(Vec::new()),
+        });
+        let mut disc = PositionDiscovery::new(
+            transport.clone(),
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            DiscoveryConfig {
+                page_size: 1,
+                max_tracked_positions: 100,
+                max_pages_per_poll: 2,
+            },
+        )
+        .unwrap();
+        assert!(!disc.poll_once(1000).await.unwrap().truncated);
+        for round in 1..20u64 {
+            let _ = disc.poll_once(2000 + round).await.unwrap();
+        }
+        let cursor = disc.cursor_for_pool(&pool).unwrap();
+        assert!(cursor.backfill_complete);
+        assert_eq!(cursor.backfill_pages_scanned, 32);
+        assert_eq!(transport.before_calls.lock().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn legacy_cursor_json_without_backfill_fields_deserializes_cleanly() {
+        let cursor: DiscoveryCursor = serde_json::from_value(serde_json::json!({
+            "last_lt": 123u64,
+            "last_hash": "abc"
+        }))
+        .unwrap();
+        assert_eq!(cursor.last_lt, 123);
+        assert_eq!(cursor.last_hash, "abc");
+        assert_eq!(cursor.backfill_lt, None);
+        assert_eq!(cursor.backfill_hash, None);
+        assert!(!cursor.backfill_complete);
+        assert_eq!(cursor.backfill_pages_scanned, 0);
+
+        let minimal: DiscoveryCursor =
+            serde_json::from_value(serde_json::json!({ "last_lt": 7u64 })).unwrap();
+        assert_eq!(minimal.last_lt, 7);
+        assert!(minimal.last_hash.is_empty());
+        assert_eq!(minimal.backfill_lt, None);
+        assert!(!minimal.backfill_complete);
+    }
+
+    struct MockBackfillLiteClient {
+        txs: Vec<ParsedTlbTransaction>,
+        calls: Mutex<Vec<(u32, u64, [u8; 32])>>,
+    }
+
+    impl MockBackfillLiteClient {
+        fn new(txs: Vec<ParsedTlbTransaction>) -> Self {
+            Self {
+                txs,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LiteClientTrait for MockBackfillLiteClient {
+        async fn get_time(&self) -> CoreResult<u32> {
+            Ok(1_700_000_000)
+        }
+
+        async fn get_masterchain_info(&self) -> CoreResult<MasterchainInfo> {
+            Ok(MasterchainInfo {
+                last: BlockIdExt {
+                    workchain: -1,
+                    shard: i64::MIN,
+                    seqno: 42,
+                    root_hash: [0x11; 32],
+                    file_hash: [0x22; 32],
+                },
+                state_root_hash: [0x33; 32],
+                init: ZeroStateIdExt {
+                    workchain: -1,
+                    root_hash: [0x44; 32],
+                    file_hash: [0x55; 32],
+                },
+            })
+        }
+
+        async fn get_account_state(
+            &self,
+            _block: &BlockIdExt,
+            _account: &TonAddress,
+        ) -> CoreResult<VerifiedAccountState> {
+            match self.txs.last() {
+                Some(last) => Ok(VerifiedAccountState::Present {
+                    last_trans_lt: last.lt,
+                    last_trans_hash: last.hash,
+                    balance_nano: 1,
+                    status: AccountStatusKind::Active,
+                }),
+                None => Ok(VerifiedAccountState::Absent),
+            }
+        }
+
+        async fn get_transactions(
+            &self,
+            _account: &TonAddress,
+            count: u32,
+            lt: u64,
+            hash: [u8; 32],
+        ) -> CoreResult<LiteTxResult> {
+            self.calls.lock().unwrap().push((count, lt, hash));
+            let mut page: Vec<ParsedTlbTransaction> = self
+                .txs
+                .iter()
+                .filter(|tx| tx.lt < lt || (tx.lt == lt && tx.hash <= hash))
+                .cloned()
+                .collect();
+            page.reverse();
+            page.truncate(count as usize);
+            Ok(LiteTxResult::Transactions(page))
+        }
+    }
+
+    fn mock_backfill_chain_tx(pool: TonAddress, lt: u64) -> ParsedTlbTransaction {
+        let hash_byte = ((lt % 251) + 1) as u8;
+        let prev_lt = lt.saturating_sub(1);
+        let prev_hash_byte = if prev_lt == 0 {
+            0
+        } else {
+            ((prev_lt % 251) + 1) as u8
+        };
+        ParsedTlbTransaction {
+            hash: [hash_byte; 32],
+            account_addr: pool.hash,
+            lt,
+            prev_trans_hash: [prev_hash_byte; 32],
+            prev_trans_lt: prev_lt,
+            utime: 1_700_000_000u64 + lt,
+            outmsg_cnt: 0,
+            orig_status: "active",
+            end_status: "active",
+            aborted: false,
+            compute_phase: None,
+            action_phase: None,
+            success: true,
+            in_msg: None,
+            out_msgs: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_start_backfill_adnl_multi_page_does_not_complete_after_16_txs() {
+        let pool = pool_addr();
+        let txs: Vec<ParsedTlbTransaction> = (1..=420u64)
+            .map(|lt| mock_backfill_chain_tx(pool, lt))
+            .collect();
+        let client = Arc::new(MockBackfillLiteClient::new(txs));
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(AdnlTonRpcTransport::new(client.clone()));
+        let mut disc = PositionDiscovery::new(
+            transport,
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            DiscoveryConfig {
+                page_size: 100,
+                max_tracked_positions: 10_000,
+                max_pages_per_poll: 4,
+            },
+        )
+        .unwrap();
+
+        disc.poll_once(1000).await.unwrap();
+        let cursor = disc.cursor_for_pool(&pool).unwrap();
+        assert_eq!(cursor.last_lt, 420);
+        assert_eq!(cursor.backfill_lt, Some(121));
+        let expected_hash = hex::encode(mock_backfill_chain_tx(pool, 121).hash);
+        assert_eq!(cursor.backfill_hash.as_deref(), Some(expected_hash.as_str()));
+        assert!(
+            !cursor.backfill_complete,
+            "backfill must not complete after a single <=16 tx liteserver chunk"
+        );
+        assert_eq!(cursor.backfill_pages_scanned, 2);
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(calls.len(), 21, "7 seed + 7 + 7 backfill liteserver calls");
+        assert!(calls.iter().all(|(count, _, _)| *count <= 16));
+        assert_eq!(calls[7].1, 321);
+        assert_eq!(calls[14].1, 221);
+    }
+
+    struct FlakyAdnlBackfillTransport {
+        latest: Vec<TonTransaction>,
+        before: Mutex<VecDeque<CoreResult<Option<Vec<TonTransaction>>>>>,
+        before_calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for FlakyAdnlBackfillTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn get_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<TonTransaction>> {
+            Ok(self.latest.clone())
+        }
+
+        async fn get_transactions_before(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _before_lt: u64,
+            _before_hash: &str,
+        ) -> CoreResult<Option<Vec<TonTransaction>>> {
+            *self.before_calls.lock().unwrap() += 1;
+            self.before
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(Some(Vec::new())))
+        }
+    }
+
+    struct UnsupportedBackfillTransport;
+
+    #[async_trait]
+    impl TonRpcTransport for UnsupportedBackfillTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_start_backfill_ok_none_fallback_stays_resumable_when_adnl_recovers() {
+        let pool = pool_addr();
+        let flaky = Arc::new(FlakyAdnlBackfillTransport {
+            latest: vec![
+                credit_tx_for_index(pool, 30, 31),
+                credit_tx_for_index(pool, 31, 30),
+            ],
+            before: Mutex::new(
+                vec![
+                    Err(CoreError::Timeout("transient adnl backfill error".to_string())),
+                    Ok(Some(vec![
+                        credit_tx_for_index(pool, 28, 29),
+                        credit_tx_for_index(pool, 27, 28),
+                    ])),
+                    Ok(Some(vec![credit_tx_for_index(pool, 26, 27)])),
+                ]
+                .into(),
+            ),
+            before_calls: Mutex::new(0),
+        });
+        let unsupported = Arc::new(UnsupportedBackfillTransport);
+        let config = DiscoveryConfig {
+            page_size: 2,
+            max_tracked_positions: 100,
+            max_pages_per_poll: 2,
+        };
+        let failover = Arc::new(
+            FailoverTonRpcTransport::from_arc_transports(vec![
+                (flaky.clone(), TransportEndpointKind::Adnl),
+                (unsupported.clone(), TransportEndpointKind::Http),
+            ])
+            .unwrap(),
+        );
+        let mut disc = PositionDiscovery::new(
+            failover,
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            config.clone(),
+        )
+        .unwrap();
+
+        let res1 = disc.poll_once(1000).await.unwrap();
+        assert_eq!(res1.new_positions, 2);
+        assert_eq!(*flaky.before_calls.lock().unwrap(), 1);
+        let cursor1 = disc.cursor_for_pool(&pool).unwrap().clone();
+        assert_eq!(cursor1.backfill_lt, Some(30));
+        assert_eq!(cursor1.backfill_hash.as_deref(), Some("hash-30"));
+        assert_eq!(cursor1.backfill_pages_scanned, 0);
+        assert!(!cursor1.backfill_complete);
+
+        // Fresh failover health (ADNL endpoint recovered) resumes from the same cursor.
+        let recovered_failover = Arc::new(
+            FailoverTonRpcTransport::from_arc_transports(vec![
+                (flaky.clone(), TransportEndpointKind::Adnl),
+                (unsupported, TransportEndpointKind::Http),
+            ])
+            .unwrap(),
+        );
+        let mut resumed = PositionDiscovery::new(
+            recovered_failover,
+            vec![PoolSubscription {
+                market_id: 0,
+                pool_address: pool,
+            }],
+            config,
+        )
+        .unwrap();
+        resumed.restore_state(disc.export_state()).unwrap();
+        let res2 = resumed.poll_once(2000).await.unwrap();
+        assert_eq!(res2.new_positions, 3);
+        assert_eq!(*flaky.before_calls.lock().unwrap(), 3);
+        let cursor2 = resumed.cursor_for_pool(&pool).unwrap();
+        assert_eq!(cursor2.backfill_lt, Some(27));
+        assert_eq!(cursor2.backfill_pages_scanned, 2);
+        assert!(cursor2.backfill_complete);
     }
 }

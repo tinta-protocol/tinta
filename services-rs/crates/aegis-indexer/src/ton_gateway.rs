@@ -156,6 +156,27 @@ impl fmt::Display for GatewayError {
 
 impl std::error::Error for GatewayError {}
 
+fn uninitialized_pq_state_json(network: TonNetwork) -> Value {
+    let slots: Vec<Value> = (0..4)
+        .map(|i| {
+            json!({
+                "slot": i,
+                "nextLeaf": 0,
+                "bitmap": "0x0000000000000000",
+            })
+        })
+        .collect();
+    json!({
+        "initialized": false,
+        "xmssRootHex": "0".repeat(64),
+        "xmssHeight": 0,
+        "networkId": 0,
+        "slots": slots,
+        "source": "indexer",
+        "network": network.as_str(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CacheMetricsSnapshot {
     pub cache_hits: u64,
@@ -902,10 +923,12 @@ impl TonReadGateway {
         let network = self.network;
         self.pq_state_cache
             .get_or_fetch(key, bypass, self.upstream_timeout, move || async move {
-                let res = transport
+                let res = match transport
                     .run_get_method(&addr, "getPqState", Vec::new())
                     .await
-                    .map_err(|err| {
+                {
+                    Ok(res) => res,
+                    Err(err) => {
                         log_warn(
                             "aegis-indexer",
                             &format!(
@@ -913,8 +936,36 @@ impl TonReadGateway {
                                 truncate_chars(&err.to_string(), 180)
                             ),
                         );
-                        GatewayError::upstream("ton_upstream_error")
-                    })?;
+                        return match transport.get_account_active(&addr).await {
+                            Ok(Some(false)) => Ok(uninitialized_pq_state_json(network)),
+                            _ => Err(GatewayError::upstream("ton_upstream_error")),
+                        };
+                    }
+                };
+                if res.exit_code == 11 {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ton_gateway getPqState unsupported getter (exit_code {})",
+                            res.exit_code
+                        ),
+                    );
+                    return Err(GatewayError::not_found("pq_state_not_supported"));
+                }
+                if res.exit_code == -13 {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ton_gateway getPqState rejected (exit_code {})",
+                            res.exit_code
+                        ),
+                    );
+                    return match transport.get_account_active(&addr).await {
+                        Ok(Some(false)) => Ok(uninitialized_pq_state_json(network)),
+                        Ok(Some(true)) => Err(GatewayError::not_found("pq_state_not_supported")),
+                        _ => Err(GatewayError::upstream("ton_upstream_error")),
+                    };
+                }
                 if res.exit_code != 0 {
                     log_warn(
                         "aegis-indexer",
@@ -2024,6 +2075,8 @@ mod tests {
         jw_data_calls: AtomicUsize,
         tx_calls: AtomicUsize,
         pq_result: StdMutex<CoreResult<GetMethodResult>>,
+        active_result: StdMutex<CoreResult<Option<bool>>>,
+        active_calls: AtomicUsize,
         balance_result: StdMutex<CoreResult<Option<u128>>>,
         jw_addrs: StdMutex<StdHashMap<TonAddress, CoreResult<GetMethodResult>>>,
         jw_data: StdMutex<StdHashMap<TonAddress, CoreResult<GetMethodResult>>>,
@@ -2044,6 +2097,8 @@ mod tests {
                     stack: Vec::new(),
                     gas_used: None,
                 })),
+                active_result: StdMutex::new(Ok(None)),
+                active_calls: AtomicUsize::new(0),
                 balance_result: StdMutex::new(Ok(Some(2_500_000_000))),
                 jw_addrs: StdMutex::new(StdHashMap::new()),
                 jw_data: StdMutex::new(StdHashMap::new()),
@@ -2114,6 +2169,11 @@ mod tests {
         async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
             self.balance_calls.fetch_add(1, Ordering::SeqCst);
             self.balance_result.lock().unwrap().clone()
+        }
+
+        async fn get_account_active(&self, _address: &TonAddress) -> CoreResult<Option<bool>> {
+            self.active_calls.fetch_add(1, Ordering::SeqCst);
+            self.active_result.lock().unwrap().clone()
         }
 
         async fn get_latest_transactions(
@@ -2511,6 +2571,94 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), GatewayErrorKind::Upstream);
         assert_eq!(err.message(), "ton_upstream_error");
+    }
+
+    #[tokio::test]
+    async fn pq_state_uninit_absent_and_unsupported_getter_semantics() {
+        let transport = Arc::new(MockTransport::new());
+        let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+        let gw = TonReadGateway::new(transport.clone(), TonNetwork::Mainnet, state);
+
+        // exit_code -13 + Merkle-proven absent account -> 200 initialized:false schema.
+        let uninit_exit_addr = TonAddress::new(0, [0xe1; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -13,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        *transport.active_result.lock().unwrap() = Ok(Some(false));
+        let v = gw.get_pq_state(&uninit_exit_addr, false).await.unwrap();
+        assert_eq!(v["initialized"], false);
+        assert_eq!(v["xmssRootHex"], "0".repeat(64));
+        assert_eq!(v["xmssHeight"], 0);
+        assert_eq!(v["networkId"], 0);
+        let slots = v["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 4);
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot["slot"], i);
+            assert_eq!(slot["nextLeaf"], 0);
+            assert_eq!(slot["bitmap"], "0x0000000000000000");
+        }
+        assert_eq!(v["source"], "indexer");
+        assert_eq!(v["network"], "mainnet");
+
+        // transport error + absent account -> same 200 initialized:false.
+        let err_addr = TonAddress::new(0, [0xe2; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() =
+            Err(CoreError::RpcTransport("transient".to_string()));
+        let err_v = gw.get_pq_state(&err_addr, false).await.unwrap();
+        assert_eq!(err_v["initialized"], false);
+        assert_eq!(err_v["xmssRootHex"], "0".repeat(64));
+        assert_eq!(err_v["slots"].as_array().unwrap().len(), 4);
+
+        // exit_code 11 (unknown method for Pool/Registry/Wallet) -> NotFound.
+        let not_supported_addr = TonAddress::new(0, [0xe3; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: 11,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        let err = gw
+            .get_pq_state(&not_supported_addr, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::NotFound);
+        assert_eq!(err.message(), "pq_state_not_supported");
+
+        // active non-UserPosition contract (-13 + active true) -> NotFound.
+        let active_addr = TonAddress::new(0, [0xe4; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -13,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        *transport.active_result.lock().unwrap() = Ok(Some(true));
+        let err = gw.get_pq_state(&active_addr, false).await.unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::NotFound);
+        assert_eq!(err.message(), "pq_state_not_supported");
+
+        // active true on transport error remains fail-closed upstream.
+        *transport.pq_result.lock().unwrap() =
+            Err(CoreError::RpcTransport("transient".to_string()));
+        let active_err_addr = TonAddress::new(0, [0xe5; 32]).to_raw_string();
+        let err = gw.get_pq_state(&active_err_addr, false).await.unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Upstream);
+        assert_eq!(err.message(), "ton_upstream_error");
+
+        // failed get_account_active -> fail-closed upstream.
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -13,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        *transport.active_result.lock().unwrap() =
+            Err(CoreError::RpcTransport("active failed".to_string()));
+        let active_fail_addr = TonAddress::new(0, [0xe6; 32]).to_raw_string();
+        let err = gw
+            .get_pq_state(&active_fail_addr, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Upstream);
     }
 
     #[tokio::test]

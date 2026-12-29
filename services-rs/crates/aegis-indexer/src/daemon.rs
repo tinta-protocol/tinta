@@ -54,11 +54,11 @@ use crate::ohlcv::{
 use crate::server::{build_router, CorsConfig, IndexerServerState, RateLimiter, MAX_URL_LENGTH};
 use crate::ton_gateway::TonReadGateway;
 use crate::state::{
-    create_default_indexer_state, create_empty_live_indexer_state, create_empty_market_telemetry,
-    derive_indexer_alerts, market_config_for_offchain, validate_indexer_state,
-    DeviceSlotTelemetry, IndexerState, MarketTelemetry, OracleProofTelemetry,
-    PositionTelemetry, PqAccountMetadata, RegistryTelemetry, SecurityGuardsTelemetry,
-    UserAccountRecord, UserPositionRecord, MAX_MARKET_COUNT,
+    compute_market_irm_aprs, create_default_indexer_state, create_empty_live_indexer_state,
+    create_empty_market_telemetry, derive_indexer_alerts, market_config_for_offchain,
+    validate_indexer_state, DeviceSlotTelemetry, IndexerState, MarketTelemetry,
+    OracleProofTelemetry, PositionTelemetry, PqAccountMetadata, RegistryTelemetry,
+    SecurityGuardsTelemetry, UserAccountRecord, UserPositionRecord, MAX_MARKET_COUNT,
 };
 
 /// Per-store checkpoint JSON cap for the indexer state (32 MiB). The core
@@ -878,6 +878,7 @@ pub struct RpcTelemetryFetcher {
     discovery: tokio::sync::Mutex<PositionDiscovery>,
     discovery_config: DiscoveryConfig,
     discovery_initialized: AtomicBool,
+    ton_network: Option<TonNetwork>,
 }
 
 impl RpcTelemetryFetcher {
@@ -948,6 +949,7 @@ impl RpcTelemetryFetcher {
             discovery: tokio::sync::Mutex::new(discovery),
             discovery_config: DiscoveryConfig::default(),
             discovery_initialized: AtomicBool::new(false),
+            ton_network: None,
         })
     }
 
@@ -974,6 +976,7 @@ impl RpcTelemetryFetcher {
             discovery: tokio::sync::Mutex::new(discovery),
             discovery_config,
             discovery_initialized: AtomicBool::new(false),
+            ton_network: None,
         })
     }
 
@@ -1061,6 +1064,11 @@ impl RpcTelemetryFetcher {
 
     pub fn with_feed_provider(mut self, provider: Arc<dyn OracleFeedProvider>) -> Self {
         self.feed_provider = Some(provider);
+        self
+    }
+
+    pub fn with_ton_network(mut self, network: TonNetwork) -> Self {
+        self.ton_network = Some(network);
         self
     }
 
@@ -1273,11 +1281,12 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
             if !updates.iter().any(|(id, _)| id == market_id) {
                 continue;
             }
-            let cap = match rpc.get_cap_state().await {
-                Ok(c) => c,
+            let cap = match rpc.get_cap_state_optional().await {
+                Ok(Some(c)) => Some(c),
+                // Missing getter / non-zero exit: leave existing caps intact.
+                Ok(None) => None,
                 // Malformed successful stack must never be silently masked
-                // as zero caps (SIM-L3); only missing getter/non-zero exit
-                // gracefully degrades inside get_cap_state.
+                // as zero caps (SIM-L3).
                 Err(e) if e.to_string().contains("malformed stack") => {
                     if *market_id >= 3 {
                         log_warn(
@@ -1290,7 +1299,17 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                     }
                     return Err(e);
                 }
-                Err(_) => aegis_core::ton::stack::CapState::default(),
+                // Transient RPC error: never fabricate CapState::default()
+                // zeros over previously stored market caps.
+                Err(e) => {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "getCapState failed for market {market_id}: {e} (leaving previous caps unchanged)"
+                        ),
+                    );
+                    None
+                }
             };
             let guards = match rpc.get_security_guards_optional().await {
                 Ok(g) => g,
@@ -1310,9 +1329,11 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 Err(_) => None,
             };
             if let Some((_, patch)) = updates.iter_mut().find(|(id, _)| id == market_id) {
-                patch.max_supply_cap = Some(cap.max_supply_cap.to_string());
-                patch.max_col_cap = Some(cap.max_col_cap.to_string());
-                patch.sunset_mode = Some(cap.sunset_mode);
+                if let Some(cap) = cap {
+                    patch.max_supply_cap = Some(cap.max_supply_cap.to_string());
+                    patch.max_col_cap = Some(cap.max_col_cap.to_string());
+                    patch.sunset_mode = Some(cap.sunset_mode);
+                }
                 if let Some(g) = guards {
                     patch.max_price_jump_bps = Some(g.max_price_jump_bps);
                     patch.anchor_col_price_wad = Some(g.anchor_col_price_wad.to_string());
@@ -1463,20 +1484,22 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                     continue;
                 }
             };
-            let (refund_l, refund_c) = match rpc.get_pending_refund(ps.owner_hash).await {
-                Ok(v) => v,
+            let refund = match rpc.get_pending_refund(ps.owner_hash).await {
+                Ok(v) => Some(v),
                 Err(err) => {
                     aegis_core::daemon::log_warn(
                         "aegis-indexer",
                         &format!(
-                            "getRefundBalances failed for {}: {} (reporting 0 refund balance)",
+                            "getRefundBalances failed for {}: {} (preserving previous refund balances)",
                             pos_addr.to_raw_string(),
                             err
                         ),
                     );
-                    (0, 0)
+                    None
                 }
             };
+            let refunds_known = refund.is_some();
+            let (refund_l, refund_c) = refund.unwrap_or((0, 0));
             if ps.pool_addr != expected_pool {
                 aegis_core::daemon::log_warn(
                     "aegis-indexer",
@@ -1502,9 +1525,55 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
             };
             // Real PQ metadata via getPqState(pos_addr); missing/uninitialized
             // getter degrades gracefully to telemetry-only metadata (AUD2-H3).
-            let pq = match rpc.get_pq_state(&pos_addr).await {
-                Ok(pq) => pq_state_to_metadata(&pq),
-                Err(_) => None,
+            // Transient errors keep `pq_state_known = false` so previously
+            // stored `pqInitialized` / account PQ metadata is preserved.
+            let (pq, pq_state_known) = match rpc.get_pq_state(&pos_addr).await {
+                Ok(pq) => {
+                    let network_ok = match self.ton_network {
+                        Some(net) => {
+                            let expected = net.network_id();
+                            let initialized = pq.xmss_height > 0 && !pq.xmss_root.is_zero();
+                            if initialized {
+                                pq.network_id == expected
+                            } else {
+                                pq.network_id == 0 || pq.network_id == expected
+                            }
+                        }
+                        None => true,
+                    };
+                    if network_ok {
+                        (pq_state_to_metadata(&pq), true)
+                    } else {
+                        aegis_core::daemon::log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "getPqState network_id mismatch for {}: got {} expected {} (preserving previous telemetry)",
+                                pos_addr.to_raw_string(),
+                                pq.network_id,
+                                self.ton_network
+                                    .map(|n| n.network_id().to_string())
+                                    .unwrap_or_else(|| "unknown".to_string())
+                            ),
+                        );
+                        (None, false)
+                    }
+                }
+                Err(err) => match self.transport.get_account_active(&pos_addr).await {
+                    // Merkle-proven absent/uninitialized account: genuinely
+                    // uninitialized rather than a transient RPC failure.
+                    Ok(Some(false)) => (None, true),
+                    _ => {
+                        aegis_core::daemon::log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "getPqState failed for {}: {} (preserving previous PQ telemetry)",
+                                pos_addr.to_raw_string(),
+                                err
+                            ),
+                        );
+                        (None, false)
+                    }
+                },
             };
             let owner = match owner_from_state {
                 Some(o) => o,
@@ -1541,6 +1610,8 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                     refund_l: refund_l.to_string(),
                     refund_c: refund_c.to_string(),
                     pq,
+                    refunds_known: Some(refunds_known),
+                    pq_state_known: Some(pq_state_known),
                 });
                 continue;
             }
@@ -1633,6 +1704,8 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 refund_l: refund_l.to_string(),
                 refund_c: refund_c.to_string(),
                 pq,
+                refunds_known: Some(refunds_known),
+                pq_state_known: Some(pq_state_known),
             });
         }
         Ok(out)
@@ -1790,7 +1863,7 @@ fn market_name_for(state: &IndexerState, market_id: u16) -> String {
 }
 
 fn pq_state_to_metadata(pq: &aegis_core::ton::stack::PqState) -> Option<PqAccountMetadata> {
-    if !(2..=16).contains(&pq.xmss_height) {
+    if pq.xmss_root.is_zero() || !(2..=16).contains(&pq.xmss_height) {
         return None;
     }
     let capacity = 1u32 << (pq.xmss_height - 2);
@@ -1995,8 +2068,14 @@ fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) 
     let is_sunset = registry_marks_sunset(state, &pool_address).unwrap_or(telemetry.is_sunset);
     let market_name = market_name_for(state, market_id);
     let pq = telemetry.pq.clone();
+    let pq_state_known = telemetry.pq_state_known.unwrap_or(true);
+    let refunds_known = telemetry.refunds_known.unwrap_or(true);
     let mut record = telemetry.into_user_position_record(&market_name);
-    record.pq_initialized = Some(pq.is_some());
+    record.pq_initialized = if pq_state_known {
+        Some(pq.is_some())
+    } else {
+        None
+    };
     record.pool_address = pool_address;
     record.is_sunset = is_sunset;
     let account = state
@@ -2011,35 +2090,58 @@ fn upsert_live_position(state: &mut IndexerState, telemetry: PositionTelemetry) 
             slots: Vec::new(),
             positions: Vec::new(),
         });
-    let mut changed = false;
-    match pq.as_ref() {
-        Some(pq) if pq_metadata_initialized(pq) => {
-            if account.xmss_height != pq.xmss_height {
-                account.xmss_height = pq.xmss_height;
-                changed = true;
-            }
-            if account.xmss_root_hex != pq.xmss_root_hex {
-                account.xmss_root_hex = pq.xmss_root_hex.clone();
-                changed = true;
-            }
-            if account.network_id != pq.network_id {
-                account.network_id = pq.network_id;
-                changed = true;
-            }
-            if account.tep911_backup_hash != pq.tep911_backup_hash {
-                account.tep911_backup_hash = pq.tep911_backup_hash.clone();
-                changed = true;
-            }
-            if account.slots != pq.slots {
-                account.slots = pq.slots.clone();
-                changed = true;
-            }
+    // Preserve previously stored telemetry when a transient RPC error left a
+    // field unknown instead of overwriting it with zeros / `pqInitialized:false`.
+    let existing_record = account
+        .positions
+        .iter()
+        .find(|p| {
+            p.market_id == market_id
+                && (p.pool_address == record.pool_address
+                    || (p.pool_address.is_empty()
+                        && p.position_address == record.position_address))
+        })
+        .cloned();
+    if let Some(existing) = existing_record {
+        if !refunds_known {
+            record.refund_l = existing.refund_l;
+            record.refund_c = existing.refund_c;
         }
-        _ => {
-            // Uninitialized/missing PQ metadata must never leave a stale
-            // networkId behind.
-            if !account_has_initialized_pq(account) && clear_account_pq(account) {
-                changed = true;
+        if !pq_state_known {
+            record.pq_initialized = existing.pq_initialized;
+        }
+    }
+    let mut changed = false;
+    if pq_state_known {
+        match pq.as_ref() {
+            Some(pq) if pq_metadata_initialized(pq) => {
+                if account.xmss_height != pq.xmss_height {
+                    account.xmss_height = pq.xmss_height;
+                    changed = true;
+                }
+                if account.xmss_root_hex != pq.xmss_root_hex {
+                    account.xmss_root_hex = pq.xmss_root_hex.clone();
+                    changed = true;
+                }
+                if account.network_id != pq.network_id {
+                    account.network_id = pq.network_id;
+                    changed = true;
+                }
+                if account.tep911_backup_hash != pq.tep911_backup_hash {
+                    account.tep911_backup_hash = pq.tep911_backup_hash.clone();
+                    changed = true;
+                }
+                if account.slots != pq.slots {
+                    account.slots = pq.slots.clone();
+                    changed = true;
+                }
+            }
+            _ => {
+                // Uninitialized/missing PQ metadata must never leave a stale
+                // networkId behind.
+                if !account_has_initialized_pq(account) && clear_account_pq(account) {
+                    changed = true;
+                }
             }
         }
     }
@@ -2723,12 +2825,16 @@ impl IndexerDaemon {
             if let Ok(owner_addr) = TonAddress::parse_basechain(&telemetry.owner) {
                 let key = owner_addr.to_raw_string();
                 live_owners.insert(key.clone());
-                if telemetry
-                    .pq
-                    .as_ref()
-                    .map(pq_metadata_initialized)
-                    .unwrap_or(false)
+                let pq_known = telemetry.pq_state_known.unwrap_or(true);
+                if !pq_known
+                    || telemetry
+                        .pq
+                        .as_ref()
+                        .map(pq_metadata_initialized)
+                        .unwrap_or(false)
                 {
+                    // Treat unknown PQ state as live evidence so a transient
+                    // getPqState error never clears persisted account metadata.
                     live_pq_owners.insert(key);
                 }
             }
@@ -2778,6 +2884,58 @@ impl IndexerDaemon {
                 build_oracle_proof_telemetry(path, &fallback_epoch, &market_ids)?;
             *self.oracle_proofs.write().unwrap_or_else(|e| e.into_inner()) = proofs;
             feed_prices_usd = Some(prices);
+        }
+        // F4: enrich every market with optional live telemetry fields for
+        // `/api/v1/markets` (serde skip_serializing_if keeps legacy checkpoint
+        // and JSON shapes unchanged when fields are absent).
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let before_enrichment = state.markets.clone();
+            let network_id = self.config.ton_network.network_id();
+            for market in &mut state.markets {
+                market.network_id = Some(network_id);
+                market.oracle_price_usd = None;
+                market.pair_price = None;
+                market.guarded_tvl_cap_usd = None;
+                let (supply_apr_pct, borrow_apr_pct) =
+                    compute_market_irm_aprs(market.market_id, market.utilization_pct);
+                market.supply_apr_pct = supply_apr_pct.is_finite().then_some(supply_apr_pct);
+                market.borrow_apr_pct = borrow_apr_pct.is_finite().then_some(borrow_apr_pct);
+                if let Some(cfg) = market_config_for_offchain(market.market_id) {
+                    market.col_decimals = u8::try_from(cfg.col_decimals).ok();
+                    market.loan_decimals = u8::try_from(cfg.loan_decimals).ok();
+                    if let Some(prices) = feed_prices_usd.as_ref() {
+                        let col_price = prices
+                            .get(&cfg.col_feed_id)
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                        let loan_price = prices
+                            .get(&cfg.loan_feed_id)
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                        if let (Some(col_price), Some(loan_price)) = (col_price, loan_price) {
+                            market.oracle_price_usd = Some(col_price);
+                            let pair = col_price / loan_price;
+                            market.pair_price = pair.is_finite().then_some(pair);
+                            let cap_usd = market
+                                .max_supply_cap
+                                .trim()
+                                .parse::<u128>()
+                                .ok()
+                                .filter(|cap| *cap > 0)
+                                .map(|cap| {
+                                    (cap as f64 / 10f64.powi(cfg.loan_decimals as i32))
+                                        * loan_price
+                                })
+                                .filter(|v| v.is_finite() && *v >= 0.0);
+                            market.guarded_tvl_cap_usd = cap_usd;
+                        }
+                    }
+                }
+            }
+            if state.markets != before_enrichment {
+                dirty = true;
+            }
         }
         // Record genuine poll snapshots only on live fetcher ticks and only
         // with real oracle feed prices loaded from the configured bundle.
@@ -2988,7 +3146,8 @@ pub fn build_daemon_from_env(
         }
         fetcher = fetcher
             .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
-            .with_discovery_config(config.discovery_config.clone())?;
+            .with_discovery_config(config.discovery_config.clone())?
+            .with_ton_network(config.ton_network);
         if let Some(path) = &config.oracle_bundle_path {
             fetcher =
                 fetcher.with_feed_provider(Arc::new(FileFeedProvider::new(path.clone())));
@@ -3843,7 +4002,11 @@ mod tests {
         pool_stacks: HashMap<String, Vec<StackValue>>,
         positions: HashMap<String, Vec<StackValue>>,
         pq_stacks: HashMap<String, Vec<StackValue>>,
+        refunds: HashMap<String, (u128, u128)>,
         fail_positions_once: Mutex<std::collections::HashSet<String>>,
+        fail_pq_once: Mutex<std::collections::HashSet<String>>,
+        fail_refunds_once: Mutex<std::collections::HashSet<String>>,
+        fail_caps_once: Mutex<std::collections::HashSet<String>>,
         transactions: HashMap<String, Vec<TonTransaction>>,
         caps: HashMap<u16, (u128, u128, bool)>,
         balances: HashMap<String, u128>,
@@ -3862,7 +4025,11 @@ mod tests {
                 pool_stacks: HashMap::new(),
                 positions: HashMap::new(),
                 pq_stacks: HashMap::new(),
+                refunds: HashMap::new(),
                 fail_positions_once: Mutex::new(std::collections::HashSet::new()),
+                fail_pq_once: Mutex::new(std::collections::HashSet::new()),
+                fail_refunds_once: Mutex::new(std::collections::HashSet::new()),
+                fail_caps_once: Mutex::new(std::collections::HashSet::new()),
                 transactions: HashMap::new(),
                 caps: HashMap::new(),
                 balances: HashMap::new(),
@@ -3950,6 +4117,11 @@ mod tests {
                     })
                 }
                 "getPqState" => {
+                    if self.fail_pq_once.lock().unwrap().remove(&key) {
+                        return Err(CoreError::RpcTransport(format!(
+                            "transient getPqState RPC failure for {key}"
+                        )));
+                    }
                     let stack = self
                         .pq_stacks
                         .get(&key)
@@ -3961,7 +4133,26 @@ mod tests {
                         gas_used: None,
                     })
                 }
+                "getRefundBalances" => {
+                    if self.fail_refunds_once.lock().unwrap().remove(&key) {
+                        return Err(CoreError::RpcTransport(format!(
+                            "transient getRefundBalances RPC failure for {key}"
+                        )));
+                    }
+                    let (refund_l, refund_c) =
+                        self.refunds.get(&key).copied().unwrap_or((0, 0));
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: vec![StackValue::int(refund_l), StackValue::int(refund_c)],
+                        gas_used: None,
+                    })
+                }
                 "getCapState" => {
+                    if self.fail_caps_once.lock().unwrap().remove(&key) {
+                        return Err(CoreError::RpcTransport(format!(
+                            "transient getCapState RPC failure for {key}"
+                        )));
+                    }
                     let market_id = *self
                         .pools
                         .get(&key)
@@ -4370,6 +4561,8 @@ mod tests {
             refund_l: "1500".to_string(),
             refund_c: "2500".to_string(),
             pq: None,
+            refunds_known: None,
+            pq_state_known: None,
         };
         upsert_live_position(&mut state, base.clone());
         let mut v2 = base.clone();
@@ -4659,6 +4852,232 @@ mod tests {
         let kept = &after.accounts[&owner_raw].positions[0];
         assert_eq!(kept, &saved);
         assert_eq!(kept.col_amount, before.accounts[&owner_raw].positions[0].col_amount);
+    }
+
+    #[tokio::test]
+    async fn f4_market_telemetry_emits_optional_enrichment_fields() {
+        let dir = tempdir().unwrap();
+        let feeds_path = dir.path().join("oracle-bundle.json");
+        std::fs::write(
+            &feeds_path,
+            serde_json::json!({
+                "epochId": 1042,
+                "leaves": [
+                    {"feed_id": 0, "price_wad": "5000000000000000000", "sigma_wad": "10000000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 1, "price_wad": "1000000000000000000", "sigma_wad": "1000000000000000", "sample_ts": 1_700_000_000u64},
+                    {"feed_id": 2, "price_wad": "5400000000000000000", "sigma_wad": "20000000000000000", "sample_ts": 1_700_000_001u64}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = base_config(dir.path());
+        config.oracle_bundle_path = Some(feeds_path);
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].max_supply_cap = "1000000000000".to_string(); // 1,000,000 USDT (6 decimals)
+        state.markets[0].utilization_pct = 50.0;
+        CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .save(&state)
+            .unwrap();
+        let daemon = IndexerDaemon::new(config, None, None).unwrap();
+        daemon.run_tick(1_700_000_010).await.unwrap();
+        let snapshot = daemon.state_snapshot();
+        let m0 = serde_json::to_value(&snapshot.markets[0]).unwrap();
+        for key in [
+            "oraclePriceUsd",
+            "pairPrice",
+            "supplyAprPct",
+            "borrowAprPct",
+            "guardedTvlCapUsd",
+            "networkId",
+            "colDecimals",
+            "loanDecimals",
+        ] {
+            assert!(m0.get(key).is_some(), "missing {key} in {m0}");
+        }
+        assert_eq!(m0["networkId"], -239);
+        assert_eq!(m0["colDecimals"], 9);
+        assert_eq!(m0["loanDecimals"], 6);
+        assert!((m0["oraclePriceUsd"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((m0["pairPrice"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((m0["guardedTvlCapUsd"].as_f64().unwrap() - 1_000_000.0).abs() < 1e-6);
+        let (exp_supply, exp_borrow) = compute_market_irm_aprs(0, 50.0);
+        assert!((m0["supplyAprPct"].as_f64().unwrap() - exp_supply).abs() < 1e-9);
+        assert!((m0["borrowAprPct"].as_f64().unwrap() - exp_borrow).abs() < 1e-9);
+        let m3_json = serde_json::to_value(create_empty_market_telemetry(3)).unwrap();
+        assert!(m3_json.get("colDecimals").is_none());
+    }
+
+    #[tokio::test]
+    async fn f4_market_telemetry_clears_stale_prices_when_feed_becomes_unavailable() {
+        let dir = tempdir().unwrap();
+        let feeds_path = dir.path().join("oracle-bundle.json");
+        let write_bundle = |leaves: serde_json::Value| {
+            std::fs::write(
+                &feeds_path,
+                serde_json::json!({
+                    "epochId": 1042,
+                    "leaves": leaves
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let leaves_with_feed0 = |feed0_price: &str| {
+            serde_json::json!([
+                {"feed_id": 0, "price_wad": feed0_price, "sigma_wad": "10000000000000000", "sample_ts": 1_700_000_000u64},
+                {"feed_id": 1, "price_wad": "1000000000000000000", "sigma_wad": "1000000000000000", "sample_ts": 1_700_000_000u64},
+                {"feed_id": 2, "price_wad": "5400000000000000000", "sigma_wad": "20000000000000000", "sample_ts": 1_700_000_001u64}
+            ])
+        };
+        write_bundle(leaves_with_feed0("5000000000000000000"));
+        let mut config = base_config(dir.path());
+        config.oracle_bundle_path = Some(feeds_path.clone());
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].max_supply_cap = "1000000000000".to_string();
+        CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .save(&state)
+            .unwrap();
+        let daemon = IndexerDaemon::new(config, None, None).unwrap();
+
+        daemon.run_tick(1_700_000_010).await.unwrap();
+        let enriched = daemon.state_snapshot();
+        assert!((enriched.markets[0].oracle_price_usd.unwrap() - 5.0).abs() < 1e-9);
+        assert!((enriched.markets[0].pair_price.unwrap() - 5.0).abs() < 1e-9);
+        assert!(enriched.markets[0].guarded_tvl_cap_usd.is_some());
+
+        // Non-positive oracle feed on a later tick clears all derived prices.
+        write_bundle(leaves_with_feed0("0"));
+        daemon.run_tick(1_700_000_020).await.unwrap();
+        let cleared = daemon.state_snapshot();
+        assert_eq!(cleared.markets[0].oracle_price_usd, None);
+        assert_eq!(cleared.markets[0].pair_price, None);
+        assert_eq!(cleared.markets[0].guarded_tvl_cap_usd, None);
+
+        // Re-populate, then drop the feed from the bundle entirely.
+        write_bundle(leaves_with_feed0("5000000000000000000"));
+        daemon.run_tick(1_700_000_030).await.unwrap();
+        let repopulated = daemon.state_snapshot();
+        assert!(repopulated.markets[0].oracle_price_usd.is_some());
+        assert!(repopulated.markets[0].pair_price.is_some());
+        assert!(repopulated.markets[0].guarded_tvl_cap_usd.is_some());
+        write_bundle(serde_json::json!([
+            {"feed_id": 1, "price_wad": "1000000000000000000", "sigma_wad": "1000000000000000", "sample_ts": 1_700_000_040u64},
+            {"feed_id": 2, "price_wad": "5400000000000000000", "sigma_wad": "20000000000000000", "sample_ts": 1_700_000_040u64}
+        ]));
+        daemon.run_tick(1_700_000_040).await.unwrap();
+        let dropped = daemon.state_snapshot();
+        assert_eq!(dropped.markets[0].oracle_price_usd, None);
+        assert_eq!(dropped.markets[0].pair_price, None);
+        assert_eq!(dropped.markets[0].guarded_tvl_cap_usd, None);
+    }
+
+    #[tokio::test]
+    async fn f7_transient_pq_refund_and_cap_rpc_errors_preserve_stored_telemetry() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let owner_hash = [0x31u8; 32];
+        let owner_raw = TonAddress::new(0, owner_hash).to_raw_string();
+        let pos = TonAddress::new(0, [0x21u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.transactions.insert(
+            pools[0].to_raw_string(),
+            vec![idx_discovery_tx(pools[0], pos, owner_hash, 100)],
+        );
+        transport.positions.insert(
+            pos.to_raw_string(),
+            idx_position_stack(
+                &pools[0],
+                owner_hash,
+                250_000_000,
+                1_000_000_000_000,
+                900_000_000,
+                5_000_000,
+                1_000_000,
+            ),
+        );
+        transport.pq_stacks.insert(
+            pos.to_raw_string(),
+            idx_pq_stack([0xaa; 32], [0xbb; 32], 12, [7, 0, 0, 0]),
+        );
+        transport
+            .refunds
+            .insert(pools[0].to_raw_string(), (1_500, 2_500));
+        transport.caps.insert(0, (123_000, 456_000, true));
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport.clone(), pools)
+            .unwrap()
+            .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let daemon = IndexerDaemon::new(config, Some(Arc::new(fetcher)), None).unwrap();
+        daemon.run_tick(now).await.unwrap();
+        {
+            let state = daemon.state_snapshot();
+            assert_eq!(state.markets[0].max_supply_cap, "123000");
+            assert_eq!(state.markets[0].max_col_cap, "456000");
+            assert!(state.markets[0].sunset_mode);
+            let account = &state.accounts[&owner_raw];
+            assert_eq!(account.xmss_height, 12);
+            assert_eq!(account.xmss_root_hex, "aa".repeat(32));
+            assert_eq!(account.network_id, Some(-239));
+            let p = &account.positions[0];
+            assert_eq!(p.pq_initialized, Some(true));
+            assert_eq!(p.refund_l, "1500");
+            assert_eq!(p.refund_c, "2500");
+        }
+
+        // Transient getPqState / getRefundBalances / getCapState failures.
+        transport.fail_pq_once.lock().unwrap().insert(pos.to_raw_string());
+        transport
+            .fail_refunds_once
+            .lock()
+            .unwrap()
+            .insert(pools[0].to_raw_string());
+        transport
+            .fail_caps_once
+            .lock()
+            .unwrap()
+            .insert(pools[0].to_raw_string());
+        daemon.run_tick(now + 1).await.unwrap();
+        let after = daemon.state_snapshot();
+        assert_eq!(after.markets[0].max_supply_cap, "123000");
+        assert_eq!(after.markets[0].max_col_cap, "456000");
+        assert!(after.markets[0].sunset_mode);
+        let account = &after.accounts[&owner_raw];
+        assert_eq!(account.xmss_height, 12);
+        assert_eq!(account.xmss_root_hex, "aa".repeat(32));
+        assert_eq!(account.network_id, Some(-239));
+        let p = &account.positions[0];
+        assert_eq!(p.pq_initialized, Some(true));
+        assert_eq!(p.refund_l, "1500");
+        assert_eq!(p.refund_c, "2500");
+    }
+
+    #[test]
+    fn f7_pq_state_to_metadata_rejects_all_zero_root() {
+        use aegis_core::ton::stack::{PqState, SlotStateView};
+        let valid = PqState {
+            xmss_root: U256::from_be_bytes([0xaa; 32]),
+            pk_seed: U256::ZERO,
+            xmss_height: 12,
+            network_id: -239,
+            tep911_backup_hash: U256::ZERO,
+            slots: [SlotStateView {
+                next_leaf: 0,
+                bitmap: 0,
+            }; 4],
+        };
+        assert!(pq_state_to_metadata(&valid).is_some());
+        let zero_root = PqState {
+            xmss_root: U256::ZERO,
+            ..valid
+        };
+        assert!(pq_state_to_metadata(&zero_root).is_none());
     }
 
     #[test]
@@ -5475,6 +5894,8 @@ mod tests {
             refund_l: "0".to_string(),
             refund_c: "0".to_string(),
             pq,
+            refunds_known: None,
+            pq_state_known: None,
         }
     }
 
