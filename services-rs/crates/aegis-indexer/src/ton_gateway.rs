@@ -952,7 +952,7 @@ impl TonReadGateway {
                     );
                     return Err(GatewayError::not_found("pq_state_not_supported"));
                 }
-                if res.exit_code == -13 {
+                if res.exit_code == -13 || res.exit_code == -256 {
                     log_warn(
                         "aegis-indexer",
                         &format!(
@@ -962,7 +962,9 @@ impl TonReadGateway {
                     );
                     return match transport.get_account_active(&addr).await {
                         Ok(Some(false)) => Ok(uninitialized_pq_state_json(network)),
-                        Ok(Some(true)) => Err(GatewayError::not_found("pq_state_not_supported")),
+                        Ok(Some(true)) if res.exit_code == -13 => {
+                            Err(GatewayError::not_found("pq_state_not_supported"))
+                        }
                         _ => Err(GatewayError::upstream("ton_upstream_error")),
                     };
                 }
@@ -2659,6 +2661,86 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), GatewayErrorKind::Upstream);
+    }
+
+    #[tokio::test]
+    async fn pq_state_exit_minus_256_account_activity_semantics() {
+        let transport = Arc::new(MockTransport::new());
+        let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+        let gw = TonReadGateway::new(transport.clone(), TonNetwork::Mainnet, state);
+
+        // exit_code -256 + Merkle-proven absent account -> 200 initialized:false schema.
+        let absent_addr = TonAddress::new(0, [0xf1; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -256,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        *transport.active_result.lock().unwrap() = Ok(Some(false));
+        let v = gw.get_pq_state(&absent_addr, false).await.unwrap();
+        assert_eq!(v["initialized"], false);
+        assert_eq!(v["xmssRootHex"], "0".repeat(64));
+        assert_eq!(v["xmssHeight"], 0);
+        assert_eq!(v["networkId"], 0);
+        let slots = v["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 4);
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot["slot"], i);
+            assert_eq!(slot["nextLeaf"], 0);
+            assert_eq!(slot["bitmap"], "0x0000000000000000");
+        }
+        assert_eq!(v["source"], "indexer");
+        assert_eq!(v["network"], "mainnet");
+
+        // exit_code -256 + active true -> fail-closed 502 upstream, not treated
+        // as uninitialized and not cached.
+        let active_addr = TonAddress::new(0, [0xf2; 32]).to_raw_string();
+        *transport.active_result.lock().unwrap() = Ok(Some(true));
+        let err = gw.get_pq_state(&active_addr, false).await.unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Upstream);
+        assert_eq!(err.message(), "ton_upstream_error");
+        let active_calls_after_err = transport.active_calls.load(Ordering::SeqCst);
+        let pq_calls_after_err = transport.pq_calls.load(Ordering::SeqCst);
+        *transport.active_result.lock().unwrap() = Ok(Some(false));
+        let v = gw.get_pq_state(&active_addr, false).await.unwrap();
+        assert_eq!(v["initialized"], false);
+        assert_eq!(
+            transport.active_calls.load(Ordering::SeqCst),
+            active_calls_after_err + 1,
+            "fail-closed -256 active-true result must not be cached"
+        );
+        assert_eq!(
+            transport.pq_calls.load(Ordering::SeqCst),
+            pq_calls_after_err + 1,
+            "fail-closed -256 active-true result must not be cached"
+        );
+
+        // exit_code -256 + active None -> fail-closed 502 upstream, not cached.
+        let unknown_addr = TonAddress::new(0, [0xf3; 32]).to_raw_string();
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: -256,
+            stack: Vec::new(),
+            gas_used: None,
+        });
+        *transport.active_result.lock().unwrap() = Ok(None);
+        let err = gw.get_pq_state(&unknown_addr, false).await.unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Upstream);
+        assert_eq!(err.message(), "ton_upstream_error");
+        let active_calls_after_none = transport.active_calls.load(Ordering::SeqCst);
+        let pq_calls_after_none = transport.pq_calls.load(Ordering::SeqCst);
+        *transport.active_result.lock().unwrap() = Ok(Some(false));
+        let v = gw.get_pq_state(&unknown_addr, false).await.unwrap();
+        assert_eq!(v["initialized"], false);
+        assert_eq!(
+            transport.active_calls.load(Ordering::SeqCst),
+            active_calls_after_none + 1,
+            "fail-closed -256 active-None result must not be cached"
+        );
+        assert_eq!(
+            transport.pq_calls.load(Ordering::SeqCst),
+            pq_calls_after_none + 1,
+            "fail-closed -256 active-None result must not be cached"
+        );
     }
 
     #[tokio::test]
