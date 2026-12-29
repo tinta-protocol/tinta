@@ -12,6 +12,8 @@ Operational runbooks for deploying, operating, and maintaining Tinta Protocol.
 | [`ADNL_HILL_CLIMB_LEDGER.md`](./ADNL_HILL_CLIMB_LEDGER.md) | Append-only Wave 6A direct ADNL LiteClient optimization ledger: frozen benchmark harness, golden/adversarial guardrails, 12 experiments (9 KEEP / 3 REVERT), post-audit canonical inline-body BOC fix, and final ~−44.6% `total_us` result. |
 | [`INDEXER_HILL_CLIMB_LEDGER.md`](./INDEXER_HILL_CLIMB_LEDGER.md) | Append-only Wave 4A `aegis-indexer` / `aegis-ohlcv` hot-path optimization ledger: frozen benchmark harness, golden digests/counters, 10 experiments (9 KEEP / 1 REVERT), and final −32.3% `total_us` / −70.2% Stage A HTTP result. |
 | [`CORE_HOTPATH_HILL_CLIMB_LEDGER.md`](./CORE_HOTPATH_HILL_CLIMB_LEDGER.md) | Append-only Campaign #2 `aegis-core` hot-path optimization ledger: frozen benchmark harness, golden digests/counters, 8 experiments (6 KEEP / 2 REVERT), and final −46.1% `total_us` / −96.1% stack JSON / −92.2% BOC slice result. |
+| [`DECODER_HILL_CLIMB_LEDGER.md`](./DECODER_HILL_CLIMB_LEDGER.md) | Append-only Campaign #3 `aegis-ohlcv` decoder hot-path optimization ledger: frozen benchmark harness, golden digests/counters, 5 experiments (4 KEEP / 1 REVERT), and final −71.54% `total_us` / −76.15% V1 / −72.58% V2 result. |
+| [`OVERNIGHT_REPORT_2026-12-29.md`](./OVERNIGHT_REPORT_2026-12-29.md) | Autonomous overnight report for 2026-12-29: 14 local commits on `main`, final verified test inventory (**1,602 passing**, **805 services-rs**, **+12 ignored**), closed security/parity/hardening waves, three hill-climbing campaigns, morning human-review backlog, and protected-zone integrity statement. |
 
 ## Deployment / Caddy / VPS
 
