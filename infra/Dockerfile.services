@@ -21,7 +21,7 @@ COPY services/src ./src
 # sync-wasm.mjs (prebuild) verifies the pinned WASM SHA-256 in isolated builds.
 COPY services/scripts ./scripts
 
-RUN npm run build && npm prune --omit=dev
+RUN AEGIS_RELEASE_CHECK=1 npm run build && npm prune --omit=dev
 
 # ------------------------------------------------------------
 # Stage 2: minimal non-root runtime (no build tools, no npm, no secrets)

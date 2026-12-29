@@ -40,6 +40,38 @@ const EXPECTED_WASM_SHA256 =
   'e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97';
 const EXPECTED_WASM_BYTES = 106_592;
 
+// Pinned release artifact digests for the zero-dependency JS loader and its
+// TypeScript declarations. Both canonical sources (`wasm-rs/js/`) and synced
+// TMA targets must match byte-for-byte; any intentional update must update
+// these constants and the CI parity step together.
+const EXPECTED_LOADER_SHA256 =
+  '42d6fd050b38233be1799d27440fdb29856554eace7c4517d7e003cd1beebe08';
+const EXPECTED_LOADER_BYTES = 21_684;
+const EXPECTED_TYPES_SHA256 =
+  'e7e7f1b3c00065913948c12de14150e3d36f3e1f4a53e9c0923cc7f75c0c6b44';
+const EXPECTED_TYPES_BYTES = 3_293;
+
+function assertPinnedArtifact(
+  buf,
+  { label, target, marker, expectedBytes, expectedSha256 }
+) {
+  if (buf.length !== expectedBytes) {
+    throw new Error(
+      `${label} byte size mismatch for ${target}: got ${buf.length}, expected ${expectedBytes}`
+    );
+  }
+  const digest = createHash('sha256').update(buf).digest('hex');
+  if (digest !== expectedSha256) {
+    throw new Error(
+      `${label} SHA-256 mismatch for ${target}: got ${digest}, expected ${expectedSha256}`
+    );
+  }
+  const text = buf.toString('utf8');
+  if (!text.includes(marker)) {
+    throw new Error(`${label} is missing ${marker}: ${target}`);
+  }
+}
+
 const artifacts = [
   {
     label: 'wasm',
@@ -70,10 +102,13 @@ const artifacts = [
     source: path.join(repoRoot, 'wasm-rs/js/aegisWasm.mjs'),
     target: path.join(servicesRoot, 'src/tma/src/wasm/aegisWasm.mjs'),
     validate(buf) {
-      const text = buf.toString('utf8');
-      if (!text.includes('export async function loadAegisWasm')) {
-        throw new Error(`aegisWasm.mjs is missing loadAegisWasm export: ${this.target}`);
-      }
+      assertPinnedArtifact(buf, {
+        label: 'aegisWasm.mjs',
+        target: this.target,
+        marker: 'export async function loadAegisWasm',
+        expectedBytes: EXPECTED_LOADER_BYTES,
+        expectedSha256: EXPECTED_LOADER_SHA256,
+      });
     },
   },
   {
@@ -81,10 +116,13 @@ const artifacts = [
     source: path.join(repoRoot, 'wasm-rs/js/aegisWasm.d.ts'),
     target: path.join(servicesRoot, 'src/tma/src/wasm/aegisWasm.d.ts'),
     validate(buf) {
-      const text = buf.toString('utf8');
-      if (!text.includes('export function loadAegisWasm')) {
-        throw new Error(`aegisWasm.d.ts is missing loadAegisWasm declaration: ${this.target}`);
-      }
+      assertPinnedArtifact(buf, {
+        label: 'aegisWasm.d.ts',
+        target: this.target,
+        marker: 'export function loadAegisWasm',
+        expectedBytes: EXPECTED_TYPES_BYTES,
+        expectedSha256: EXPECTED_TYPES_SHA256,
+      });
     },
   },
 ];
@@ -120,6 +158,19 @@ for (const artifact of artifacts) {
     artifact.validate.call(artifact, targetBytes);
     kept++;
     console.log(`[sync-wasm] source unavailable, keeping verified local copy ${path.relative(repoRoot, artifact.target)} (${targetBytes.length} bytes)`);
+  }
+  // Fail closed: always validate the final synced target against the pinned
+  // digest/size (even after a copy) and confirm byte parity with the
+  // canonical source whenever that source is present.
+  const syncedBytes = readFileSync(artifact.target);
+  artifact.validate.call(artifact, syncedBytes);
+  if (hasSource) {
+    const sourceBytes = readFileSync(artifact.source);
+    if (!syncedBytes.equals(sourceBytes)) {
+      throw new Error(
+        `[sync-wasm] source/target parity drift for ${artifact.label}: ${path.relative(repoRoot, artifact.source)} != ${path.relative(repoRoot, artifact.target)}`
+      );
+    }
   }
 }
 

@@ -140,6 +140,32 @@ jobs:
           echo "built=$built_hash checked_in=$checked_in_hash expected=$EXPECTED_SHA256"
           test "$built_hash" = "$checked_in_hash"
           test "$checked_in_hash" = "$EXPECTED_SHA256"
+      - name: Verify WASM loader and types SHA-256 / byte parity
+        run: |
+          EXPECTED_LOADER_SHA256="42d6fd050b38233be1799d27440fdb29856554eace7c4517d7e003cd1beebe08"
+          EXPECTED_LOADER_BYTES="21684"
+          EXPECTED_TYPES_SHA256="e7e7f1b3c00065913948c12de14150e3d36f3e1f4a53e9c0923cc7f75c0c6b44"
+          EXPECTED_TYPES_BYTES="3293"
+          for spec in \
+            "wasm-rs/js/aegisWasm.mjs:services/src/tma/src/wasm/aegisWasm.mjs:$EXPECTED_LOADER_SHA256:$EXPECTED_LOADER_BYTES" \
+            "wasm-rs/js/aegisWasm.d.ts:services/src/tma/src/wasm/aegisWasm.d.ts:$EXPECTED_TYPES_SHA256:$EXPECTED_TYPES_BYTES"; do
+            src="${spec%%:*}"
+            rest="${spec#*:}"
+            dst="${rest%%:*}"
+            rest="${rest#*:}"
+            expected_hash="${rest%%:*}"
+            expected_bytes="${rest#*:}"
+            src_hash=$(shasum -a 256 "$src" | awk '{print $1}')
+            dst_hash=$(shasum -a 256 "$dst" | awk '{print $1}')
+            src_bytes=$(wc -c < "$src" | tr -d ' ')
+            dst_bytes=$(wc -c < "$dst" | tr -d ' ')
+            echo "$src bytes=$src_bytes hash=$src_hash | $dst bytes=$dst_bytes hash=$dst_hash | expected_bytes=$expected_bytes expected_hash=$expected_hash"
+            test "$src_hash" = "$expected_hash"
+            test "$dst_hash" = "$expected_hash"
+            test "$src_bytes" = "$expected_bytes"
+            test "$dst_bytes" = "$expected_bytes"
+            cmp "$src" "$dst"
+          done
 
   services-rs:
     name: services-rs (Pure Rust backend services)

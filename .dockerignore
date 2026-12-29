@@ -1,0 +1,31 @@
+# Keep the Docker build context free of VCS metadata, secrets, caches,
+# prebuilt output, and documentation. Required COPY inputs are preserved:
+#   - infra/Dockerfile.services: services/{package.json,package-lock.json,
+#     tsconfig.json,tsconfig.build.json,src,scripts}
+#   - infra/Dockerfile.rust-services: crypto-rs/ and services-rs/
+
+# VCS metadata & local env / secrets
+.git
+**/.git
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+infra/.env
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.seed.json
+**/*.seed.json
+
+# Build artifacts, caches & OS noise
+**/node_modules
+**/target
+**/.DS_Store
+formal/.lake
+
+# Documentation & prebuilt output not needed by Docker builds
+docs/
+services/dist
