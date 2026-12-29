@@ -124,6 +124,15 @@ fn sat_i128(v: u128) -> i128 {
     }
 }
 
+/// Pool-aware canonical dedup key helper (see [`PolicyEngine::key_for`]).
+pub fn key_for(
+    market_id: u32,
+    pool_address: Option<TonAddress>,
+    owner: &str,
+) -> CoreResult<String> {
+    PolicyEngine::key_for(market_id, pool_address, owner)
+}
+
 impl PolicyEngine {
     pub fn new(cfg: PolicyConfig) -> CoreResult<Self> {
         if cfg.in_flight_ttl_sec == 0 {
@@ -156,9 +165,19 @@ impl PolicyEngine {
         &self.cfg
     }
 
-    fn key(market_id: u32, owner: &str) -> CoreResult<String> {
+    pub fn key_for(
+        market_id: u32,
+        pool_address: Option<TonAddress>,
+        owner: &str,
+    ) -> CoreResult<String> {
         let canonical = canonicalize_basechain(owner)?;
-        Ok(format!("{market_id}:{canonical}"))
+        match pool_address {
+            Some(pool) => Ok(format!(
+                "{market_id}:{}:{canonical}",
+                pool.to_raw_string()
+            )),
+            None => Ok(format!("{market_id}:{canonical}")),
+        }
     }
 
     fn prune(&mut self, now: u64) {
@@ -217,7 +236,11 @@ impl PolicyEngine {
         } else {
             -sat_i128(candidate.gas_cost_usd_wad - candidate.expected_profit_usd_wad)
         };
-        let key = match Self::key(candidate.market_id, &candidate.owner) {
+        let key = match Self::key_for(
+            candidate.market_id,
+            candidate.pool_address,
+            &candidate.owner,
+        ) {
             Ok(k) => k,
             Err(_) => {
                 return PolicyDecision {
@@ -289,7 +312,12 @@ impl PolicyEngine {
 
         let allow = reasons.is_empty();
         if allow && reserve {
-            let _ = self.record_broadcast(candidate.market_id, &candidate.owner, now);
+            let _ = self.record_broadcast_for_pool(
+                candidate.market_id,
+                candidate.pool_address,
+                &candidate.owner,
+                now,
+            );
         }
         PolicyDecision {
             allow,
@@ -302,13 +330,14 @@ impl PolicyEngine {
     /// Does not record cooldown/rate-limit slots yet; call `record_broadcast`
     /// once submission is confirmed, or `release_reservation` only on a
     /// definitive pre-broadcast failure.
-    pub fn reserve_broadcast(
+    pub fn reserve_broadcast_for_pool(
         &mut self,
         market_id: u32,
+        pool_address: Option<TonAddress>,
         owner: &str,
         now_ts: u64,
     ) -> CoreResult<()> {
-        let key = Self::key(market_id, owner)?;
+        let key = Self::key_for(market_id, pool_address, owner)?;
         self.prune(now_ts);
         let expires = now_ts.saturating_add(self.cfg.in_flight_ttl_sec);
         self.in_flight_keys.insert(key, expires);
@@ -316,16 +345,40 @@ impl PolicyEngine {
         Ok(())
     }
 
+    pub fn reserve_broadcast(
+        &mut self,
+        market_id: u32,
+        owner: &str,
+        now_ts: u64,
+    ) -> CoreResult<()> {
+        self.reserve_broadcast_for_pool(market_id, None, owner, now_ts)
+    }
+
     /// Releases a write-ahead in-flight reservation after a definitive
     /// pre-broadcast rejection (nothing was signed/sent).
-    pub fn release_reservation(&mut self, market_id: u32, owner: &str) -> CoreResult<()> {
-        let key = Self::key(market_id, owner)?;
+    pub fn release_reservation_for_pool(
+        &mut self,
+        market_id: u32,
+        pool_address: Option<TonAddress>,
+        owner: &str,
+    ) -> CoreResult<()> {
+        let key = Self::key_for(market_id, pool_address, owner)?;
         self.in_flight_keys.remove(&key);
         Ok(())
     }
 
-    pub fn record_broadcast(&mut self, market_id: u32, owner: &str, now_ts: u64) -> CoreResult<()> {
-        let key = Self::key(market_id, owner)?;
+    pub fn release_reservation(&mut self, market_id: u32, owner: &str) -> CoreResult<()> {
+        self.release_reservation_for_pool(market_id, None, owner)
+    }
+
+    pub fn record_broadcast_for_pool(
+        &mut self,
+        market_id: u32,
+        pool_address: Option<TonAddress>,
+        owner: &str,
+        now_ts: u64,
+    ) -> CoreResult<()> {
+        let key = Self::key_for(market_id, pool_address, owner)?;
         self.prune(now_ts);
         let expires = now_ts.saturating_add(self.cfg.in_flight_ttl_sec);
         self.in_flight_keys.insert(key.clone(), expires);
@@ -335,10 +388,23 @@ impl PolicyEngine {
         Ok(())
     }
 
-    pub fn mark_settled(&mut self, market_id: u32, owner: &str) -> CoreResult<()> {
-        let key = Self::key(market_id, owner)?;
+    pub fn record_broadcast(&mut self, market_id: u32, owner: &str, now_ts: u64) -> CoreResult<()> {
+        self.record_broadcast_for_pool(market_id, None, owner, now_ts)
+    }
+
+    pub fn mark_settled_for_pool(
+        &mut self,
+        market_id: u32,
+        pool_address: Option<TonAddress>,
+        owner: &str,
+    ) -> CoreResult<()> {
+        let key = Self::key_for(market_id, pool_address, owner)?;
         self.in_flight_keys.remove(&key);
         Ok(())
+    }
+
+    pub fn mark_settled(&mut self, market_id: u32, owner: &str) -> CoreResult<()> {
+        self.mark_settled_for_pool(market_id, None, owner)
     }
 
     pub fn export_state(&self) -> PolicyEngineSnapshot {
@@ -666,6 +732,70 @@ mod tests {
         let d = engine.evaluate(&normal_zero_seize, false);
         assert!(!d.allow);
         assert!(d.reasons.contains(&"ERR_ZERO_SEIZE_VALUE".to_string()));
+    }
+
+    #[test]
+    fn pool_aware_keys_isolate_v1_sunset_and_v2_active_pools() {
+        let v1 = TonAddress::new(0, [0x11u8; 32]);
+        let v2 = TonAddress::new(0, [0x12u8; 32]);
+        let owner_addr = owner(0);
+        assert_eq!(
+            PolicyEngine::key_for(0, Some(v1), &owner_addr).unwrap(),
+            format!("0:{}:{owner_addr}", v1.to_raw_string())
+        );
+        assert_eq!(
+            PolicyEngine::key_for(0, None, &owner_addr).unwrap(),
+            format!("0:{owner_addr}")
+        );
+        let mut engine = PolicyEngine::new(PolicyConfig::default()).unwrap();
+        let mut c_v1 = candidate(1000, &owner_addr);
+        c_v1.pool_address = Some(v1);
+        let mut c_v2 = candidate(1000, &owner_addr);
+        c_v2.pool_address = Some(v2);
+        // Same (market, owner) on V1 and V2 pools are distinct keys: the V2
+        // candidate is not blocked by the V1 in-flight reservation/cooldown.
+        assert!(engine.evaluate(&c_v1, true).allow);
+        let d_v2 = engine.evaluate(&c_v2, true);
+        assert!(d_v2.allow, "{:?}", d_v2.reasons);
+        assert_eq!(engine.in_flight_len(), 2);
+        // Same V1 pool/owner remains in-flight and in cooldown.
+        let d_v1 = engine.evaluate(&c_v1, false);
+        assert!(d_v1
+            .reasons
+            .contains(&"ERR_DUPLICATE_IN_FLIGHT".to_string()));
+        assert!(d_v1
+            .reasons
+            .contains(&"ERR_COOLDOWN_ACTIVE".to_string()));
+        // Pool-specific settle/release only touch their own key.
+        engine
+            .mark_settled_for_pool(0, Some(v1), &owner_addr)
+            .unwrap();
+        assert_eq!(engine.in_flight_len(), 1);
+        engine
+            .release_reservation_for_pool(0, Some(v2), &owner_addr)
+            .unwrap();
+        assert_eq!(engine.in_flight_len(), 0);
+        // Cooldown recorded for V1 does not leak to V2 (or legacy None key).
+        engine
+            .record_broadcast_for_pool(0, Some(v1), &owner_addr, 2000)
+            .unwrap();
+        let mut v2_later = candidate(2001, &owner_addr);
+        v2_later.pool_address = Some(v2);
+        assert!(engine.evaluate(&v2_later, false).allow);
+        let mut v1_later = candidate(2001, &owner_addr);
+        v1_later.pool_address = Some(v1);
+        assert!(engine
+            .evaluate(&v1_later, false)
+            .reasons
+            .contains(&"ERR_COOLDOWN_ACTIVE".to_string()));
+        // Backwards-compatible 2/3-arg methods use the legacy None key.
+        let mut legacy = candidate(3000, &owner_addr);
+        legacy.pool_address = None;
+        assert!(engine.evaluate(&legacy, true).allow);
+        let check = engine.evaluate(&legacy, false);
+        assert!(check
+            .reasons
+            .contains(&"ERR_DUPLICATE_IN_FLIGHT".to_string()));
     }
 
     #[test]

@@ -86,7 +86,11 @@ fn test_config(dir: &Path) -> LiquidatorConfig {
         explicit_jetton_wallet_markets: BTreeSet::new(),
         signer_hook_path: None,
         signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+        wallet_seed_file: None,
+        wallet_seed_env: None,
+        wallet_subwallet_id: aegis_core::WALLET_V4R2_DEFAULT_SUBWALLET_ID,
         forward_ton_amount: DEFAULT_LIQUIDATOR_FORWARD_TON_NANO,
+        min_refund_sweep_units: aegis_liquidator::DEFAULT_MIN_REFUND_SWEEP_UNITS,
         protocol_registry_address: None,
         discovery_config: DiscoveryConfig::default(),
     }
@@ -195,14 +199,39 @@ impl LiquidationBroadcaster for MockBroadcaster {
 
 struct RecordingSigner {
     requests: Mutex<Vec<LiquidationTxRequest>>,
-    boc: Vec<u8>,
+    wallet_signer: aegis_core::WalletV4R2Signer,
+}
+
+impl RecordingSigner {
+    fn new() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            wallet_signer: test_wallet_signer(),
+        }
+    }
+}
+
+fn test_wallet_signer() -> aegis_core::WalletV4R2Signer {
+    aegis_core::WalletV4R2Signer::from_seed([0x42u8; 32]).unwrap()
+}
+
+fn test_wallet_address() -> TonAddress {
+    test_wallet_signer().address()
 }
 
 #[async_trait]
 impl BocSigner for RecordingSigner {
     async fn sign_transfer(&self, request: &LiquidationTxRequest) -> CoreResult<Vec<u8>> {
         self.requests.lock().unwrap().push(request.clone());
-        Ok(self.boc.clone())
+        self.wallet_signer.build_signed_v4r2_transfer_boc(
+            &request.jetton_wallet,
+            request.outer_ton_amount_nano,
+            request.body.clone(),
+            1,
+            1_700_000_060,
+            3,
+            false,
+        )
     }
 }
 
@@ -215,9 +244,21 @@ impl TonRpcTransport for SpyTransport {
     async fn run_get_method(
         &self,
         _address: &TonAddress,
-        _method: &str,
+        method: &str,
         _stack: Vec<StackValue>,
     ) -> CoreResult<GetMethodResult> {
+        if method == "get_wallet_data" {
+            return Ok(GetMethodResult {
+                exit_code: 0,
+                gas_used: None,
+                stack: vec![
+                    StackValue::int(1_000_000_000_000_000_000),
+                    StackValue::Null,
+                    StackValue::Null,
+                    StackValue::Cell(CellBuilder::new().build().unwrap().to_boc()),
+                ],
+            });
+        }
         Err(CoreError::RpcTransport(
             "unexpected get-method call in spy transport".to_string(),
         ))
@@ -398,41 +439,17 @@ fn remote_kyt_config(
     }
 }
 
-struct KytGatedBroadcaster {
-    gateway: Arc<KytGateway>,
-    inner: Arc<LiveTonBroadcaster>,
-    last_pre_broadcast: AtomicBool,
-}
-
-#[async_trait]
-impl LiquidationBroadcaster for KytGatedBroadcaster {
-    async fn broadcast(
-        &self,
-        candidate: &LiquidationCandidate,
-        decision: &PolicyDecision,
-    ) -> CoreResult<()> {
-        self.last_pre_broadcast.store(true, Ordering::SeqCst);
-        let screen = self
-            .gateway
-            .screen_at(&candidate.owner, candidate.now_ts)
-            .await?;
-        if !screen.allowed {
-            return Err(CoreError::Protocol(format!(
-                "KYT gate blocked liquidation: {:?} ({})",
-                screen.risk_level, screen.reason
-            )));
-        }
-        let result = self.inner.broadcast(candidate, decision).await;
-        self.last_pre_broadcast.store(
-            self.inner.last_broadcast_error_pre_broadcast(),
-            Ordering::SeqCst,
-        );
-        result
-    }
-
-    fn last_broadcast_error_pre_broadcast(&self) -> bool {
-        self.last_pre_broadcast.load(Ordering::SeqCst)
-    }
+fn disabled_kyt_gateway() -> Arc<KytGateway> {
+    Arc::new(
+        KytGateway::new(
+            KytConfig {
+                enabled: false,
+                ..KytConfig::default()
+            },
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap(),
+    )
 }
 
 async fn run_kyt_gated_liquidation(
@@ -443,16 +460,13 @@ async fn run_kyt_gated_liquidation(
 ) -> (LiquidatorCheckpointV1, Arc<RecordingSigner>, Arc<SpyTransport>) {
     let feeds = Arc::new(StaticFeedProvider::new(liquidator_feeds(now)));
     let pool = TonAddress::new(0, [0x11u8; 32]);
-    let wallet = TonAddress::new(0, [0x51u8; 32]);
+    let wallet = test_wallet_address();
     let jetton_wallet = TonAddress::new(0, [0x61u8; 32]);
     let transport = Arc::new(SpyTransport {
         sends: Mutex::new(Vec::new()),
     });
-    let signer = Arc::new(RecordingSigner {
-        requests: Mutex::new(Vec::new()),
-        boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
-    });
-    let inner = Arc::new(
+    let signer = Arc::new(RecordingSigner::new());
+    let broadcaster = Arc::new(
         LiveTonBroadcaster::new(
             transport.clone(),
             signer.clone(),
@@ -462,18 +476,14 @@ async fn run_kyt_gated_liquidation(
             feeds,
             MIN_LIQUIDATOR_FORWARD_TON_NANO,
         )
-        .unwrap(),
+        .unwrap()
+        .with_kyt_gateway(gateway),
     );
-    let gated = Arc::new(KytGatedBroadcaster {
-        gateway,
-        inner,
-        last_pre_broadcast: AtomicBool::new(true),
-    });
     let provider = Arc::new(MockProvider {
         candidates: Mutex::new(vec![good_candidate(now, owner)]),
         list_calls: AtomicUsize::new(0),
     });
-    let mut daemon = LiquidatorDaemon::new(config.clone(), provider, gated, None).unwrap();
+    let mut daemon = LiquidatorDaemon::new(config.clone(), provider, broadcaster, None).unwrap();
     let cp = daemon.run_cycle(Some(now)).await.unwrap();
     (cp, signer, transport)
 }
@@ -753,6 +763,8 @@ fn tx_request() -> LiquidationTxRequest {
         op_id: 1,
         amount: 1,
         forward_ton_amount: DEFAULT_LIQUIDATOR_FORWARD_TON_NANO,
+        outer_ton_amount_nano: DEFAULT_LIQUIDATOR_FORWARD_TON_NANO
+            + aegis_liquidator::JETTON_TRANSFER_OUTER_GAS_OVERHEAD_NANO,
         min_seize: 0,
         body: CellBuilder::new().build().unwrap(),
     }
@@ -851,6 +863,7 @@ async fn liquidator_signer_hook_timeout_and_pipe_holding_grandchild_never_hang()
 }
 
 #[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn liquidator_signer_hook_child_env_excludes_daemon_secrets() {
     use base64::Engine;
@@ -1007,10 +1020,46 @@ impl TonRpcTransport for DiscoveryChaosTransport {
         };
         match method {
             "getPoolState" => ok(pool_state_stack(0)),
-            "getOracleState" => ok(vec![
-                StackValue::int(1042),
-                StackValue::int(self.now_ts as u128),
+            "getOracleState" => {
+                let feeds = liquidator_feeds(u64::from(self.now_ts));
+                let bundle =
+                    aegis_core::OracleBundle::from_feed_snapshots(&feeds).unwrap();
+                let root = U256::from_be_bytes(bundle.root());
+                ok(vec![
+                    StackValue::int(1042),
+                    StackValue::int(self.now_ts as u128),
+                    StackValue::Int(TonInt::from_u256(root)),
+                ])
+            }
+            "getRiskParams" => {
+                let market = aegis_core::liquidation::market_config(0).unwrap();
+                ok(vec![
+                    StackValue::int(u128::from(market.col_decimals)),
+                    StackValue::int(u128::from(market.loan_decimals)),
+                    StackValue::int(u128::from(market.col_feed_id)),
+                    StackValue::int(u128::from(market.loan_feed_id)),
+                    StackValue::int(market.lltv_wad),
+                    StackValue::int(market.hf_target_wad),
+                    StackValue::int(market.hf_crit_wad),
+                    StackValue::int(market.lif_min_wad),
+                    StackValue::int(market.lif_max_wad),
+                    StackValue::int(market.epsilon_wad),
+                    StackValue::int(market.phi_liq_wad),
+                    StackValue::int(market.dust_loan_units),
+                    StackValue::int(u128::from(market.t_lock_sec)),
+                ])
+            }
+            "getIrmState" => ok(vec![
+                StackValue::int(u128::from(u32::MAX)),
                 StackValue::int(0),
+                StackValue::int(0),
+                StackValue::int(0),
+            ]),
+            "get_wallet_data" => ok(vec![
+                StackValue::int(1_000_000_000_000_000_000),
+                StackValue::Null,
+                StackValue::Null,
+                StackValue::Cell(CellBuilder::new().build().unwrap().to_boc()),
             ]),
             "getPositionState" => {
                 let key = address.to_raw_string();
@@ -1123,7 +1172,7 @@ async fn cursor_too_old_reseed_recovers_discovery_and_persists_state() {
     assert_eq!(cp1.broadcasts, 1);
     assert_eq!(
         broadcaster.calls.lock().unwrap().as_slice(),
-        &[owner1.clone()]
+        std::slice::from_ref(&owner1)
     );
 
     // Cursor 100 is pruned: poll_once must reseed via get_latest_transactions,
@@ -1324,15 +1373,12 @@ async fn unprofitable_dust_and_min_seize_guardrails_block_liquidation() {
 
     // Live broadcaster preflight also fails closed before signing/sending.
     let pool = TonAddress::new(0, [0x11u8; 32]);
-    let wallet = TonAddress::new(0, [0x51u8; 32]);
+    let wallet = test_wallet_address();
     let jetton_wallet = TonAddress::new(0, [0x61u8; 32]);
     let transport = Arc::new(SpyTransport {
         sends: Mutex::new(Vec::new()),
     });
-    let signer = Arc::new(RecordingSigner {
-        requests: Mutex::new(Vec::new()),
-        boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
-    });
+    let signer = Arc::new(RecordingSigner::new());
     let broadcaster = LiveTonBroadcaster::new(
         transport.clone(),
         signer.clone(),
@@ -1342,7 +1388,8 @@ async fn unprofitable_dust_and_min_seize_guardrails_block_liquidation() {
         Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
         MIN_LIQUIDATOR_FORWARD_TON_NANO,
     )
-    .unwrap();
+    .unwrap()
+    .with_kyt_gateway(disabled_kyt_gateway());
     let decision = PolicyDecision {
         allow: true,
         reasons: Vec::new(),
