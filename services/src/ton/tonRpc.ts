@@ -208,106 +208,160 @@ function assertConsumed(reader: TupleReader, name: string): void {
   }
 }
 
+function readUint(
+  r: TupleReader,
+  getter: string,
+  field: string,
+  bits: 8 | 16 | 32 | 64 | 128 | 256
+): bigint {
+  const raw = r.readBigNumber();
+  const v = typeof raw === 'bigint' ? raw : BigInt(raw as number);
+  const max = (1n << BigInt(bits)) - 1n;
+  if (v < 0n || v > max) {
+    throw new Error(`TON getter ${getter}: ${field} out of u${bits} range: ${v}`);
+  }
+  return v;
+}
+
+function readUintNumber(
+  r: TupleReader,
+  getter: string,
+  field: string,
+  bits: 8 | 16 | 32 | 64
+): number {
+  return Number(readUint(r, getter, field, bits));
+}
+
+function readInt32(r: TupleReader, getter: string, field: string): number {
+  const raw = r.readBigNumber();
+  const v = typeof raw === 'bigint' ? raw : BigInt(raw as number);
+  if (v < -(1n << 31n) || v > (1n << 31n) - 1n) {
+    throw new Error(`TON getter ${getter}: ${field} out of i32 range: ${v}`);
+  }
+  return Number(v);
+}
+
+function readBasechainAddress(
+  r: TupleReader,
+  getter: string,
+  field: string
+): Address {
+  const addr = r.readAddress();
+  if (addr.workChain !== 0) {
+    throw new Error(
+      `TON getter ${getter}: ${field} must be Basechain (workchain 0), got workchain ${addr.workChain}`
+    );
+  }
+  return addr;
+}
+
 export function decodePoolState(stack: StackInput): PoolState {
   const r = readerOf(stack);
+  const g = 'getPoolState';
   const state: PoolState = {
-    marketId: r.readNumber(),
+    marketId: readUintNumber(r, g, 'marketId', 16),
     paused: r.readBoolean(),
     haltedInsolvent: r.readBoolean(),
-    sTotal: r.readBigNumber(),
-    sShares: r.readBigNumber(),
-    bTotal: r.readBigNumber(),
-    bShares: r.readBigNumber(),
-    rReserve: r.readBigNumber(),
-    badDebtSocialized: r.readBigNumber(),
-    cTotal: r.readBigNumber(),
-    cShares: r.readBigNumber(),
-    accountedLExtra: r.readBigNumber(),
-    accountedCExtra: r.readBigNumber(),
+    sTotal: readUint(r, g, 'sTotal', 128),
+    sShares: readUint(r, g, 'sShares', 128),
+    bTotal: readUint(r, g, 'bTotal', 128),
+    bShares: readUint(r, g, 'bShares', 128),
+    rReserve: readUint(r, g, 'rReserve', 128),
+    badDebtSocialized: readUint(r, g, 'badDebtSocialized', 128),
+    cTotal: readUint(r, g, 'cTotal', 128),
+    cShares: readUint(r, g, 'cShares', 128),
+    accountedLExtra: readUint(r, g, 'accountedLExtra', 128),
+    accountedCExtra: readUint(r, g, 'accountedCExtra', 128),
   };
-  assertConsumed(r, 'getPoolState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeOracleState(stack: StackInput): PoolOracleState {
   const r = readerOf(stack);
+  const g = 'getOracleState';
   const state: PoolOracleState = {
-    epochId: r.readBigNumber(),
-    epochTs: r.readNumber(),
-    epochPriceRoot: r.readBigNumber(),
+    epochId: readUint(r, g, 'epochId', 64),
+    epochTs: readUintNumber(r, g, 'epochTs', 32),
+    epochPriceRoot: readUint(r, g, 'epochPriceRoot', 256),
   };
-  assertConsumed(r, 'getOracleState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeIrmState(stack: StackInput): PoolIrmState {
   const r = readerOf(stack);
+  const g = 'getIrmState';
   const state: PoolIrmState = {
-    lastAccrualTs: r.readNumber(),
-    rStarWad: r.readBigNumber(),
-    reserveFactorWad: r.readBigNumber(),
-    utilizationWad: r.readBigNumber(),
+    lastAccrualTs: readUintNumber(r, g, 'lastAccrualTs', 32),
+    rStarWad: readUint(r, g, 'rStarWad', 128),
+    reserveFactorWad: readUint(r, g, 'reserveFactorWad', 128),
+    utilizationWad: readUint(r, g, 'utilizationWad', 128),
   };
-  assertConsumed(r, 'getIrmState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeCircuitBreakerState(stack: StackInput): PoolCircuitBreakerState {
   const r = readerOf(stack);
+  const g = 'getCircuitBreakerState';
   const state: PoolCircuitBreakerState = {
-    outflowEwma: r.readBigNumber(),
-    tvlRefEma: r.readBigNumber(),
-    lastCbTs: r.readNumber(),
-    cbGammaWad: r.readBigNumber(),
-    cbWindowSec: r.readNumber(),
-    cbBetaInWad: r.readBigNumber(),
+    outflowEwma: readUint(r, g, 'outflowEwma', 128),
+    tvlRefEma: readUint(r, g, 'tvlRefEma', 128),
+    lastCbTs: readUintNumber(r, g, 'lastCbTs', 32),
+    cbGammaWad: readUint(r, g, 'cbGammaWad', 128),
+    cbWindowSec: readUintNumber(r, g, 'cbWindowSec', 32),
+    cbBetaInWad: readUint(r, g, 'cbBetaInWad', 128),
   };
-  assertConsumed(r, 'getCircuitBreakerState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeEscrowCounts(stack: StackInput): PoolEscrowCounts {
   const r = readerOf(stack);
+  const g = 'getEscrowCounts';
   const state: PoolEscrowCounts = {
-    escrowIn: r.readNumber(),
-    escrowOut: r.readNumber(),
-    escrowLiq: r.readNumber(),
-    quarantine: r.readNumber(),
-    processed: r.readNumber(),
+    escrowIn: readUintNumber(r, g, 'escrowIn', 64),
+    escrowOut: readUintNumber(r, g, 'escrowOut', 64),
+    escrowLiq: readUintNumber(r, g, 'escrowLiq', 64),
+    quarantine: readUintNumber(r, g, 'quarantine', 64),
+    processed: readUintNumber(r, g, 'processed', 64),
   };
-  assertConsumed(r, 'getEscrowCounts');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodePositionState(stack: StackInput): PositionState {
   const r = readerOf(stack);
+  const g = 'getPositionState';
   const state: PositionState = {
     initialized: r.readBoolean(),
-    poolAddr: r.readAddress(),
-    ownerHash: r.readBigNumber(),
-    supShares: r.readBigNumber(),
-    colShares: r.readBigNumber(),
-    debtShares: r.readBigNumber(),
-    pendingWdCol: r.readBigNumber(),
-    pendingWdSup: r.readBigNumber(),
-    activeOpId: r.readBigNumber(),
-    activeOpKind: r.readNumber(),
-    activeOpDeadline: r.readNumber(),
+    poolAddr: readBasechainAddress(r, g, 'poolAddr'),
+    ownerHash: readUint(r, g, 'ownerHash', 256),
+    supShares: readUint(r, g, 'supShares', 128),
+    colShares: readUint(r, g, 'colShares', 128),
+    debtShares: readUint(r, g, 'debtShares', 128),
+    pendingWdCol: readUint(r, g, 'pendingWdCol', 128),
+    pendingWdSup: readUint(r, g, 'pendingWdSup', 128),
+    activeOpId: readUint(r, g, 'activeOpId', 64),
+    activeOpKind: readUintNumber(r, g, 'activeOpKind', 8),
+    activeOpDeadline: readUintNumber(r, g, 'activeOpDeadline', 32),
   };
-  assertConsumed(r, 'getPositionState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodePqState(stack: StackInput): PqState {
   const r = readerOf(stack);
-  const xmssRoot = r.readBigNumber();
-  const pkSeed = r.readBigNumber();
-  const xmssHeight = r.readNumber();
-  const networkId = r.readNumber();
-  const tep911BackupHash = r.readBigNumber();
-  const readSlot = (): SlotStateView => ({
-    nextLeaf: r.readNumber(),
-    bitmap: r.readBigNumber(),
+  const g = 'getPqState';
+  const xmssRoot = readUint(r, g, 'xmssRoot', 256);
+  const pkSeed = readUint(r, g, 'pkSeed', 256);
+  const xmssHeight = readUintNumber(r, g, 'xmssHeight', 8);
+  const networkId = readInt32(r, g, 'networkId');
+  const tep911BackupHash = readUint(r, g, 'tep911BackupHash', 256);
+  const readSlot = (idx: number): SlotStateView => ({
+    nextLeaf: readUintNumber(r, g, `slots[${idx}].nextLeaf`, 16),
+    bitmap: readUint(r, g, `slots[${idx}].bitmap`, 64),
   });
   const state: PqState = {
     xmssRoot,
@@ -315,34 +369,36 @@ export function decodePqState(stack: StackInput): PqState {
     xmssHeight,
     networkId,
     tep911BackupHash,
-    slots: [readSlot(), readSlot(), readSlot(), readSlot()],
+    slots: [readSlot(0), readSlot(1), readSlot(2), readSlot(3)],
   };
-  assertConsumed(r, 'getPqState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeEpochState(stack: StackInput): EpochState {
   const r = readerOf(stack);
+  const g = 'getEpochState';
   const state: EpochState = {
-    epochId: r.readBigNumber(),
-    epochTs: r.readNumber(),
-    epochPriceRoot: r.readBigNumber(),
-    threshold: r.readNumber(),
-    signerCount: r.readNumber(),
+    epochId: readUint(r, g, 'epochId', 64),
+    epochTs: readUintNumber(r, g, 'epochTs', 32),
+    epochPriceRoot: readUint(r, g, 'epochPriceRoot', 256),
+    threshold: readUintNumber(r, g, 'threshold', 8),
+    signerCount: readUintNumber(r, g, 'signerCount', 8),
   };
-  assertConsumed(r, 'getEpochState');
+  assertConsumed(r, g);
   return state;
 }
 
 export function decodeGovState(stack: StackInput): GovState {
   const r = readerOf(stack);
+  const g = 'getGovState';
   const state: GovState = {
-    threshold: r.readNumber(),
-    signerCount: r.readNumber(),
-    delaySec: r.readNumber(),
-    nextTxId: r.readBigNumber(),
+    threshold: readUintNumber(r, g, 'threshold', 8),
+    signerCount: readUintNumber(r, g, 'signerCount', 8),
+    delaySec: readUintNumber(r, g, 'delaySec', 32),
+    nextTxId: readUint(r, g, 'nextTxId', 64),
   };
-  assertConsumed(r, 'getGovState');
+  assertConsumed(r, g);
   return state;
 }
 

@@ -180,8 +180,9 @@ export function loadOracleDaemonConfig(env: EnvMap = process.env): OracleDaemonC
     min: 100,
     max: 120_000,
   });
-  // H-8: require >= 3 independent sources in relayer deployment config.
-  const minSources = parseIntegerEnv(env, 'MIN_SOURCES', 3, { min: 3, max: 32 });
+  // H-8: require >= 2 independent sources in relayer deployment config;
+  // 2-source mode is gated by the strict pair-divergence check in aggregateFeed.
+  const minSources = parseIntegerEnv(env, 'MIN_SOURCES', 3, { min: 2, max: 32 });
   const extraFeedIds = parseExtraFeedIdsEnv(env);
   const startEpochId = parseNonNegativeBigIntEnv(env, 'ORACLE_START_EPOCH_ID', 1n);
   if (startEpochId < 1n) {
@@ -691,7 +692,9 @@ export class OracleDaemon {
     });
 
     const minSources = this.config.minSources;
-    const minInlierSources = Math.min(minSources, Math.max(2, minSources - 1));
+    // W1A F-01: never lower the inlier quorum below minSources; minSources=3
+    // must require 3 surviving inliers (no silent 2-of-3 collusion bypass).
+    const minInlierSources = minSources;
     const aggregated: AggregatedFeed[] = [];
     let usdtAgg: AggregatedFeed | null = null;
     // Aggregate USDT/USD first so TON/USD and tsTON/USD quotes sourced in

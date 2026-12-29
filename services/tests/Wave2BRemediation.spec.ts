@@ -386,11 +386,12 @@ describe('Wave 2B security/parity remediation', () => {
     ).toThrow(/Basechain|wc=0|positionAddress/i);
   });
 
-  it('W1B A1: zombie cleanup flag relaxes zero seize/profit only in zombie branch with separate budget', () => {
+  it('W1B A1: zombie cleanup flag relaxes zero seize/profit only in zombie branch with separate + global budget', () => {
     const nowTs = 1_800_000_000;
-    const base = (owner: string): LiquidationCandidate => ({
+    const owner = (i: number): string => `0:${i.toString(16).padStart(64, '0')}`;
+    const base = (ownerAddress: string): LiquidationCandidate => ({
       marketId: 0,
-      owner,
+      owner: ownerAddress,
       healthFactorWad: WAD / 2n,
       oracleAgeSec: 5,
       maxOracleAgeSec: 120,
@@ -408,19 +409,20 @@ describe('Wave 2B security/parity remediation', () => {
       cooldownSec: 0,
       maxGlobalTxPerMinute: 1,
       maxZombieCleanupTxPerMinute: 1,
+      zombieCleanupEnabled: true,
     });
-    const normalZeroSeize = engine.evaluate({ ...base('normal-seize'), seizeAmt: 0n });
+    const normalZeroSeize = engine.evaluate({ ...base(owner(1)), seizeAmt: 0n });
     expect(normalZeroSeize.allow).toBe(false);
     expect(normalZeroSeize.reasons).toContain('ERR_ZERO_SEIZE_VALUE');
     const normalZeroShares = engine.evaluate({
-      ...base('normal-shares'),
+      ...base(owner(2)),
       seizeShares: 0n,
       minSeize: 0n,
     });
     expect(normalZeroShares.allow).toBe(false);
     expect(normalZeroShares.reasons).toContain('ERR_ZERO_SEIZE_VALUE');
     const normalZeroProfit = engine.evaluate({
-      ...base('normal-profit'),
+      ...base(owner(3)),
       expectedProfitUsdWad: 0n,
       gasCostUsdWad: 0n,
     });
@@ -428,8 +430,9 @@ describe('Wave 2B security/parity remediation', () => {
     expect(normalZeroProfit.reasons).toContain('ERR_UNPROFITABLE');
 
     const zombie: LiquidationCandidate = {
-      ...base('zombie-1'),
+      ...base(owner(10)),
       isZombie: true,
+      repayAmount: 1n,
       seizeAmt: 0n,
       seizeShares: 0n,
       minSeize: 0n,
@@ -438,11 +441,13 @@ describe('Wave 2B security/parity remediation', () => {
     };
     const firstZombie = engine.evaluate(zombie, true);
     expect(firstZombie.allow).toBe(true);
-    expect(engine.evaluate({ ...zombie, owner: 'zombie-2' }, false).reasons).toContain(
-      'ERR_ZOMBIE_CLEANUP_BUDGET'
+    const secondZombie = engine.evaluate({ ...zombie, owner: owner(11) }, false);
+    expect(secondZombie.reasons).toContain('ERR_ZOMBIE_CLEANUP_BUDGET');
+    expect(secondZombie.reasons).toContain('ERR_GLOBAL_RATE_LIMIT');
+    // Zombie cleanup now consumes the shared global 60s rate budget too.
+    expect(engine.evaluate(base(owner(12)), false).reasons).toContain(
+      'ERR_GLOBAL_RATE_LIMIT'
     );
-    // Separate cleanup budget does not consume the normal global rate budget.
-    expect(engine.evaluate(base('normal-after-zombie'), false).allow).toBe(true);
 
     const disabled = new PolicyEngine({
       minMarginUsdWad: WAD,
@@ -450,7 +455,7 @@ describe('Wave 2B security/parity remediation', () => {
       maxGlobalTxPerMinute: 10,
       zombieCleanupEnabled: false,
     });
-    expect(disabled.evaluate({ ...zombie, owner: 'zombie-disabled' }, false).reasons).toContain(
+    expect(disabled.evaluate({ ...zombie, owner: owner(13) }, false).reasons).toContain(
       'ERR_ZOMBIE_CLEANUP_DISABLED'
     );
   });

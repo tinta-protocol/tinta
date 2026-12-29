@@ -469,8 +469,8 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       expect(currency(FEED_IDS.TSTON, 'stonfi-tston-usd')).toBe('USDT');
 
       const withDedust = loadOracleDaemonConfig({
-        DEDUST_TON_USDT_POOL: 'EQ' + 'D'.repeat(46),
-        DEDUST_TSTON_TON_POOL: 'EQ' + 'E'.repeat(46),
+        DEDUST_TON_USDT_POOL: TON_ASSET,
+        DEDUST_TSTON_TON_POOL: USDT_ASSET,
       });
       const dedust = createOracleFeedAdapters(withDedust);
       expect(dedust.get(FEED_IDS.TON)!.length).toBe(5);
@@ -740,10 +740,20 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
           sigmaFloorWad: 1_000_000_000_000_000n,
         })
       ).toThrow(/insufficient inlier quotes after outlier filtering \(2 < 3\)/);
-      // Explicit split allows 3 fresh with 1 rejected outlier and 2 inliers.
+      // W1A F-01: explicit below-min override is rejected at validation.
+      expect(() =>
+        aggregateFeed(0, agreeing, {
+          nowTs,
+          minSources: 3,
+          minInlierSources: 2,
+          sigmaFloorWad: 1_000_000_000_000_000n,
+        })
+      ).toThrow(/minInlierSources/);
+      // Explicit 2-source mode still allows 3 fresh with 1 rejected outlier and
+      // 2 agreeing inliers through the strict pair-divergence gate.
       const agg = aggregateFeed(0, agreeing, {
         nowTs,
-        minSources: 3,
+        minSources: 2,
         minInlierSources: 2,
         sigmaFloorWad: 1_000_000_000_000_000n,
       });
@@ -760,7 +770,7 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       expect(() =>
         aggregateFeed(0, divergent, {
           nowTs,
-          minSources: 3,
+          minSources: 2,
           minInlierSources: 2,
           sigmaFloorWad: 10_000_000_000_000n,
         })
@@ -770,14 +780,14 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
         aggregateFeed(0, agreeing, { nowTs, minSources: 3, minInlierSources: 0 })
       ).toThrow(/minInlierSources/);
       expect(() =>
-        aggregateFeed(0, agreeing, { nowTs, minSources: 3, minInlierSources: 4 })
+        aggregateFeed(0, agreeing, { nowTs, minSources: 3, minInlierSources: 33 })
       ).toThrow(/minInlierSources/);
       expect(() =>
         aggregateFeed(0, agreeing, { nowTs, minSources: 3, minInlierSources: 1.5 })
       ).toThrow(/minInlierSources/);
     });
 
-    it('runs OracleDaemon with 3 fresh quotes and 2 agreeing inliers', async () => {
+    it('runs OracleDaemon rejecting 2-of-3 collusion and accepting explicit 2-source / 4-source quorum', async () => {
       const dir = makeTmpDir('aegis-oracle-f10-');
       try {
         const usdtTs = nowTs - 1;
@@ -788,7 +798,7 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
             return { sourceId, priceWad, sigmaWad: 0n, sampleTs: usdtTs };
           },
         });
-        const adaptersByFeed = new Map<number, PriceSourceAdapter[]>([
+        const adversarial = new Map<number, PriceSourceAdapter[]>([
           [
             FEED_IDS.USDT,
             [mk('u-a', WAD), mk('u-b', WAD), mk('u-evil', 50n * WAD)],
@@ -803,14 +813,60 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
           ],
         ]);
         const { logger } = noopLogger();
-        const daemon = new OracleDaemon(cfg, {
-          adaptersByFeed,
+        // Default minSources=3 with 3 fresh / 2 inliers must fail closed.
+        const strictDaemon = new OracleDaemon(cfg, {
+          adaptersByFeed: adversarial,
           nowFn: () => nowTs,
           logger,
         });
-        const cp = await daemon.runCycle(nowTs);
-        for (const feed of cp.feeds) {
+        await expect(strictDaemon.runCycle(nowTs)).rejects.toThrow(
+          /insufficient inlier quotes after outlier filtering \(2 < 3\)/
+        );
+
+        // Explicit 2-source daemon config allows the strict pair gate.
+        const twoSourceCfg = {
+          ...loadOracleDaemonConfig({ MIN_SOURCES: '2' }),
+          checkpointPath: path.join(dir, 'oracle-2.json'),
+        };
+        const twoSourceDaemon = new OracleDaemon(twoSourceCfg, {
+          adaptersByFeed: adversarial,
+          nowFn: () => nowTs,
+          logger,
+        });
+        const cp2 = await twoSourceDaemon.runCycle(nowTs);
+        for (const feed of cp2.feeds) {
           expect(feed.usedSources).toBe(2);
+          expect(feed.rejectedSources).toEqual([
+            feed.feedId === FEED_IDS.USDT
+              ? 'u-evil'
+              : feed.feedId === FEED_IDS.TON
+                ? 't-evil'
+                : 's-evil',
+          ]);
+        }
+
+        // Four fresh quotes with one outlier leave 3 inliers >= minSources=3.
+        const fourFresh = new Map<number, PriceSourceAdapter[]>([
+          [
+            FEED_IDS.USDT,
+            [mk('u-a', WAD), mk('u-b', WAD), mk('u-c', WAD), mk('u-evil', 50n * WAD)],
+          ],
+          [
+            FEED_IDS.TON,
+            [mk('t-a', 2n * WAD), mk('t-b', 2n * WAD), mk('t-c', 2n * WAD), mk('t-evil', 100n * WAD)],
+          ],
+          [
+            FEED_IDS.TSTON,
+            [mk('s-a', 3n * WAD), mk('s-b', 3n * WAD), mk('s-c', 3n * WAD), mk('s-evil', 150n * WAD)],
+          ],
+        ]);
+        const fourDaemon = new OracleDaemon(
+          { ...cfg, checkpointPath: path.join(dir, 'oracle-4.json') },
+          { adaptersByFeed: fourFresh, nowFn: () => nowTs, logger }
+        );
+        const cp4 = await fourDaemon.runCycle(nowTs);
+        for (const feed of cp4.feeds) {
+          expect(feed.usedSources).toBe(3);
           expect(feed.rejectedSources).toHaveLength(1);
         }
       } finally {
@@ -849,15 +905,15 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       expect(() =>
         aggregateFeed(FEED_IDS.TON, quotes, {
           nowTs,
-          minSources: 3,
+          minSources: 2,
           minInlierSources: 2,
         })
       ).toThrow(/insufficient inlier quotes after outlier filtering \(0 < 2\)/);
-      // Even minInlierSources=1 must not accept the rejected pair.
+      // Even minSources=1/minInlierSources=1 must not accept the rejected pair.
       expect(() =>
         aggregateFeed(FEED_IDS.TON, quotes, {
           nowTs,
-          minSources: 3,
+          minSources: 1,
           minInlierSources: 1,
         })
       ).toThrow(/insufficient inlier quotes after outlier filtering \(0 < 1\)/);
@@ -939,11 +995,14 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       ).toThrow(/COINBASE_USDT_PRODUCT_ID/);
     });
 
-    it('keeps USDT/USD $1.00 and TON/tsTON at $5.00/$5.40 during a USDC depeg (5/5 online and 1 true-USD offline)', async () => {
-      for (const offline of [null, 'kraken'] as const) {
+    it('keeps USDT/USD $1.00 and TON/tsTON at $5.00/$5.40 during a USDC depeg (5/5 online; 1 true-USD offline fails closed)', async () => {
+      {
         const dir = makeTmpDir('aegis-oracle-usdc-depeg-');
         try {
-          const scenario = { ...SCENARIO_USDC_10PCT, offlineSource: offline };
+          const scenario: ProductionDepegScenario = {
+            ...SCENARIO_USDC_10PCT,
+            offlineSource: null,
+          };
           const cfg = {
             ...loadOracleDaemonConfig({}),
             checkpointPath: path.join(dir, 'oracle.json'),
@@ -959,7 +1018,7 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
           const usdt = byId(FEED_IDS.USDT);
           expect(usdt.medianPriceWad).toBe(WAD);
           expect(usdt.rejectedSources).toContain('usdc-cross-composite');
-          expect(usdt.usedSources).toBe(offline === null ? 3 : 2);
+          expect(usdt.usedSources).toBe(3);
 
           // TON = $5.00, tsTON = $5.40 with zero USDC-cross skew / false depeg.
           const ton = byId(FEED_IDS.TON);
@@ -971,6 +1030,34 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
             absDiff(tston.medianPriceWad, 5_400_000_000_000_000_000n) <=
               100_000_000_000_000n
           ).toBe(true);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // With Kraken offline only 2 true-USD anchors remain against the
+      // collapsed USDC composite; the 3-inlier quorum must fail closed
+      // instead of silently accepting 2-of-3 collusion.
+      {
+        const dir = makeTmpDir('aegis-oracle-usdc-depeg-');
+        try {
+          const scenario: ProductionDepegScenario = {
+            ...SCENARIO_USDC_10PCT,
+            offlineSource: 'kraken',
+          };
+          const cfg = {
+            ...loadOracleDaemonConfig({}),
+            checkpointPath: path.join(dir, 'oracle.json'),
+          };
+          const mock = productionOracleFetch(scenario);
+          const daemon = new OracleDaemon(cfg, {
+            fetchFn: mock.fetchFn,
+            nowFn: () => scenario.nowTs,
+            logger: noopLogger().logger,
+          });
+          await expect(daemon.runCycle(scenario.nowTs)).rejects.toThrow(
+            /insufficient inlier quotes after outlier filtering \(2 < 3\)/
+          );
         } finally {
           fs.rmSync(dir, { recursive: true, force: true });
         }
@@ -1040,8 +1127,9 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       expect(collapsed).toHaveLength(2);
       expect(collapsed.some((q) => q.sourceId === 'usdc-cross-composite')).toBe(true);
       expect(() =>
-        aggregateFeed(FEED_IDS.USDT, collapsed, { nowTs, minSources: 3, minInlierSources: 2 })
+        aggregateFeed(FEED_IDS.USDT, collapsed, { nowTs, minSources: 3 })
       ).toThrow(/insufficient fresh quotes/i);
+
       // Even at minSources=2, the strict pair-divergence gate rejects [1.00, 1.149].
       expect(() =>
         aggregateFeed(FEED_IDS.USDT, collapsed, { nowTs, minSources: 2, minInlierSources: 2 })
@@ -1063,7 +1151,6 @@ describe('Oracle audit fixes F-08/F-09/F-10 (TS daemon parity)', () => {
       const agg = aggregateFeed(FEED_IDS.USDT, notCollapsed, {
         nowTs,
         minSources: 3,
-        minInlierSources: 2,
       });
       expect(agg.medianPriceWad).toBe(900_000_000_000_000_000n);
       expect(agg.usedSources).toBe(3);

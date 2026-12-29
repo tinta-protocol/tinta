@@ -27,6 +27,7 @@ import {
   EnvMap,
   isValidTonAddressFormat,
   optionalEnv,
+  parseBooleanEnv,
   parseIntegerEnv,
   parseTonToNanoEnv,
   parseUrlEnv,
@@ -42,6 +43,8 @@ export interface LiquidatorDaemonConfig {
   minMarginUsdWad: bigint;
   maxGlobalTxPerMinute: number;
   inFlightTtlSec: number;
+  /** Explicit opt-in for zombie bad-debt cleanup (default false). */
+  allowZombieCleanup?: boolean;
   rpcEndpoint: string | null;
   rpcApiKey: string | null;
   poolAddress: string | null;
@@ -59,7 +62,9 @@ function validatePathEnv(value: string, name: string): string {
 function validateAddress(raw: string, name: string): string {
   const v = raw.trim();
   if (!isValidTonAddressFormat(v)) {
-    throw new Error(`Environment variable ${name} must be a valid TON address`);
+    throw new Error(
+      `Environment variable ${name} must be a valid Basechain TON address`
+    );
   }
   return v;
 }
@@ -94,6 +99,11 @@ export function loadLiquidatorDaemonConfig(
     min: 1,
     max: 86_400,
   });
+  const allowZombieCleanup = parseBooleanEnv(
+    env,
+    'LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP',
+    false
+  );
   const maxOracleAgeSec = parseIntegerEnv(env, 'MAX_ORACLE_AGE_SEC', 120, {
     min: 1,
     max: 86_400,
@@ -121,6 +131,7 @@ export function loadLiquidatorDaemonConfig(
     minMarginUsdWad,
     maxGlobalTxPerMinute,
     inFlightTtlSec,
+    allowZombieCleanup,
     rpcEndpoint,
     rpcApiKey,
     poolAddress,
@@ -237,6 +248,8 @@ export class LiquidatorDaemon {
         cooldownSec: config.cooldownSec,
         maxGlobalTxPerMinute: config.maxGlobalTxPerMinute,
         inFlightTtlSec: config.inFlightTtlSec,
+        lastAttemptTtlSec: Math.max(3_600, config.cooldownSec),
+        zombieCleanupEnabled: config.allowZombieCleanup === true,
       });
     this.dispatcher = deps.dispatcher ?? null;
     this.nowFn = deps.nowFn ?? (() => Math.floor(Date.now() / 1000));
@@ -274,21 +287,25 @@ export class LiquidatorDaemon {
     const broadcastKeys: string[] = [];
     let broadcastCount = 0n;
     for (const candidate of candidates) {
-      const decision = this.engine.evaluate(candidate, false);
+      // E2-D8: always evaluate/record against the daemon clock so a provider
+      // cannot fast-forward nowTs past cooldown, rate-limit or in-flight TTL.
+      const observedCandidate = { ...candidate, nowTs: now };
+      const decision = this.engine.evaluate(observedCandidate, false);
       if (!decision.allow) continue;
       try {
-        await this.broadcaster(candidate, decision);
+        await this.broadcaster(observedCandidate, decision);
         const isZombieCleanup =
-          candidate.isZombie === true || candidate.isZombieLiquidation === true;
+          observedCandidate.isZombie === true ||
+          observedCandidate.isZombieLiquidation === true;
         this.engine.recordBroadcast(
-          candidate.marketId,
-          candidate.owner,
-          candidate.nowTs,
+          observedCandidate.marketId,
+          observedCandidate.owner,
+          now,
           isZombieCleanup
         );
         broadcastCount += 1n;
         broadcastKeys.push(
-          `${candidate.marketId}:${canonicalizeOwner(candidate.owner)}`
+          `${observedCandidate.marketId}:${canonicalizeOwner(observedCandidate.owner)}`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

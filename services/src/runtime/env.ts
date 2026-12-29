@@ -2,14 +2,28 @@
  * Strict environment config parsing for runtime daemons.
  * Error messages never echo secret values.
  */
+import { Address } from '@ton/core';
 import { parseDecimalToWad, parsePositiveDecimalToWad } from '../oracle-relayer/priceSources';
 
 export type EnvMap = Record<string, string | undefined>;
 
-const TON_ADDRESS_FORMAT_RE = /^(?:-?\d+:[0-9a-fA-F]{64}|[A-Za-z0-9_-]{48})$/;
-
+/**
+ * Strict Basechain TON address validator: uses `@ton/core` Address.parse for
+ * raw/friendly CRC16, tag and workchain validation, rejects control chars or
+ * whitespace anywhere, and requires Basechain (`workChain === 0`).
+ */
 export function isValidTonAddressFormat(value: string): boolean {
-  return TON_ADDRESS_FORMAT_RE.test(value.trim());
+  if (typeof value !== 'string' || value.length === 0 || value.length > 128) {
+    return false;
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  let addr: Address;
+  try {
+    addr = Address.parse(value);
+  } catch {
+    return false;
+  }
+  return addr.workChain === 0;
 }
 
 export function requireEnv(env: EnvMap, name: string, maxLength = 512): string {

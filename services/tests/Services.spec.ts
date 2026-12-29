@@ -647,10 +647,11 @@ describe('Liquidator Scanner & Tether-style PolicyEngine', () => {
       cooldownSec: 30,
       maxGlobalTxPerMinute: 10,
     });
+    const borrower = `0:${'01'.repeat(32)}`;
 
     const base = (marketId: number): LiquidationCandidate => ({
       marketId,
-      owner: 'UQBorrower1',
+      owner: borrower,
       healthFactorWad: wad(0.95),
       oracleAgeSec: 10,
       maxOracleAgeSec: 120,
@@ -703,7 +704,7 @@ describe('Liquidator Scanner & Tether-style PolicyEngine', () => {
     expect(dup.reasons).toContain('ERR_DUPLICATE_IN_FLIGHT');
     expect(dup.reasons).toContain('ERR_COOLDOWN_ACTIVE');
 
-    engine.markSettled(0, 'UQBorrower1');
+    engine.markSettled(0, borrower);
     const afterCooldown = engine.evaluate({ ...base(0), nowTs: nowTs + 31 });
     expect(afterCooldown.allow).toBe(true);
   });
@@ -2598,7 +2599,7 @@ describe('Atomic Checkpoint & Runtime Daemons', () => {
     expect(() =>
       loadIndexerDaemonConfig({ RPC_ENDPOINT: 'https://rpc.example.com' })
     ).toThrow(/requires POOL_ADDRESS_MARKET_0/);
-    const addr = 'EQ' + 'A'.repeat(46);
+    const addr = 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c';
     const wired = loadIndexerDaemonConfig({
       RPC_ENDPOINT: 'https://rpc.example.com',
       POOL_ADDRESS_MARKET_0: addr,
@@ -2634,8 +2635,9 @@ describe('Atomic Checkpoint & Runtime Daemons', () => {
     expect(oracle.pythTonPriceId).toBe(DEFAULT_PYTH_PRICE_IDS.TON_USD);
     expect(() => loadOracleDaemonConfig({ MIN_SOURCES: '0' })).toThrow(/MIN_SOURCES/);
     expect(() => loadOracleDaemonConfig({ MIN_SOURCES: '1' })).toThrow(/MIN_SOURCES/);
-    expect(() => loadOracleDaemonConfig({ MIN_SOURCES: '2' })).toThrow(/MIN_SOURCES/);
+    expect(loadOracleDaemonConfig({ MIN_SOURCES: '2' }).minSources).toBe(2);
     expect(loadOracleDaemonConfig({ MIN_SOURCES: '3' }).minSources).toBe(3);
+    expect(() => loadOracleDaemonConfig({ MIN_SOURCES: '33' })).toThrow(/MIN_SOURCES/);
     expect(() => loadOracleDaemonConfig({ PYTH_TON_PRICE_ID: '0x123' })).toThrow(/price id/);
     expect(() => loadOracleDaemonConfig({ ORACLE_START_EPOCH_ID: '0' })).toThrow(/>= 1/);
     expect(() => loadOracleDaemonConfig({ POLL_INTERVAL_MS: '50' })).toThrow(/POLL_INTERVAL_MS/);
@@ -2668,8 +2670,8 @@ describe('Atomic Checkpoint & Runtime Daemons', () => {
       expect(new Set(list.map((a) => a.sourceId)).size).toBe(list.length);
     }
     const withDedust = loadOracleDaemonConfig({
-      DEDUST_TON_USDT_POOL: 'EQ' + 'D'.repeat(46),
-      DEDUST_TSTON_TON_POOL: 'EQ' + 'E'.repeat(46),
+      DEDUST_TON_USDT_POOL: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c',
+      DEDUST_TSTON_TON_POOL: 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs',
     });
     const dedustAdapters = createOracleFeedAdapters(withDedust);
     expect(dedustAdapters.get(FEED_IDS.TON)!.length).toBe(5);
@@ -4279,11 +4281,17 @@ describe('H-8 Epoch Builder Strict Encoding & Canonical Coverage', () => {
       ).toBe(true);
     }
 
-    // Explicit requiredFeedIds allows a deliberately scoped market epoch
-    const scoped = buildEpochBundle(7n, nowTs, [mkFeed(0), mkFeed(1)], {
-      requiredFeedIds: [0, 1],
+    // Explicit requiredFeedIds cannot omit any canonical feed 0, 1, 2
+    expect(() =>
+      buildEpochBundle(7n, nowTs, [mkFeed(0), mkFeed(1)], {
+        requiredFeedIds: [0, 1],
+      })
+    ).toThrow(/requiredFeedIds must include canonical feedId 2/);
+    // Explicit override including all canonical feeds remains valid
+    const scoped = buildEpochBundle(7n, nowTs, [mkFeed(0), mkFeed(1), mkFeed(2)], {
+      requiredFeedIds: [0, 1, 2],
     });
-    expect(scoped.leaves.map((l) => l.feedId)).toEqual([0, 1]);
+    expect(scoped.leaves.map((l) => l.feedId)).toEqual([0, 1, 2]);
     expect(
       OracleMerkleTree.verifyProof(scoped.proofsByFeed.get(1)!, scoped.root)
     ).toBe(true);
@@ -4620,7 +4628,8 @@ describe('H-8 Liquidator Scanner On-Chain Parity', () => {
     expect(opp.debtValueUsdWad).toBe(expectedDebtValue);
     expect(opp.healthFactorWad).toBe(expectedHf);
     expect(opp.isLiquidatable).toBe(true); // tiny 0.0001 TON collateral vs debt
-    expect(opp.isFullLiquidation).toBe(true);
+    // E2-D15: capped repayment does not clear total debt, so it is not a full close.
+    expect(opp.isFullLiquidation).toBe(false);
 
     // On-chain cap triggers (dust collateral): seize exactly all actual colShares/assets
     expect(opp.seizeShares).toBe(colShares);

@@ -264,6 +264,15 @@ export function buildEpochBundle(
     requiredSeen.add(feedId);
     requiredFeeds.push(feedId);
   }
+  // Canonical market feeds (TON/USD, USDT/USD, tsTON/USD) are always mandatory:
+  // caller overrides may add requirements but cannot omit any of 0, 1, 2.
+  for (const canonical of CANONICAL_FEED_IDS) {
+    if (!requiredSeen.has(canonical)) {
+      throw new Error(
+        `requiredFeedIds must include canonical feedId ${canonical}`
+      );
+    }
+  }
 
   const extraSeen = new Set<number>();
   if (opts.extraFeedIds !== undefined) {

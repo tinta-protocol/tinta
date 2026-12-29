@@ -1,3 +1,4 @@
+import { Address } from '@ton/core';
 import { WAD } from '../config/markets';
 
 export interface PolicyConfig {
@@ -49,6 +50,8 @@ export interface LiquidationCandidate {
   seizeShares?: bigint;
   /** Optional minimum seize amount (zombie cleanup allows 0 only). */
   minSeize?: bigint;
+  /** Optional repayment amount for zombie cleanup (must be exactly 1 when set). */
+  repayAmount?: bigint;
   expectedProfitUsdWad: bigint;
   gasCostUsdWad: bigint;
   marketHaltedInsolvent: boolean;
@@ -96,51 +99,45 @@ const DEFAULT_CONFIG: NormalizedPolicyConfig = {
   lastAttemptTtlSec: 3_600,
   maxTrackedKeys: 4_096,
   maxZombieCleanupTxPerMinute: 2,
-  zombieCleanupEnabled: true,
+  // W1A F-05 / E2-D9: zombie bad-debt cleanup is explicit opt-in only.
+  zombieCleanupEnabled: false,
 };
 
-const RAW_TON_ADDR_RE = /^(-?\d+):([0-9a-fA-F]{64})$/;
-const FRIENDLY_TON_ADDR_RE = /^[A-Za-z0-9+/_-]{48}$/;
-
-function crc16Ccitt(bytes: Buffer): number {
-  let crc = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    crc ^= bytes[i] << 8;
-    for (let b = 0; b < 8; b++) {
-      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
-    }
+/**
+ * Parses and canonicalizes a TON address, requiring Basechain (`workChain === 0`).
+ * Uses `@ton/core` Address.parse for CRC16/tag/workchain validation and rejects
+ * control characters/whitespace and malformed encodings.
+ */
+export function parseBasechainOwner(owner: string): Address {
+  if (typeof owner !== 'string' || owner.length === 0 || owner.length > 128) {
+    throw new Error('Invalid TON address');
   }
-  return crc;
+  if (/[\s\u0000-\u001f\u007f]/.test(owner)) {
+    throw new Error('TON address contains whitespace/control characters');
+  }
+  let addr: Address;
+  try {
+    addr = Address.parse(owner);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid TON address: ${msg}`);
+  }
+  if (addr.workChain !== 0) {
+    throw new Error(
+      `Basechain-only (wc=0) required; rejected workchain ${addr.workChain}`
+    );
+  }
+  return addr;
 }
 
 /**
- * Canonicalizes TON raw (`wc:hex64`) and user-friendly (`EQ...`/`UQ...` 36-byte) addresses
- * so bounceable/non-bounceable/raw encodings share one deduplication key.
+ * Canonicalizes TON raw (`0:hex64`) and user-friendly (`EQ...`/`UQ...` 48-char)
+ * Basechain addresses so bounceable/non-bounceable/raw encodings share one key.
+ * Rejects masterchain (`-1:...`), bad CRC, unsupported tags and malformed input.
  */
 export function canonicalizeOwner(owner: string): string {
-  const trimmed = owner.trim();
-  const rawMatch = RAW_TON_ADDR_RE.exec(trimmed);
-  if (rawMatch) {
-    const wc = Number(rawMatch[1]);
-    if (Number.isInteger(wc) && wc >= -128 && wc <= 127) {
-      return `${wc}:${rawMatch[2].toLowerCase()}`;
-    }
-  }
-  if (FRIENDLY_TON_ADDR_RE.test(trimmed)) {
-    const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
-    const buf = Buffer.from(normalized, 'base64');
-    if (buf.length === 36) {
-      const expectedCrc = crc16Ccitt(buf.subarray(0, 34));
-      const actualCrc = buf.readUInt16BE(34);
-      const tag = buf[0] & 0x7f;
-      if (expectedCrc === actualCrc && (tag === 0x11 || tag === 0x51)) {
-        const wc = buf.readInt8(1);
-        const hashHex = buf.subarray(2, 34).toString('hex');
-        return `${wc}:${hashHex}`;
-      }
-    }
-  }
-  return trimmed.toLowerCase();
+  const addr = parseBasechainOwner(owner);
+  return `${addr.workChain}:${addr.hash.toString('hex')}`;
 }
 
 /**
@@ -234,6 +231,9 @@ export class PolicyEngine {
     ) {
       throw new Error('PolicyEngine maxZombieCleanupTxPerMinute must be a non-negative integer');
     }
+    if (this.cfg.lastAttemptTtlSec < this.cfg.cooldownSec) {
+      throw new Error('PolicyEngine lastAttemptTtlSec must be >= cooldownSec');
+    }
   }
 
   private key(marketId: number, owner: string): string {
@@ -250,11 +250,36 @@ export class PolicyEngine {
     }
   }
 
+  private recentTxCap(): number {
+    return Math.max(
+      1,
+      Math.min(this.cfg.maxGlobalTxPerMinute, this.cfg.maxTrackedKeys)
+    );
+  }
+
+  private recentCleanupCap(): number {
+    return Math.min(
+      this.cfg.maxZombieCleanupTxPerMinute,
+      this.cfg.maxTrackedKeys
+    );
+  }
+
+  private static keepNewest(values: number[], cap: number): number[] {
+    const limit = cap < 0 ? 0 : cap;
+    if (values.length <= limit) return values;
+    if (limit === 0) return [];
+    return values.slice(values.length - limit);
+  }
+
   private pruneRateWindow(nowTs: number): void {
     const cutoff = nowTs - 60;
-    this.recentTxTimestamps = this.recentTxTimestamps.filter((ts) => ts > cutoff);
-    this.recentCleanupTxTimestamps = this.recentCleanupTxTimestamps.filter(
-      (ts) => ts > cutoff
+    this.recentTxTimestamps = PolicyEngine.keepNewest(
+      this.recentTxTimestamps.filter((ts) => ts > cutoff),
+      this.recentTxCap()
+    );
+    this.recentCleanupTxTimestamps = PolicyEngine.keepNewest(
+      this.recentCleanupTxTimestamps.filter((ts) => ts > cutoff),
+      this.recentCleanupCap()
     );
     for (const [k, expiresAt] of this.inFlightKeys.entries()) {
       if (nowTs >= expiresAt) {
@@ -279,9 +304,14 @@ export class PolicyEngine {
     if (!Number.isFinite(candidate.nowTs)) {
       return { allow: false, reasons: ['ERR_INVALID_TIMESTAMP'], netProfitUsdWad };
     }
+    let k: string;
+    try {
+      k = this.key(candidate.marketId, candidate.owner);
+    } catch {
+      return { allow: false, reasons: ['ERR_INVALID_OWNER'], netProfitUsdWad };
+    }
     const isZombie =
       candidate.isZombie === true || candidate.isZombieLiquidation === true;
-    const k = this.key(candidate.marketId, candidate.owner);
     this.pruneRateWindow(candidate.nowTs);
 
     if (candidate.marketHaltedInsolvent) {
@@ -306,6 +336,9 @@ export class PolicyEngine {
     ) {
       reasons.push('ERR_ORACLE_SPREAD_HIGH');
     }
+    if (candidate.minSeize !== undefined && candidate.minSeize > candidate.seizeAmt) {
+      reasons.push('ERR_MIN_SEIZE_EXCEEDS_SEIZE');
+    }
 
     if (!isZombie) {
       // Normal liquidations remain strictly profitable + positive-seize only.
@@ -323,17 +356,21 @@ export class PolicyEngine {
         reasons.push('ERR_UNPROFITABLE');
       }
     } else {
-      // Zombie bad-debt cleanup: zero seize / minSeize / expectedProfit is
-      // structurally valid, but negative bounds are still rejected.
+      // Zombie bad-debt cleanup is explicit opt-in and strictly shaped:
+      // seizeAmt=0, minSeize=0, expectedProfit=0, and repayAmount (if set) = 1.
       if (!this.cfg.zombieCleanupEnabled) {
         reasons.push('ERR_ZOMBIE_CLEANUP_DISABLED');
       }
-      if (
-        candidate.seizeAmt < 0n ||
-        (candidate.seizeShares !== undefined && candidate.seizeShares < 0n) ||
-        (candidate.minSeize !== undefined && candidate.minSeize < 0n)
-      ) {
-        reasons.push('ERR_ZERO_SEIZE_VALUE');
+      const minSeize = candidate.minSeize ?? 0n;
+      const zombieShapeOk =
+        candidate.debtAmt > 0n &&
+        candidate.seizeAmt === 0n &&
+        minSeize === 0n &&
+        (candidate.seizeShares === undefined || candidate.seizeShares >= 0n) &&
+        (candidate.repayAmount === undefined || candidate.repayAmount === 1n) &&
+        candidate.expectedProfitUsdWad === 0n;
+      if (!zombieShapeOk) {
+        reasons.push('ERR_INVALID_ZOMBIE_CLEANUP');
       }
       if (candidate.gasCostUsdWad < 0n) {
         reasons.push('ERR_UNPROFITABLE');
@@ -349,12 +386,15 @@ export class PolicyEngine {
       reasons.push('ERR_COOLDOWN_ACTIVE');
     }
 
-    if (isZombie) {
-      if (this.recentCleanupTxTimestamps.length >= this.cfg.maxZombieCleanupTxPerMinute) {
-        reasons.push('ERR_ZOMBIE_CLEANUP_BUDGET');
-      }
-    } else if (this.recentTxTimestamps.length >= this.cfg.maxGlobalTxPerMinute) {
+    // E2-D13: zombie broadcasts also consume the shared global 60s budget.
+    if (this.recentTxTimestamps.length >= this.cfg.maxGlobalTxPerMinute) {
       reasons.push('ERR_GLOBAL_RATE_LIMIT');
+    }
+    if (
+      isZombie &&
+      this.recentCleanupTxTimestamps.length >= this.cfg.maxZombieCleanupTxPerMinute
+    ) {
+      reasons.push('ERR_ZOMBIE_CLEANUP_BUDGET');
     }
 
     const allow = reasons.length === 0;
@@ -376,10 +416,10 @@ export class PolicyEngine {
     this.inFlightKeys.set(k, nowTs + this.cfg.inFlightTtlSec);
     this.lastAttemptByKey.delete(k);
     this.lastAttemptByKey.set(k, nowTs);
+    // Every broadcast (including zombie cleanup) counts in the global 60s window.
+    this.recentTxTimestamps.push(nowTs);
     if (isZombie) {
       this.recentCleanupTxTimestamps.push(nowTs);
-    } else {
-      this.recentTxTimestamps.push(nowTs);
     }
     this.pruneRateWindow(nowTs);
   }
@@ -423,7 +463,13 @@ export class PolicyEngine {
     for (const [k, v] of Object.entries(inFlight)) this.inFlightKeys.set(k, v);
     this.enforceMapCap(this.lastAttemptByKey, this.cfg.maxTrackedKeys);
     this.enforceMapCap(this.inFlightKeys, this.cfg.maxTrackedKeys);
-    this.recentTxTimestamps = [...recent];
-    this.recentCleanupTxTimestamps = [...recentCleanup];
+    this.recentTxTimestamps = PolicyEngine.keepNewest(
+      [...recent],
+      this.recentTxCap()
+    );
+    this.recentCleanupTxTimestamps = PolicyEngine.keepNewest(
+      [...recentCleanup],
+      this.recentCleanupCap()
+    );
   }
 }

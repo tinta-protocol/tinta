@@ -114,16 +114,138 @@ export function computeDynamicLif(market: MarketConfig, hfWad: bigint): {
   lifCapWad: bigint;
   lifWad: bigint;
 } {
-  const solvencyCap = muldiv(WAD - market.epsilonWad, WAD, market.lltvWad);
-  const lifCapWad = solvencyCap < market.lifMaxWad ? solvencyCap : market.lifMaxWad;
-  if (lifCapWad <= market.lifMinWad) return { lifCapWad, lifWad: market.lifMinWad };
-  if (hfWad >= WAD) return { lifCapWad, lifWad: market.lifMinWad };
-  const denom = WAD - market.hfCritWad;
-  if (denom <= 0n) return { lifCapWad, lifWad: lifCapWad };
+  const lifCapWad = computeLifCapWad(
+    market.lltvWad,
+    market.lifMaxWad,
+    market.epsilonWad
+  );
+  const lifWad = computeDynamicLifWad(
+    hfWad,
+    market.lltvWad,
+    market.hfCritWad,
+    market.lifMinWad,
+    market.lifMaxWad,
+    market.epsilonWad
+  );
+  return { lifCapWad, lifWad };
+}
+
+export const HF_INFINITE_WAD = 10n ** 30n;
+
+/** Mirrors `math.tolk` `computeHealthFactorWad`. */
+export function computeHealthFactorWad(
+  colValueWad: bigint,
+  debtValueWad: bigint,
+  lltvWad: bigint
+): bigint {
+  if (debtValueWad === 0n) return HF_INFINITE_WAD;
+  return muldiv(muldiv(colValueWad, lltvWad, WAD), WAD, debtValueWad);
+}
+
+/** Mirrors `math.tolk` `computeLifCapWad`. */
+export function computeLifCapWad(
+  lltvWad: bigint,
+  lifMaxWad: bigint,
+  epsilonWad: bigint
+): bigint {
+  if (epsilonWad > WAD) {
+    throw new Error('LIF epsilon exceeds WAD');
+  }
+  if (lltvWad <= 0n) {
+    throw new Error('LIF lltv must be positive');
+  }
+  const solvencyCap = muldiv(WAD - epsilonWad, WAD, lltvWad);
+  return solvencyCap < lifMaxWad ? solvencyCap : lifMaxWad;
+}
+
+/** Mirrors `math.tolk` `computeDynamicLifWad`. */
+export function computeDynamicLifWad(
+  hfWad: bigint,
+  lltvWad: bigint,
+  hfCritWad: bigint,
+  lifMinWad: bigint,
+  lifMaxWad: bigint,
+  epsilonWad: bigint
+): bigint {
+  const lifCapWad = computeLifCapWad(lltvWad, lifMaxWad, epsilonWad);
+  if (lifCapWad <= lifMinWad) return lifMinWad;
+  if (hfWad >= WAD) return lifMinWad;
+  if (hfCritWad > WAD) {
+    throw new Error('LIF hfCrit exceeds WAD');
+  }
+  const denom = WAD - hfCritWad;
+  if (denom === 0n) return lifCapWad;
   const rawT = muldiv(WAD - hfWad, WAD, denom);
   const t = rawT > WAD ? WAD : rawT;
-  const lifWad = market.lifMinWad + muldiv(lifCapWad - market.lifMinWad, t, WAD);
-  return { lifCapWad, lifWad };
+  return lifMinWad + muldiv(lifCapWad - lifMinWad, t, WAD);
+}
+
+export interface ExactToTargetRepay {
+  targetRepayValueWad: bigint;
+  isFullClose: boolean;
+  lifWad: bigint;
+}
+
+/** Mirrors `math.tolk` `computeExactToTargetRepay`. */
+export function computeExactToTargetRepay(
+  _colValueWad: bigint,
+  debtValueWad: bigint,
+  hfWad: bigint,
+  lltvWad: bigint,
+  hfTargetWad: bigint,
+  hfCritWad: bigint,
+  lifMinWad: bigint,
+  lifMaxWad: bigint,
+  epsilonWad: bigint,
+  dustValueWad: bigint
+): ExactToTargetRepay {
+  const lifWad = computeDynamicLifWad(
+    hfWad,
+    lltvWad,
+    hfCritWad,
+    lifMinWad,
+    lifMaxWad,
+    epsilonWad
+  );
+  const lifLltv = muldiv(lifWad, lltvWad, WAD);
+  if (hfWad <= lifLltv) {
+    return {
+      targetRepayValueWad: debtValueWad,
+      isFullClose: true,
+      lifWad,
+    };
+  }
+  if (hfTargetWad <= lifLltv) {
+    throw new Error('computeExactToTargetRepay: hfTarget <= lif*lltv');
+  }
+  const den = hfTargetWad - lifLltv;
+  if (den === 0n) {
+    throw new Error('computeExactToTargetRepay: hfTarget - lif*lltv == 0');
+  }
+  const num = hfTargetWad - hfWad;
+  if (num < 0n) {
+    throw new Error('computeExactToTargetRepay: hf exceeds target');
+  }
+  const repayVal = muldivC(debtValueWad, num, den);
+  if (repayVal >= debtValueWad) {
+    return {
+      targetRepayValueWad: debtValueWad,
+      isFullClose: true,
+      lifWad,
+    };
+  }
+  if (debtValueWad - repayVal < dustValueWad) {
+    return {
+      targetRepayValueWad: debtValueWad,
+      isFullClose: true,
+      lifWad,
+    };
+  }
+  return {
+    targetRepayValueWad: repayVal,
+    isFullClose: false,
+    lifWad,
+  };
 }
 
 /**
@@ -205,10 +327,11 @@ export function scanPosition(
   const colValueUsdWad = valueInWad(effectiveColAmt, colBand.pColLowWad, market.colDecimals);
   const debtValueUsdWad = valueInWad(debtAmt, loanBand.pDebtHighWad, market.loanDecimals);
 
-  const healthFactorWad =
-    debtValueUsdWad > 0n
-      ? muldiv(muldiv(colValueUsdWad, market.lltvWad, WAD), WAD, debtValueUsdWad)
-      : 10n ** 30n;
+  const healthFactorWad = computeHealthFactorWad(
+    colValueUsdWad,
+    debtValueUsdWad,
+    market.lltvWad
+  );
 
   const { lifCapWad, lifWad } = computeDynamicLif(market, healthFactorWad);
   const isLiquidatable = debtAmt > 0n && healthFactorWad < WAD;
@@ -267,30 +390,25 @@ export function scanPosition(
   }
 
   // Exact-to-Target-HF (mirrors math.tolk computeExactToTargetRepay).
-  const lifLltv = muldiv(lifWad, market.lltvWad, WAD);
   const dustValueUsdWad = valueInWad(
     market.dustLoanUnits,
     loanBand.pDebtHighWad,
     market.loanDecimals
   );
-  let isFullLiquidation = false;
-  let targetRepayValueUsdWad = debtValueUsdWad;
-  if (healthFactorWad <= lifLltv) {
-    isFullLiquidation = true;
-    targetRepayValueUsdWad = debtValueUsdWad;
-  } else {
-    const den = market.hfTargetWad - lifLltv;
-    const exactRepay =
-      den > 0n
-        ? muldivC(debtValueUsdWad, market.hfTargetWad - healthFactorWad, den)
-        : debtValueUsdWad;
-    if (exactRepay >= debtValueUsdWad || debtValueUsdWad - exactRepay < dustValueUsdWad) {
-      isFullLiquidation = true;
-      targetRepayValueUsdWad = debtValueUsdWad;
-    } else {
-      targetRepayValueUsdWad = exactRepay;
-    }
-  }
+  const exact = computeExactToTargetRepay(
+    colValueUsdWad,
+    debtValueUsdWad,
+    healthFactorWad,
+    market.lltvWad,
+    market.hfTargetWad,
+    market.hfCritWad,
+    market.lifMinWad,
+    market.lifMaxWad,
+    market.epsilonWad,
+    dustValueUsdWad
+  );
+  let isFullLiquidation = exact.isFullClose;
+  const targetRepayValueUsdWad = exact.targetRepayValueWad;
 
   const targetRepayAmt = muldivC(
     targetRepayValueUsdWad,
@@ -346,6 +464,9 @@ export function scanPosition(
   if (seizeShares > actualColShares) {
     seizeShares = actualColShares;
   }
+  // E2-D15: after the actual-collateral repayment caps, a full-liquidation
+  // flag is only valid when the capped repayment actually clears all debt.
+  isFullLiquidation = isFullLiquidation && repayAmountLoanUnits >= debtAmt;
 
   const repayValueUsdWad = valueInWad(
     repayAmountLoanUnits,

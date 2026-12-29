@@ -133,6 +133,11 @@ export function aggregateFeed(
   quotes: PriceQuote[],
   opts: AggregatorOptions
 ): AggregatedFeed {
+  if (feedId === 0xffff) {
+    throw new Error(
+      `Feed ${feedId}: reserved padding feedId 0xffff is not allowed`
+    );
+  }
   if (!Number.isFinite(opts.nowTs) || opts.nowTs < 0) {
     throw new Error(`Feed ${feedId}: invalid nowTs`);
   }
@@ -144,27 +149,48 @@ export function aggregateFeed(
   const alphaWad = opts.alphaWad ?? 1_000_000_000_000_000_000n;
   // H-8: require at least 3 independent sources by default (quorum hardening).
   const minSources = opts.minSources ?? 3;
-  if (!Number.isFinite(maxAgeSec) || maxAgeSec < 0 || !Number.isFinite(futureSkewSec) || futureSkewSec < 0) {
-    throw new Error(`Feed ${feedId}: invalid age/skew limits`);
+  if (
+    !Number.isFinite(maxAgeSec) ||
+    maxAgeSec < 0 ||
+    maxAgeSec > 365 * 86_400
+  ) {
+    throw new Error(
+      `Feed ${feedId}: invalid age limit (maxAgeSec must be in 0..=${365 * 86_400})`
+    );
+  }
+  if (
+    !Number.isFinite(futureSkewSec) ||
+    futureSkewSec < 0 ||
+    futureSkewSec > 86_400
+  ) {
+    throw new Error(
+      `Feed ${feedId}: invalid future skew limit (futureSkewSec must be in 0..=86400)`
+    );
   }
   if (
     sigmaFloorWad < 0n ||
-    outlierK < 0n ||
     gammaOracleWad < 0n ||
     alphaWad < 0n ||
     !Number.isInteger(minSources) ||
-    minSources < 1
+    minSources < 1 ||
+    minSources > 32
   ) {
-    throw new Error(`Feed ${feedId}: invalid aggregator bounds`);
+    throw new Error(
+      `Feed ${feedId}: invalid aggregator bounds (minSources must be in 1..=32)`
+    );
+  }
+  if (outlierK <= 0n) {
+    throw new Error(`Feed ${feedId}: outlierK must be > 0`);
   }
   const minInlierSources = opts.minInlierSources ?? minSources;
   if (
     !Number.isInteger(minInlierSources) ||
+    minInlierSources < minSources ||
     minInlierSources < 1 ||
-    minInlierSources > minSources
+    minInlierSources > 32
   ) {
     throw new Error(
-      `Feed ${feedId}: minInlierSources must be in 1..=${minSources}`
+      `Feed ${feedId}: minInlierSources must be in ${minSources}..=32`
     );
   }
 
