@@ -1052,6 +1052,287 @@ export function resolveAegisPqSignatureMeters(
   };
 }
 
+/** Hard safety reserve kept before automatic key renewal is triggered. */
+export const PQ_ROTATION_RESERVE_LEAVES = 8;
+
+/** Signature count at or below which the consumer UI treats the key as low. */
+export const PQ_LOW_SIGNATURES_THRESHOLD = 400;
+
+/**
+ * True when the keystore has usable signatures left but is at or below the
+ * rotation safety reserve. An exhausted key (remaining === 0) returns false:
+ * it cannot sign the on-chain rotation transaction and must be replaced.
+ */
+export function needsPqKeyAutoRenewal(
+  ks: AegisPqKeystoreV1 | null | undefined,
+  reserve: number = PQ_ROTATION_RESERVE_LEAVES
+): boolean {
+  if (!ks) return false;
+  const meters = resolveAegisPqSignatureMeters(ks);
+  return meters.remaining > 0 && meters.remaining <= reserve;
+}
+
+/**
+ * True when the keystore has usable signatures left but is at or below the
+ * low-signatures UX threshold (remaining === 0 is "used up", not "low").
+ */
+export function isPqKeyLowSignatures(
+  ks: AegisPqKeystoreV1 | null | undefined,
+  threshold: number = PQ_LOW_SIGNATURES_THRESHOLD
+): boolean {
+  if (!ks) return false;
+  const meters = resolveAegisPqSignatureMeters(ks);
+  return meters.remaining > 0 && meters.remaining <= threshold;
+}
+
+/** Maximum number of position rotations allowed in one atomic wallet batch. */
+export const PQ_RENEWAL_MAX_ATOMIC_BATCH = 4;
+
+/** True when a usable key has consumed every signature across its slots. */
+export function isPqKeyExhausted(ks: AegisPqKeystoreV1 | null | undefined): boolean {
+  if (!ks) return false;
+  const meters = resolveAegisPqSignatureMeters(ks);
+  return meters.total > 0 && meters.remaining <= 0;
+}
+
+export interface PqRenewalPositionCandidate {
+  positionAddress: string;
+  canonicalKey?: string;
+  pqInitialized?: boolean;
+  onchainRootHex?: string | null;
+  isSunset?: boolean;
+}
+
+export interface PqRenewalPlanInput {
+  mode: 'demo' | 'live';
+  accountLoaded: boolean;
+  accountError?: string | null;
+  walletConnected: boolean;
+  chainMismatch: boolean;
+  walletAddressMatches: boolean;
+  backupConfirmed: boolean;
+  accountInitialized: boolean;
+  localRootHex?: string | null;
+  positions: readonly PqRenewalPositionCandidate[];
+  remainingSignatures: number;
+}
+
+export type PqRenewalPlanReason =
+  | 'account-unavailable'
+  | 'wallet-disconnected'
+  | 'chain-mismatch'
+  | 'wallet-mismatch'
+  | 'backup-required'
+  | 'unresolved-position'
+  | 'root-mismatch'
+  | 'too-many-positions'
+  | 'insufficient-signatures';
+
+export type PqRenewalPlanResult =
+  | { ok: true; kind: 'local-only' }
+  | { ok: true; kind: 'live-rotate'; targets: PqRenewalPositionCandidate[] }
+  | { ok: false; reason: PqRenewalPlanReason };
+
+function normalizePqRenewalRootHex(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/^0x/i, '').toLowerCase();
+}
+
+function normalizePqRenewalCandidateKey(pos: PqRenewalPositionCandidate, address: string): string {
+  const raw =
+    typeof pos.canonicalKey === 'string' && pos.canonicalKey.trim().length > 0
+      ? pos.canonicalKey
+      : address;
+  return raw.trim().toLowerCase();
+}
+
+/**
+ * Pure preflight planner for Quantum Key renewal.
+ *
+ * Live mode runs every safety check unconditionally before deciding whether
+ * any on-chain positions need rotating, fails closed on ambiguous positions,
+ * and caps the rotation set at one atomic wallet batch.
+ */
+export function planPqKeyRenewal(input: PqRenewalPlanInput): PqRenewalPlanResult {
+  if (input.mode === 'demo') return { ok: true, kind: 'local-only' };
+  if (!input.accountLoaded || input.accountError) {
+    return { ok: false, reason: 'account-unavailable' };
+  }
+  if (!input.walletConnected) return { ok: false, reason: 'wallet-disconnected' };
+  if (input.chainMismatch) return { ok: false, reason: 'chain-mismatch' };
+  if (!input.walletAddressMatches) return { ok: false, reason: 'wallet-mismatch' };
+  if (!input.backupConfirmed) return { ok: false, reason: 'backup-required' };
+
+  const localRoot = normalizePqRenewalRootHex(input.localRootHex);
+  const targets: PqRenewalPositionCandidate[] = [];
+  const seenKeys = new Set<string>();
+  for (const pos of input.positions) {
+    if (!pos || pos.isSunset === true) continue;
+    const address = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
+    if (!address) continue;
+    const canonical = normalizePqRenewalCandidateKey(pos, address);
+    if (!canonical) continue;
+    const rawOnchainRoot =
+      typeof pos.onchainRootHex === 'string' ? pos.onchainRootHex.trim() : '';
+    const positivelyUninitialized =
+      pos.pqInitialized === false ||
+      (pos.pqInitialized === undefined && !input.accountInitialized && !rawOnchainRoot);
+    if (positivelyUninitialized) continue;
+    const onchainRoot = normalizePqRenewalRootHex(rawOnchainRoot);
+    if (!onchainRoot) return { ok: false, reason: 'unresolved-position' };
+    if (!localRoot || onchainRoot !== localRoot) {
+      return { ok: false, reason: 'root-mismatch' };
+    }
+    if (seenKeys.has(canonical)) continue;
+    seenKeys.add(canonical);
+    targets.push({
+      ...pos,
+      positionAddress: address,
+      canonicalKey: canonical,
+      onchainRootHex: onchainRoot,
+    });
+  }
+  if (targets.length === 0) return { ok: true, kind: 'local-only' };
+  if (targets.length > PQ_RENEWAL_MAX_ATOMIC_BATCH) {
+    return { ok: false, reason: 'too-many-positions' };
+  }
+  if (input.remainingSignatures < targets.length) {
+    return { ok: false, reason: 'insufficient-signatures' };
+  }
+  return { ok: true, kind: 'live-rotate', targets };
+}
+
+export interface PqRenewalBatchMessage {
+  address: string;
+  amount: string;
+  payload: string;
+}
+
+export type PqRenewalWorkflowPlan = Extract<PqRenewalPlanResult, { ok: true }>;
+
+export interface PqRenewalSignResult {
+  keystore: AegisPqKeystoreV1;
+  message: PqRenewalBatchMessage;
+}
+
+export interface PqRenewalWorkflowDeps {
+  plan: PqRenewalWorkflowPlan;
+  oldKs: AegisPqKeystoreV1;
+  generateFreshKeystore: () => Promise<AegisPqKeystoreV1>;
+  exportJson?: (keystore: AegisPqKeystoreV1) => string;
+  signRotation: (args: {
+    target: PqRenewalPositionCandidate;
+    index: number;
+    freshKs: AegisPqKeystoreV1;
+    workingOldKs: AegisPqKeystoreV1;
+  }) => Promise<PqRenewalSignResult>;
+  sendBatch: (messages: PqRenewalBatchMessage[]) => Promise<void>;
+  saveNewKeystore: (
+    freshKs: AegisPqKeystoreV1,
+    expectedOldKs: AegisPqKeystoreV1
+  ) => Promise<void>;
+  onCommittedKeystore?: (keystore: AegisPqKeystoreV1) => void;
+}
+
+export type PqRenewalWorkflowResult =
+  | {
+      ok: true;
+      kind: 'live-rotate';
+      freshKs: AegisPqKeystoreV1;
+      freshJson: string;
+      vaultSaved: true;
+    }
+  | {
+      ok: true;
+      kind: 'local-only';
+      freshKs: AegisPqKeystoreV1;
+      freshJson: string;
+      vaultSaved: true;
+    }
+  | { ok: false; phase: 'generate'; workingOldKs: AegisPqKeystoreV1; error: unknown }
+  | { ok: false; phase: 'sign'; workingOldKs: AegisPqKeystoreV1; error: unknown }
+  | {
+      ok: false;
+      phase: 'send';
+      cancelled: true;
+      workingOldKs: AegisPqKeystoreV1;
+      error: unknown;
+    }
+  | {
+      ok: false;
+      phase: 'post-broadcast-save';
+      freshKs: AegisPqKeystoreV1;
+      freshJson: string;
+      error: unknown;
+    }
+  | { ok: false; phase: 'save'; workingOldKs: AegisPqKeystoreV1; error: unknown };
+
+export async function executePqKeyRenewalWorkflow(
+  deps: PqRenewalWorkflowDeps
+): Promise<PqRenewalWorkflowResult> {
+  const { plan, oldKs } = deps;
+  const exportJson = deps.exportJson ?? exportAegisPqKeystoreJson;
+  let freshKs: AegisPqKeystoreV1;
+  let freshJson: string;
+  try {
+    freshKs = await deps.generateFreshKeystore();
+    const oldRoot = normalizePqRenewalRootHex(oldKs.public.root_hex);
+    const freshRoot = normalizePqRenewalRootHex(freshKs.public.root_hex);
+    if (!freshRoot || freshRoot === oldRoot) {
+      throw new Error('Generated key unexpectedly matches the current key');
+    }
+    freshJson = exportJson(freshKs);
+  } catch (error) {
+    return { ok: false, phase: 'generate', workingOldKs: oldKs, error };
+  }
+
+  if (plan.kind === 'local-only') {
+    try {
+      await deps.saveNewKeystore(freshKs, oldKs);
+    } catch (error) {
+      return { ok: false, phase: 'save', workingOldKs: oldKs, error };
+    }
+    return { ok: true, kind: 'local-only', freshKs, freshJson, vaultSaved: true };
+  }
+
+  let workingOldKs = oldKs;
+  const messages: PqRenewalBatchMessage[] = [];
+  try {
+    for (let index = 0; index < plan.targets.length; index += 1) {
+      const target = plan.targets[index];
+      const signed = await deps.signRotation({
+        target,
+        index,
+        freshKs,
+        workingOldKs,
+      });
+      workingOldKs = signed.keystore;
+      deps.onCommittedKeystore?.(workingOldKs);
+      messages.push(signed.message);
+    }
+  } catch (error) {
+    const committed = extractCommittedKeystoreFromError(error);
+    if (committed) {
+      workingOldKs = committed;
+      deps.onCommittedKeystore?.(workingOldKs);
+    }
+    return { ok: false, phase: 'sign', workingOldKs, error };
+  }
+
+  try {
+    await deps.sendBatch(messages);
+  } catch (error) {
+    return { ok: false, phase: 'send', cancelled: true, workingOldKs, error };
+  }
+
+  try {
+    await deps.saveNewKeystore(freshKs, workingOldKs);
+  } catch (error) {
+    return { ok: false, phase: 'post-broadcast-save', freshKs, freshJson, error };
+  }
+  return { ok: true, kind: 'live-rotate', freshKs, freshJson, vaultSaved: true };
+}
+
 export function resolveAvailableSigningSlot(
   ks: AegisPqKeystoreV1 | null | undefined,
   preferredSlot: number

@@ -7,10 +7,12 @@ import { type PoolChartLineStyle } from './poolChart';
 import {
   AEGIS_KEYSTORE_STORAGE_KEY, AegisPqKeystoreV1, AegisWasmLike,
   clearAegisPqKeystoreVaultLocked,
-  exportAegisPqKeystoreJson, loadSelectedPqSlot, saveAegisPqKeystoreToVaultLocked,
-  saveSelectedPqSlot,
+  executePqKeyRenewalWorkflow, exportAegisPqKeystoreJson,
+  generateAegisPqKeystore, loadSelectedPqSlot, planPqKeyRenewal, resolveAegisPqSignatureMeters,
+  resolveAvailableSigningSlot, saveAegisPqKeystoreToVaultLocked, saveSelectedPqSlot,
   setAegisPqKeystoreBackupConfirmedLocked, setDefaultAegisWasmLoader,
-  validateAegisPqKeystore,
+  signWithAegisPqKeystoreFromVault, validateAegisPqKeystore,
+  type PqRenewalPlanReason, type PqRenewalPositionCandidate,
 } from './pqKeystore';
 import { precheckRestoredKeystoreAgainstOnchain } from './app/pqOnchainGate';
 import { createKeystoreAutoLock, type KeystoreAutoLockController } from './app/keystoreAutoLock';
@@ -41,8 +43,10 @@ import {
   type MigrationDepositAsset, type MigrationExitAsset, type MigrationTxResult,
 } from './migrationPanel';
 import {
-  generateRandomOpId, isPlaceholderAddress, resolveNetworkId, TX_ACTIONS, type TxAction,
-  type BuiltTransaction,
+  buildPosRotateRootPayloadHash, buildPosRotateRootTx, generateRandomOpId,
+  isPlaceholderAddress, isTonConnectChainMismatch, packWotsSignatureCell,
+  resolveNetworkId, TX_ACTIONS, type TxAction, type BuiltTransaction,
+  type WotsSignatureInput,
 } from './txBuilder';
 import {
   el, button, buildArrowSvg, buildChevronSvg,
@@ -765,6 +769,24 @@ function isLocalLoopbackClient(client: IndexerClient): boolean {
 function walletConnectedChain(): string | null {
   const connectedChain = (walletAdapter as { connectedChain?: string | null }).connectedChain;
   return connectedChain === null || connectedChain === undefined ? null : connectedChain;
+}
+
+function addressesCanonicallyMatch(
+  left: string | null | undefined,
+  right: string | null | undefined
+): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  const a = left.trim();
+  const b = right.trim();
+  if (!a || !b) return false;
+  try {
+    return (
+      canonicalizeTonAddress(a).raw.toLowerCase() ===
+      canonicalizeTonAddress(b).raw.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isOracleProofUnavailableError(err: unknown): boolean {
@@ -2129,8 +2151,323 @@ async function handlePqActivateMarket(marketId: number): Promise<void> {
   render();
 }
 
+function pqRenewPlanErrorMessage(reason: PqRenewalPlanReason): string {
+  switch (reason) {
+    case 'account-unavailable':
+      return tr(
+        'Данные аккаунта недоступны — обновите страницу и попробуйте ещё раз.',
+        'Account data is unavailable — refresh and try again.'
+      );
+    case 'wallet-disconnected':
+      return tr(
+        'Подключите кошелёк, чтобы обновить Quantum Key.',
+        'Connect your wallet to renew your Quantum Key.'
+      );
+    case 'chain-mismatch':
+      return tr(
+        'Кошелёк подключён к другой сети TON — переключите сеть в кошельке или в настройках.',
+        'Wallet is connected to a different TON network — switch networks in your wallet or settings.'
+      );
+    case 'wallet-mismatch':
+      return tr(
+        'Подключённый кошелёк не совпадает с аккаунтом — переподключите кошелёк.',
+        'The connected wallet does not match your account — reconnect your wallet.'
+      );
+    case 'unresolved-position':
+      return tr(
+        'Не удалось проверить on-chain ключ одной из активных позиций. Попробуйте ещё раз.',
+        'Could not verify the on-chain key for an active position. Try again.'
+      );
+    case 'root-mismatch':
+      return tr(
+        'Локальный Quantum Key не совпадает с одной из активных позиций on-chain. Восстановите нужную резервную копию.',
+        'This Quantum Key does not match one of your active on-chain positions. Restore the matching backup.'
+      );
+    case 'too-many-positions':
+      return tr(
+        'Слишком много активных позиций для одного обновления ключа (максимум 4).',
+        'Too many active positions for a single key renewal (maximum 4).'
+      );
+    case 'insufficient-signatures':
+      return tr(
+        'Недостаточно оставшихся подписей для обновления всех активных рынков.',
+        'Not enough signatures left to renew all active markets.'
+      );
+    case 'backup-required':
+    default:
+      return tr(
+        'Сначала сохраните резервную копию текущего ключа перед обновлением.',
+        'Save a backup of your current key before renewing it.'
+      );
+  }
+}
+
+async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<boolean> {
+  if (state.busy !== null) return false;
+  const vault = keystoreVault;
+  if (!vault) {
+    state.pqModalError = tr(
+      'Хранилище ключей недоступно в этом браузере.',
+      'Key storage is unavailable in this browser.'
+    );
+    state.pqModalNotice = null;
+    render();
+    return false;
+  }
+  const passphraseInput = state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
+  if (!state.unlockedKeystore || !passphraseInput) {
+    openPqKeyModal();
+    state.pendingPqActionResume = Boolean(opts?.resumeAction);
+    state.pqModalError = tr(
+      'Разблокируйте Quantum Key для обновления.',
+      'Unlock your Quantum Key to renew it.'
+    );
+    state.pqModalNotice = null;
+    render();
+    return false;
+  }
+  const oldKs = state.unlockedKeystore;
+  const account = state.account;
+  const localRoot = normalizeNonZeroRootHex(oldKs.public.root_hex);
+  const accountInitialized = isAccountPqInitializedLocal(account);
+  const positions: PqRenewalPositionCandidate[] = [];
+  for (const pos of account?.positions ?? []) {
+    if (!pos) continue;
+    const addr = typeof pos.positionAddress === 'string' ? pos.positionAddress.trim() : '';
+    if (!addr || isPlaceholderAddress(addr)) continue;
+    positions.push({
+      positionAddress: addr,
+      canonicalKey: canonicalPosInitKey(addr),
+      pqInitialized: pos.pqInitialized,
+      onchainRootHex: resolvePositionOnchainRootHex(pos, account),
+      isSunset: pos.isSunset === true,
+    });
+  }
+  const meters = resolveAegisPqSignatureMeters(oldKs, state.selectedSlot);
+  const plan = planPqKeyRenewal({
+    mode: state.mode === 'demo' ? 'demo' : 'live',
+    accountLoaded: account !== null,
+    accountError: state.accountError,
+    walletConnected:
+      walletAdapter.mode === 'tonconnect' &&
+      typeof walletAdapter.sendTransaction === 'function' &&
+      Boolean(walletAdapter.address),
+    chainMismatch: isTonConnectChainMismatch({
+      connectedChain: walletConnectedChain(),
+      expectedNetworkId: currentNetworkId(),
+    }),
+    walletAddressMatches: addressesCanonicallyMatch(
+      walletAdapter.address?.raw ?? walletAdapter.address?.friendly ?? null,
+      account?.address ?? null
+    ),
+    backupConfirmed: vault.isBackupConfirmed(oldKs),
+    accountInitialized,
+    localRootHex: localRoot,
+    positions,
+    remainingSignatures: meters.remaining,
+  });
+  if (!plan.ok) {
+    if (plan.reason === 'backup-required') {
+      state.pendingPqActionResume = Boolean(opts?.resumeAction);
+      state.pqModalOpen = false;
+      openMandatoryRecoveryBackup(readStoredKeystoreJson() ?? '', {
+        error: tr(
+          'Сначала сохраните резервную копию текущего ключа перед обновлением.',
+          'Save a backup of your current key before renewing it.'
+        ),
+      });
+      render();
+      return false;
+    }
+    state.pqModalError = pqRenewPlanErrorMessage(plan.reason);
+    state.pqModalNotice = null;
+    if (opts?.resumeAction && !state.recoveryModalOpen) {
+      state.pqModalOpen = true;
+      state.walletMenuOpen = false;
+      state.inlinePqPrompt = false;
+    }
+    render();
+    return false;
+  }
+
+  state.busy = tr('Обновление Quantum Key…', 'Renewing Quantum Key…');
+  state.pqModalError = null;
+  state.pqModalNotice = null;
+  render();
+  try {
+    let slot = state.selectedSlot;
+    const oldRootHex = oldKs.public.root_hex;
+    const oldPkSeedHex = oldKs.public.pk_seed_hex;
+    const oldHeight = oldKs.public.height;
+    const tep911BackupHash = account?.tep911BackupHash ?? null;
+    const result = await executePqKeyRenewalWorkflow({
+      plan,
+      oldKs,
+      generateFreshKeystore: () =>
+        generateAegisPqKeystore({
+          height: 12,
+          passphrase: passphraseInput,
+          loadWasm: loadWasmCached,
+        }),
+      signRotation: async ({ target, freshKs, workingOldKs }) => {
+        const slotRes = resolveAvailableSigningSlot(workingOldKs, slot);
+        if (!slotRes) {
+          throw new Error(
+            tr(
+              'Все подписи текущего Quantum Key использованы.',
+              'All signatures on your current Quantum Key are used.'
+            )
+          );
+        }
+        if (slotRes.rolledOver) {
+          slot = slotRes.slot;
+          state.selectedSlot = slot;
+          saveSelectedPqSlot(vault.backingStorage(), slot);
+        }
+        const opId = nextOpId();
+        const validUntil = Math.floor(Date.now() / 1000) + 600;
+        const payloadHash = buildPosRotateRootPayloadHash({
+          opId,
+          newXmssRootHex: freshKs.public.root_hex,
+          newPkSeedHex: freshKs.public.pk_seed_hex,
+          newHeight: freshKs.public.height,
+          newTep911BackupHashHex: tep911BackupHash,
+        });
+        const positionHash = new Uint8Array(Address.parse(target.positionAddress).hash);
+        const signRes = await signWithAegisPqKeystoreFromVault({
+          vault,
+          expectedKeystore: workingOldKs,
+          passphrase: passphraseInput,
+          slot: slotRes.slot,
+          validUntil,
+          message: {
+            workchain: 0,
+            contractAddr: positionHash,
+            networkId: currentNetworkId(),
+            validUntil,
+            payloadHash,
+          },
+          loadWasm: loadWasmCached,
+        });
+        const leafIdx = signRes.reservation.leafIdx;
+        const sigCell = packWotsSignatureCell(signRes.signature as WotsSignatureInput);
+        const rotateTx = buildPosRotateRootTx({
+          userPositionAddress: target.positionAddress,
+          currentXmssRootHex: oldRootHex,
+          currentPkSeedHex: oldPkSeedHex,
+          currentHeight: oldHeight,
+          opId,
+          newXmssRootHex: freshKs.public.root_hex,
+          newPkSeedHex: freshKs.public.pk_seed_hex,
+          newHeight: freshKs.public.height,
+          newTep911BackupHashHex: tep911BackupHash,
+          leafIdx,
+          validUntil,
+          sigCell,
+          signatureMetadata: { leafIdx, validUntil },
+        });
+        return {
+          keystore: signRes.keystore,
+          message: {
+            address: rotateTx.destinationAddress,
+            amount: rotateTx.attachedTonNano.toString(),
+            payload: rotateTx.payloadBocBase64,
+          },
+        };
+      },
+      onCommittedKeystore: (committed) => {
+        state.unlockedKeystore = committed;
+        syncLeafTrackerFromKeystore(committed);
+      },
+      sendBatch: async (messages) => {
+        if (
+          walletAdapter.mode !== 'tonconnect' ||
+          typeof walletAdapter.sendTransaction !== 'function'
+        ) {
+          throw new Error('TON Connect wallet is not available');
+        }
+        await walletAdapter.sendTransaction({
+          validUntil: Math.floor(Date.now() / 1000) + 600,
+          network: String(currentNetworkId()),
+          messages,
+        });
+      },
+      saveNewKeystore: async (freshKs, expectedOldKs) => {
+        await saveAegisPqKeystoreToVaultLocked({
+          vault,
+          keystore: freshKs,
+          expectedKeystore: expectedOldKs,
+          allowReplace: true,
+          backupConfirmed: false,
+        });
+      },
+    });
+    if (result.ok) {
+      saveSelectedPqSlot(vault.backingStorage(), 0);
+      state.selectedSlot = 0;
+      syncLeafTrackerFromKeystore(result.freshKs);
+      state.hasStoredKeystore = true;
+      state.unlockedKeystore = result.freshKs;
+      state.built = null;
+      state.buildError = null;
+      state.signError = null;
+      state.lastSign = null;
+      state.pqModalOpen = false;
+      state.pendingPqActionResume = Boolean(opts?.resumeAction);
+      openMandatoryRecoveryBackup(result.freshJson, { error: null });
+      if (result.kind === 'live-rotate') {
+        void fetchAccount();
+      }
+      return true;
+    }
+    if (result.phase === 'post-broadcast-save') {
+      state.unlockedKeystore = result.freshKs;
+      state.hasStoredKeystore = true;
+      state.selectedSlot = 0;
+      syncLeafTrackerFromKeystore(result.freshKs);
+      state.pqModalOpen = false;
+      state.pendingPqActionResume = false;
+      openMandatoryRecoveryBackup(result.freshJson, {
+        error: tr(
+          'Обновление отправлено в кошелёк, но не удалось сохранить ключ в браузере. Немедленно сохраните эту копию и восстановите её, чтобы сохранить доступ к позициям.',
+          'Key rotation was sent to your wallet, but saving to browser storage failed. Save this backup immediately and restore it to keep access to your positions.'
+        ),
+      });
+      void fetchAccount();
+      return false;
+    }
+    state.unlockedKeystore = result.workingOldKs;
+    syncLeafTrackerFromKeystore(result.workingOldKs);
+    const cancelled =
+      (result.phase === 'send' && result.cancelled) ||
+      /cancel|отмен/i.test(errorMessage(result.error, ''));
+    state.pqModalError = cancelled
+      ? tr(
+          'Обновление ключа отменено — текущий ключ всё ещё активен.',
+          'Key renewal cancelled — your current key is still active.'
+        )
+      : tr(
+          'Не удалось обновить Quantum Key — текущий ключ всё ещё активен. Попробуйте ещё раз.',
+          'Could not renew your Quantum Key — your current key is still active. Try again.'
+        );
+    state.pqModalNotice = null;
+    if (opts?.resumeAction && !state.recoveryModalOpen) {
+      state.pqModalOpen = true;
+      state.walletMenuOpen = false;
+      state.inlinePqPrompt = false;
+    }
+    return false;
+  } finally {
+    state.busy = null;
+    render();
+  }
+}
+
 function pqModalBusyLabel(busy: string | null): string | null {
   if (!busy) return null;
+  if (/renew|обновл/i.test(busy)) {
+    return tr('Обновление ключа…', 'Renewing your key…');
+  }
   if (/activati|активац/i.test(busy)) {
     return tr('Ожидание подтверждения в кошельке…', 'Waiting for wallet approval…');
   }
@@ -2169,6 +2506,7 @@ function buildPqKeyModalNode(): HTMLElement {
     onReplace: () => { void handlePqReplace(); },
     onActivateMarket: (marketId) => { void handlePqActivateMarket(marketId); },
     onSelectSlot: (slot) => handlePqSelectSlot(slot),
+    onRenewKey: () => { void handlePqRenewKey(); },
     onCancelPendingTx: busyIsActivation
       ? () => {
           if (typeof walletAdapter.cancelPendingTransaction === 'function') {
@@ -3001,22 +3339,10 @@ function buildWalletPopover(): HTMLElement {
   actions.append(disconnectBtn);
   pop.append(actions);
 
-  const hasKeystore = state.hasStoredKeystore || hasLiveStoredKeystore();
-  const recoveryBtn = button(
-    hasKeystore
-      ? tr('Копия Quantum Key', 'Back up Quantum Key')
-      : tr('Восстановить Quantum Key', 'Restore Quantum Key'),
-    'btn sm wallet-recovery-btn wallet-action-btn',
-    'walletRecoveryBtn'
-  );
-  recoveryBtn.addEventListener('click', () => {
-    state.hasStoredKeystore = hasKeystore;
-    openRecoveryModal(hasKeystore ? 'backup' : 'restore');
-  });
-  pop.append(recoveryBtn);
-
   // Always available once a wallet is connected (production included): opens
   // the consumer Quantum Key modal and shows its live state indicator.
+  // Kept as the single entry point instead of calling openSettings('pq') here
+  // (settings stays dev-gated; the modal owns backup/restore/replace).
   const pqState = pqKeyStateKind();
   const pqStateLabel =
     pqState === 'active'
@@ -3935,6 +4261,7 @@ function tradeCtx(): TradeViewContext {
     buildPostTradeHfDelta: (market, snapshot) => buildPostTradeHfDelta(tradeCtx(), market, snapshot),
     onOpenSettings: (tab) => openSettings(tab ?? 'pq'),
     onOpenPqModal: () => openPqKeyModal(),
+    onAutoRenewPqKey: (opts) => handlePqRenewKey(opts),
     onRequestPqAuth: () => {
       state.pendingPqActionResume = true;
       openPqKeyModal();
@@ -4541,8 +4868,13 @@ const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
     state.unlockedKeystore !== null ||
     state.unlockedPassphraseKey !== null ||
     state.unlockedPassphrase.length > 0,
-  isBusy: () => state.busy !== null,
+  isBusy: () => state.busy !== null || state.recoveryModalOpen,
   lock: () => {
+    state.pendingPqActionResume = false;
+    state.pendingPqInitMarketId = null;
+    state.pendingPqReplaceAfterBackup = false;
+    state.pqModalError = null;
+    state.pqModalNotice = null;
     actionLockKeystore(settingsCtx());
   },
 });

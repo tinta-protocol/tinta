@@ -61,6 +61,8 @@ import { Address } from '@ton/core';
 import {
   extractCommittedKeystoreFromError,
   hexToBytesStrict,
+  needsPqKeyAutoRenewal,
+  PQ_ROTATION_RESERVE_LEAVES,
   resolveAegisPqSignatureMeters,
   resolveAvailableSigningSlot,
   sameAegisPqKeyIdentity,
@@ -911,6 +913,8 @@ export interface TradeState {
   terminalMoreOpen: boolean;
   hasStoredKeystore: boolean;
   recoveryModalOpen?: boolean;
+  pqModalOpen?: boolean;
+  pqModalError?: string | null;
   recoveryModalMode?: RecoveryModalMode;
   recoverySavedMethod?: 'none' | 'file' | 'code';
   recoveryConfirmed?: boolean;
@@ -1003,6 +1007,7 @@ export interface TradeViewContext {
   onOpenPqModal?(): void;
   onRequestPqAuth?(): boolean;
   onRequestPqInitSetup?(marketId: number): boolean;
+  onAutoRenewPqKey?: (opts?: { resumeAction?: boolean }) => Promise<boolean>;
   keystoreVault: AegisPqKeystoreVault | null;
   runKytScreenedAction<T>(
     actorAddresses: Array<string | null | undefined>,
@@ -8658,6 +8663,41 @@ async function handleSignAndBuild(): Promise<void> {
           state.signError = mismatchErr;
           return;
         }
+        if (needsPqKeyAutoRenewal(workingKeystore, PQ_ROTATION_RESERVE_LEAVES)) {
+          const autoRenew = ctx.onAutoRenewPqKey ?? tradeCtx().onAutoRenewPqKey;
+          if (typeof autoRenew === 'function') {
+            state.built = null;
+            state.buildError = null;
+            state.signError = null;
+            state.busy = null;
+            const renewed = await autoRenew({ resumeAction: true });
+            if (!renewed) {
+              const renewError =
+                typeof state.pqModalError === 'string' && state.pqModalError.trim().length > 0
+                  ? state.pqModalError
+                  : tr(
+                      'Обновление Quantum Key не завершено — обновите ключ, чтобы продолжить.',
+                      'Quantum Key renewal did not complete — renew your key to continue.'
+                    );
+              state.built = null;
+              state.buildError = renewError;
+              state.signError = renewError;
+              if (!state.pqModalOpen && !state.recoveryModalOpen) {
+                showToast(renewError);
+              }
+              render();
+            }
+            return;
+          }
+          const reserveErr = tr(
+            'Осталось 8 резервных подписей — обновите Quantum Key, чтобы продолжить.',
+            'Only 8 reserved signatures left — renew your Quantum Key to continue.'
+          );
+          state.built = null;
+          state.buildError = reserveErr;
+          state.signError = reserveErr;
+          return;
+        }
         const slotResolution = resolveAvailableSigningSlot(workingKeystore, slot);
         if (!slotResolution) {
           const slotErr = tr(
@@ -8674,12 +8714,15 @@ async function handleSignAndBuild(): Promise<void> {
           slot = slotResolution.slot;
           state.selectedSlot = slotResolution.slot;
           syncLeafTrackerFromKeystore(workingKeystore);
-          showToast(
-            tr(
-              `Переключено на слот устройства ${slotResolution.slot + 1} (в предыдущем закончились подписи).`,
-              `Switched to Device slot ${slotResolution.slot + 1} because the previous slot had 0 signatures left.`
-            )
-          );
+          // Live rollover stays silent; local demo retains its existing hint.
+          if (state.mode === 'demo') {
+            showToast(
+              tr(
+                `Переключено на слот устройства ${slotResolution.slot + 1} (в предыдущем закончились подписи).`,
+                `Switched to Device slot ${slotResolution.slot + 1} because the previous slot had 0 signatures left.`
+              )
+            );
+          }
         }
         const height = workingKeystore.public.height;
         const capacity = 1 << (height - 2);

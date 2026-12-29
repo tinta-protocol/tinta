@@ -1,0 +1,1118 @@
+import fs from 'fs';
+import path from 'path';
+import {
+  executePqKeyRenewalWorkflow,
+  isPqKeyExhausted,
+  isPqKeyLowSignatures,
+  needsPqKeyAutoRenewal,
+  planPqKeyRenewal,
+  PQ_LOW_SIGNATURES_THRESHOLD,
+  PQ_RENEWAL_MAX_ATOMIC_BATCH,
+  PQ_ROTATION_RESERVE_LEAVES,
+  type PqRenewalPlanInput,
+  type PqRenewalPositionCandidate,
+  type PqRenewalWorkflowDeps,
+} from '../src/tma/src/pqKeystore';
+import {
+  buildPqKeyModal,
+  scorePasswordStrength,
+  type PqKeyModalProps,
+} from '../src/tma/src/app/pqKeyModal';
+import {
+  createKeystoreAutoLock,
+  KEYSTORE_IDLE_LOCK_MS,
+} from '../src/tma/src/app/keystoreAutoLock';
+
+class FakeTextNode {
+  constructor(readonly text: string) {}
+}
+
+class FakeElement {
+  id = '';
+  className = '';
+  textContent = '';
+  disabled = false;
+  type = '';
+  placeholder = '';
+  value = '';
+  checked = false;
+  title = '';
+  tabIndex = 0;
+  hidden = false;
+  open = false;
+  htmlFor = '';
+  dataset: Record<string, string> = {};
+  children: Array<FakeElement | FakeTextNode | string> = [];
+  private attributes = new Map<string, string>();
+  private listeners = new Map<string, Array<(event: unknown) => void>>();
+  constructor(readonly tagName: string) {}
+  get childElementCount(): number {
+    return this.children.filter((child) => child instanceof FakeElement).length;
+  }
+  append(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+    for (const node of nodes) {
+      if (node === null || node === undefined || node === false) continue;
+      this.children.push(node);
+    }
+  }
+  appendChild(node: FakeElement | FakeTextNode | string): unknown {
+    this.children.push(node);
+    return node;
+  }
+  replaceChildren(...nodes: Array<FakeElement | FakeTextNode | string | null | undefined | false>): void {
+    this.children = [];
+    this.append(...nodes);
+  }
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value));
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+  addEventListener(type: string, fn: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  removeEventListener(type: string, fn: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    this.listeners.set(
+      type,
+      list.filter((item) => item !== fn)
+    );
+  }
+  dispatchEvent(type: string, extra: Record<string, unknown> = {}): void {
+    const event = {
+      type,
+      target: this,
+      currentTarget: this,
+      preventDefault(): void {},
+      stopPropagation(): void {},
+      ...extra,
+    };
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
+  }
+  click(): void {
+    if (this.disabled) return;
+    this.dispatchEvent('click');
+  }
+}
+
+function withFakeDom<T>(fn: () => T): T {
+  const previous = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) => new FakeElement(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => new FakeTextNode(text),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = previous;
+  }
+}
+
+function walk(node: unknown, out: unknown[] = []): unknown[] {
+  out.push(node);
+  if (node instanceof FakeElement) {
+    for (const child of node.children) walk(child, out);
+  }
+  return out;
+}
+
+function collectText(node: unknown): string {
+  if (node instanceof FakeTextNode) return node.text;
+  if (typeof node === 'string') return node;
+  if (node instanceof FakeElement) {
+    let text = node.textContent ?? '';
+    for (const child of node.children) text += collectText(child);
+    return text;
+  }
+  return '';
+}
+
+function byId(root: unknown, id: string): FakeElement | null {
+  for (const node of walk(root)) {
+    if (node instanceof FakeElement && node.id === id) return node;
+  }
+  return null;
+}
+
+function byClass(root: unknown, className: string): FakeElement[] {
+  return walk(root).filter(
+    (node): node is FakeElement =>
+      node instanceof FakeElement && node.className.split(/\s+/).includes(className)
+  );
+}
+
+function makeKs(remaining: number): any {
+  const capacity = 4096;
+  return {
+    public: {
+      root_hex: 'ab'.repeat(32),
+      pk_seed_hex: 'cd'.repeat(32),
+      fingerprint_sha256: 'ef'.repeat(32),
+      height: 12,
+      leaf_count: 4096,
+      slot_capacity: capacity,
+      slots: [
+        {
+          slot: 0,
+          capacity,
+          next_leaf: capacity - remaining,
+          bitmap: '0x0000000000000000',
+        },
+      ],
+    },
+  };
+}
+
+function makeMultiSlotKs(remainingBySlot: number[]): any {
+  const capacity = 1024;
+  return {
+    public: {
+      root_hex: 'ab'.repeat(32),
+      pk_seed_hex: 'cd'.repeat(32),
+      fingerprint_sha256: 'ef'.repeat(32),
+      height: 12,
+      leaf_count: 4096,
+      slot_capacity: capacity,
+      slots: remainingBySlot.map((remaining, slot) => ({
+        slot,
+        capacity,
+        next_leaf: capacity - remaining,
+        bitmap: '0x0000000000000000',
+      })),
+    },
+  };
+}
+
+function makeProps(overrides: Partial<PqKeyModalProps> = {}): PqKeyModalProps {
+  return {
+    lang: 'en',
+    keystore: null,
+    unlockedKeystore: null,
+    hasStoredKeystore: false,
+    markets: [],
+    busy: false,
+    onClose: jest.fn(),
+    onCreate: jest.fn(),
+    onUnlock: jest.fn(),
+    onLock: jest.fn(),
+    onSaveBackup: jest.fn(),
+    onRestore: jest.fn(),
+    onReplace: jest.fn(),
+    onActivateMarket: jest.fn(),
+    onSelectSlot: jest.fn(),
+    ...overrides,
+  };
+}
+
+describe('Quantum Key auto-renewal reserve helpers', () => {
+  const cases = [
+    { remaining: 0, autoRenew: false, low: false, exhausted: true },
+    { remaining: 1, autoRenew: true, low: true, exhausted: false },
+    { remaining: 8, autoRenew: true, low: true, exhausted: false },
+    { remaining: 9, autoRenew: false, low: true, exhausted: false },
+    { remaining: 400, autoRenew: false, low: true, exhausted: false },
+    { remaining: 401, autoRenew: false, low: false, exhausted: false },
+    { remaining: 4096, autoRenew: false, low: false, exhausted: false },
+  ];
+
+  it('keeps the documented reserve and low-signature thresholds', () => {
+    expect(PQ_ROTATION_RESERVE_LEAVES).toBe(8);
+    expect(PQ_LOW_SIGNATURES_THRESHOLD).toBe(400);
+    expect(PQ_RENEWAL_MAX_ATOMIC_BATCH).toBe(4);
+  });
+
+  it.each(cases)(
+    'remaining=$remaining -> autoRenew=$autoRenew, low=$low, exhausted=$exhausted',
+    ({ remaining, autoRenew, low, exhausted }) => {
+      const ks = makeKs(remaining);
+      expect(needsPqKeyAutoRenewal(ks)).toBe(autoRenew);
+      expect(isPqKeyLowSignatures(ks)).toBe(low);
+      expect(isPqKeyExhausted(ks)).toBe(exhausted);
+    }
+  );
+
+  it('is false for missing or contract-violating keystores', () => {
+    expect(needsPqKeyAutoRenewal(null)).toBe(false);
+    expect(needsPqKeyAutoRenewal(undefined)).toBe(false);
+    expect(isPqKeyLowSignatures(null)).toBe(false);
+    expect(isPqKeyLowSignatures(undefined)).toBe(false);
+    expect(isPqKeyExhausted(null)).toBe(false);
+    expect(isPqKeyExhausted(undefined)).toBe(false);
+    expect(needsPqKeyAutoRenewal({} as any)).toBe(false);
+    expect(isPqKeyLowSignatures({} as any)).toBe(false);
+    expect(isPqKeyExhausted({} as any)).toBe(false);
+  });
+
+  it('treats an exhausted key as exhausted but neither low nor auto-renewable', () => {
+    const ks = makeKs(0);
+    expect(isPqKeyExhausted(ks)).toBe(true);
+    expect(isPqKeyLowSignatures(ks)).toBe(false);
+    expect(needsPqKeyAutoRenewal(ks)).toBe(false);
+  });
+
+  it('supports custom reserve and threshold overrides', () => {
+    const ks = makeKs(9);
+    expect(needsPqKeyAutoRenewal(ks, 8)).toBe(false);
+    expect(needsPqKeyAutoRenewal(ks, 9)).toBe(true);
+    expect(isPqKeyLowSignatures(ks, 9)).toBe(true);
+    expect(isPqKeyLowSignatures(ks, 8)).toBe(false);
+  });
+});
+
+describe('Quantum Key modal UX simplification', () => {
+  it('active healthy state keeps More options collapsed and puts technical controls inside it', () => {
+    withFakeDom(() => {
+      const onRenewKey = jest.fn();
+      const onSelectSlot = jest.fn();
+      const ks = makeKs(4084);
+      const modal = buildPqKeyModal(
+        makeProps({
+          keystore: ks,
+          unlockedKeystore: ks,
+          hasStoredKeystore: true,
+          onRenewKey,
+          onSelectSlot,
+        })
+      );
+      const details = byId(modal, 'pqKeyMoreDetails');
+      expect(details).not.toBeNull();
+      expect(details!.tagName).toBe('details');
+      expect(details!.open).toBe(false);
+      expect(byId(modal, 'pqKeyRenewPrimaryBtn')).toBeNull();
+
+      const summaryCard = byClass(modal, 'pq-summary-card')[0]!;
+      const summaryText = collectText(summaryCard);
+      expect(summaryText).toContain('Your borrows and withdrawals are protected.');
+      expect(summaryText).toContain('Signatures');
+      expect(summaryText).toContain('4,084 left');
+      expect(summaryText).toContain('Key ID');
+      expect(summaryText).toContain('ababab…ababab');
+      expect(summaryText).not.toContain('Auto-renews');
+
+      // Healthy meter, Key ID and secondary controls all live inside <details>.
+      expect(byClass(details, 'pq-meter-block')).toHaveLength(1);
+      expect(byId(details, 'pqKeyRenewBtn')).not.toBeNull();
+      expect(byId(details, 'pqKeyLockBtn')).not.toBeNull();
+      expect(byId(details, 'pqKeyRestoreBtn')).not.toBeNull();
+      expect(byId(details, 'pqKeyReplaceBtn')).not.toBeNull();
+
+      const saveBtn = byId(modal, 'pqKeySaveBackupBtn')!;
+      expect(saveBtn.className).toContain('pq-primary-cta');
+      expect(byId(details, 'pqKeySaveBackupBtn')).toBeNull();
+
+      byId(modal, 'pqKeyRenewBtn')!.click();
+      expect(onRenewKey).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('auto-opens More options when the active signing slot is exhausted', () => {
+    withFakeDom(() => {
+      const ks = makeMultiSlotKs([0, 1024, 1024, 1024]);
+      const modal = buildPqKeyModal(
+        makeProps({
+          keystore: ks,
+          unlockedKeystore: ks,
+          hasStoredKeystore: true,
+          selectedSlot: 0,
+        })
+      );
+      const details = byId(modal, 'pqKeyMoreDetails');
+      expect(details).not.toBeNull();
+      expect(details!.open).toBe(true);
+      expect(byId(modal, 'pqSlotBtn-0')).not.toBeNull();
+      expect(byId(modal, 'pqSlotBtn-0')!.className).toContain('exhausted');
+    });
+  });
+
+  it('low-signature state renders Renew key as the primary CTA above Save backup', () => {
+    withFakeDom(() => {
+      const onRenewKey = jest.fn();
+      const ks = makeKs(400);
+      const modal = buildPqKeyModal(
+        makeProps({
+          keystore: ks,
+          unlockedKeystore: ks,
+          hasStoredKeystore: true,
+          onRenewKey,
+        })
+      );
+      const details = byId(modal, 'pqKeyMoreDetails')!;
+      expect(details.open).toBe(false);
+      const renewPrimary = byId(modal, 'pqKeyRenewPrimaryBtn');
+      expect(renewPrimary).not.toBeNull();
+      expect(renewPrimary!.className).toContain('pq-primary-cta');
+      expect(byId(details, 'pqKeyRenewPrimaryBtn')).toBeNull();
+      const saveBtn = byId(modal, 'pqKeySaveBackupBtn')!;
+      expect(saveBtn.className).toContain('pq-btn-secondary');
+      expect(byId(details, 'pqKeySaveBackupBtn')).toBeNull();
+
+      const card = byClass(modal, 'pq-summary-card')[0]!;
+      expect(collectText(card)).toContain(
+        'Running low — renew now for 4,096 fresh signatures'
+      );
+      expect(byClass(card, 'pq-meter-block')).toHaveLength(1);
+      expect(byClass(details, 'pq-meter-block')).toHaveLength(0);
+      expect(byClass(modal, 'pq-status-tag')[0]!.textContent).toBe('Low');
+
+      renewPrimary!.click();
+      expect(onRenewKey).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('setup strength meter transitions empty -> weak -> good -> strong without inline style', () => {
+    withFakeDom(() => {
+      const modal = buildPqKeyModal(makeProps());
+      const input = byId(modal, 'pqKeyCreatePassword')!;
+      const strength = byId(modal, 'pqKeyPasswordStrength')!;
+      expect(strength).not.toBeNull();
+      expect(strength.hidden).toBe(true);
+      expect(strength.className.split(/\s+/)).not.toContain('weak');
+
+      input.value = 'abc';
+      input.dispatchEvent('input');
+      expect(strength.hidden).toBe(false);
+      expect(strength.className).toContain('weak');
+      expect(collectText(strength)).toContain('Weak');
+
+      input.value = 'password1';
+      input.dispatchEvent('input');
+      expect(strength.hidden).toBe(false);
+      expect(strength.className).toContain('good');
+      expect(collectText(strength)).toContain('Good');
+
+      input.value = 'Password1234!';
+      input.dispatchEvent('input');
+      expect(strength.hidden).toBe(false);
+      expect(strength.className).toContain('strong');
+      expect(collectText(strength)).toContain('Strong');
+
+      input.value = '';
+      input.dispatchEvent('input');
+      expect(strength.hidden).toBe(true);
+
+      expect(byClass(strength, 'pq-strength-track')).toHaveLength(1);
+      expect(byClass(strength, 'pq-strength-fill')).toHaveLength(1);
+      for (const node of walk(modal)) {
+        if (node instanceof FakeElement) {
+          expect(node.getAttribute('style')).toBeNull();
+          expect((node as unknown as { style?: unknown }).style).toBeUndefined();
+        }
+      }
+    });
+  });
+
+  it('scorePasswordStrength classifies edge cases purely', () => {
+    expect(scorePasswordStrength('')).toBe('empty');
+    expect(scorePasswordStrength('short1')).toBe('weak');
+    expect(scorePasswordStrength('aaaaaaaa')).toBe('weak');
+    expect(scorePasswordStrength('password1')).toBe('good');
+    expect(scorePasswordStrength('Password1')).toBe('good');
+    expect(scorePasswordStrength('Password1234!')).toBe('strong');
+    expect(scorePasswordStrength('aaaaaaaaaaaaaaaa')).toBe('strong');
+  });
+
+  it('locked state keeps mismatch banner and restore outside collapsed More options', () => {
+    withFakeDom(() => {
+      const ks = makeKs(4084);
+      const modal = buildPqKeyModal(
+        makeProps({
+          keystore: ks,
+          hasStoredKeystore: true,
+          markets: [
+            {
+              marketId: 0,
+              label: 'GRAM / USDT',
+              activated: true,
+              mismatchedRoot: true,
+              expectedKeyId: '111111…222222',
+            },
+          ],
+        })
+      );
+      const details = byId(modal, 'pqKeyMoreDetails')!;
+      expect(details).not.toBeNull();
+      expect(details.tagName).toBe('details');
+      expect(details.open).toBe(false);
+
+      const banner = byId(modal, 'pqKeyMismatchBanner');
+      expect(banner).not.toBeNull();
+      expect(banner!.getAttribute('role')).toBe('alert');
+      expect(collectText(banner)).toContain('111111…222222');
+      expect(walk(details).includes(banner)).toBe(false);
+
+      const restore = byId(modal, 'pqKeyRestoreBtn');
+      expect(restore).not.toBeNull();
+      expect(walk(details).includes(restore)).toBe(false);
+
+      const detailsText = collectText(details);
+      expect(detailsText).toContain('Signatures');
+      expect(detailsText).toContain('Key ID');
+      const backup = byId(modal, 'pqKeyBackupBtn');
+      const replace = byId(modal, 'pqKeyReplaceBtn');
+      expect(backup).not.toBeNull();
+      expect(replace).not.toBeNull();
+      expect(walk(details).includes(backup)).toBe(true);
+      expect(walk(details).includes(replace)).toBe(true);
+
+      expect(collectText(modal)).toContain(
+        'Enter your password to sign borrows and withdrawals.'
+      );
+      replace!.click();
+      const confirmBar = byId(modal, 'pqKeyReplaceConfirmBar');
+      expect(confirmBar).not.toBeNull();
+      expect(walk(details).includes(confirmBar)).toBe(true);
+      expect(confirmBar!.getAttribute('role')).toBe('region');
+    });
+  });
+
+  it('modal source uses pure DOM helpers with zero markup sinks or inline style writes', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/pqKeyModal.ts'),
+      'utf8'
+    );
+    expect(src).not.toMatch(/\.style\s*[.[=]/);
+    const htmlSuffix = 'HT' + 'ML';
+    for (const sink of [
+      'inner' + htmlSuffix,
+      'outer' + htmlSuffix,
+      'insertAdjacent' + htmlSuffix,
+      'document' + '.write',
+    ]) {
+      expect(src).not.toContain(sink);
+    }
+    for (const forbidden of [
+      'pqKeyAdvancedToggle',
+      'pq-advanced-panel',
+      'pq-modal-icon',
+      'buildQuantumShieldSvg',
+      'pq-status-pill',
+    ]) {
+      expect(src).not.toContain(forbidden);
+    }
+  });
+});
+
+const PQ_PLAN_ROOT = 'ab'.repeat(32);
+const PQ_PLAN_OTHER_ROOT = 'cd'.repeat(32);
+
+function makePqPositionCandidate(
+  index: number,
+  overrides: Partial<PqRenewalPositionCandidate> = {}
+): PqRenewalPositionCandidate {
+  const raw = String(index).padStart(2, '0').repeat(32);
+  return {
+    positionAddress: `0:${raw}`,
+    canonicalKey: `0:${raw}`,
+    pqInitialized: true,
+    onchainRootHex: PQ_PLAN_ROOT,
+    isSunset: false,
+    ...overrides,
+  };
+}
+
+function makePqPlanInput(overrides: Partial<PqRenewalPlanInput> = {}): PqRenewalPlanInput {
+  return {
+    mode: 'live',
+    accountLoaded: true,
+    accountError: null,
+    walletConnected: true,
+    chainMismatch: false,
+    walletAddressMatches: true,
+    backupConfirmed: true,
+    accountInitialized: true,
+    localRootHex: PQ_PLAN_ROOT,
+    positions: [],
+    remainingSignatures: PQ_RENEWAL_MAX_ATOMIC_BATCH + 2,
+    ...overrides,
+  };
+}
+
+describe('planPqKeyRenewal preflight planner', () => {
+  it('fails closed when the account is missing or has a load error', () => {
+    expect(planPqKeyRenewal(makePqPlanInput({ accountLoaded: false }))).toEqual({
+      ok: false,
+      reason: 'account-unavailable',
+    });
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          accountError: 'indexer failed',
+          positions: [makePqPositionCandidate(1)],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'account-unavailable' });
+  });
+
+  it('fails closed when the wallet is disconnected, on another chain, or mismatched', () => {
+    expect(planPqKeyRenewal(makePqPlanInput({ walletConnected: false }))).toEqual({
+      ok: false,
+      reason: 'wallet-disconnected',
+    });
+    expect(planPqKeyRenewal(makePqPlanInput({ chainMismatch: true }))).toEqual({
+      ok: false,
+      reason: 'chain-mismatch',
+    });
+    expect(planPqKeyRenewal(makePqPlanInput({ walletAddressMatches: false }))).toEqual({
+      ok: false,
+      reason: 'wallet-mismatch',
+    });
+  });
+
+  it('requires backup confirmation in live mode even with zero active positions', () => {
+    expect(planPqKeyRenewal(makePqPlanInput({ backupConfirmed: false }))).toEqual({
+      ok: false,
+      reason: 'backup-required',
+    });
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          backupConfirmed: false,
+          positions: [makePqPositionCandidate(1)],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'backup-required' });
+  });
+
+  it('fails closed for initialized positions with an unresolved on-chain root', () => {
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          positions: [
+            makePqPositionCandidate(1, { pqInitialized: true, onchainRootHex: null }),
+          ],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'unresolved-position' });
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          accountInitialized: true,
+          positions: [
+            makePqPositionCandidate(1, { pqInitialized: undefined, onchainRootHex: null }),
+          ],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'unresolved-position' });
+  });
+
+  it('fails closed on a local/on-chain root mismatch', () => {
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          positions: [
+            makePqPositionCandidate(1, { onchainRootHex: PQ_PLAN_OTHER_ROOT }),
+          ],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'root-mismatch' });
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          localRootHex: null,
+          positions: [makePqPositionCandidate(1)],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'root-mismatch' });
+  });
+
+  it('blocks more than 4 active positions before keygen, reservation, or send', () => {
+    const positions = [1, 2, 3, 4, 5].map((index) => makePqPositionCandidate(index));
+    expect(planPqKeyRenewal(makePqPlanInput({ positions }))).toEqual({
+      ok: false,
+      reason: 'too-many-positions',
+    });
+    expect(
+      planPqKeyRenewal(makePqPlanInput({ positions, remainingSignatures: 0 }))
+    ).toEqual({ ok: false, reason: 'too-many-positions' });
+  });
+
+  it('fails when there are fewer remaining signatures than rotation targets', () => {
+    const positions = [1, 2, 3].map((index) => makePqPositionCandidate(index));
+    expect(
+      planPqKeyRenewal(makePqPlanInput({ positions, remainingSignatures: 2 }))
+    ).toEqual({ ok: false, reason: 'insufficient-signatures' });
+  });
+
+  it('builds a deduplicated 3-position live rotation plan', () => {
+    const positions = [
+      makePqPositionCandidate(1),
+      makePqPositionCandidate(2),
+      makePqPositionCandidate(3),
+      makePqPositionCandidate(1),
+      makePqPositionCandidate(9, { isSunset: true }),
+      makePqPositionCandidate(8, { pqInitialized: false, onchainRootHex: null }),
+    ];
+    const plan = planPqKeyRenewal(makePqPlanInput({ positions }));
+    expect(plan.ok).toBe(true);
+    if (plan.ok && plan.kind === 'live-rotate') {
+      expect(plan.targets).toHaveLength(3);
+      expect(plan.targets.map((target) => target.canonicalKey)).toEqual([
+        makePqPositionCandidate(1).canonicalKey,
+        makePqPositionCandidate(2).canonicalKey,
+        makePqPositionCandidate(3).canonicalKey,
+      ]);
+      expect(plan.targets.every((target) => target.onchainRootHex === PQ_PLAN_ROOT)).toBe(
+        true
+      );
+    } else {
+      throw new Error('Expected a live-rotate plan');
+    }
+  });
+
+  it('returns local-only for a live account with zero active positions', () => {
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          accountInitialized: false,
+          positions: [
+            makePqPositionCandidate(1, { pqInitialized: undefined, onchainRootHex: null }),
+            makePqPositionCandidate(2, { isSunset: true }),
+          ],
+        })
+      )
+    ).toEqual({ ok: true, kind: 'local-only' });
+  });
+
+  it('returns local-only in demo mode without live preflight checks', () => {
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          mode: 'demo',
+          accountLoaded: false,
+          accountError: 'ignored',
+          walletConnected: false,
+          chainMismatch: true,
+          walletAddressMatches: false,
+          backupConfirmed: false,
+          localRootHex: null,
+          positions: [makePqPositionCandidate(1, { onchainRootHex: null })],
+        })
+      )
+    ).toEqual({ ok: true, kind: 'local-only' });
+  });
+});
+
+describe('executePqKeyRenewalWorkflow', () => {
+  const oldKs = { public: { root_hex: PQ_PLAN_ROOT } } as any;
+  const freshKs = { public: { root_hex: PQ_PLAN_OTHER_ROOT } } as any;
+  const freshJson = '{"fresh":true}';
+  type SignArgs = Parameters<PqRenewalWorkflowDeps['signRotation']>[0];
+  type BatchMessage = { address: string; amount: string; payload: string };
+
+  function livePlan(count = 3) {
+    const plan = planPqKeyRenewal(
+      makePqPlanInput({
+        positions: Array.from({ length: count }, (_, index) =>
+          makePqPositionCandidate(index + 1)
+        ),
+      })
+    );
+    if (!plan.ok || plan.kind !== 'live-rotate') {
+      throw new Error('Expected a live-rotate plan');
+    }
+    return plan;
+  }
+
+  function localPlan() {
+    const plan = planPqKeyRenewal(makePqPlanInput({ mode: 'demo' }));
+    if (!plan.ok || plan.kind !== 'local-only') {
+      throw new Error('Expected a local-only plan');
+    }
+    return plan;
+  }
+
+  function baseDeps(
+    overrides: Partial<PqRenewalWorkflowDeps> = {}
+  ): PqRenewalWorkflowDeps {
+    return {
+      plan: livePlan(3),
+      oldKs,
+      generateFreshKeystore: jest.fn(async () => freshKs),
+      exportJson: jest.fn(() => freshJson),
+      signRotation: jest.fn(async ({ index }: SignArgs) => ({
+        keystore: { public: { root_hex: `committed-${index}` } } as any,
+        message: {
+          address: `addr-${index}`,
+          amount: String(index + 1),
+          payload: `payload-${index}`,
+        },
+      })),
+      sendBatch: jest.fn(async () => undefined),
+      saveNewKeystore: jest.fn(async () => undefined),
+      ...overrides,
+    };
+  }
+
+  it('leaves the vault untouched when the wallet rejects the batch', async () => {
+    const sendBatch = jest.fn(async (_messages: BatchMessage[]) => {
+      throw new Error('User rejected');
+    });
+    const saveNewKeystore = jest.fn(async () => undefined);
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({ sendBatch, saveNewKeystore })
+    );
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+    expect(sendBatch.mock.calls[0][0]).toHaveLength(3);
+    expect(saveNewKeystore).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, phase: 'send', cancelled: true });
+    if (!result.ok && result.phase === 'send') {
+      expect(result.error).toBeInstanceOf(Error);
+      expect(result.workingOldKs).toEqual({
+        public: { root_hex: 'committed-2' },
+      });
+    } else {
+      throw new Error('Expected send-phase failure');
+    }
+  });
+
+  it('never broadcasts or saves when signing fails before send', async () => {
+    const committedAfterFirst = { public: { root_hex: 'committed-0' } } as any;
+    const signRotation = jest
+      .fn()
+      .mockResolvedValueOnce({
+        keystore: committedAfterFirst,
+        message: { address: 'addr-0', amount: '1', payload: 'payload-0' },
+      })
+      .mockRejectedValueOnce(new Error('signer unavailable'));
+    const sendBatch = jest.fn(async () => undefined);
+    const saveNewKeystore = jest.fn(async () => undefined);
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({ signRotation, sendBatch, saveNewKeystore })
+    );
+    expect(signRotation).toHaveBeenCalledTimes(2);
+    expect(sendBatch).not.toHaveBeenCalled();
+    expect(saveNewKeystore).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      ok: false,
+      phase: 'sign',
+      workingOldKs: committedAfterFirst,
+    });
+  });
+
+  it('preserves fresh key and JSON when vault save fails after broadcast', async () => {
+    const sendBatch = jest.fn(async () => undefined);
+    const saveNewKeystore = jest.fn(async () => {
+      throw new Error('storage full');
+    });
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({ sendBatch, saveNewKeystore })
+    );
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+    expect(saveNewKeystore).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      ok: false,
+      phase: 'post-broadcast-save',
+      freshKs,
+      freshJson,
+    });
+    if (!result.ok && result.phase === 'post-broadcast-save') {
+      expect(result.freshKs).toBe(freshKs);
+      expect(result.freshJson).toBe(freshJson);
+      expect(result.error).toBeInstanceOf(Error);
+    } else {
+      throw new Error('Expected post-broadcast-save failure');
+    }
+  });
+
+  it('rotates 3 positions in one atomic batch and commits freshKs', async () => {
+    const events: string[] = [];
+    const committed = [0, 1, 2].map(
+      (index) => ({ public: { root_hex: `committed-${index}` } }) as any
+    );
+    const signRotation = jest.fn(async ({ index, workingOldKs }: SignArgs) => {
+      events.push(`sign-${index}`);
+      if (index === 0) expect(workingOldKs).toBe(oldKs);
+      if (index === 1) expect(workingOldKs).toBe(committed[0]);
+      if (index === 2) expect(workingOldKs).toBe(committed[1]);
+      return {
+        keystore: committed[index],
+        message: {
+          address: `addr-${index}`,
+          amount: String(index + 1),
+          payload: `payload-${index}`,
+        },
+      };
+    });
+    const sendBatch = jest.fn(async (messages: BatchMessage[]) => {
+      events.push(`send-${messages.length}`);
+    });
+    const saveNewKeystore = jest.fn(async (next: any, expected: any) => {
+      events.push('save');
+      expect(next).toBe(freshKs);
+      expect(expected).toBe(committed[2]);
+    });
+    const generateFreshKeystore = jest.fn(async () => {
+      events.push('generate');
+      return freshKs;
+    });
+    const exportJson = jest.fn(() => {
+      events.push('export');
+      return freshJson;
+    });
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({
+        generateFreshKeystore,
+        exportJson,
+        signRotation,
+        sendBatch,
+        saveNewKeystore,
+      })
+    );
+    expect(result).toEqual({
+      ok: true,
+      kind: 'live-rotate',
+      freshKs,
+      freshJson,
+      vaultSaved: true,
+    });
+    expect(signRotation).toHaveBeenCalledTimes(3);
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+    expect(sendBatch.mock.calls[0][0]).toHaveLength(3);
+    expect(saveNewKeystore).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['generate', 'export', 'sign-0', 'sign-1', 'sign-2', 'send-3', 'save']);
+  });
+
+  it('rejects a fresh key with the same root before signing or sending', async () => {
+    const generateFreshKeystore = jest.fn(async () => oldKs);
+    const signRotation = jest.fn();
+    const sendBatch = jest.fn();
+    const saveNewKeystore = jest.fn();
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({
+        generateFreshKeystore,
+        signRotation: signRotation as any,
+        sendBatch: sendBatch as any,
+        saveNewKeystore,
+      })
+    );
+    expect(result).toMatchObject({ ok: false, phase: 'generate', workingOldKs: oldKs });
+    expect(signRotation).not.toHaveBeenCalled();
+    expect(sendBatch).not.toHaveBeenCalled();
+    expect(saveNewKeystore).not.toHaveBeenCalled();
+  });
+
+  it('skips signing and send on local-only/demo path and saves freshKs', async () => {
+    const signRotation = jest.fn();
+    const sendBatch = jest.fn();
+    const saveNewKeystore = jest.fn(async () => undefined);
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({
+        plan: localPlan(),
+        signRotation: signRotation as any,
+        sendBatch: sendBatch as any,
+        saveNewKeystore,
+      })
+    );
+    expect(signRotation).not.toHaveBeenCalled();
+    expect(sendBatch).not.toHaveBeenCalled();
+    expect(saveNewKeystore).toHaveBeenCalledWith(freshKs, oldKs);
+    expect(result).toEqual({
+      ok: true,
+      kind: 'local-only',
+      freshKs,
+      freshJson,
+      vaultSaved: true,
+    });
+  });
+
+  it('returns save phase with the old key when local-only vault save fails', async () => {
+    const saveNewKeystore = jest.fn(async () => {
+      throw new Error('quota exceeded');
+    });
+    const result = await executePqKeyRenewalWorkflow(
+      baseDeps({ plan: localPlan(), saveNewKeystore })
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      phase: 'save',
+      workingOldKs: oldKs,
+    });
+  });
+});
+
+describe('Quantum Key exhausted modal state', () => {
+  it('renders Exhausted tag, non-healthy copy, meter outside details, and no renew buttons', () => {
+    withFakeDom(() => {
+      const onRenewKey = jest.fn();
+      const onRestore = jest.fn();
+      const onSaveBackup = jest.fn();
+      const ks = makeKs(0);
+      const modal = buildPqKeyModal(
+        makeProps({
+          keystore: ks,
+          unlockedKeystore: ks,
+          hasStoredKeystore: true,
+          onRenewKey,
+          onRestore,
+          onSaveBackup,
+        })
+      );
+
+      const tag = byClass(modal, 'pq-status-tag')[0]!;
+      expect(tag.className.split(/\s+/)).toContain('exhausted');
+      expect(tag.textContent).toBe('Exhausted');
+      expect(tag.textContent).not.toBe('Ready');
+
+      const summaryCard = byClass(modal, 'pq-summary-card')[0]!;
+      const reassure = byClass(summaryCard, 'pq-reassure')[0]!;
+      expect(reassure.className.split(/\s+/)).toContain('exhausted');
+      expect(reassure.textContent).toBe(
+        'All signatures on this key are used. Replace this key or restore a newer backup.'
+      );
+      expect(collectText(summaryCard)).not.toContain(
+        'Your borrows and withdrawals are protected.'
+      );
+
+      const details = byId(modal, 'pqKeyMoreDetails')!;
+      expect(details.open).toBe(true);
+      expect(byClass(details, 'pq-meter-block')).toHaveLength(0);
+      const meter = byClass(summaryCard, 'pq-meter-block')[0]!;
+      expect(walk(details).includes(meter)).toBe(false);
+      const meterSub = byClass(meter, 'pq-meter-sub')[0]!;
+      expect(meterSub.className.split(/\s+/)).toContain('exhausted');
+      expect(meterSub.textContent).toBe(
+        '0 signatures left — this key can no longer sign or renew on-chain.'
+      );
+
+      expect(collectText(details)).toContain('Key ID');
+      expect(byId(details, 'pqKeyLockBtn')).not.toBeNull();
+      expect(byId(details, 'pqKeyRestoreBtn')).not.toBeNull();
+      expect(byId(details, 'pqKeyReplaceBtn')).not.toBeNull();
+      expect(byId(modal, 'pqKeyRenewPrimaryBtn')).toBeNull();
+      expect(byId(modal, 'pqKeyRenewBtn')).toBeNull();
+
+      const actions = byClass(modal, 'pq-key-actions')[0]!;
+      const restorePrimary = byId(modal, 'pqKeyRestorePrimaryBtn')!;
+      expect(restorePrimary).not.toBeNull();
+      expect(walk(actions).includes(restorePrimary)).toBe(true);
+      expect(restorePrimary.className).toContain('pq-primary-cta');
+      const saveBackup = byId(modal, 'pqKeySaveBackupBtn')!;
+      expect(saveBackup).not.toBeNull();
+      expect(walk(actions).includes(saveBackup)).toBe(true);
+      expect(saveBackup.className).toContain('pq-btn-secondary');
+      expect(saveBackup.className).toContain('pq-action-btn');
+
+      restorePrimary.click();
+      expect(onRestore).toHaveBeenCalledTimes(1);
+      saveBackup.click();
+      expect(onSaveBackup).toHaveBeenCalledTimes(1);
+      expect(onRenewKey).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('tradeView auto-renew failure handling', () => {
+  it('surfaces a false autoRenew result through signError/buildError and conditional toast', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/tma/src/app/tradeView.ts'),
+      'utf8'
+    );
+    const marker = 'const renewed = await autoRenew({ resumeAction: true });';
+    const start = src.indexOf(marker);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = src.slice(start, start + 1500);
+    expect(block).toMatch(/if\s*\(!renewed\)/);
+    expect(block).toContain('state.pqModalError');
+    expect(block).toContain('state.buildError = renewError');
+    expect(block).toContain('state.signError = renewError');
+    expect(block).toContain('if (!state.pqModalOpen && !state.recoveryModalOpen)');
+    expect(block).toContain('showToast(renewError)');
+    expect(block).toContain('render();');
+    expect(block).toContain('Quantum Key renewal did not complete');
+  });
+});
+
+function createFakeListenerTarget() {
+  const listeners = new Map<string, Set<(event?: unknown) => void>>();
+  return {
+    addEventListener(type: string, fn: (event?: unknown) => void) {
+      const set = listeners.get(type) ?? new Set<(event?: unknown) => void>();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, fn: (event?: unknown) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type: string) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn({ type });
+    },
+    listenerCount(type?: string): number {
+      if (type) return listeners.get(type)?.size ?? 0;
+      let total = 0;
+      for (const set of listeners.values()) total += set.size;
+      return total;
+    },
+  };
+}
+
+describe('createKeystoreAutoLock timer wiring', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('locks after 15 minutes idle, defers while busy in renewal/backup, and cleans up on destroy', () => {
+    jest.useFakeTimers();
+    const win = createFakeListenerTarget();
+    const doc = { ...createFakeListenerTarget(), hidden: false };
+    let busyDuringRenewal = false;
+    let recoveryModalOpen = false;
+    const lock = jest.fn();
+    const controller = createKeystoreAutoLock({
+      win,
+      doc,
+      hasUnlocked: () => true,
+      isBusy: () => busyDuringRenewal || recoveryModalOpen,
+      lock,
+    });
+
+    expect(KEYSTORE_IDLE_LOCK_MS).toBe(15 * 60_000);
+    jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS - 1);
+    expect(lock).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(lock).toHaveBeenCalledTimes(1);
+
+    // Busy renewal defers lock; mandatory backup modal keeps deferring.
+    lock.mockClear();
+    controller.resetIdle();
+    busyDuringRenewal = true;
+    jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS);
+    expect(lock).not.toHaveBeenCalled();
+    busyDuringRenewal = false;
+    recoveryModalOpen = true;
+    jest.advanceTimersByTime(500);
+    expect(lock).not.toHaveBeenCalled();
+    recoveryModalOpen = false;
+    jest.advanceTimersByTime(500);
+    expect(lock).toHaveBeenCalledTimes(1);
+
+    // User activity resets the idle timer.
+    lock.mockClear();
+    controller.resetIdle();
+    jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS - 1);
+    win.emit('pointerdown');
+    jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS - 1);
+    expect(lock).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(lock).toHaveBeenCalledTimes(1);
+
+    // destroy() clears timers and removes every listener.
+    lock.mockClear();
+    controller.resetIdle();
+    expect(win.listenerCount()).toBeGreaterThan(0);
+    expect(doc.listenerCount()).toBeGreaterThan(0);
+    controller.destroy();
+    expect(win.listenerCount()).toBe(0);
+    expect(doc.listenerCount()).toBe(0);
+    win.emit('pointerdown');
+    jest.advanceTimersByTime(KEYSTORE_IDLE_LOCK_MS * 2);
+    expect(lock).not.toHaveBeenCalled();
+  });
+});

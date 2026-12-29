@@ -1,12 +1,12 @@
 /**
  * Quantum Key modal for the standalone Tinta app.
  *
- * A compact, solid-filled consumer surface for the post-quantum signing key
- * stored encrypted in the browser. Three calm states share one card:
- *   - setup: no key stored yet, one password field + Create key.
- *   - locked: encrypted key on disk, unlock with password + recovery actions.
- *   - active: unlocked key, one solid summary block with remaining signatures,
- *     Key ID and inline per-market activation, plus filled actions.
+ * A calm, consumer-first surface for the post-quantum signing key stored
+ * encrypted in the browser. Three states share one card:
+ *   - setup: no key stored yet, one password field + calm strength hint.
+ *   - locked: encrypted key on disk, unlock with password + restore shortcut.
+ *   - active: unlocked key, a single reassuring summary card with one primary
+ *     action; technical controls live inside one collapsed More options block.
  *
  * Built exclusively through the pure DOM helpers in `./dom`: textContent and
  * explicit attributes only, no inline style access, no markup sinks and no
@@ -15,11 +15,16 @@
 
 import { el, button } from './dom';
 import {
+  isPqKeyExhausted,
+  isPqKeyLowSignatures,
+  PQ_LOW_SIGNATURES_THRESHOLD,
   resolveAegisPqSignatureMeters,
   type AegisPqKeystoreV1,
+  type AegisPqSignatureMeters,
 } from '../pqKeystore';
 
 export type PqKeyModalState = 'setup' | 'locked' | 'active';
+export type PqPasswordStrength = 'empty' | 'weak' | 'good' | 'strong';
 
 export interface PqKeyMarketActivation {
   marketId: number;
@@ -47,7 +52,7 @@ export interface PqKeyModalProps {
   isDemoMode?: boolean;
   /** True when this key protects initialized on-chain positions. */
   hasActiveOnchainPositions?: boolean;
-  /** In-flight operation (create / unlock / activation). */
+  /** In-flight operation (create / unlock / activation / renewal). */
   busy: boolean;
   /** Clean busy copy shown while an operation is in flight. */
   busyLabel?: string | null;
@@ -64,6 +69,8 @@ export interface PqKeyModalProps {
   onReplace: () => void;
   onActivateMarket: (marketId: number) => void;
   onSelectSlot?: (slot: number) => void;
+  /** Starts automatic key renewal (fresh key + on-chain rotation when needed). */
+  onRenewKey?: () => void;
   /** Present while a cancelable wallet transaction is in flight. */
   onCancelPendingTx?: () => void;
 }
@@ -83,23 +90,71 @@ function shortKeyId(rootHex: string | null | undefined): string | null {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-6)}`;
 }
 
+/**
+ * Pure password strength estimator for the setup form:
+ *   - empty: no input yet
+ *   - weak: shorter than 8 chars or a single repeated character class
+ *   - good: at least 8 chars with 2 character classes
+ *   - strong: at least 12 chars with 3+ classes, or at least 16 chars
+ */
+export function scorePasswordStrength(pw: string): PqPasswordStrength {
+  const value = typeof pw === 'string' ? pw : '';
+  if (value.length === 0) return 'empty';
+  if (value.length < 8) return 'weak';
+  if (value.length >= 16) return 'strong';
+  let classes = 0;
+  if (/[a-z]/.test(value)) classes += 1;
+  if (/[A-Z]/.test(value)) classes += 1;
+  if (/[0-9]/.test(value)) classes += 1;
+  if (/[^a-zA-Z0-9]/.test(value)) classes += 1;
+  if (value.length >= 12 && classes >= 3) return 'strong';
+  if (classes >= 2) return 'good';
+  return 'weak';
+}
+
+function meterFillClass(remaining: number, total: number): string {
+  if (!Number.isFinite(remaining) || remaining <= 0) return 'pct-0';
+  if (remaining <= PQ_LOW_SIGNATURES_THRESHOLD) return 'pct-low';
+  if (!Number.isFinite(total) || total <= 0) return 'pct-0';
+  const ratio = remaining / total;
+  if (ratio >= 0.85) return 'pct-100';
+  if (ratio >= 0.6) return 'pct-75';
+  if (ratio >= 0.35) return 'pct-50';
+  if (ratio >= 0.15) return 'pct-25';
+  return 'pct-low';
+}
+
 function buildHeader(
   tr: Translate,
   state: PqKeyModalState,
   busy: boolean,
-  onClose: () => void
+  onClose: () => void,
+  low = false,
+  exhausted = false
 ): HTMLElement {
   const head = el('header', 'pq-modal-head');
   const title = el('h2', 'pq-modal-title', tr('Quantum Key', 'Quantum Key'));
   title.id = 'pqKeyModalTitle';
   const tagClass =
-    state === 'setup' ? 'setup' : state === 'locked' ? 'locked' : 'ready';
+    state === 'setup'
+      ? 'setup'
+      : state === 'locked'
+        ? 'locked'
+        : exhausted
+          ? 'exhausted'
+          : low
+            ? 'low'
+            : 'ready';
   const tagLabel =
     state === 'setup'
       ? tr('Не настроен', 'Not set up')
       : state === 'locked'
         ? tr('Заблокирован', 'Locked')
-        : tr('Готов', 'Ready');
+        : exhausted
+          ? tr('Исчерпан', 'Exhausted')
+          : low
+            ? tr('Мало подписей', 'Low')
+            : tr('Готов', 'Ready');
   const tag = el('span', `pq-status-tag ${tagClass}`, tagLabel);
   head.append(title, tag);
 
@@ -112,198 +167,311 @@ function buildHeader(
   return head;
 }
 
-function buildSummaryCard(
-  props: PqKeyModalProps,
+function buildMismatchBanner(props: PqKeyModalProps, tr: Translate): HTMLElement | null {
+  const markets = Array.isArray(props.markets) ? props.markets : [];
+  const mismatchedMarkets = markets.filter((item) => item.mismatchedRoot === true);
+  if (mismatchedMarkets.length === 0) return null;
+  const expectedIds = Array.from(
+    new Set(
+      mismatchedMarkets
+        .map((item) => (typeof item.expectedKeyId === 'string' ? item.expectedKeyId.trim() : ''))
+        .filter((value) => value.length > 0)
+    )
+  );
+  const banner = el(
+    'p',
+    'pq-mismatch-banner',
+    expectedIds.length > 0
+      ? tr(
+          `Локальный ключ не совпадает с рынками on-chain (${expectedIds.join(', ')}). Восстановите нужную резервную копию, чтобы подписывать операции.`,
+          `This browser key does not match your active on-chain markets (${expectedIds.join(', ')}). Restore the matching backup before signing.`
+        )
+      : tr(
+          'Локальный ключ не совпадает с одним или несколькими рынками on-chain. Восстановите нужную резервную копию, чтобы подписывать операции.',
+          'This browser key does not match one or more active on-chain markets. Restore the matching backup before signing.'
+        )
+  );
+  banner.id = 'pqKeyMismatchBanner';
+  banner.setAttribute('role', 'alert');
+  return banner;
+}
+
+function buildKeyIdRow(
+  ks: AegisPqKeystoreV1 | null | undefined,
   tr: Translate,
-  state: PqKeyModalState,
-  opts: { includeMarkets: boolean }
+  opts: { maskedFallback?: boolean } = {}
 ): HTMLElement {
-  const ks = state === 'active' ? props.unlockedKeystore ?? props.keystore : props.keystore;
-  const card = el('div', 'pq-summary-card');
-  const meters = resolveAegisPqSignatureMeters(ks, props.selectedSlot ?? 0);
+  const row = el('div', 'pq-more-row');
   const keyId = shortKeyId(ks?.public?.root_hex);
-  const keyIdText = keyId ?? (state === 'locked' ? '••••••' : '—');
+  const keyIdText = keyId ?? (opts.maskedFallback ? '••••••' : '—');
+  const value = el('span', 'pq-more-value mono', keyIdText);
+  if (keyId && ks?.public?.root_hex) {
+    value.title = `0x${ks.public.root_hex.replace(/^0x/i, '')}`;
+  }
+  row.append(el('span', 'pq-summary-label', tr('Key ID', 'Key ID')), value);
+  return row;
+}
+
+function buildSignatureMeter(
+  meters: AegisPqSignatureMeters,
+  ks: AegisPqKeystoreV1 | null | undefined,
+  tr: Translate,
+  opts: { lowSubtitle?: boolean; exhaustedSubtitle?: boolean } = {}
+): HTMLElement {
+  const block = el('div', 'pq-meter-block');
   const signaturesText = ks
     ? `${formatSignatureCount(meters.remaining)} ${tr('осталось', 'left')}`
     : '—';
-
-  const stats = el('div', 'pq-summary-stats');
-  const sigCell = el('div', 'pq-summary-cell');
-  sigCell.append(
+  const head = el('div', 'pq-meter-head');
+  head.append(
     el('span', 'pq-summary-label', tr('Подписи', 'Signatures')),
-    el('span', 'pq-summary-value mono', signaturesText)
+    el('span', 'pq-meter-count', signaturesText)
   );
-  const keyCell = el('div', 'pq-summary-cell');
-  const keyValue = el('span', 'pq-summary-value mono', keyIdText);
-  if (keyId && ks?.public?.root_hex) {
-    keyValue.title = `0x${ks.public.root_hex.replace(/^0x/i, '')}`;
-  }
-  keyCell.append(el('span', 'pq-summary-label', tr('Key ID', 'Key ID')), keyValue);
-  stats.append(sigCell, keyCell);
-  card.append(stats);
-
-  if (
-    state === 'active' &&
-    ks &&
-    meters.slotCount > 1 &&
-    typeof props.onSelectSlot === 'function'
-  ) {
-    const slotDetails = el('details', 'pq-slot-details');
-    slotDetails.open = meters.slotRemaining <= 0;
-    const slotSummary = el('summary', 'pq-slot-summary');
-    slotSummary.append(
-      el('span', 'pq-summary-label', tr('Несколько устройств', 'Multiple devices')),
-      el(
-        'span',
-        'pq-slot-active-note mono',
-        `D${meters.slotIndex + 1} · ${formatSignatureCount(meters.slotRemaining)} ${tr('ост.', 'left')}`
-      ),
-      el('span', 'pq-slot-chevron', '▾')
-    );
-    const slotSection = el('div', 'pq-slot-section');
-    slotSection.append(
+  const track = el('div', 'pq-meter-track');
+  track.append(el('span', `pq-meter-fill ${meterFillClass(meters.remaining, meters.total)}`));
+  block.append(head, track);
+  if (opts.exhaustedSubtitle) {
+    block.append(
       el(
         'p',
-        'pq-slot-hint',
+        'pq-meter-sub exhausted',
         tr(
-          'Выберите отдельный слот на каждом устройстве (телефон, ПК), чтобы подписи с одного бэкапа не пересекались.',
-          'Pick a different slot on each phone or computer so devices sharing one backup never overlap.'
+          'Осталось 0 подписей — этот ключ больше нельзя использовать или обновить в сети.',
+          '0 signatures left — this key can no longer sign or renew on-chain.'
         )
       )
     );
-    const slotGrid = el('div', 'pq-slot-grid');
-    for (const slotEntry of meters.slots) {
-      const active = slotEntry.slot === meters.slotIndex;
-      const exhausted = slotEntry.remaining <= 0;
-      const pill = button(
-        `D${slotEntry.slot + 1} · ${formatSignatureCount(slotEntry.remaining)}`,
-        `pq-slot-pill mono${active ? ' active' : ''}${exhausted ? ' exhausted' : ''}`,
-        `pqSlotBtn-${slotEntry.slot}`
-      );
-      pill.disabled = props.busy;
-      pill.setAttribute('aria-pressed', active ? 'true' : 'false');
-      const slotStateLabel =
-        active || exhausted
-          ? tr(
-              [active ? 'активен' : '', exhausted ? 'исчерпан' : '']
-                .filter((part) => part.length > 0)
-                .join(', '),
-              [active ? 'active' : '', exhausted ? 'exhausted' : '']
-                .filter((part) => part.length > 0)
-                .join(', ')
-            )
-          : tr('доступен', 'available');
-      pill.setAttribute(
-        'aria-label',
+  } else if (opts.lowSubtitle) {
+    block.append(
+      el(
+        'p',
+        'pq-meter-sub low',
         tr(
-          `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} подписей осталось, ${slotStateLabel}`,
-          `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} signatures left, ${slotStateLabel}`
+          'Осталось мало подписей — обновите ключ (+4 096)',
+          'Running low — renew now for 4,096 fresh signatures'
         )
-      );
-      pill.title = tr(
-        `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`,
-        `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`
-      );
-      pill.addEventListener('click', () => {
-        if (props.busy) return;
-        props.onSelectSlot?.(slotEntry.slot);
-      });
-      slotGrid.append(pill);
-    }
-    slotSection.append(slotGrid);
-    slotDetails.append(slotSummary, slotSection);
-    card.append(slotDetails);
-  }
-
-  const mismatchedMarkets = props.markets.filter((item) => item.mismatchedRoot === true);
-  if (mismatchedMarkets.length > 0) {
-    const expectedIds = Array.from(
-      new Set(
-        mismatchedMarkets
-          .map((item) => (typeof item.expectedKeyId === 'string' ? item.expectedKeyId.trim() : ''))
-          .filter((value) => value.length > 0)
       )
     );
-    const banner = el(
-      'p',
-      'pq-mismatch-banner',
-      expectedIds.length > 0
-        ? tr(
-            `Локальный ключ не совпадает с рынками on-chain (${expectedIds.join(', ')}). Восстановите нужную резервную копию, чтобы подписывать операции.`,
-            `This browser key does not match your active on-chain markets (${expectedIds.join(', ')}). Restore the matching backup before signing.`
-          )
-        : tr(
-            'Локальный ключ не совпадает с одним или несколькими рынками on-chain. Восстановите нужную резервную копию, чтобы подписывать операции.',
-            'This browser key does not match one or more active on-chain markets. Restore the matching backup before signing.'
-          )
-    );
-    banner.id = 'pqKeyMismatchBanner';
-    banner.setAttribute('role', 'alert');
-    card.append(banner);
   }
+  return block;
+}
 
-  if (!opts.includeMarkets) return card;
-
+function buildMarketsList(props: PqKeyModalProps, tr: Translate): HTMLElement | null {
+  const markets = Array.isArray(props.markets) ? props.markets : [];
+  if (markets.length === 0) return null;
   const list = el('div', 'pq-market-list');
-  if (props.markets.length === 0) {
-    list.append(
-      el(
-        'p',
-        'pq-market-empty',
-        props.isDemoMode === true
-          ? tr(
-              'Демо-режим — Quantum Key подписывает тестовые займы и выводы локально.',
-              'Demo mode — Quantum Key signs test borrows and withdrawals locally.'
-            )
-          : tr(
-              'Внесите поставку или залог на рынок, чтобы активировать его здесь.',
-              'Supply or add collateral on a market to activate it here.'
-            )
+  for (const item of markets) {
+    const row = el(
+      'div',
+      `pq-market-row${item.mismatchedRoot ? ' mismatch' : item.activated ? ' active' : ''}${item.confirming ? ' confirming' : ''}`
+    );
+    row.dataset.marketId = String(item.marketId);
+    row.append(el('span', 'pq-market-label', item.label));
+    if (item.mismatchedRoot) {
+      const expected =
+        typeof item.expectedKeyId === 'string' && item.expectedKeyId.trim().length > 0
+          ? ` · ${item.expectedKeyId.trim()}`
+          : '';
+      row.append(
+        el(
+          'span',
+          'pq-market-state mismatch',
+          tr(`Другой ключ${expected}`, `Different key${expected}`)
+        )
+      );
+    } else if (item.activated) {
+      row.append(el('span', 'pq-market-state active', tr('Активен', 'Active')));
+    } else if (item.confirming) {
+      row.append(
+        el('span', 'pq-market-state confirming', tr('Подтверждение…', 'Confirming…'))
+      );
+    } else {
+      const activateBtn = button(
+        tr('Активировать', 'Activate'),
+        'btn pq-market-activate',
+        `pqActivateMarketBtn-${item.marketId}`
+      );
+      activateBtn.disabled = props.busy;
+      activateBtn.addEventListener('click', () => {
+        if (props.busy) return;
+        props.onActivateMarket(item.marketId);
+      });
+      row.append(activateBtn);
+    }
+    list.append(row);
+  }
+  return list;
+}
+
+function buildDevicesSection(
+  props: PqKeyModalProps,
+  meters: AegisPqSignatureMeters,
+  tr: Translate
+): HTMLElement | null {
+  if (meters.slotCount <= 1 || typeof props.onSelectSlot !== 'function') return null;
+  const section = el('div', 'pq-devices-section');
+  const head = el('div', 'pq-slot-head');
+  head.append(
+    el('span', 'pq-summary-label', tr('Несколько устройств', 'Multiple devices')),
+    el(
+      'span',
+      'pq-slot-active-note mono',
+      `D${meters.slotIndex + 1} · ${formatSignatureCount(meters.slotRemaining)} ${tr('ост.', 'left')}`
+    )
+  );
+  section.append(
+    head,
+    el(
+      'p',
+      'pq-slot-hint',
+      tr(
+        'Выберите отдельный слот на каждом устройстве, чтобы подписи не пересекались.',
+        'Pick a separate slot on each device sharing this backup.'
+      )
+    )
+  );
+  const slotGrid = el('div', 'pq-slot-grid');
+  for (const slotEntry of meters.slots) {
+    const active = slotEntry.slot === meters.slotIndex;
+    const exhausted = slotEntry.remaining <= 0;
+    const pill = button(
+      `D${slotEntry.slot + 1} · ${formatSignatureCount(slotEntry.remaining)}`,
+      `pq-slot-pill mono${active ? ' active' : ''}${exhausted ? ' exhausted' : ''}`,
+      `pqSlotBtn-${slotEntry.slot}`
+    );
+    pill.disabled = props.busy;
+    pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+    const slotStateLabel =
+      active || exhausted
+        ? tr(
+            [active ? 'активен' : '', exhausted ? 'исчерпан' : '']
+              .filter((part) => part.length > 0)
+              .join(', '),
+            [active ? 'active' : '', exhausted ? 'exhausted' : '']
+              .filter((part) => part.length > 0)
+              .join(', ')
+          )
+        : tr('доступен', 'available');
+    pill.setAttribute(
+      'aria-label',
+      tr(
+        `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} подписей осталось, ${slotStateLabel}`,
+        `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)} signatures left, ${slotStateLabel}`
       )
     );
-  } else {
-    for (const item of props.markets) {
-      const row = el(
-        'div',
-        `pq-market-row${item.mismatchedRoot ? ' mismatch' : item.activated ? ' active' : ''}${item.confirming ? ' confirming' : ''}`
-      );
-      row.dataset.marketId = String(item.marketId);
-      row.append(el('span', 'pq-market-label', item.label));
-      if (item.mismatchedRoot) {
-        const expected =
-          typeof item.expectedKeyId === 'string' && item.expectedKeyId.trim().length > 0
-            ? ` · ${item.expectedKeyId.trim()}`
-            : '';
-        row.append(
-          el(
-            'span',
-            'pq-market-state mismatch',
-            tr(`Другой ключ${expected}`, `Different key${expected}`)
-          )
-        );
-      } else if (item.activated) {
-        row.append(el('span', 'pq-market-state active', tr('Активен', 'Active')));
-      } else if (item.confirming) {
-        row.append(
-          el('span', 'pq-market-state confirming', tr('Подтверждение…', 'Confirming…'))
-        );
-      } else {
-        const activateBtn = button(
-          tr('Активировать', 'Activate'),
-          'btn pq-market-activate',
-          `pqActivateMarketBtn-${item.marketId}`
-        );
-        activateBtn.disabled = props.busy;
-        activateBtn.addEventListener('click', () => {
-          if (props.busy) return;
-          props.onActivateMarket(item.marketId);
-        });
-        row.append(activateBtn);
-      }
-      list.append(row);
-    }
+    pill.title = tr(
+      `Слот устройства ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`,
+      `Device slot ${slotEntry.slot + 1}: ${formatSignatureCount(slotEntry.remaining)} / ${formatSignatureCount(slotEntry.capacity)}`
+    );
+    pill.addEventListener('click', () => {
+      if (props.busy) return;
+      props.onSelectSlot?.(slotEntry.slot);
+    });
+    slotGrid.append(pill);
   }
-  card.append(list);
+  section.append(slotGrid);
+  return section;
+}
+
+function buildMoreSummary(tr: Translate): HTMLElement {
+  const summary = el('summary', 'pq-more-summary');
+  summary.append(
+    el('span', 'pq-more-title', tr('Дополнительно', 'More options')),
+    el('span', 'pq-more-chevron', '▾')
+  );
+  return summary;
+}
+
+function buildActiveSummaryCard(
+  props: PqKeyModalProps,
+  tr: Translate,
+  ks: AegisPqKeystoreV1 | null,
+  meters: AegisPqSignatureMeters,
+  low: boolean
+): HTMLElement {
+  const exhausted = isPqKeyExhausted(ks);
+  const effectiveLow = low && !exhausted;
+  const card = el('div', 'pq-summary-card');
+  card.append(
+    el(
+      'p',
+      exhausted ? 'pq-reassure exhausted' : 'pq-reassure',
+      exhausted
+        ? tr(
+            'Все подписи этого ключа использованы. Замените ключ или восстановите новую копию.',
+            'All signatures on this key are used. Replace this key or restore a newer backup.'
+          )
+        : tr('Ваши займы и выводы защищены.', 'Your borrows and withdrawals are protected.')
+    )
+  );
+
+  if (exhausted) {
+    card.append(buildSignatureMeter(meters, ks, tr, { exhaustedSubtitle: true }));
+  } else if (effectiveLow) {
+    card.append(buildSignatureMeter(meters, ks, tr, { lowSubtitle: true }));
+  }
+
+  const mismatch = buildMismatchBanner(props, tr);
+  if (mismatch) card.append(mismatch);
+
+  const markets = buildMarketsList(props, tr);
+  if (markets) card.append(markets);
+
+  const details = el('details', 'pq-more-details');
+  details.id = 'pqKeyMoreDetails';
+  details.open = meters.slotRemaining <= 0;
+  details.append(buildMoreSummary(tr));
+
+  const moreBody = el('div', 'pq-more-body');
+  if (!exhausted && !effectiveLow) moreBody.append(buildSignatureMeter(meters, ks, tr));
+  moreBody.append(buildKeyIdRow(ks, tr));
+
+  const devices = buildDevicesSection(props, meters, tr);
+  if (devices) moreBody.append(devices);
+
+  const actions = el('div', 'pq-more-actions');
+  if (!exhausted && typeof props.onRenewKey === 'function') {
+    const renewBtn = button(
+      tr('Обновить ключ (+4 096)', 'Renew key (+4,096)'),
+      'pq-more-action',
+      'pqKeyRenewBtn'
+    );
+    renewBtn.disabled = props.busy;
+    renewBtn.addEventListener('click', () => {
+      if (props.busy) return;
+      props.onRenewKey?.();
+    });
+    actions.append(renewBtn);
+  }
+  const lockBtn = button(tr('Заблокировать ключ', 'Lock key'), 'pq-more-action', 'pqKeyLockBtn');
+  lockBtn.disabled = props.busy;
+  lockBtn.addEventListener('click', () => props.onLock());
+  const restoreBtn = button(
+    tr('Восстановить из копии', 'Restore from backup'),
+    'pq-more-action',
+    'pqKeyRestoreBtn'
+  );
+  restoreBtn.disabled = props.busy;
+  restoreBtn.addEventListener('click', () => props.onRestore());
+  const replaceBtn = button(
+    tr('Заменить ключ', 'Replace key'),
+    'pq-more-action',
+    'pqKeyReplaceBtn'
+  );
+  replaceBtn.disabled = props.busy;
+  const confirmHost = el('div', 'pq-confirm-host');
+  attachReplaceConfirmToggle(
+    tr,
+    props.busy,
+    props.hasActiveOnchainPositions === true,
+    replaceBtn,
+    confirmHost,
+    () => props.onReplace()
+  );
+  actions.append(lockBtn, restoreBtn, replaceBtn);
+  moreBody.append(actions, confirmHost);
+  details.append(moreBody);
+  card.append(details);
   return card;
 }
 
@@ -525,8 +693,8 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
       'p',
       'pq-modal-sub',
       tr(
-        'Подписывает займы и выводы постквантовой криптографией. Шифруется локально в вашем браузере.',
-        'Signs borrows and withdrawals with post-quantum cryptography. Encrypted locally in your browser.'
+        'Защищает займы и выводы. Ключ хранится зашифрованным на этом устройстве.',
+        'Protects your borrows and withdrawals. Your key stays encrypted on this device.'
       )
     )
   );
@@ -579,8 +747,32 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     mismatch.hidden = true;
     props.onCreate(input.value);
   };
+
+  const strength = el('div', 'pq-strength');
+  strength.id = 'pqKeyPasswordStrength';
+  strength.hidden = true;
+  const strengthTrack = el('div', 'pq-strength-track');
+  strengthTrack.append(el('span', 'pq-strength-fill'));
+  const strengthLabel = el('span', 'pq-strength-label', '');
+  strength.append(strengthTrack, strengthLabel);
+
   input.addEventListener('input', () => {
     mismatch.hidden = true;
+    const score = scorePasswordStrength(input.value);
+    if (score === 'empty') {
+      strength.className = 'pq-strength';
+      strength.hidden = true;
+      strengthLabel.textContent = '';
+      return;
+    }
+    strength.className = `pq-strength ${score}`;
+    strength.hidden = false;
+    strengthLabel.textContent =
+      score === 'weak'
+        ? tr('Слабый', 'Weak')
+        : score === 'good'
+          ? tr('Нормальный', 'Good')
+          : tr('Надёжный', 'Strong');
   });
   confirmInput.addEventListener('input', () => {
     mismatch.hidden = true;
@@ -602,6 +794,7 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   cta.addEventListener('click', submit);
   body.append(
     wrapPasswordInput(tr, input, props.busy),
+    strength,
     wrapPasswordInput(tr, confirmInput, props.busy),
     passwordNote,
     mismatch,
@@ -626,7 +819,18 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
 
 function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const body = el('div', 'pq-modal-body stack');
-  body.append(buildSummaryCard(props, tr, 'locked', { includeMarkets: false }));
+  const mismatch = buildMismatchBanner(props, tr);
+  if (mismatch) body.append(mismatch);
+  body.append(
+    el(
+      'p',
+      'pq-modal-sub',
+      tr(
+        'Введите пароль, чтобы подписывать займы и выводы.',
+        'Enter your password to sign borrows and withdrawals.'
+      )
+    )
+  );
 
   const submit = (): void => {
     if (props.busy) return;
@@ -653,15 +857,44 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   if (status) body.append(status);
 
   const foot = el('div', 'pq-modal-foot');
-  const backupBtn = button(tr('Копия', 'Back up'), 'pq-foot-link', 'pqKeyBackupBtn');
-  backupBtn.disabled = props.busy;
-  backupBtn.addEventListener('click', () => props.onSaveBackup());
-
-  const restoreBtn = button(tr('Восстановить', 'Restore'), 'pq-foot-link', 'pqKeyRestoreBtn');
+  const restoreBtn = button(
+    tr('Восстановить из копии', 'Restore from backup'),
+    'pq-foot-link',
+    'pqKeyRestoreBtn'
+  );
   restoreBtn.disabled = props.busy;
   restoreBtn.addEventListener('click', () => props.onRestore());
+  foot.append(restoreBtn);
+  body.append(foot);
 
-  const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
+  const ks = props.keystore;
+  const meters = resolveAegisPqSignatureMeters(ks, props.selectedSlot ?? 0);
+  const details = el('details', 'pq-more-details');
+  details.id = 'pqKeyMoreDetails';
+  details.open = false;
+  details.append(buildMoreSummary(tr));
+
+  const moreBody = el('div', 'pq-more-body');
+  const signRow = el('div', 'pq-more-row');
+  signRow.append(
+    el('span', 'pq-summary-label', tr('Подписи', 'Signatures')),
+    el(
+      'span',
+      'pq-more-value mono',
+      ks ? `${formatSignatureCount(meters.remaining)} ${tr('осталось', 'left')}` : '—'
+    )
+  );
+  moreBody.append(signRow, buildKeyIdRow(ks, tr, { maskedFallback: true }));
+
+  const actions = el('div', 'pq-more-actions');
+  const backupBtn = button(tr('Копия', 'Back up'), 'pq-more-action', 'pqKeyBackupBtn');
+  backupBtn.disabled = props.busy;
+  backupBtn.addEventListener('click', () => props.onSaveBackup());
+  const replaceBtn = button(
+    tr('Заменить ключ', 'Replace key'),
+    'pq-more-action',
+    'pqKeyReplaceBtn'
+  );
   replaceBtn.disabled = props.busy;
   const confirmHost = el('div', 'pq-confirm-host');
   attachReplaceConfirmToggle(
@@ -672,54 +905,64 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     confirmHost,
     () => props.onReplace()
   );
-
-  foot.append(backupBtn, restoreBtn, replaceBtn);
-  body.append(foot, confirmHost);
+  actions.append(backupBtn, replaceBtn);
+  moreBody.append(actions, confirmHost);
+  details.append(moreBody);
+  body.append(details);
   return body;
 }
 
 function buildActiveBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const body = el('div', 'pq-modal-body stack');
-  body.append(buildSummaryCard(props, tr, 'active', { includeMarkets: true }));
+  const ks = props.unlockedKeystore ?? props.keystore;
+  const meters = resolveAegisPqSignatureMeters(ks, props.selectedSlot ?? 0);
+  const exhausted = isPqKeyExhausted(ks);
+  const low = !exhausted && isPqKeyLowSignatures(ks);
+  body.append(buildActiveSummaryCard(props, tr, ks, meters, low));
 
   const status = buildStatusArea(props, tr);
   if (status) body.append(status);
 
   const actions = el('div', 'pq-key-actions');
+  const renewAvailable =
+    !exhausted && low && typeof props.onRenewKey === 'function';
+  if (renewAvailable) {
+    const renewPrimary = button(
+      tr('Обновить ключ (+4 096)', 'Renew key (+4,096)'),
+      'btn pq-primary-cta',
+      'pqKeyRenewPrimaryBtn'
+    );
+    renewPrimary.disabled = props.busy;
+    renewPrimary.addEventListener('click', () => {
+      if (props.busy) return;
+      props.onRenewKey?.();
+    });
+    actions.append(renewPrimary);
+  }
+  if (exhausted) {
+    const restorePrimary = button(
+      tr('Восстановить из копии', 'Restore from backup'),
+      'btn pq-primary-cta',
+      'pqKeyRestorePrimaryBtn'
+    );
+    restorePrimary.disabled = props.busy;
+    restorePrimary.addEventListener('click', () => {
+      if (props.busy) return;
+      props.onRestore();
+    });
+    actions.append(restorePrimary);
+  }
   const saveBackupBtn = button(
     tr('Сохранить копию', 'Save backup'),
-    'btn pq-btn-primary pq-action-btn',
+    renewAvailable || exhausted
+      ? 'btn pq-btn-secondary pq-action-btn'
+      : 'btn pq-primary-cta',
     'pqKeySaveBackupBtn'
   );
   saveBackupBtn.disabled = props.busy;
   saveBackupBtn.addEventListener('click', () => props.onSaveBackup());
-  const lockBtn = button(
-    tr('Заблокировать', 'Lock'),
-    'btn pq-btn-secondary pq-action-btn',
-    'pqKeyLockBtn'
-  );
-  lockBtn.disabled = props.busy;
-  lockBtn.addEventListener('click', () => props.onLock());
-  actions.append(saveBackupBtn, lockBtn);
+  actions.append(saveBackupBtn);
   body.append(actions);
-
-  const foot = el('div', 'pq-modal-foot');
-  const restoreBtn = button(tr('Восстановить', 'Restore'), 'pq-foot-link', 'pqKeyRestoreBtn');
-  restoreBtn.disabled = props.busy;
-  restoreBtn.addEventListener('click', () => props.onRestore());
-  const replaceBtn = button(tr('Заменить ключ', 'Replace key'), 'pq-foot-link', 'pqKeyReplaceBtn');
-  replaceBtn.disabled = props.busy;
-  const confirmHost = el('div', 'pq-confirm-host');
-  attachReplaceConfirmToggle(
-    tr,
-    props.busy,
-    props.hasActiveOnchainPositions === true,
-    replaceBtn,
-    confirmHost,
-    () => props.onReplace()
-  );
-  foot.append(restoreBtn, replaceBtn);
-  body.append(foot, confirmHost);
   return body;
 }
 
@@ -730,6 +973,9 @@ export function buildPqKeyModal(props: PqKeyModalProps): HTMLElement {
     : props.hasStoredKeystore || props.keystore
       ? 'locked'
       : 'setup';
+  const activeKs = props.unlockedKeystore ?? props.keystore;
+  const exhausted = state === 'active' && isPqKeyExhausted(activeKs);
+  const low = state === 'active' && !exhausted && isPqKeyLowSignatures(activeKs);
 
   const backdrop = el('div', 'pq-modal-backdrop');
   const card = el('section', 'pq-modal-card');
@@ -740,7 +986,7 @@ export function buildPqKeyModal(props: PqKeyModalProps): HTMLElement {
   if (props.busy) card.setAttribute('aria-busy', 'true');
   card.tabIndex = -1;
 
-  card.append(buildHeader(tr, state, props.busy, props.onClose));
+  card.append(buildHeader(tr, state, props.busy, props.onClose, low, exhausted));
 
   if (state === 'active') {
     card.append(buildActiveBody(props, tr));
