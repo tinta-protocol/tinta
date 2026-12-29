@@ -25,7 +25,8 @@ WebCrypto-interoperable (verified against Node `crypto.webcrypto` in
   (see below), so tampering with slot state or public parameters fails decryption.
 - **File mode:** `0600` on Unix; atomic writes via `<path>.tmp` + `sync_all()` +
   `rename` + parent-directory fsync; an exclusive advisory lock on
-  `<path>.lock` guards read-modify-write reservation cycles.
+  `<path>.lock` guards read-modify-write reservation cycles (5 s wait bound,
+  `KEYSTORE_LOCK_TIMEOUT`).
 
 ```json
 {
@@ -86,16 +87,27 @@ the spec's 64-leaf sliding window), re-encrypts the updated public metadata with
 fresh salt/IV, and **durably commits** the state (`tmp + sync_all + rename`)
 before building the tree, signing, or emitting any signature. Leaf reuse,
 exhausted slots, and out-of-range leaves are hard-refused (non-zero exit,
-keystore unchanged). Concurrent invocations serialize on the lock and never
-reuse a leaf. Decrypted seeds, AES keys, and passphrase buffers are
-volatile-wiped with a compiler fence.
+keystore unchanged). Concurrent invocations serialize on the lock (acquisition
+waits at most 5 s, `KEYSTORE_LOCK_TIMEOUT`) and never reuse a leaf. Decrypted
+seeds, AES keys, and passphrase buffers are volatile-wiped with a compiler
+fence.
+
+Every `--out` target is preflighted **before** any passphrase read or leaf
+reservation: existing files are never overwritten, and symlinks, hardlinks
+(`nlink > 1`), non-regular targets, missing/unwritable parent directories, and
+paths aliasing any input or its derived `<input>.lock` sidecar are refused.
+Output paths with the reserved `.lock` suffix are rejected (ASCII
+case-insensitive matching plus Unicode case-folding with default-ignorable /
+format characters stripped, e.g. `ks.json.LOCK` or `ks.json.loc\u{212A}`).
 
 `sign` passes either message fields (`--workchain`, `--contract-addr`,
 `--network-id`, `--valid-until`, `--payload-hash`) which are bound with the
 committed `leaf_idx` into `msg_hash`, or a precomputed `--msg-hash`. Both modes
 require an explicit future `--valid-until` Unix timestamp (`> 0` and strictly
 greater than current time, checked before any leaf reservation); missing/zero
-or expired timestamps are rejected with the keystore unchanged.
+or expired timestamps are rejected with the keystore unchanged. Untrusted JSON
+inputs reject duplicate object keys and conflicting camelCase/snake_case
+aliases. Whitespace-only passphrases and hardlinked input files are refused.
 
 ## Subcommands
 
@@ -110,9 +122,9 @@ or expired timestamps are rejected with the keystore unchanged.
 | `rotate-check --keystore <f> [--threshold 10]` | Rotation needed if any slot has `remaining <= threshold% * capacity`; exits `2` when rotation needed, `0` otherwise |
 | `oracle-merkle build --input <feeds.json> [--epoch-id N] [--epoch-ts T] [--out <f>]` | Builds Oracle Epoch Merkle tree, root, epoch payload hash, per-feed inclusion proofs |
 | `oracle-merkle verify --proofs <tree.json> [--input <feeds.json>] [--feed-id N] [--root <hex>]` | Verifies epoch payload hash, root, leaf hash, and inclusion proofs; exits 0 valid / 1 invalid |
-| `sign-incident --incident <f> --keystore <f> --guardian-addr <0:...> [--network-id -239] [--slot 0] [--valid-until-sec 600] [passphrase opts] [--out <f>]` | Verifies sentinel `OP_GOV_INSTANT_PAUSE` incident (4 MiB cap, symlink/fstat safe), independently recomputes exact 53-byte `guardian_timelock.tolk` payload hash, refuses before leaf burn on any mismatch/bad guardian, commit-before-sign WOTS+C self-verified cosigner JSON (`0600`) |
-| `combine-pause-sigs --incident <f> --sigs <p1,p2,...> --threshold <k> --guardian-addr <0:...> [--network-id -239] [--out <f>]` | Enforces `1 <= k <= n <= 5` and `k >= 2` when `n >= 2`; independently recomputes incident payload hash, cryptographically verifies every cosigner WOTS+C signature against committed `msgHash`, rejects duplicates/mismatched opId/targetPool/guardianAddr/networkId/payloadHashHex, writes `0600` quorum JSON |
-| `sign-oracle-epoch --epoch-id <u64> --epoch-ts <u32> --root-hex <64hex> --oracle-addr <0:...> [--inline-pools <a,b,...>] [--bundle <f>] [--network-id -239] --keystore <f> [--slot 0] [--valid-until-sec 600] [passphrase opts] [--out <f>]` | Independently computes exact `oracle_epoch.tolk` legacy or inline-pool-cell payload hash, cross-checks `--bundle` epoch fields/`payloadHashHex` before leaf burn, commit-before-sign self-verified relayer-compatible oracle cosigner JSON (`0600`) |
+| `sign-incident --incident <f> --keystore <f> --guardian-addr <0:...> [--network-id -239] [--slot 0] [--valid-until-sec 600] [passphrase opts] [--out <f>]` | Verifies sentinel `OP_GOV_INSTANT_PAUSE` incident (4 MiB cap, symlink/fstat safe), independently recomputes exact 53-byte `guardian_timelock.tolk` payload hash, refuses before leaf burn on any mismatch/bad guardian, commit-before-sign WOTS+C self-verified cosigner JSON (`0600`); `--valid-until-sec` must be `1..=2,592,000` (30 days) |
+| `combine-pause-sigs --incident <f> --sigs <p1,p2,...> --threshold <k> --guardian-addr <0:...> [--network-id -239] [--out <f>]` | Enforces `1 <= k <= n <= 5` and `k >= 2` when `n >= 2`; independently recomputes incident payload hash, cryptographically verifies every cosigner WOTS+C signature against committed `msgHash`, rejects duplicates/mismatched opId/targetPool/guardianAddr/networkId/payloadHashHex and zero/expired `validUntil`, writes `0600` quorum JSON |
+| `sign-oracle-epoch --epoch-id <u64> --epoch-ts <u32> --root-hex <64hex> --oracle-addr <0:...> [--inline-pools <a,b,...>] [--bundle <f>] [--network-id -239] --keystore <f> [--slot 0] [--valid-until-sec 600] [passphrase opts] [--out <f>]` | Independently computes exact `oracle_epoch.tolk` legacy or inline-pool-cell payload hash, cross-checks `--bundle` epoch fields/`payloadHashHex` before leaf burn, commit-before-sign self-verified relayer-compatible oracle cosigner JSON (`0600`); `--valid-until-sec` must be `1..=2,592,000` (30 days) |
 
 Passphrase options for `keygen`/`sign`/`sign-incident`/`sign-oracle-epoch`:
 `--passphrase-file <f>`, `--passphrase-env <VAR>`, `--passphrase-stdin`, else
@@ -131,6 +143,7 @@ Feed inputs accept top-level `[...]` or `{"feeds":[...]}` / `{"leaves":[...]}`.
 `price_wad` / `sigma_wad` accept decimal strings, `0x` hex strings, or safe JSON
 integers and are emitted as decimal strings. Leaf wire format matches
 `crypto-rs`: `feed_id[u16] || price_wad[u128] || sigma_wad[u128] || sample_ts[u32]`.
+Oracle tree verification caps `leaf_count` at `1,048,576` (`MAX_ORACLE_TREE_LEAVES`).
 
 ## Air-gapped incident pause cosigning
 
@@ -292,7 +305,10 @@ aegis-cli sign-oracle-epoch \
   --out /media/oracle-0-epoch-42.cosig.json
 ```
 
-Covered by `tests/incident_oracle_cosign_cli.rs` (53-byte pause parity, zero
-leaf burn on tampered incident/guardian/bundle, 2-of-3 combine + duplicate/
-tampered/weak-threshold/mismatch rejections, legacy/inline oracle payload hash
-parity with `oracle_epoch.tolk`/`aegis-core` golden vectors).
+Covered by the full `cli-rs` suite: **56 passed / 0 failed / 0 ignored**
+(`cargo test --release`; `clippy --all-targets -- -D warnings` clean),
+including `tests/e5_security_hardening.rs`, `tests/fail_closed_regression.rs`,
+and `tests/incident_oracle_cosign_cli.rs` (53-byte pause parity, zero leaf burn
+on tampered incident/guardian/bundle, 2-of-3 combine + duplicate/tampered/weak-
+threshold/mismatch rejections, legacy/inline oracle payload hash parity with
+`oracle_epoch.tolk`/`aegis-core` golden vectors).
