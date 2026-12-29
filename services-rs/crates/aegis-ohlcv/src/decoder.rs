@@ -47,6 +47,7 @@
 
 use std::fmt;
 
+use aegis_core::ton::boc_proof::{CellType, ProofCell};
 use aegis_core::ton::cell::Cell;
 use aegis_core::ton::tlb_tx::{ParsedTlbMessage, ParsedTlbTransaction};
 use serde::Deserialize;
@@ -325,6 +326,40 @@ pub struct V1PaymentRequest {
     pub amount1_out: u128,
 }
 
+trait BodyCell {
+    fn data(&self) -> &[u8];
+    fn bit_len(&self) -> usize;
+    fn ref_at(&self, index: usize) -> Option<&Self>;
+}
+
+impl BodyCell for Cell {
+    fn data(&self) -> &[u8] {
+        Cell::data(self)
+    }
+
+    fn bit_len(&self) -> usize {
+        Cell::bit_len(self)
+    }
+
+    fn ref_at(&self, index: usize) -> Option<&Self> {
+        Cell::refs(self).get(index)
+    }
+}
+
+impl BodyCell for ProofCell {
+    fn data(&self) -> &[u8] {
+        ProofCell::data(self)
+    }
+
+    fn bit_len(&self) -> usize {
+        ProofCell::bit_len(self)
+    }
+
+    fn ref_at(&self, index: usize) -> Option<&Self> {
+        ProofCell::refs(self).get(index)
+    }
+}
+
 struct BitReader<'a> {
     data: &'a [u8],
     bit_len: usize,
@@ -332,7 +367,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    fn new(cell: &'a Cell) -> Self {
+    fn new<C: BodyCell>(cell: &'a C) -> Self {
         Self {
             data: cell.data(),
             bit_len: cell.bit_len(),
@@ -351,13 +386,33 @@ impl<'a> BitReader<'a> {
         if end > self.bit_len {
             return Err(DecodeError::MalformedBody("body truncated"));
         }
-        let mut out = 0u128;
-        for _ in 0..bits {
-            let byte = self.data[self.pos / 8];
-            let bit = (byte >> (7 - (self.pos % 8))) & 1;
-            out = (out << 1) | bit as u128;
-            self.pos += 1;
+        if bits == 0 {
+            return Ok(0);
         }
+        let data = self.data;
+        let mut pos = self.pos;
+        let mut remaining = bits;
+        let mut out = 0u128;
+        let bit_off = pos & 7;
+        if bit_off != 0 {
+            let take = remaining.min(8 - bit_off);
+            let byte = data[pos >> 3];
+            let shift = 8 - bit_off - take;
+            let mask = ((1u16 << take) - 1) as u8;
+            out = ((byte >> shift) & mask) as u128;
+            pos += take;
+            remaining -= take;
+        }
+        while remaining >= 8 {
+            out = (out << 8) | data[pos >> 3] as u128;
+            pos += 8;
+            remaining -= 8;
+        }
+        if remaining > 0 {
+            let byte = data[pos >> 3];
+            out = (out << remaining) | (byte >> (8 - remaining)) as u128;
+        }
+        self.pos = end;
         Ok(out)
     }
 
@@ -443,6 +498,78 @@ fn decode_boc_root_bytes(bytes: &[u8]) -> Result<Cell, DecodeError> {
         .ok_or(DecodeError::MalformedBody("empty BOC roots"))
 }
 
+fn proof_cell_tree_is_ordinary(cell: &ProofCell) -> bool {
+    cell.cell_type() == CellType::Ordinary
+        && cell.level_mask().0 == 0
+        && cell.refs().iter().all(proof_cell_tree_is_ordinary)
+}
+
+enum DecodedRoot {
+    Proof(ProofCell),
+    Cell(Cell),
+}
+
+impl DecodedRoot {
+    fn root_opcode(&self) -> Result<u32, DecodeError> {
+        match self {
+            DecodedRoot::Proof(cell) => root_opcode(cell),
+            DecodedRoot::Cell(cell) => root_opcode(cell),
+        }
+    }
+
+    fn parse_v2_swap_root(&self) -> Result<V2SwapBody, DecodeError> {
+        match self {
+            DecodedRoot::Proof(cell) => parse_v2_swap_root(cell),
+            DecodedRoot::Cell(cell) => parse_v2_swap_root(cell),
+        }
+    }
+
+    fn parse_v2_pay_to_root(&self) -> Result<V2PayTo, DecodeError> {
+        match self {
+            DecodedRoot::Proof(cell) => parse_v2_pay_to_root(cell),
+            DecodedRoot::Cell(cell) => parse_v2_pay_to_root(cell),
+        }
+    }
+
+    fn parse_v1_swap_root(&self) -> Result<V1SwapBody, DecodeError> {
+        match self {
+            DecodedRoot::Proof(cell) => parse_v1_swap_root(cell),
+            DecodedRoot::Cell(cell) => parse_v1_swap_root(cell),
+        }
+    }
+
+    fn parse_v1_payment_request_root(&self) -> Result<V1PaymentRequest, DecodeError> {
+        match self {
+            DecodedRoot::Proof(cell) => parse_v1_payment_request_root(cell),
+            DecodedRoot::Cell(cell) => parse_v1_payment_request_root(cell),
+        }
+    }
+}
+
+/// Decode one single-root body BOC. Tries the faster ordinary-cell
+/// `ProofCell::from_boc` parser first (fast CRC32C, shared backing) and falls
+/// back to `Cell::from_boc` on any parse error, non-single-root, or exotic /
+/// multi-level cell so exact legacy error variants and messages are preserved.
+fn decode_boc_root_tlb(bytes: &[u8]) -> Result<DecodedRoot, DecodeError> {
+    let fast = ProofCell::from_boc(bytes).ok().and_then(|roots| {
+        if roots.len() != 1 {
+            return None;
+        }
+        let ordinary = roots
+            .first()
+            .map(proof_cell_tree_is_ordinary)
+            .unwrap_or(false);
+        if !ordinary {
+            return None;
+        }
+        roots.into_iter().next()
+    });
+    if let Some(root) = fast {
+        return Ok(DecodedRoot::Proof(root));
+    }
+    decode_boc_root_bytes(bytes).map(DecodedRoot::Cell)
+}
+
 fn decode_boc_root(hex_body: &str) -> Result<Cell, DecodeError> {
     let trimmed = hex_body.trim();
     if trimmed.is_empty() {
@@ -456,12 +583,18 @@ fn decode_boc_root(hex_body: &str) -> Result<Cell, DecodeError> {
     decode_boc_root_bytes(&bytes)
 }
 
-fn root_opcode(cell: &Cell) -> Result<u32, DecodeError> {
-    let mut reader = BitReader::new(cell);
-    reader.read_u32()
+fn root_opcode<C: BodyCell>(cell: &C) -> Result<u32, DecodeError> {
+    if cell.bit_len() < 32 {
+        return Err(DecodeError::MalformedBody("body truncated"));
+    }
+    let bytes = cell
+        .data()
+        .get(..4)
+        .ok_or(DecodeError::MalformedBody("body truncated"))?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn parse_v2_swap_root(cell: &Cell) -> Result<V2SwapBody, DecodeError> {
+fn parse_v2_swap_root<C: BodyCell>(cell: &C) -> Result<V2SwapBody, DecodeError> {
     let mut reader = BitReader::new(cell);
     let op = reader.read_u32()?;
     if op != OP_STONFI_SWAP_V2 {
@@ -473,8 +606,7 @@ fn parse_v2_swap_root(cell: &Cell) -> Result<V2SwapBody, DecodeError> {
     let right_amount = reader.read_coins()?;
     // dex_payload ref -> swap_body ref -> min_out (first Coins field)
     let dex_payload = cell
-        .refs()
-        .first()
+        .ref_at(0)
         .ok_or(DecodeError::MalformedBody("missing v2 dex_payload ref"))?;
     let mut dex_reader = BitReader::new(dex_payload);
     let _transferred_op = dex_reader.read_u32()?;
@@ -483,8 +615,7 @@ fn parse_v2_swap_root(cell: &Cell) -> Result<V2SwapBody, DecodeError> {
     dex_reader.skip_address()?; // excesses_address
     let _tx_deadline = dex_reader.read_u64()?;
     let swap_body = dex_payload
-        .refs()
-        .first()
+        .ref_at(0)
         .ok_or(DecodeError::MalformedBody("missing v2 swap_body ref"))?;
     let mut swap_reader = BitReader::new(swap_body);
     let min_out = swap_reader.read_coins()?;
@@ -496,7 +627,7 @@ fn parse_v2_swap_root(cell: &Cell) -> Result<V2SwapBody, DecodeError> {
     })
 }
 
-fn parse_v2_pay_to_root(cell: &Cell) -> Result<V2PayTo, DecodeError> {
+fn parse_v2_pay_to_root<C: BodyCell>(cell: &C) -> Result<V2PayTo, DecodeError> {
     let mut reader = BitReader::new(cell);
     let op = reader.read_u32()?;
     if op != OP_STONFI_PAY_TO_V2 {
@@ -510,8 +641,7 @@ fn parse_v2_pay_to_root(cell: &Cell) -> Result<V2PayTo, DecodeError> {
     let has_custom_payload = reader.read_bool()?;
     let ref_idx = if has_custom_payload { 1 } else { 0 };
     let additional_info = cell
-        .refs()
-        .get(ref_idx)
+        .ref_at(ref_idx)
         .ok_or(DecodeError::MalformedBody("missing v2 additional_info ref"))?;
     let mut info_reader = BitReader::new(additional_info);
     let _fwd_ton_amount = info_reader.read_coins()?;
@@ -528,7 +658,7 @@ fn parse_v2_pay_to_root(cell: &Cell) -> Result<V2PayTo, DecodeError> {
     })
 }
 
-fn parse_v1_swap_root(cell: &Cell) -> Result<V1SwapBody, DecodeError> {
+fn parse_v1_swap_root<C: BodyCell>(cell: &C) -> Result<V1SwapBody, DecodeError> {
     let mut reader = BitReader::new(cell);
     let op = reader.read_u32()?;
     if op != OP_STONFI_SWAP_V1 {
@@ -548,7 +678,7 @@ fn parse_v1_swap_root(cell: &Cell) -> Result<V1SwapBody, DecodeError> {
     })
 }
 
-fn parse_v1_payment_request_root(cell: &Cell) -> Result<V1PaymentRequest, DecodeError> {
+fn parse_v1_payment_request_root<C: BodyCell>(cell: &C) -> Result<V1PaymentRequest, DecodeError> {
     let mut reader = BitReader::new(cell);
     let op = reader.read_u32()?;
     if op != OP_STONFI_PAYMENT_REQUEST_V1 {
@@ -561,8 +691,7 @@ fn parse_v1_payment_request_root(cell: &Cell) -> Result<V1PaymentRequest, Decode
     let exit_code = reader.read_u32()?;
     let is_right = reader.read_bool()?;
     let value = cell
-        .refs()
-        .first()
+        .ref_at(0)
         .ok_or(DecodeError::MalformedBody("missing v1 payment value ref"))?;
     let mut value_reader = BitReader::new(value);
     let amount0_out = value_reader.read_coins()?;
@@ -606,12 +735,179 @@ fn message_root(msg: &RawTonMessage) -> Option<Result<Cell, DecodeError>> {
     msg.raw_body.as_deref().map(decode_boc_root)
 }
 
-fn tlb_message_root(msg: &ParsedTlbMessage) -> Option<Result<Cell, DecodeError>> {
-    if msg.body_boc.is_empty() {
-        None
-    } else {
-        Some(decode_boc_root_bytes(&msg.body_boc))
+fn read_boc_be(bytes: &[u8], pos: &mut usize, len: usize) -> Option<usize> {
+    if len == 0 || len > 8 {
+        return None;
     }
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    let mut value = 0usize;
+    for &b in slice {
+        value = (value << 8) | b as usize;
+    }
+    *pos = end;
+    Some(value)
+}
+
+/// Conservative BOC root-opcode prefilter for out-message bodies.
+///
+/// Returns `false` only when the BOC's single ordinary root cell can be read
+/// cheaply and its opcode provably differs from `expected_op` (or the root has
+/// fewer than 32 bits, in which case the full decoder would skip it anyway).
+/// Any parse anomaly returns `None`, so callers fall back to the full checked
+/// `decode_boc_root_bytes` path. Matching roots are always fully decoded and
+/// validated; non-matching roots were skipped before and are skipped now.
+fn root_data_opcode_match(data: &[u8], d2: u8, expected_op: u32) -> Option<bool> {
+    let data_bytesize = data.len();
+    let bit_len = if data_bytesize == 0 {
+        0
+    } else if (d2 & 1) != 0 {
+        let mut computed = 0usize;
+        for i in (0..data.len()).rev() {
+            let byte = data[i];
+            if byte != 0 {
+                let lowbit = byte & byte.wrapping_neg();
+                let bit_pos = if (lowbit & 1) == 0 {
+                    lowbit.trailing_zeros() as usize + 1
+                } else {
+                    1
+                };
+                computed = i * 8 + (8 - bit_pos);
+                break;
+            }
+        }
+        computed
+    } else {
+        data_bytesize * 8
+    };
+    if bit_len < 32 {
+        return Some(false);
+    }
+    let op_bytes = data.get(..4)?;
+    let op = u32::from_be_bytes([op_bytes[0], op_bytes[1], op_bytes[2], op_bytes[3]]);
+    Some(op == expected_op)
+}
+
+fn inspect_boc_root_opcode(bytes: &[u8], expected_op: u32) -> Option<bool> {
+    if bytes.get(..4)? != 0xb5ee_9c72u32.to_be_bytes() {
+        return None;
+    }
+    // Fast path for the canonical body BOC layout emitted by the TLB body
+    // serializer: CRC on, no idx/cache, 1-byte size/offset fields, single root
+    // at index 0. Any other layout falls through to the generic parser below.
+    if bytes.get(4) == Some(&0x41)
+        && bytes.get(5) == Some(&1)
+        && bytes.get(6).copied().unwrap_or(0) != 0
+        && bytes.get(7) == Some(&1)
+        && bytes.get(10) == Some(&0)
+    {
+        let total_cell_size = *bytes.get(9)? as usize;
+        let body_end = 11usize.checked_add(total_cell_size)?;
+        if body_end.checked_add(4) != Some(bytes.len()) {
+            return None;
+        }
+        let d1 = *bytes.get(11)?;
+        let d2 = *bytes.get(12)?;
+        if (d1 & 0x08) != 0 || (d1 & 0x07) > 4 {
+            return None;
+        }
+        let mut cursor = 13usize;
+        if (d1 & 0x10) != 0 {
+            let skip = ((d1 >> 5).count_ones() as usize + 1).checked_mul(34)?;
+            cursor = cursor.checked_add(skip)?;
+            if cursor > body_end {
+                return None;
+            }
+        }
+        let data_bytesize = (d2 as usize + 1) / 2;
+        let data_end = cursor.checked_add(data_bytesize)?;
+        if data_end > body_end {
+            return None;
+        }
+        let data = bytes.get(cursor..data_end)?;
+        return root_data_opcode_match(data, d2, expected_op);
+    }
+    let mut pos = 4usize;
+    let flags = *bytes.get(pos)?;
+    pos += 1;
+    let has_idx = (flags & 0x80) != 0;
+    let has_crc32c = (flags & 0x40) != 0;
+    let has_cache_bits = (flags & 0x20) != 0;
+    let flag_bits = (flags >> 3) & 0x03;
+    if has_cache_bits || flag_bits != 0 {
+        return None;
+    }
+    let size_bytes = (flags & 0x07) as usize;
+    if size_bytes == 0 || size_bytes > 4 {
+        return None;
+    }
+    let offset_bytes = *bytes.get(pos)? as usize;
+    pos += 1;
+    if offset_bytes == 0 || offset_bytes > 8 {
+        return None;
+    }
+    let cells_num = read_boc_be(bytes, &mut pos, size_bytes)?;
+    let roots_num = read_boc_be(bytes, &mut pos, size_bytes)?;
+    let _absent = read_boc_be(bytes, &mut pos, size_bytes)?;
+    let total_cell_size = read_boc_be(bytes, &mut pos, offset_bytes)?;
+    if roots_num != 1 || cells_num == 0 {
+        return None;
+    }
+    let root_idx = read_boc_be(bytes, &mut pos, size_bytes)?;
+    if root_idx >= cells_num {
+        return None;
+    }
+    if has_idx {
+        let skip = cells_num.checked_mul(offset_bytes)?;
+        pos = pos.checked_add(skip)?;
+    }
+    let body_end = pos.checked_add(total_cell_size)?;
+    if body_end > bytes.len() {
+        return None;
+    }
+    if has_crc32c && body_end.checked_add(4) != Some(bytes.len()) {
+        return None;
+    }
+    let mut cursor = pos;
+    for cell_idx in 0..=root_idx {
+        let d1 = *bytes.get(cursor)?;
+        let d2 = *bytes.get(cursor.checked_add(1)?)?;
+        cursor = cursor.checked_add(2)?;
+        let refs_count = (d1 & 0x07) as usize;
+        let exotic = (d1 & 0x08) != 0;
+        let has_hashes = (d1 & 0x10) != 0;
+        let level_mask = d1 >> 5;
+        if refs_count > 4 || exotic {
+            return None;
+        }
+        if has_hashes {
+            let skip = (level_mask.count_ones() as usize + 1).checked_mul(34)?;
+            cursor = cursor.checked_add(skip)?;
+            if cursor > body_end {
+                return None;
+            }
+        }
+        let data_bytesize = (d2 as usize + 1) / 2;
+        let data_end = cursor.checked_add(data_bytesize)?;
+        if data_end > body_end {
+            return None;
+        }
+        let data = bytes.get(cursor..data_end)?;
+        if cell_idx == root_idx {
+            return root_data_opcode_match(data, d2, expected_op);
+        }
+        cursor = data_end;
+        let refs_bytes = refs_count.checked_mul(size_bytes)?;
+        cursor = cursor.checked_add(refs_bytes)?;
+        if cursor > body_end {
+            return None;
+        }
+    }
+    None
+}
+
+fn boc_root_opcode_maybe_matches(bytes: &[u8], expected_op: u32) -> bool {
+    inspect_boc_root_opcode(bytes, expected_op).unwrap_or(true)
 }
 
 fn find_matching_out_root_from_roots(
@@ -648,8 +944,31 @@ fn find_matching_out_root(tx: &RawTonTransaction, expected_op: u32) -> Result<Ce
 fn find_matching_out_root_tlb(
     tx: &ParsedTlbTransaction,
     expected_op: u32,
-) -> Result<Cell, DecodeError> {
-    find_matching_out_root_from_roots(expected_op, tx.out_msgs.iter().map(tlb_message_root))
+) -> Result<DecodedRoot, DecodeError> {
+    let mut found: Option<DecodedRoot> = None;
+    for msg in &tx.out_msgs {
+        if msg.body_boc.is_empty() {
+            continue;
+        }
+        if !boc_root_opcode_maybe_matches(&msg.body_boc, expected_op) {
+            continue;
+        }
+        let root = match decode_boc_root_tlb(&msg.body_boc) {
+            Ok(cell) => cell,
+            Err(_) => continue,
+        };
+        let Ok(op) = root.root_opcode() else {
+            continue;
+        };
+        if op != expected_op {
+            continue;
+        }
+        if found.is_some() {
+            return Err(DecodeError::MultiplePaymentOuts);
+        }
+        found = Some(root);
+    }
+    found.ok_or(DecodeError::MissingPaymentOut)
 }
 
 fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
@@ -908,11 +1227,11 @@ fn decode_v2_swap(
 fn decode_v2_swap_tlb(
     market: &OhlcvPoolConfig,
     tx: &ParsedTlbTransaction,
-    in_root: &Cell,
+    in_root: &DecodedRoot,
 ) -> Result<DecodedSwap, DecodeError> {
-    let swap = parse_v2_swap_root(in_root)?;
+    let swap = in_root.parse_v2_swap_root()?;
     let pay_root = find_matching_out_root_tlb(tx, OP_STONFI_PAY_TO_V2)?;
-    let pay = parse_v2_pay_to_root(&pay_root)?;
+    let pay = pay_root.parse_v2_pay_to_root()?;
     let math = validate_v2_swap(market, &swap, &pay)?;
     finish_decoded_swap_tlb(market, tx, math)
 }
@@ -948,7 +1267,27 @@ fn collect_v1_payments_raw(
 fn collect_v1_payments_tlb(
     tx: &ParsedTlbTransaction,
 ) -> Result<Vec<V1PaymentRequest>, DecodeError> {
-    collect_v1_payments(tx.out_msgs.iter().map(tlb_message_root))
+    let mut payments: Vec<V1PaymentRequest> = Vec::new();
+    for msg in &tx.out_msgs {
+        if msg.body_boc.is_empty() {
+            continue;
+        }
+        if !boc_root_opcode_maybe_matches(&msg.body_boc, OP_STONFI_PAYMENT_REQUEST_V1) {
+            continue;
+        }
+        let root = match decode_boc_root_tlb(&msg.body_boc) {
+            Ok(cell) => cell,
+            Err(_) => continue,
+        };
+        let Ok(op) = root.root_opcode() else {
+            continue;
+        };
+        if op != OP_STONFI_PAYMENT_REQUEST_V1 {
+            continue;
+        }
+        payments.push(root.parse_v1_payment_request_root()?);
+    }
+    Ok(payments)
 }
 
 fn validate_v1_swap(
@@ -1033,9 +1372,9 @@ fn decode_v1_swap(
 fn decode_v1_swap_tlb(
     market: &OhlcvPoolConfig,
     tx: &ParsedTlbTransaction,
-    in_root: &Cell,
+    in_root: &DecodedRoot,
 ) -> Result<DecodedSwap, DecodeError> {
-    let swap = parse_v1_swap_root(in_root)?;
+    let swap = in_root.parse_v1_swap_root()?;
     let payments = collect_v1_payments_tlb(tx)?;
     let math = validate_v1_swap(market, &swap, &payments)?;
     finish_decoded_swap_tlb(market, tx, math)
@@ -1089,8 +1428,8 @@ pub fn decode_swap_tlb_transaction(
     if in_msg.body_boc.is_empty() {
         return Err(DecodeError::MissingBody);
     }
-    let in_root = decode_boc_root_bytes(&in_msg.body_boc)?;
-    let op = root_opcode(&in_root)?;
+    let in_root = decode_boc_root_tlb(&in_msg.body_boc)?;
+    let op = in_root.root_opcode()?;
     match market.router_version {
         RouterVersion::V2 => {
             if op != OP_STONFI_SWAP_V2 {
