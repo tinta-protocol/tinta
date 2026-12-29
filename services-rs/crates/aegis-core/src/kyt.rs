@@ -308,6 +308,11 @@ impl KytConfig {
                 "KYT_API_KEY contains forbidden control characters".to_string(),
             ));
         }
+        if self.api_key.trim() != self.api_key {
+            return Err(CoreError::Config(
+                "KYT_API_KEY must not contain leading or trailing whitespace".to_string(),
+            ));
+        }
         if self.timeout_ms == 0 || self.timeout_ms > 120_000 {
             return Err(CoreError::Config(
                 "KYT_TIMEOUT_MS must be in [100, 120000]".to_string(),
@@ -804,7 +809,34 @@ fn json_string_any<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a
     None
 }
 
-fn extract_risk_level(obj: &Map<String, Value>) -> Option<KytRiskLevel> {
+fn risk_level_rank(level: KytRiskLevel) -> Option<u8> {
+    match level {
+        KytRiskLevel::Low => Some(0),
+        KytRiskLevel::Medium => Some(1),
+        KytRiskLevel::High => Some(2),
+        KytRiskLevel::Severe => Some(3),
+        KytRiskLevel::Unavailable => None,
+    }
+}
+
+fn extract_risk_level(obj: &Map<String, Value>) -> CoreResult<Option<KytRiskLevel>> {
+    let sanctioned = json_bool_any(
+        obj,
+        &[
+            "sanctioned",
+            "isSanctioned",
+            "is_sanctioned",
+            "sanctionedAddress",
+            "sanctioned_address",
+            "ofacSanctioned",
+            "ofac_sanctioned",
+        ],
+    );
+    // A sanctioned flag always forces Severe before any risk field (including
+    // an "unavailable" risk level) can fail the response closed as malformed.
+    if sanctioned == Some(true) {
+        return Ok(Some(KytRiskLevel::Severe));
+    }
     const RISK_KEYS: &[&str] = &[
         "riskLevel",
         "risk_level",
@@ -820,29 +852,22 @@ fn extract_risk_level(obj: &Map<String, Value>) -> Option<KytRiskLevel> {
         "risk_score",
         "score",
     ];
+    let mut best: Option<(KytRiskLevel, u8)> = None;
     for key in RISK_KEYS {
         if let Some(value) = obj.get(*key) {
             if let Some(level) = parse_risk_level_value(value) {
-                return Some(level);
+                let rank = risk_level_rank(level).ok_or_else(|| {
+                    CoreError::Protocol(format!(
+                        "KYT provider reported an unavailable risk level in field {key}"
+                    ))
+                })?;
+                if best.map_or(true, |(_, best_rank)| rank > best_rank) {
+                    best = Some((level, rank));
+                }
             }
         }
     }
-    let sanctioned = json_bool_any(
-        obj,
-        &[
-            "sanctioned",
-            "isSanctioned",
-            "is_sanctioned",
-            "sanctionedAddress",
-            "sanctioned_address",
-            "ofacSanctioned",
-            "ofac_sanctioned",
-        ],
-    );
-    if sanctioned == Some(true) {
-        return Some(KytRiskLevel::Severe);
-    }
-    None
+    Ok(best.map(|(level, _)| level))
 }
 
 fn push_category_value(value: &Value, out: &mut Vec<String>) {
@@ -967,10 +992,12 @@ fn verdict_from_object(
     ) == Some(true);
     let explicit_blocked = sanctioned || blocked_flag || allowed_flag == Some(false);
 
-    let mut risk = extract_risk_level(obj);
-    if sanctioned {
-        risk = Some(KytRiskLevel::Severe);
-    } else if risk.is_none() {
+    let mut risk = if sanctioned {
+        Some(KytRiskLevel::Severe)
+    } else {
+        extract_risk_level(obj)?
+    };
+    if !sanctioned && risk.is_none() {
         if explicit_blocked {
             risk = Some(KytRiskLevel::Severe);
         } else if allowed_flag == Some(true) {
@@ -1052,7 +1079,7 @@ fn select_from_array<'a>(
             "KYT provider returned an empty result list".to_string(),
         ));
     }
-    let mut fallback: Option<&Map<String, Value>> = None;
+    let mut matched: Option<&'a Map<String, Value>> = None;
     let mut saw_address = false;
     for item in items {
         let obj = item.as_object().ok_or_else(|| {
@@ -1067,7 +1094,13 @@ fn select_from_array<'a>(
                     )
                 })?;
                 if canonical == expected_address {
-                    return Ok(obj);
+                    if matched.is_some() {
+                        return Err(CoreError::Protocol(
+                            "KYT provider response contains duplicate entries for the requested address"
+                                .to_string(),
+                        ));
+                    }
+                    matched = Some(obj);
                 }
             }
             Some(_) => {
@@ -1075,28 +1108,26 @@ fn select_from_array<'a>(
                     "KYT provider response address is not a string".to_string(),
                 ));
             }
-            None => {
-                if fallback.is_none() {
-                    fallback = Some(obj);
-                }
-            }
+            None => {}
         }
     }
-    if items.len() == 1 {
-        if let Some(obj) = items[0].as_object() {
-            if !saw_address {
-                return Ok(obj);
-            }
-        }
+    if let Some(obj) = matched {
+        return Ok(obj);
     }
     if saw_address {
         return Err(CoreError::Protocol(
             "KYT provider response address mismatch".to_string(),
         ));
     }
-    fallback.ok_or_else(|| {
-        CoreError::Protocol("KYT provider response did not include the requested address".to_string())
-    })
+    // Address-less fallback is only safe for a single-result response.
+    if items.len() == 1 {
+        if let Some(obj) = items[0].as_object() {
+            return Ok(obj);
+        }
+    }
+    Err(CoreError::Protocol(
+        "KYT provider response did not include the requested address".to_string(),
+    ))
 }
 
 /// Parses a Chainalysis Address Screening API v2 response.
@@ -1171,7 +1202,7 @@ impl RemoteKytProvider {
             .ok_or_else(|| CoreError::Config("KYT_ENDPOINT_URL is required".to_string()))?;
         let url = validate_https_url(raw_url, "KYT_ENDPOINT_URL", false)?;
         let base_url = url.as_str().trim_end_matches('/').to_string();
-        let key = api_key.trim();
+        let key = api_key;
         if key.is_empty() {
             return Err(CoreError::Config(
                 "KYT_API_KEY is required for remote KYT providers".to_string(),
@@ -1180,6 +1211,11 @@ impl RemoteKytProvider {
         if key.len() > 4096 || key.chars().any(|c| c.is_control()) {
             return Err(CoreError::Config(
                 "KYT_API_KEY is too long or invalid".to_string(),
+            ));
+        }
+        if key.trim() != key {
+            return Err(CoreError::Config(
+                "KYT_API_KEY must not contain leading or trailing whitespace".to_string(),
             ));
         }
         if timeout_ms == 0 || timeout_ms > 120_000 {
@@ -1569,7 +1605,7 @@ impl KytGateway {
     }
 
     fn cache_insert(&self, canonical_address: String, result: KytScreenResult, now_sec: u64) {
-        if self.config.cache_ttl_sec == 0 {
+        if self.config.cache_ttl_sec == 0 || result.risk_level == KytRiskLevel::Unavailable {
             return;
         }
         let expires_at = now_sec.saturating_add(self.config.cache_ttl_sec);
@@ -1990,7 +2026,8 @@ mod tests {
         assert_eq!(result.categories, vec!["provider_unavailable"]);
         assert_eq!(result.provider, "local_denylist");
         assert_eq!(result.reason, KYT_EMPTY_DENYLIST_CLOSED_REASON);
-        assert_eq!(gateway.cache_len(), 1);
+        // Unavailable/outage results must never be cached.
+        assert_eq!(gateway.cache_len(), 0);
 
         // Offline default gateway (empty local denylist) is also fail-closed.
         let offline = KytGateway::offline_empty();
@@ -2660,5 +2697,181 @@ mod tests {
         assert!(result.allowed);
         assert_eq!(result.provider, "disabled");
         assert_eq!(http.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn select_from_array_requires_unambiguous_address_or_single_item_fallback() {
+        // Single address-less object remains a valid fallback.
+        let single = parse_trm_response(br#"[{"addressRiskLevel":"Low"}]"#, CLEAN_ADDR).unwrap();
+        assert_eq!(single.risk_level, KytRiskLevel::Low);
+
+        // Multi-item list with no addresses must fail closed, not use item 0.
+        let ambiguous = br#"[{"addressRiskLevel":"Low"},{"addressRiskLevel":"Severe"}]"#;
+        let err = parse_trm_response(ambiguous, CLEAN_ADDR).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(_)),
+            "expected protocol error, got {err:?}"
+        );
+
+        // Mixed addressed mismatch + address-less entry also fails closed.
+        let mixed = format!(
+            r#"[{{"address":"{SYNTHETIC_SANCTIONED}","addressRiskLevel":"Low"}},{{"addressRiskLevel":"Low"}}]"#
+        );
+        assert!(matches!(
+            parse_trm_response(mixed.as_bytes(), CLEAN_ADDR),
+            Err(CoreError::Protocol(_))
+        ));
+
+        // An explicit address match in a multi-item list is selected.
+        let matched = format!(
+            r#"[{{"address":"{SYNTHETIC_SANCTIONED}","addressRiskLevel":"Low"}},{{"addressRiskLevel":"Severe"}}]"#
+        );
+        let verdict = parse_trm_response(matched.as_bytes(), SYNTHETIC_SANCTIONED).unwrap();
+        assert_eq!(verdict.risk_level, KytRiskLevel::Low);
+
+        // Duplicate entries for the requested address are ambiguous.
+        let duplicate = format!(
+            r#"[{{"address":"{CLEAN_ADDR}","addressRiskLevel":"Low"}},{{"address":"{CLEAN_ADDR}","addressRiskLevel":"Severe"}}]"#
+        );
+        assert!(matches!(
+            parse_trm_response(duplicate.as_bytes(), CLEAN_ADDR),
+            Err(CoreError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn extract_risk_level_takes_max_severity_and_rejects_unavailable() {
+        let worst_numeric = format!(
+            r#"{{"address":"{CLEAN_ADDR}","riskLevel":"Low","severity":"Medium","riskScore":95}}"#
+        );
+        let verdict = parse_custom_response(worst_numeric.as_bytes(), CLEAN_ADDR).unwrap();
+        assert_eq!(verdict.risk_level, KytRiskLevel::Severe);
+
+        let medium = format!(
+            r#"{{"address":"{CLEAN_ADDR}","riskLevel":"Low","severity":"Medium"}}"#
+        );
+        let verdict = parse_custom_response(medium.as_bytes(), CLEAN_ADDR).unwrap();
+        assert_eq!(verdict.risk_level, KytRiskLevel::Medium);
+
+        let unavailable = format!(
+            r#"{{"address":"{CLEAN_ADDR}","riskLevel":"Low","severity":"unavailable"}}"#
+        );
+        assert!(matches!(
+            parse_custom_response(unavailable.as_bytes(), CLEAN_ADDR),
+            Err(CoreError::Protocol(_))
+        ));
+
+        let sanctioned = format!(
+            r#"{{"address":"{CLEAN_ADDR}","riskLevel":"Low","sanctioned":true}}"#
+        );
+        let verdict = parse_custom_response(sanctioned.as_bytes(), CLEAN_ADDR).unwrap();
+        assert_eq!(verdict.risk_level, KytRiskLevel::Severe);
+        assert!(verdict.explicit_blocked);
+    }
+
+    #[tokio::test]
+    async fn sanctioned_true_forces_severe_and_blocks_with_unavailable_risk_in_both_fail_modes() {
+        for fail_mode in [KytFailMode::Closed, KytFailMode::Open] {
+            let http = Arc::new(MockHttp::new(vec![MockHttp::ok_json(json!({
+                "address": CLEAN_ADDR,
+                "sanctioned": true,
+                "riskLevel": "unavailable"
+            }))]));
+            let gateway =
+                KytGateway::new(remote_config(KytProviderKind::Custom, fail_mode), http).unwrap();
+            let result = gateway.screen(CLEAN_ADDR).await.unwrap();
+            assert!(!result.allowed, "{fail_mode:?}: sanctioned must block");
+            assert_eq!(result.risk_level, KytRiskLevel::Severe, "{fail_mode:?}");
+            assert!(
+                result.categories.iter().any(|c| c == "sanctions"),
+                "{fail_mode:?}: sanctions category missing"
+            );
+        }
+
+        let body = format!(
+            r#"{{"address":"{CLEAN_ADDR}","sanctioned":true,"riskLevel":"unavailable"}}"#
+        );
+        let verdict = parse_custom_response(body.as_bytes(), CLEAN_ADDR).unwrap();
+        assert_eq!(verdict.risk_level, KytRiskLevel::Severe);
+        assert!(verdict.explicit_blocked);
+        assert!(verdict.categories.iter().any(|c| c == "sanctions"));
+    }
+
+    #[tokio::test]
+    async fn sanctioned_true_with_unavailable_severity_blocks_under_fail_open() {
+        let http = Arc::new(MockHttp::new(vec![MockHttp::ok_json(json!({
+            "address": CLEAN_ADDR,
+            "sanctioned": true,
+            "severity": "unavailable",
+            "riskLevel": "low"
+        }))]));
+        let gateway = KytGateway::new(
+            remote_config(KytProviderKind::Custom, KytFailMode::Open),
+            http,
+        )
+        .unwrap();
+        let result = gateway.screen(CLEAN_ADDR).await.unwrap();
+        assert!(!result.allowed);
+        assert_eq!(result.risk_level, KytRiskLevel::Severe);
+        assert!(result.categories.iter().any(|c| c == "sanctions"));
+    }
+
+    #[test]
+    fn unsanctioned_unavailable_risk_level_still_returns_protocol_error() {
+        let body = format!(
+            r#"{{"address":"{CLEAN_ADDR}","sanctioned":false,"riskLevel":"unavailable"}}"#
+        );
+        let err = parse_custom_response(body.as_bytes(), CLEAN_ADDR).unwrap_err();
+        assert!(matches!(err, CoreError::Protocol(_)), "unexpected {err:?}");
+    }
+
+    #[tokio::test]
+    async fn unavailable_results_are_not_cached_and_fail_open_recovers_immediately() {
+        let http = Arc::new(MockHttp::new(vec![
+            Err(CoreError::Http("network down".to_string())),
+            MockHttp::ok_json(json!({"address": CLEAN_ADDR, "riskLevel": "Low"})),
+        ]));
+        let gateway = KytGateway::new(
+            remote_config(KytProviderKind::Chainalysis, KytFailMode::Open),
+            http.clone(),
+        )
+        .unwrap();
+
+        let outage = gateway.screen_at(CLEAN_ADDR, 1_000).await.unwrap();
+        assert!(outage.allowed);
+        assert_eq!(outage.risk_level, KytRiskLevel::Unavailable);
+        assert!(!outage.cached);
+        assert_eq!(gateway.cache_len(), 0);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+        let recovered = gateway.screen_at(CLEAN_ADDR, 1_001).await.unwrap();
+        assert!(recovered.allowed);
+        assert_eq!(recovered.risk_level, KytRiskLevel::Low);
+        assert!(!recovered.cached);
+        assert_eq!(gateway.cache_len(), 1);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+
+        let cached = gateway.screen_at(CLEAN_ADDR, 1_002).await.unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.risk_level, KytRiskLevel::Low);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn api_key_surrounding_whitespace_is_rejected_without_leaking_secret() {
+        let config = KytConfig {
+            api_key: "  test-secret-key-12345  ".to_string(),
+            ..remote_config(KytProviderKind::Chainalysis, KytFailMode::Closed)
+        };
+        let err = KytGateway::new(config, Arc::new(MockHttp::new(vec![]))).unwrap_err();
+        assert!(matches!(err, CoreError::Config(_)), "unexpected {err:?}");
+        assert!(!err.to_string().contains("test-secret-key-12345"));
+
+        // A directly-constructed config with internal-only content is accepted.
+        let ok = KytConfig {
+            api_key: "test-secret-key-12345".to_string(),
+            ..remote_config(KytProviderKind::Chainalysis, KytFailMode::Closed)
+        };
+        assert!(KytGateway::new(ok, Arc::new(MockHttp::new(vec![]))).is_ok());
     }
 }

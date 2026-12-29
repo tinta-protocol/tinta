@@ -154,12 +154,16 @@ impl TonInt {
         }
         let mag = if rest.starts_with("0x") || rest.starts_with("0X") {
             U256::from_hex_str(rest)?
-        } else if rest.chars().all(|c| c.is_ascii_digit()) {
-            U256::from_dec_str(rest)?
         } else {
-            return Err(CoreError::Protocol(format!(
-                "malformed stack integer {raw:?}"
-            )));
+            match U256::from_dec_str(rest) {
+                Ok(v) => v,
+                Err(CoreError::Overflow(msg)) => return Err(CoreError::Overflow(msg)),
+                Err(_) => {
+                    return Err(CoreError::Protocol(format!(
+                        "malformed stack integer {raw:?}"
+                    )));
+                }
+            }
         };
         Ok(Self {
             negative: negative && !mag.is_zero(),
@@ -530,6 +534,14 @@ pub fn encode_vm_stack(items: &[StackValue]) -> CoreResult<Vec<u8>> {
         b.store_ref(rest_cell)?;
         write_vm_stack_value(&mut b, item, 0, &mut total_items)?;
         rest_cell = b.build()?;
+        // A cons chain/tuple/cell subtree deeper than the BOC depth bound
+        // would be rejected by `Cell::from_boc` / `ProofCell::from_boc`.
+        if usize::from(rest_cell.depth()) > MAX_BOC_DEPTH {
+            return Err(CoreError::Protocol(format!(
+                "TVM stack encoded cell depth {} exceeds maximum {MAX_BOC_DEPTH}",
+                rest_cell.depth()
+            )));
+        }
     }
     Ok(rest_cell.to_boc())
 }
@@ -1215,6 +1227,8 @@ fn parse_v3_stack_object(
     obj: &serde_json::Map<String, Value>,
     ty: &str,
     depth: usize,
+    tuple_depth: usize,
+    total_items: &mut usize,
 ) -> CoreResult<StackValue> {
     match ty {
         "num" | "int" => {
@@ -1230,45 +1244,63 @@ fn parse_v3_stack_object(
                     ))
                 }
             };
-            Ok(StackValue::Int(TonInt::parse(&s)?))
+            let value = TonInt::parse(&s)?;
+            bump_total_items(total_items)?;
+            Ok(StackValue::Int(value))
         }
-        "null" => Ok(StackValue::Null),
+        "null" => {
+            bump_total_items(total_items)?;
+            Ok(StackValue::Null)
+        }
         "bool" => {
             let v = obj.get("value").ok_or_else(|| {
                 CoreError::Protocol("bool stack object missing value".to_string())
             })?;
-            match v {
-                Value::Bool(b) => Ok(StackValue::Bool(*b)),
+            let value = match v {
+                Value::Bool(b) => *b,
                 Value::Number(n) => {
                     if let Some(i) = n.as_i64() {
-                        Ok(StackValue::Bool(i != 0))
+                        i != 0
                     } else if let Some(u) = n.as_u64() {
-                        Ok(StackValue::Bool(u != 0))
+                        u != 0
                     } else {
-                        Err(CoreError::Protocol(
+                        return Err(CoreError::Protocol(
                             "invalid bool stack object value".to_string(),
-                        ))
+                        ));
                     }
                 }
-                Value::String(s) => Ok(StackValue::Bool(TonInt::parse(s)?.to_bool()?)),
-                _ => Err(CoreError::Protocol(
-                    "invalid bool stack object value".to_string(),
-                )),
-            }
+                Value::String(s) => TonInt::parse(s)?.to_bool()?,
+                _ => {
+                    return Err(CoreError::Protocol(
+                        "invalid bool stack object value".to_string(),
+                    ))
+                }
+            };
+            bump_total_items(total_items)?;
+            Ok(StackValue::Bool(value))
         }
         "cell" | "builder" => {
             let v = obj.get("value").ok_or_else(|| {
                 CoreError::Protocol("cell stack object missing value".to_string())
             })?;
-            Ok(StackValue::Cell(parse_boc_value(v)?))
+            let boc = parse_boc_value(v)?;
+            bump_total_items(total_items)?;
+            Ok(StackValue::Cell(boc))
         }
         "slice" => {
             let v = obj.get("value").ok_or_else(|| {
                 CoreError::Protocol("slice stack object missing value".to_string())
             })?;
-            Ok(StackValue::Slice(parse_boc_value(v)?))
+            let boc = parse_boc_value(v)?;
+            bump_total_items(total_items)?;
+            Ok(StackValue::Slice(boc))
         }
         "tuple" | "list" => {
+            if tuple_depth >= MAX_VM_TUPLE_NESTING {
+                return Err(CoreError::Protocol(format!(
+                    "TVM tuple nesting exceeds maximum depth {MAX_VM_TUPLE_NESTING}"
+                )));
+            }
             let v = obj.get("value").ok_or_else(|| {
                 CoreError::Protocol("tuple stack object missing value".to_string())
             })?;
@@ -1284,9 +1316,21 @@ fn parse_v3_stack_object(
                     "invalid tuple stack object value".to_string(),
                 ));
             };
+            if elements.len() > MAX_VM_TUPLE_LEN {
+                return Err(CoreError::Protocol(format!(
+                    "TVM tuple length {} exceeds maximum {MAX_VM_TUPLE_LEN}",
+                    elements.len()
+                )));
+            }
+            bump_total_items(total_items)?;
             let mut out = Vec::with_capacity(elements.len());
             for e in elements {
-                out.push(parse_stack_json_depth(e, depth + 1)?);
+                out.push(parse_stack_json_depth(
+                    e,
+                    depth + 1,
+                    tuple_depth + 1,
+                    total_items,
+                )?);
             }
             Ok(StackValue::Tuple(out))
         }
@@ -1300,10 +1344,16 @@ fn parse_v3_stack_object(
 /// stack objects, and v3 `{"type": ..., "value": ...}` stack objects into
 /// typed [`StackValue`]s.
 pub fn parse_stack_json(value: &Value) -> CoreResult<StackValue> {
-    parse_stack_json_depth(value, 0)
+    let mut total_items = 0usize;
+    parse_stack_json_depth(value, 0, 0, &mut total_items)
 }
 
-fn parse_stack_json_depth(value: &Value, depth: usize) -> CoreResult<StackValue> {
+fn parse_stack_json_depth(
+    value: &Value,
+    depth: usize,
+    tuple_depth: usize,
+    total_items: &mut usize,
+) -> CoreResult<StackValue> {
     if depth > MAX_STACK_JSON_RECURSION_DEPTH {
         return Err(CoreError::Protocol(format!(
             "stack JSON nesting exceeds maximum depth {MAX_STACK_JSON_RECURSION_DEPTH}"
@@ -1326,32 +1376,48 @@ fn parse_stack_json_depth(value: &Value, depth: usize) -> CoreResult<StackValue>
                     Value::Number(n) => n.to_string(),
                     _ => return Err(CoreError::Protocol("invalid num stack entry".to_string())),
                 };
-                Ok(StackValue::Int(TonInt::parse(&s)?))
+                let value = TonInt::parse(&s)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Int(value))
             }
-            "null" => Ok(StackValue::Null),
+            "null" => {
+                bump_total_items(total_items)?;
+                Ok(StackValue::Null)
+            }
             "bool" => {
                 let v = payload
                     .ok_or_else(|| CoreError::Protocol("bool entry missing value".to_string()))?;
-                if let Some(b) = v.as_bool() {
-                    Ok(StackValue::Bool(b))
+                let value = if let Some(b) = v.as_bool() {
+                    b
                 } else if let Some(n) = v.as_i64() {
                     // TVM truthiness: 0 is false, -1 / any non-zero is true.
-                    Ok(StackValue::Bool(n != 0))
+                    n != 0
                 } else {
-                    Err(CoreError::Protocol("invalid bool stack entry".to_string()))
-                }
+                    return Err(CoreError::Protocol("invalid bool stack entry".to_string()));
+                };
+                bump_total_items(total_items)?;
+                Ok(StackValue::Bool(value))
             }
             "cell" | "builder" => {
                 let v = payload
                     .ok_or_else(|| CoreError::Protocol("cell entry missing value".to_string()))?;
-                Ok(StackValue::Cell(parse_boc_value(v)?))
+                let boc = parse_boc_value(v)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Cell(boc))
             }
             "slice" => {
                 let v = payload
                     .ok_or_else(|| CoreError::Protocol("slice entry missing value".to_string()))?;
-                Ok(StackValue::Slice(parse_boc_value(v)?))
+                let boc = parse_boc_value(v)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Slice(boc))
             }
             "tuple" | "list" => {
+                if tuple_depth >= MAX_VM_TUPLE_NESTING {
+                    return Err(CoreError::Protocol(format!(
+                        "TVM tuple nesting exceeds maximum depth {MAX_VM_TUPLE_NESTING}"
+                    )));
+                }
                 let v = payload
                     .ok_or_else(|| CoreError::Protocol("tuple entry missing value".to_string()))?;
                 let elements = if let Some(obj) = v.as_object() {
@@ -1363,9 +1429,21 @@ fn parse_stack_json_depth(value: &Value, depth: usize) -> CoreResult<StackValue>
                 } else {
                     return Err(CoreError::Protocol("invalid tuple stack entry".to_string()));
                 };
+                if elements.len() > MAX_VM_TUPLE_LEN {
+                    return Err(CoreError::Protocol(format!(
+                        "TVM tuple length {} exceeds maximum {MAX_VM_TUPLE_LEN}",
+                        elements.len()
+                    )));
+                }
+                bump_total_items(total_items)?;
                 let mut out = Vec::with_capacity(elements.len());
                 for e in elements {
-                    out.push(parse_stack_json_depth(e, depth + 1)?);
+                    out.push(parse_stack_json_depth(
+                        e,
+                        depth + 1,
+                        tuple_depth + 1,
+                        total_items,
+                    )?);
                 }
                 Ok(StackValue::Tuple(out))
             }
@@ -1378,7 +1456,7 @@ fn parse_stack_json_depth(value: &Value, depth: usize) -> CoreResult<StackValue>
         let ty = obj.get("@type").and_then(|v| v.as_str()).unwrap_or("");
         if ty.is_empty() {
             if let Some(v3_ty) = obj.get("type").and_then(|v| v.as_str()) {
-                return parse_v3_stack_object(obj, v3_ty, depth);
+                return parse_v3_stack_object(obj, v3_ty, depth, tuple_depth, total_items);
             }
             return Err(CoreError::Protocol(
                 "unsupported stack object missing @type/type".to_string(),
@@ -1389,60 +1467,83 @@ fn parse_stack_json_depth(value: &Value, depth: usize) -> CoreResult<StackValue>
                 let inner = obj.get("number").ok_or_else(|| {
                     CoreError::Protocol("stackEntryNumber missing number".to_string())
                 })?;
-                parse_stack_json_depth(inner, depth + 1)
+                parse_stack_json_depth(inner, depth + 1, tuple_depth, total_items)
             }
             "tvm.numberDecimal" => {
                 let s = obj.get("number").and_then(|v| v.as_str()).ok_or_else(|| {
                     CoreError::Protocol("numberDecimal missing number".to_string())
                 })?;
-                Ok(StackValue::Int(TonInt::parse(s)?))
+                let value = TonInt::parse(s)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Int(value))
             }
             "tvm.stackEntryCell" => {
                 let inner = obj.get("cell").ok_or_else(|| {
                     CoreError::Protocol("stackEntryCell missing cell".to_string())
                 })?;
-                parse_stack_json_depth(inner, depth + 1)
+                parse_stack_json_depth(inner, depth + 1, tuple_depth, total_items)
             }
             "tvm.cell" => {
                 let b = obj
                     .get("bytes")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| CoreError::Protocol("tvm.cell missing bytes".to_string()))?;
-                Ok(StackValue::Cell(decode_boc_base64(b)?))
+                let boc = decode_boc_base64(b)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Cell(boc))
             }
             "tvm.stackEntrySlice" => {
                 let inner = obj.get("slice").ok_or_else(|| {
                     CoreError::Protocol("stackEntrySlice missing slice".to_string())
                 })?;
-                parse_stack_json_depth(inner, depth + 1)
+                parse_stack_json_depth(inner, depth + 1, tuple_depth, total_items)
             }
             "tvm.slice" => {
                 let b = obj
                     .get("bytes")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| CoreError::Protocol("tvm.slice missing bytes".to_string()))?;
-                Ok(StackValue::Slice(decode_boc_base64(b)?))
+                let boc = decode_boc_base64(b)?;
+                bump_total_items(total_items)?;
+                Ok(StackValue::Slice(boc))
             }
             "tvm.stackEntryTuple" => {
                 let inner = obj.get("tuple").ok_or_else(|| {
                     CoreError::Protocol("stackEntryTuple missing tuple".to_string())
                 })?;
-                parse_stack_json_depth(inner, depth + 1)
+                parse_stack_json_depth(inner, depth + 1, tuple_depth, total_items)
             }
             "tvm.stackEntryList" => {
                 let inner = obj.get("list").ok_or_else(|| {
                     CoreError::Protocol("stackEntryList missing list".to_string())
                 })?;
-                parse_stack_json_depth(inner, depth + 1)
+                parse_stack_json_depth(inner, depth + 1, tuple_depth, total_items)
             }
             "tvm.tuple" | "tvm.list" => {
+                if tuple_depth >= MAX_VM_TUPLE_NESTING {
+                    return Err(CoreError::Protocol(format!(
+                        "TVM tuple nesting exceeds maximum depth {MAX_VM_TUPLE_NESTING}"
+                    )));
+                }
                 let elements = obj
                     .get("elements")
                     .and_then(|v| v.as_array())
                     .ok_or_else(|| CoreError::Protocol("tuple missing elements".to_string()))?;
+                if elements.len() > MAX_VM_TUPLE_LEN {
+                    return Err(CoreError::Protocol(format!(
+                        "TVM tuple length {} exceeds maximum {MAX_VM_TUPLE_LEN}",
+                        elements.len()
+                    )));
+                }
+                bump_total_items(total_items)?;
                 let mut out = Vec::with_capacity(elements.len());
                 for e in elements {
-                    out.push(parse_stack_json_depth(e, depth + 1)?);
+                    out.push(parse_stack_json_depth(
+                        e,
+                        depth + 1,
+                        tuple_depth + 1,
+                        total_items,
+                    )?);
                 }
                 Ok(StackValue::Tuple(out))
             }
@@ -2233,6 +2334,107 @@ mod tests {
         }
         assert!(matches!(
             parse_stack_json(&legacy),
+            Err(CoreError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn ton_int_parse_handles_100k_leading_zeros_fast() {
+        let input = format!("{}123", "0".repeat(100_000));
+        let start = std::time::Instant::now();
+        let parsed = TonInt::parse(&input).unwrap();
+        assert_eq!(parsed.to_u64().unwrap(), 123);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "TonInt::parse with 100k leading zeros took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(TonInt::parse("abc").is_err());
+        let mut too_long = "0".repeat(100_000);
+        too_long.push_str(&"9".repeat(79));
+        assert!(matches!(
+            TonInt::parse(&too_long),
+            Err(CoreError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn stack_json_enforces_tuple_length_nesting_and_total_item_bounds() {
+        // v2 array tuple length > MAX_VM_TUPLE_LEN rejected before allocation.
+        let v2_elems: Vec<Value> = (0..=MAX_VM_TUPLE_LEN)
+            .map(|_| serde_json::json!(["null"]))
+            .collect();
+        let v2_tuple = serde_json::json!(["tuple", {"elements": v2_elems}]);
+        let err = parse_stack_json(&v2_tuple).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("exceeds maximum")),
+            "expected tuple length rejection, got {err:?}"
+        );
+
+        // v3 tuple object length > MAX_VM_TUPLE_LEN rejected before allocation.
+        let v3_elems: Vec<Value> = (0..=MAX_VM_TUPLE_LEN)
+            .map(|_| serde_json::json!({"type": "null"}))
+            .collect();
+        let v3_tuple = serde_json::json!({"type": "tuple", "value": v3_elems});
+        assert!(matches!(
+            parse_stack_json(&v3_tuple),
+            Err(CoreError::Protocol(_))
+        ));
+
+        // MAX_VM_TUPLE_NESTING levels accepted; one more rejected.
+        let mut nested = serde_json::json!({"type": "num", "value": "1"});
+        for _ in 0..MAX_VM_TUPLE_NESTING {
+            nested = serde_json::json!({"type": "tuple", "value": [nested]});
+        }
+        assert!(parse_stack_json(&nested).is_ok());
+        let too_nested = serde_json::json!({"type": "tuple", "value": [nested]});
+        let err = parse_stack_json(&too_nested).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("nesting exceeds maximum depth")),
+            "expected tuple nesting rejection, got {err:?}"
+        );
+
+        // Total items across nested tuples capped at MAX_VM_STACK_TOTAL_ITEMS:
+        // 1 outer tuple + 8 inner tuples + 8*255 null leaves = 2049 > 2048.
+        let inner = serde_json::json!({
+            "type": "tuple",
+            "value": vec![serde_json::json!({"type": "null"}); MAX_VM_TUPLE_LEN]
+        });
+        let too_many = serde_json::json!({
+            "type": "tuple",
+            "value": vec![inner; 8]
+        });
+        let err = parse_stack_json(&too_many).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("total item count exceeds maximum")),
+            "expected total item count rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn encode_vm_stack_rejects_boc_depth_over_max() {
+        // 512 cons cells fit exactly within MAX_BOC_DEPTH.
+        let at_limit = vec![StackValue::Null; MAX_BOC_DEPTH];
+        let boc = encode_vm_stack(&at_limit).unwrap();
+        assert_eq!(decode_vm_stack(&boc).unwrap().len(), MAX_BOC_DEPTH);
+
+        // 513 cons cells would produce a BOC deeper than MAX_BOC_DEPTH.
+        let over_limit = vec![StackValue::Null; MAX_BOC_DEPTH + 1];
+        assert!(matches!(
+            encode_vm_stack(&over_limit),
+            Err(CoreError::Protocol(_))
+        ));
+
+        // An embedded cell at MAX_BOC_DEPTH itself gains one cons edge when
+        // encoded and must be rejected rather than yielding an undecodable BOC.
+        let mut deep = Cell::new(&[], 0, Vec::new()).unwrap();
+        for _ in 0..MAX_BOC_DEPTH {
+            deep = Cell::new(&[], 0, vec![deep]).unwrap();
+        }
+        assert_eq!(usize::from(deep.depth()), MAX_BOC_DEPTH);
+        let deep_boc = deep.to_boc();
+        assert!(matches!(
+            encode_vm_stack(&[StackValue::Cell(deep_boc)]),
             Err(CoreError::Protocol(_))
         ));
     }

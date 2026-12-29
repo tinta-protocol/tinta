@@ -228,6 +228,12 @@ pub fn simulate_liquidation(
     pay_amount: u128,
     min_seize: u128,
 ) -> CoreResult<LiquidationSimulation> {
+    if pos.market_id != market.market_id || pool.market_id != market.market_id {
+        return Err(CoreError::invalid(format!(
+            "Market {}: state mismatch (position market {} / pool market {})",
+            market.market_id, pos.market_id, pool.market_id
+        )));
+    }
     if col_feed.feed_id != market.col_feed_id || loan_feed.feed_id != market.loan_feed_id {
         return Err(CoreError::invalid(format!(
             "Market {}: feedId mismatch (got {}/{})",
@@ -240,20 +246,28 @@ pub fn simulate_liquidation(
             market.market_id
         )));
     }
-    let col_age = now_ts.saturating_sub(col_feed.sample_ts as u64);
-    let loan_age = now_ts.saturating_sub(loan_feed.sample_ts as u64);
+    // Future sample timestamps saturate to age 0, matching isolated_pool.tolk
+    // (`colSampleAge = nowTs > sampleTs ? nowTs - sampleTs : 0`, idem loan).
+    // The on-chain oracle verifier separately rejects sampleTs > nowTs + 30
+    // (and > epochTs + 5); these snapshots carry already-verified timestamps.
+    let col_age = now_ts.saturating_sub(u64::from(col_feed.sample_ts));
+    let loan_age = now_ts.saturating_sub(u64::from(loan_feed.sample_ts));
     let oracle_age_sec = col_age.max(loan_age);
+    // Clamp to i64::MAX before casting: a u64 age > i64::MAX must saturate to
+    // maximum pessimism, never wrap negative and look like age 0.
+    let col_age_i64 = col_age.min(i64::MAX as u64) as i64;
+    let loan_age_i64 = loan_age.min(i64::MAX as u64) as i64;
     let col_band = compute_conservative_oracle_band(
         col_feed.price_wad,
         col_feed.sigma0_wad,
-        col_age as i64,
+        col_age_i64,
         market.gamma_oracle_wad,
         market.alpha_liq_wad,
     )?;
     let loan_band = compute_conservative_oracle_band(
         loan_feed.price_wad,
         loan_feed.sigma0_wad,
-        loan_age as i64,
+        loan_age_i64,
         market.gamma_oracle_wad,
         market.alpha_liq_wad,
     )?;
@@ -514,6 +528,12 @@ pub fn scan_position(
     loan_feed: &FeedSnapshot,
     now_ts: u64,
 ) -> CoreResult<ScannedOpportunity> {
+    if pos.market_id != market.market_id || pool.market_id != market.market_id {
+        return Err(CoreError::invalid(format!(
+            "Market {}: state mismatch (position market {} / pool market {})",
+            market.market_id, pos.market_id, pool.market_id
+        )));
+    }
     if col_feed.feed_id != market.col_feed_id || loan_feed.feed_id != market.loan_feed_id {
         return Err(CoreError::invalid(format!(
             "Market {}: feedId mismatch (got {}/{})",
@@ -904,5 +924,139 @@ mod tests {
                 DEFAULT_MIN_SEIZE_SLIPPAGE_BPS
             )
         );
+    }
+
+    #[test]
+    fn liquidation_age_clamps_at_i64_max_and_future_sample_ts_is_zero_age() {
+        let market = &default_markets()[0];
+        let pool = PoolStateSnapshot {
+            market_id: 0,
+            c_total: 1_000_000_000,
+            c_shares: 1_000_000_000,
+            b_total: 1_000_000_000,
+            b_shares: 1_000_000_000,
+            s_total: 1_000_000_000,
+            s_shares: 1_000_000_000,
+            r_reserve: 0,
+            bad_debt_socialized: 0,
+            halted_insolvent: false,
+            paused: false,
+        };
+        let pos = PositionSnapshot {
+            market_id: 0,
+            owner: "0:probe".to_string(),
+            col_shares: 1_000_000_000,
+            sup_shares: 0,
+            debt_shares: 1_000_000_000,
+            pending_wd_col: 0,
+            pending_wd_sup: 0,
+        };
+        let col = FeedSnapshot {
+            feed_id: 0,
+            price_wad: WAD,
+            sigma0_wad: WAD / 100,
+            sample_ts: 0,
+        };
+        let loan = FeedSnapshot {
+            feed_id: 1,
+            price_wad: WAD,
+            sigma0_wad: WAD / 100,
+            sample_ts: 0,
+        };
+        let now_edge = i64::MAX as u64;
+        let now_wrap = now_edge + 1;
+        let s_edge =
+            simulate_liquidation(market, &pool, &pos, &col, &loan, now_edge, WAD, 0).unwrap();
+        let s_wrap =
+            simulate_liquidation(market, &pool, &pos, &col, &loan, now_wrap, WAD, 0).unwrap();
+        assert_eq!(s_edge.oracle_age_sec, now_edge);
+        assert_eq!(s_wrap.oracle_age_sec, now_wrap);
+        assert!(s_wrap.health_factor_wad <= s_edge.health_factor_wad);
+        assert_eq!(s_wrap.p_col_low_wad, s_edge.p_col_low_wad);
+        assert_eq!(s_wrap.p_loan_high_wad, s_edge.p_loan_high_wad);
+        assert_eq!(s_wrap.health_factor_wad, s_edge.health_factor_wad);
+
+        // Future sampleTs saturates to age 0, matching isolated_pool.tolk:
+        // `colSampleAge = nowTs > sampleTs ? nowTs - sampleTs : 0`.
+        let now = 1_700_000_000u64;
+        let fresh_col = FeedSnapshot {
+            sample_ts: now as u32,
+            ..col
+        };
+        let fresh_loan = FeedSnapshot {
+            sample_ts: now as u32,
+            ..loan
+        };
+        let future_col = FeedSnapshot {
+            sample_ts: (now + 30) as u32,
+            ..col
+        };
+        let future_loan = FeedSnapshot {
+            sample_ts: (now + 30) as u32,
+            ..loan
+        };
+        let fresh = simulate_liquidation(
+            market,
+            &pool,
+            &pos,
+            &fresh_col,
+            &fresh_loan,
+            now,
+            WAD,
+            0,
+        )
+        .unwrap();
+        let future = simulate_liquidation(
+            market,
+            &pool,
+            &pos,
+            &future_col,
+            &future_loan,
+            now,
+            WAD,
+            0,
+        )
+        .unwrap();
+        assert_eq!(fresh.oracle_age_sec, 0);
+        assert_eq!(future.oracle_age_sec, 0);
+        assert_eq!(future.p_col_low_wad, fresh.p_col_low_wad);
+        assert_eq!(future.p_loan_high_wad, fresh.p_loan_high_wad);
+        assert_eq!(future.health_factor_wad, fresh.health_factor_wad);
+    }
+
+    #[test]
+    fn liquidation_rejects_mismatched_market_ids_at_entry() {
+        let market = test_market();
+        let pool = test_pool(1_000_000_000, 1_000_000_000, 1_000_000_000, 1_000_000_000);
+        let pos = c1_position();
+        let col = feed(0, WAD);
+        let loan = feed(1, WAD);
+        let now = 1_700_000_000u64;
+
+        let mut bad_pos = pos.clone();
+        bad_pos.market_id = 1;
+        let err = simulate_liquidation(&market, &pool, &bad_pos, &col, &loan, now, 1_000, 0)
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(ref msg) if msg.contains("state mismatch")),
+            "unexpected error: {err:?}"
+        );
+        assert!(matches!(
+            scan_position(&market, &pool, &bad_pos, &col, &loan, now),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        let mut bad_pool = pool.clone();
+        bad_pool.market_id = 2;
+        let err =
+            simulate_liquidation(&market, &bad_pool, &pos, &col, &loan, now, 1_000, 0).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(ref msg) if msg.contains("state mismatch")),
+            "unexpected error: {err:?}"
+        );
+        assert!(matches!(
+            scan_position(&market, &bad_pool, &pos, &col, &loan, now),
+            Err(CoreError::InvalidInput(_))
+        ));
     }
 }

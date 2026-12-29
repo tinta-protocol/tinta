@@ -311,15 +311,35 @@ impl U256 {
         if trimmed.is_empty() {
             return Err(CoreError::invalid("empty integer"));
         }
+        let bytes = trimmed.as_bytes();
+        // Single validation pass: reject non-ASCII digits, strip leading zeros,
+        // and bound the significant decimal length before touching bignum math.
+        // U256::MAX has 78 decimal digits; anything longer is guaranteed to
+        // overflow and must not drive per-digit arithmetic (e.g. multi-MB
+        // "000...0" inputs).
+        let mut first_nonzero: Option<usize> = None;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if !byte.is_ascii_digit() {
+                return Err(CoreError::invalid("malformed decimal integer"));
+            }
+            if first_nonzero.is_none() && byte != b'0' {
+                first_nonzero = Some(idx);
+            }
+        }
+        let Some(start) = first_nonzero else {
+            return Ok(Self::ZERO);
+        };
+        let significant = &bytes[start..];
+        if significant.len() > 78 {
+            return Err(CoreError::overflow(
+                "decimal integer exceeds 78 significant digits (U256 max)",
+            ));
+        }
         let mut out = Self::ZERO;
         let ten = Self::from_u64(10);
-        for ch in trimmed.chars() {
-            let d = ch
-                .to_digit(10)
-                .ok_or_else(|| CoreError::invalid("malformed decimal integer"))?;
-            out = out
-                .checked_mul(ten)?
-                .checked_add(Self::from_u64(d as u64))?;
+        for &byte in significant {
+            let d = u64::from(byte - b'0');
+            out = out.checked_mul(ten)?.checked_add(Self::from_u64(d))?;
         }
         Ok(out)
     }
@@ -462,6 +482,35 @@ mod tests {
         assert_eq!(U256::from_dec_str(&max.to_decimal_string()).unwrap(), max);
         assert_eq!(max.to_hex_string().len(), 64);
         assert_eq!(U256::from_hex_str(&max.to_hex_string()).unwrap(), max);
+    }
+
+    #[test]
+    fn from_dec_str_rejects_overflow_and_handles_100k_leading_zeros_fast() {
+        let zeros = "0".repeat(100_000);
+        let input = format!("{zeros}42");
+        let start = std::time::Instant::now();
+        assert_eq!(U256::from_dec_str(&input).unwrap(), U256::from_u64(42));
+        assert_eq!(U256::from_dec_str(&zeros).unwrap(), U256::ZERO);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "100k leading zeros took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Significant digits beyond U256's 78-digit bound reject early even
+        // with a huge leading-zero prefix.
+        let mut too_long = zeros.clone();
+        too_long.push_str(&"9".repeat(79));
+        let start = std::time::Instant::now();
+        assert!(U256::from_dec_str(&too_long).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+        // Leading zeros do not count against the 78 significant digit bound.
+        let max_with_zeros = format!("{zeros}{}", U256::MAX.to_decimal_string());
+        assert_eq!(U256::from_dec_str(&max_with_zeros).unwrap(), U256::MAX);
+        assert!(U256::from_dec_str("12a").is_err());
+        assert!(U256::from_dec_str("-1").is_err());
+        assert!(U256::from_dec_str("  ").is_err());
     }
 
     #[test]

@@ -279,6 +279,17 @@ fn mul_div_floor_wide_u256(a: U256, b: U256, c: U256) -> CoreResult<U256> {
     Ok(U256(q))
 }
 
+/// Saturating variant of `mul_div_floor_wide_u256`: returns `U256::MAX` when
+/// the exact quotient exceeds 256 bits. Used for IRM intermediates that are
+/// immediately compared against clamp bounds.
+fn mul_div_floor_wide_u256_saturating(a: U256, b: U256, c: U256) -> CoreResult<U256> {
+    match mul_div_floor_wide_u256(a, b, c) {
+        Ok(v) => Ok(v),
+        Err(CoreError::Overflow(_)) => Ok(U256::MAX),
+        Err(err) => Err(err),
+    }
+}
+
 /// RAY-scaled exponentiation via binary exponentiation, matching Tolk `powRay`.
 fn pow_ray_u256(base_ray: u128, exp: u32) -> CoreResult<U256> {
     let ray = U256::from_u128(RAY);
@@ -361,10 +372,22 @@ pub fn compute_irm_accrual(
             .ok_or_else(|| CoreError::overflow("IRM c_wad underflow"))?;
         U256::from_u128(c)
     } else if e_wad > 0 {
-        let slope_below = mul_div_floor_u128(kd_term, WAD, u_star_wad)?;
-        let ratio_above = mul_div_floor_u128(WAD - u_star_wad, WAD, ku_wad - WAD)?;
-        let sub = mul_div_floor_u128(slope_below, ratio_above, WAD)?;
-        let lambda_wad = if sub >= WAD { 0 } else { WAD - sub };
+        // Compute pre-clamp intermediates in U256: extreme valid params can
+        // exceed u128 before the `sub >= WAD` clamp makes lambda zero.
+        let slope_below = U256::from_u128(kd_term).mul_div_floor(
+            U256::from_u128(WAD),
+            U256::from_u128(u_star_wad),
+        )?;
+        let ratio_above = U256::from_u128(WAD - u_star_wad).mul_div_floor(
+            U256::from_u128(WAD),
+            U256::from_u128(ku_wad - WAD),
+        )?;
+        let sub = slope_below.mul_div_floor(ratio_above, U256::from_u128(WAD))?;
+        let lambda_wad = if sub >= U256::from_u128(WAD) {
+            0
+        } else {
+            WAD - sub.to_u128()?
+        };
         let e = e_wad as u128;
         let e2 = mul_div_floor_u128(e, e, WAD)?;
         let inner_a = mul_div_floor_u128(WAD - lambda_wad, e, WAD)?;
@@ -387,10 +410,15 @@ pub fn compute_irm_accrual(
     if dt_sec > 0 && e_wad != 0 {
         let abs_e = e_wad.unsigned_abs();
         let step = mul_div_floor_u128(kp_wad, abs_e, WAD)?;
-        let abs_dz_wad = min_int(
-            dz_max_wad,
-            mul_div_floor_u128(step, dt_sec, SECONDS_PER_YEAR)?,
-        );
+        let raw_dz_wad = U256::from_u128(step).mul_div_floor(
+            U256::from_u128(dt_sec),
+            U256::from_u128(SECONDS_PER_YEAR),
+        )?;
+        let abs_dz_wad = if raw_dz_wad >= U256::from_u128(dz_max_wad) {
+            dz_max_wad
+        } else {
+            raw_dz_wad.to_u128()?
+        };
         let abs_dz_ray = U256::from_u128(abs_dz_wad)
             .checked_mul(U256::from_u128(RAY_PER_WAD))
             .map_err(|_| CoreError::overflow("IRM abs_dz_ray overflow"))?;
@@ -435,12 +463,17 @@ pub fn compute_irm_accrual(
     let mut delta_reserve: u128 = 0;
     if dt_sec > 0 && total_borrow > 0 {
         // Tolk: avgRate * RAY_PER_WAD is an exact integer product, then
-        // mulDivFloor(..., dtSec, SECONDS_PER_YEAR).
-        let x_ray_prod = U256::from_u128(avg_rate)
+        // mulDivFloor(..., dtSec, SECONDS_PER_YEAR). Compute the pre-clamp
+        // quotient in U256 and saturate when the quotient exceeds 256 bits
+        // (it is immediately checked against the k>=23 saturation bound).
+        let scaled_rate = U256::from_u128(avg_rate)
             .checked_mul(U256::from_u128(RAY_PER_WAD))
-            .and_then(|v| v.checked_mul(U256::from_u128(dt_sec)))
             .map_err(|_| CoreError::overflow("IRM xRay overflow"))?;
-        let x_ray = x_ray_prod.div_rem(U256::from_u128(SECONDS_PER_YEAR))?.0;
+        let x_ray = mul_div_floor_wide_u256_saturating(
+            scaled_rate,
+            U256::from_u128(dt_sec),
+            U256::from_u128(SECONDS_PER_YEAR),
+        )?;
         let max_step = U256::from_u128(MAX_EXP_INPUT_RAY);
         if x_ray <= max_step {
             let factor_ray = pade33_m6(x_ray.to_u128()?)?;
@@ -962,6 +995,93 @@ mod tests {
         assert_eq!(r.delta_borrow, MAX_UINT128);
         assert_eq!(
             r.delta_reserve,
+            mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
+        );
+    }
+
+    #[test]
+    fn irm_extreme_valid_params_clamp_instead_of_overflowing() {
+        let reserve_factor = WAD / 10;
+
+        // (1) `sub` pre-clamp exceeds u128: lambda clamps to 0 rather than
+        // returning a spurious overflow error.
+        let r_sub = compute_irm_accrual(
+            100, // total supply
+            100, // total borrow => u = WAD, e = WAD
+            WAD, // rStar
+            0,   // dt
+            1,   // uStar minimal
+            2 * WAD,
+            WAD + 1, // ku just above WAD => huge ratio_above
+            WAD,
+            WAD / 2,
+            0,
+            10 * WAD,
+            0,
+            10 * WAD,
+            reserve_factor,
+        )
+        .unwrap();
+        assert_eq!(r_sub.new_r_star_wad, WAD);
+        assert_eq!(r_sub.avg_rate_wad, WAD + 1);
+        assert_eq!(r_sub.inst_rate_wad, WAD + 1);
+        assert_eq!(r_sub.delta_borrow, 0);
+
+        // (2) raw abs_dz = step * dt / SECONDS_PER_YEAR exceeds u128: clamp to
+        // dz_max instead of overflowing.
+        let dt_abs = SECONDS_PER_YEAR + 1;
+        let r_dz = compute_irm_accrual(
+            100,
+            100,
+            WAD,
+            dt_abs,
+            WAD / 2,
+            2 * WAD,
+            3 * WAD,
+            u128::MAX, // kp
+            WAD / 2,   // dzMax
+            0,
+            2 * WAD,
+            0,
+            10 * WAD,
+            reserve_factor,
+        )
+        .unwrap();
+        let expected_new = mul_div_floor_u128(
+            WAD,
+            pade33_m6((WAD / 2) * RAY_PER_WAD).unwrap(),
+            RAY,
+        )
+        .unwrap();
+        assert_eq!(r_dz.new_r_star_wad, expected_new);
+        assert!(r_dz.new_r_star_wad > WAD && r_dz.new_r_star_wad <= 2 * WAD);
+
+        // (3) xRay = avgRate * RAY_PER_WAD * dt / SECONDS_PER_YEAR has a
+        // >256-bit quotient: saturate into the k>=23 delta branch instead of
+        // returning a spurious overflow error.
+        let r_xray = compute_irm_accrual(
+            100,
+            50, // u == uStar => e = 0, c = WAD
+            u128::MAX,
+            u128::MAX,
+            WAD / 2,
+            2 * WAD,
+            3 * WAD,
+            2 * WAD,
+            WAD / 5,
+            0,
+            u128::MAX,
+            0,
+            u128::MAX,
+            reserve_factor,
+        )
+        .unwrap();
+        assert_eq!(r_xray.new_r_star_wad, u128::MAX);
+        assert_eq!(r_xray.avg_rate_wad, u128::MAX);
+        assert_eq!(r_xray.inst_rate_wad, u128::MAX);
+        assert_eq!(r_xray.delta_borrow, MAX_UINT128);
+        assert_eq!(
+            r_xray.delta_reserve,
             mul_div_floor_u128(MAX_UINT128, reserve_factor, WAD).unwrap()
         );
     }

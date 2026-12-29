@@ -276,7 +276,13 @@ impl<'a> TlbSlice<'a> {
     }
 
     /// Read `MsgAddressInt` (addr_std$10 or addr_var$11 only).
-    fn read_msg_address_int(&mut self) -> CoreResult<Option<TonAddress>> {
+    /// `addr_var$11` is unsupported for internal message addresses and is
+    /// rejected; external inbound destinations tolerate it as an unrepresentable
+    /// address (`Ok(None)`) to preserve message/body extraction compatibility.
+    fn read_msg_address_int(
+        &mut self,
+        tolerate_unsupported_var: bool,
+    ) -> CoreResult<Option<TonAddress>> {
         let tag = self.read_uint(2)?;
         match tag {
             2 => {
@@ -291,6 +297,11 @@ impl<'a> TlbSlice<'a> {
                 }
             }
             3 => {
+                if !tolerate_unsupported_var {
+                    return Err(CoreError::Protocol(
+                        "unsupported MsgAddressInt addr_var$11 in message".to_string(),
+                    ));
+                }
                 // addr_var$11 anycast:(Maybe Anycast) addr_len:(## 9)
                 // workchain:int32 addr:(bits addr_len)
                 let _anycast = self.skip_anycast_if_present()?;
@@ -730,8 +741,8 @@ fn parse_message(cell: &ProofCell) -> CoreResult<ParsedTlbMessage> {
         let _ihr_disabled = s.read_bool()?;
         let _bounce = s.read_bool()?;
         let bounced = s.read_bool()?;
-        let src = s.read_msg_address_int()?;
-        let dest = s.read_msg_address_int()?;
+        let src = s.read_msg_address_int(false)?;
+        let dest = s.read_msg_address_int(false)?;
         // value:CurrencyCollection
         s.skip_currency_collection()?;
         // extra_flags:(VarUInteger 16)
@@ -746,12 +757,12 @@ fn parse_message(cell: &ProofCell) -> CoreResult<ParsedTlbMessage> {
         if !second {
             // ext_in_msg_info$10: src:MsgAddressExt dest:MsgAddressInt
             let src = s.read_msg_address_ext()?;
-            let dest = s.read_msg_address_int()?;
+            let dest = s.read_msg_address_int(true)?;
             let _import_fee = s.read_grams()?;
             ("ext_in_msg", false, src, dest, 0)
         } else {
             // ext_out_msg_info$11: src:MsgAddressInt dest:MsgAddressExt
-            let src = s.read_msg_address_int()?;
+            let src = s.read_msg_address_int(false)?;
             let dest = s.read_msg_address_ext()?;
             let created_lt = s.read_uint(64)? as u64;
             let _created_at = s.read_uint(32)?;
@@ -774,6 +785,13 @@ fn parse_message(cell: &ProofCell) -> CoreResult<ParsedTlbMessage> {
     let body_boc = if s.read_bool()? {
         // right$1 => ^X
         let body_cell = s.load_ref()?;
+        if s.remaining_bits() != 0 || s.remaining_refs() != 0 {
+            return Err(CoreError::Protocol(format!(
+                "trailing data after referenced message body: {} bit(s), {} ref(s)",
+                s.remaining_bits(),
+                s.remaining_refs()
+            )));
+        }
         proof_body_to_boc(body_cell)?
     } else {
         // left$0 => inline X: remaining bits and refs form the body root cell
@@ -1320,6 +1338,12 @@ pub fn verify_and_parse_transaction_list(
     expected_start_hash: &[u8; 32],
     max_count: usize,
 ) -> CoreResult<Vec<ParsedTlbTransaction>> {
+    if !expected_account.is_basechain() {
+        return Err(CoreError::Address(format!(
+            "Basechain-only (wc=0) required; rejected workchain {}",
+            expected_account.workchain
+        )));
+    }
     if boc_bytes.len() > MAX_TX_LIST_BOC_BYTES {
         return Err(CoreError::InvalidInput(format!(
             "transaction list BOC exceeds {MAX_TX_LIST_BOC_BYTES} bytes"
@@ -3436,6 +3460,93 @@ mod tests {
         assert!(
             matches!(err, CoreError::Protocol(ref msg) if msg.contains("single-root")),
             "expected multi-root rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_tx_list_rejects_non_basechain_expected_account() {
+        let account = [0xAB; 32];
+        let tx = success_tx_cell(100, [0x01; 32], 90);
+        let boc = boc_from_roots(&[tx.clone()]);
+        for bad_workchain in [-1i8, 1, 2, i8::MIN, i8::MAX] {
+            let expected = TonAddress::new(bad_workchain, account);
+            let err = verify_and_parse_transaction_list(
+                &boc,
+                &expected,
+                100,
+                &tx.hash(),
+                10,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Address(_)),
+                "workchain {bad_workchain} should be rejected with Address error, got {err:?}"
+            );
+        }
+        let expected = TonAddress::new(0, account);
+        assert!(verify_and_parse_transaction_list(&boc, &expected, 100, &tx.hash(), 10).is_ok());
+    }
+
+    #[test]
+    fn message_parser_rejects_addr_var_and_trailing_ref_body_data() {
+        // Unsupported addr_var$11 is rejected instead of silently returning None.
+        let addr_var = build_int_msg_with_src(|b| {
+            b.store_uint_u64(3, 2).unwrap(); // addr_var$11
+            b.store_bit(false).unwrap(); // anycast None
+            b.store_uint_u64(0, 9).unwrap(); // addr_len
+            b.store_uint_u64(0, 32).unwrap(); // workchain
+        });
+        let err = parse_message_from_cell(&addr_var).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(_)),
+            "expected protocol rejection for addr_var$11, got {err:?}"
+        );
+
+        let build_ref_body_msg = |trailing_bits: bool, trailing_ref: bool| -> Cell {
+            let src = test_addr(0x11);
+            let dest = test_addr(0x22);
+            let mut b = CellBuilder::new();
+            b.store_bit(false).unwrap(); // int_msg_info$0
+            b.store_bit(true).unwrap(); // ihr_disabled
+            b.store_bit(true).unwrap(); // bounce
+            b.store_bit(false).unwrap(); // bounced
+            b.store_address(&src).unwrap();
+            b.store_address(&dest).unwrap();
+            b.store_coins(1000).unwrap();
+            b.store_bit(false).unwrap(); // extra currencies
+            b.store_coins(0).unwrap(); // extra_flags
+            b.store_coins(7).unwrap(); // fwd_fee
+            b.store_uint_u64(777, 64).unwrap(); // created_lt
+            b.store_uint_u64(123_456, 32).unwrap(); // created_at
+            b.store_bit(false).unwrap(); // init None
+            b.store_bit(true).unwrap(); // body right => ref
+            if trailing_bits {
+                b.store_bit(true).unwrap(); // trailing bit after body choice
+            }
+            let body = CellBuilder::new()
+                .store_uint_u64(0xAA, 8)
+                .unwrap()
+                .build()
+                .unwrap();
+            b.store_ref(body).unwrap();
+            if trailing_ref {
+                b.store_ref(Cell::new(&[], 0, Vec::new()).unwrap())
+                    .unwrap();
+            }
+            b.build().unwrap()
+        };
+
+        assert!(parse_message_from_cell(&build_ref_body_msg(false, false)).is_ok());
+
+        let err = parse_message_from_cell(&build_ref_body_msg(true, false)).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("trailing data after referenced message body")),
+            "expected trailing-bit rejection, got {err:?}"
+        );
+        let err = parse_message_from_cell(&build_ref_body_msg(false, true)).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Protocol(ref msg) if msg.contains("trailing data after referenced message body")),
+            "expected trailing-ref rejection, got {err:?}"
         );
     }
 }

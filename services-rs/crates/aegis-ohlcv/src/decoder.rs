@@ -664,7 +664,7 @@ fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
         .as_ref()
         .ok_or(DecodeError::ComputePhaseFailed)?;
     if compute.skipped == Some(true)
-        || compute.success == Some(false)
+        || compute.success != Some(true)
         || compute.exit_code != Some(0)
     {
         return Err(DecodeError::ComputePhaseFailed);
@@ -673,7 +673,7 @@ fn validate_envelope(tx: &RawTonTransaction) -> Result<(), DecodeError> {
         .action_phase
         .as_ref()
         .ok_or(DecodeError::ActionPhaseFailed)?;
-    if action.success == Some(false)
+    if action.success != Some(true)
         || action.result_code != Some(0)
         || action.skipped_actions.unwrap_or(0) != 0
     {
@@ -803,10 +803,11 @@ fn finish_decoded_swap_raw(
     if tx.utime == 0 || tx.lt == 0 {
         return Err(DecodeError::InvalidTime);
     }
-    let tx_hash = tx.hash.trim().to_ascii_lowercase();
-    if tx_hash.is_empty() {
+    let trimmed_hash = tx.hash.trim();
+    if trimmed_hash.len() != 64 || !trimmed_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DecodeError::InvalidHash);
     }
+    let tx_hash = trimmed_hash.to_ascii_lowercase();
     Ok(DecodedSwap {
         market_id: market.market_id,
         lt: tx.lt,
@@ -1938,5 +1939,92 @@ mod tests {
             ],
         );
         assert!(assert_decode_parity(&market0, &v2_extra_invalid_outs).is_ok());
+    }
+
+    #[test]
+    fn raw_envelope_requires_explicit_success_and_swap_hash_is_strict_64_hex() {
+        let market = crate::pools::pool_by_market_id(0).unwrap();
+        let base = RawTonTransaction {
+            hash: "AB".repeat(32),
+            lt: 1,
+            utime: 1_700_000_000,
+            success: Some(true),
+            aborted: Some(false),
+            compute_phase: Some(RawComputePhase {
+                skipped: Some(false),
+                success: Some(true),
+                exit_code: Some(0),
+            }),
+            action_phase: Some(RawActionPhase {
+                success: Some(true),
+                result_code: Some(0),
+                skipped_actions: Some(0),
+                total_actions: Some(0),
+            }),
+            in_msg: Some(RawTonMessage {
+                msg_type: Some("int_msg".to_string()),
+                bounced: Some(false),
+                op_code: None,
+                raw_body: None,
+            }),
+            out_msgs: vec![],
+            ..Default::default()
+        };
+        assert!(validate_envelope(&base).is_ok());
+        let math = || SwapMath {
+            base_units: 1,
+            quote_units: 1,
+            price: 1.0,
+            volume_quote: 1.0,
+            is_buy: false,
+        };
+        let decoded = finish_decoded_swap_raw(&market, &base, math()).unwrap();
+        assert_eq!(decoded.tx_hash, "ab".repeat(32));
+
+        let mut missing_compute_success = base.clone();
+        missing_compute_success.compute_phase.as_mut().unwrap().success = None;
+        assert_eq!(
+            validate_envelope(&missing_compute_success),
+            Err(DecodeError::ComputePhaseFailed)
+        );
+        let mut false_compute_success = base.clone();
+        false_compute_success.compute_phase.as_mut().unwrap().success = Some(false);
+        assert_eq!(
+            validate_envelope(&false_compute_success),
+            Err(DecodeError::ComputePhaseFailed)
+        );
+        let mut missing_action_success = base.clone();
+        missing_action_success.action_phase.as_mut().unwrap().success = None;
+        assert_eq!(
+            validate_envelope(&missing_action_success),
+            Err(DecodeError::ActionPhaseFailed)
+        );
+        let mut false_action_success = base.clone();
+        false_action_success.action_phase.as_mut().unwrap().success = Some(false);
+        assert_eq!(
+            validate_envelope(&false_action_success),
+            Err(DecodeError::ActionPhaseFailed)
+        );
+
+        for bad in [
+            String::new(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+            "ab".repeat(31) + "g0",
+            format!("{}\n{}", "a".repeat(31), "b".repeat(32)),
+        ] {
+            let mut tx = base.clone();
+            tx.hash = bad.clone();
+            assert_eq!(
+                finish_decoded_swap_raw(&market, &tx, math()),
+                Err(DecodeError::InvalidHash),
+                "{bad:?}"
+            );
+        }
+        let mut padded = base.clone();
+        padded.hash = format!("  {}  ", "AB".repeat(32));
+        let decoded = finish_decoded_swap_raw(&market, &padded, math()).unwrap();
+        assert_eq!(decoded.tx_hash, "ab".repeat(32));
     }
 }
