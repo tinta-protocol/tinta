@@ -7712,10 +7712,10 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
 
   it('AUD2-L10 CI + sync-wasm pin and verify the exact WASM SHA-256 parity', () => {
     const expected =
-      'e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97';
+      '132d5577515e938cda754760e4097942833ef6a4c6ca2aeef3d6c1e958b08c0e';
     const wasmPath = path.resolve(__dirname, '../src/tma/public/aegis_pq_wasm.wasm');
     const wasm = fs.readFileSync(wasmPath);
-    expect(wasm.length).toBe(106_592);
+    expect(wasm.length).toBe(104_605);
     expect(createHash('sha256').update(wasm).digest('hex')).toBe(expected);
 
     const syncScript = fs.readFileSync(
@@ -7724,7 +7724,7 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
     );
     expect(syncScript).toContain(expected);
     expect(syncScript).toContain('createHash');
-    expect(syncScript).toContain('EXPECTED_WASM_BYTES = 106_592');
+    expect(syncScript).toContain('EXPECTED_WASM_BYTES = 104_605');
 
     const ci = fs.readFileSync(
       path.join(repoRoot, '.github/workflows/ci.yml'),

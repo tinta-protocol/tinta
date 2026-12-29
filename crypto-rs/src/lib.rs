@@ -77,15 +77,32 @@ impl fmt::Display for PqError {
 
 impl std::error::Error for PqError {}
 
-/// Scrubs a 32-byte secret buffer using volatile writes and a compiler fence
+/// Scrubs a secret byte slice using volatile writes and a compiler fence
 /// so the compiler cannot optimize away the zeroization.
 #[inline(never)]
-fn zeroize_hash32(buf: &mut Hash32) {
+fn zeroize_slice(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference to a `u8`.
         unsafe { core::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for word in buf.iter_mut() {
+        // SAFETY: `word` is a valid, aligned, uniquely borrowed mutable reference to a `u32`.
+        unsafe { core::ptr::write_volatile(word, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Scrubs a 32-byte secret buffer using volatile writes and a compiler fence
+/// so the compiler cannot optimize away the zeroization.
+#[inline(never)]
+fn zeroize_hash32(buf: &mut Hash32) {
+    zeroize_slice(buf);
 }
 
 /// `sk[leaf_idx][i] = SHA256(DOM_SK || master_seed || pk_seed || leaf_idx[u32] || i[u8])`
@@ -1400,8 +1417,9 @@ impl Drop for XmssTree {
 
 impl XmssTree {
     /// Builds a complete XMSS tree computing all `2^height` leaves.
-    pub fn new(master_seed: Hash32, pk_seed: Hash32, height: u8) -> Result<Self, PqError> {
+    pub fn new(mut master_seed: Hash32, pk_seed: Hash32, height: u8) -> Result<Self, PqError> {
         if !(2..=16).contains(&height) {
+            zeroize_hash32(&mut master_seed);
             return Err(PqError::InvalidHeight(height));
         }
         let total = 1usize << height;
@@ -1444,12 +1462,13 @@ impl XmssTree {
     /// Intended for testing and cross-language vector parity only; use [`XmssTree::new`]
     /// for production keys.
     pub fn new_sparse(
-        master_seed: Hash32,
+        mut master_seed: Hash32,
         pk_seed: Hash32,
         height: u8,
         active_leaves: &[u32],
     ) -> Result<Self, PqError> {
         if !(2..=16).contains(&height) {
+            zeroize_hash32(&mut master_seed);
             return Err(PqError::InvalidHeight(height));
         }
         let limit = 1u32 << height;
@@ -1457,6 +1476,7 @@ impl XmssTree {
         let mut active_sorted = Vec::with_capacity(active_leaves.len());
         for &idx in active_leaves {
             if idx >= limit {
+                zeroize_hash32(&mut master_seed);
                 return Err(PqError::LeafOutOfRange(idx));
             }
             if active_set.insert(idx) {
@@ -1726,20 +1746,32 @@ pub struct TrackedXmssSigner {
 
 impl TrackedXmssSigner {
     /// Builds a fresh full XMSS tree and an empty 4-slot replay tracker.
-    pub fn new(master_seed: Hash32, pk_seed: Hash32, height: u8) -> Result<Self, PqError> {
-        let tracker = DeviceSlotTracker::new(height)?;
+    pub fn new(mut master_seed: Hash32, pk_seed: Hash32, height: u8) -> Result<Self, PqError> {
+        let tracker = match DeviceSlotTracker::new(height) {
+            Ok(t) => t,
+            Err(e) => {
+                zeroize_hash32(&mut master_seed);
+                return Err(e);
+            }
+        };
         let tree = XmssTree::new(master_seed, pk_seed, height)?;
         Ok(Self { tree, tracker })
     }
 
     /// Builds a sparse XMSS tree and an empty 4-slot replay tracker.
     pub fn new_sparse(
-        master_seed: Hash32,
+        mut master_seed: Hash32,
         pk_seed: Hash32,
         height: u8,
         active_leaves: &[u32],
     ) -> Result<Self, PqError> {
-        let tracker = DeviceSlotTracker::new(height)?;
+        let tracker = match DeviceSlotTracker::new(height) {
+            Ok(t) => t,
+            Err(e) => {
+                zeroize_hash32(&mut master_seed);
+                return Err(e);
+            }
+        };
         let tree = XmssTree::new_sparse(master_seed, pk_seed, height, active_leaves)?;
         Ok(Self { tree, tracker })
     }
@@ -1926,6 +1958,9 @@ impl OracleMerkleTree {
     }
 
     pub fn proof_for_feed(&self, feed_id: u16) -> Result<OracleProof, PqError> {
+        if feed_id == 0xffff {
+            return Err(PqError::InvalidOracleFeedId(feed_id));
+        }
         let idx0 = self
             .leaves
             .iter()
@@ -1953,6 +1988,9 @@ impl OracleMerkleTree {
     }
 
     pub fn verify_proof(proof: &OracleProof, root: &Hash32) -> bool {
+        if proof.feed_id == 0xffff {
+            return false;
+        }
         let leaf = OraclePriceLeaf {
             feed_id: proof.feed_id,
             price_wad: proof.price_wad,
@@ -2038,6 +2076,69 @@ mod security_audit_tests {
         assert!(matches!(
             OracleMerkleTree::new(&[l0, l0]),
             Err(PqError::DuplicateOracleFeedId(0))
+        ));
+
+        // CW-4: padded 3-leaf tree contains an internal 0xffff padding leaf at idx 3.
+        let l1 = OraclePriceLeaf {
+            feed_id: 1,
+            price_wad: 2,
+            sigma_wad: 2,
+            sample_ts: 2,
+        };
+        let l2 = OraclePriceLeaf {
+            feed_id: 2,
+            price_wad: 3,
+            sigma_wad: 3,
+            sample_ts: 3,
+        };
+        let padded_tree = OracleMerkleTree::new(&[l0, l1, l2]).expect("3-leaf padded tree");
+        assert!(matches!(
+            padded_tree.proof_for_feed(0xffff),
+            Err(PqError::InvalidOracleFeedId(0xffff))
+        ));
+        let real_p2 = padded_tree.proof_for_feed(2).expect("proof for feed 2");
+        let forged_pad_proof = OracleProof {
+            feed_id: 0xffff,
+            price_wad: 0,
+            sigma_wad: 0,
+            sample_ts: 0,
+            steps: vec![
+                OracleMerkleStep {
+                    is_right: false,
+                    sibling: hash_oracle_leaf(&l2),
+                },
+                real_p2.steps[1],
+            ],
+        };
+        assert!(!OracleMerkleTree::verify_proof(
+            &forged_pad_proof,
+            &padded_tree.root()
+        ));
+    }
+
+    #[test]
+    fn xmss_and_tracked_signer_error_paths() {
+        let master = [0xabu8; 32];
+        let pk = [0xcdu8; 32];
+        assert!(matches!(
+            XmssTree::new(master, pk, 1),
+            Err(PqError::InvalidHeight(1))
+        ));
+        assert!(matches!(
+            XmssTree::new_sparse(master, pk, 1, &[0]),
+            Err(PqError::InvalidHeight(1))
+        ));
+        assert!(matches!(
+            XmssTree::new_sparse(master, pk, 2, &[4]),
+            Err(PqError::LeafOutOfRange(4))
+        ));
+        assert!(matches!(
+            TrackedXmssSigner::new(master, pk, 17),
+            Err(PqError::InvalidHeight(17))
+        ));
+        assert!(matches!(
+            TrackedXmssSigner::new_sparse(master, pk, 2, &[99]),
+            Err(PqError::LeafOutOfRange(99))
         ));
     }
 
@@ -2180,7 +2281,7 @@ mod tracked_signer_tests {
 /// Byte-for-byte identical to `Sha256` over the same inputs.
 #[cfg(any(target_arch = "wasm32", test))]
 mod wasm32_sha256 {
-    use super::{Hash32, DOM_CHAIN, DOM_SK};
+    use super::{zeroize_slice, zeroize_u32s, Hash32, DOM_CHAIN, DOM_SK};
 
     const IV: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -2228,7 +2329,11 @@ mod wasm32_sha256 {
         let mut state = IV;
         compress(&mut state, &block0);
         compress(&mut state, &block1);
-        finish(&state)
+        let out = finish(&state);
+        zeroize_slice(&mut block0);
+        zeroize_slice(&mut block1);
+        zeroize_u32s(&mut state);
+        out
     }
 
     pub fn chain_hash(
@@ -2264,6 +2369,9 @@ mod wasm32_sha256 {
             compress(&mut state, &block0);
             compress(&mut state, &block1);
             cur = finish(&state);
+            zeroize_slice(&mut block0);
+            zeroize_slice(&mut block1);
+            zeroize_u32s(&mut state);
         }
         cur
     }

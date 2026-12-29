@@ -37,16 +37,16 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 // Pinned release artifact digest (AUD2-L10). Any rebuild that changes the
 // module must deliberately update this digest and the CI parity step together.
 const EXPECTED_WASM_SHA256 =
-  'e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97';
-const EXPECTED_WASM_BYTES = 106_592;
+  '132d5577515e938cda754760e4097942833ef6a4c6ca2aeef3d6c1e958b08c0e';
+const EXPECTED_WASM_BYTES = 104_605;
 
 // Pinned release artifact digests for the zero-dependency JS loader and its
 // TypeScript declarations. Both canonical sources (`wasm-rs/js/`) and synced
 // TMA targets must match byte-for-byte; any intentional update must update
 // these constants and the CI parity step together.
 const EXPECTED_LOADER_SHA256 =
-  '42d6fd050b38233be1799d27440fdb29856554eace7c4517d7e003cd1beebe08';
-const EXPECTED_LOADER_BYTES = 21_684;
+  '5af1dba2301ac47d33ca65cfc24cd09eb99e24951a8bb5ee69102d9f90afaf30';
+const EXPECTED_LOADER_BYTES = 21_735;
 const EXPECTED_TYPES_SHA256 =
   'e7e7f1b3c00065913948c12de14150e3d36f3e1f4a53e9c0923cc7f75c0c6b44';
 const EXPECTED_TYPES_BYTES = 3_293;

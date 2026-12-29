@@ -134,7 +134,7 @@ jobs:
         run: node wasm-rs/js/verify_wasm.mjs
       - name: Verify WASM SHA-256 parity with checked-in TMA artifact
         run: |
-          EXPECTED_SHA256="e3a280ff40247959a4b1a0504de04f290a4c9e1ae6079524453454d7526cac97"
+          EXPECTED_SHA256="132d5577515e938cda754760e4097942833ef6a4c6ca2aeef3d6c1e958b08c0e"
           built_hash=$(shasum -a 256 wasm-rs/target/wasm32-unknown-unknown/release/aegis_pq_wasm.wasm | awk '{print $1}')
           checked_in_hash=$(shasum -a 256 services/src/tma/public/aegis_pq_wasm.wasm | awk '{print $1}')
           echo "built=$built_hash checked_in=$checked_in_hash expected=$EXPECTED_SHA256"
@@ -142,8 +142,8 @@ jobs:
           test "$checked_in_hash" = "$EXPECTED_SHA256"
       - name: Verify WASM loader and types SHA-256 / byte parity
         run: |
-          EXPECTED_LOADER_SHA256="42d6fd050b38233be1799d27440fdb29856554eace7c4517d7e003cd1beebe08"
-          EXPECTED_LOADER_BYTES="21684"
+          EXPECTED_LOADER_SHA256="5af1dba2301ac47d33ca65cfc24cd09eb99e24951a8bb5ee69102d9f90afaf30"
+          EXPECTED_LOADER_BYTES="21735"
           EXPECTED_TYPES_SHA256="e7e7f1b3c00065913948c12de14150e3d36f3e1f4a53e9c0923cc7f75c0c6b44"
           EXPECTED_TYPES_BYTES="3293"
           for spec in \

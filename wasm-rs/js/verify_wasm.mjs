@@ -76,6 +76,11 @@ const t0 = performance.now();
 const wasm = await loadAegisWasm(WASM_URL);
 const loadMs = performance.now() - t0;
 console.log(`[wasm] loaded ${WASM_URL.pathname.split('/').pop()} in ${loadMs.toFixed(3)} ms`);
+// CW-9: loading from a plain ArrayBuffer must work identically.
+const wasmBuf = new Uint8Array(readFileSync(WASM_URL)).buffer;
+const wasmFromArrayBuffer = await loadAegisWasm(wasmBuf);
+assert.equal(wasmFromArrayBuffer.verifyOracleProof !== undefined, true);
+console.log('[ok] loadAegisWasm accepts plain ArrayBuffer');
 console.log(`[golden] read ${cv.length} bytes of crypto-rs/tests/cross_vectors.rs`);
 
 // ---------------------------------------------------------------------------
@@ -374,6 +379,21 @@ assert.throws(
     ]),
   (err) => err instanceof AegisWasmError && err.code === -6,
   'reserved sentinel feed must throw code -6'
+);
+// CW-4: padded 3-leaf tree must reject proof generation and verification for sentinel 0xffff.
+assert.throws(
+  () => wasm.oracleMerkleProof(oracleLeaves, 0xffff),
+  (err) => err instanceof AegisWasmError && err.code === -6,
+  'sentinel feed 0xffff proof generation must throw code -6'
+);
+assert.equal(
+  wasm.verifyOracleProof({
+    leaf: { feedId: 0xffff, priceWad: '0', sigmaWad: '0', sampleTs: 0 },
+    root: wasmOracleRoot,
+    proof: new Uint8Array(2 * 33),
+  }),
+  false,
+  'sentinel feed 0xffff proof must fail verification'
 );
 // Numeric/bigint u128 inputs accepted
 const altRoot = wasm.oracleMerkleRoot([

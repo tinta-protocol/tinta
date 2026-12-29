@@ -646,6 +646,28 @@ fn oracle_merkle_root_proof_verify_golden_vectors() {
         aegis_oracle_merkle_root(sentinel.as_ptr(), 1, out.as_mut_ptr()),
         ERR_ORACLE_INVALID
     );
+    // CW-4: padded 3-leaf tree must refuse proof generation and verification for 0xffff sentinel.
+    assert_eq!(
+        aegis_oracle_merkle_proof(
+            leaves.as_ptr(),
+            3,
+            0xffff,
+            proof.as_mut_ptr(),
+            proof.len() as u32
+        ),
+        ERR_ORACLE_INVALID
+    );
+    let pad_leaf = leaf_bytes(0xffff, 0, 0, 0);
+    let pad_root = aegis_pq::hash_oracle_leaf(&aegis_pq::OraclePriceLeaf {
+        feed_id: 0xffff,
+        price_wad: 0,
+        sigma_wad: 0,
+        sample_ts: 0,
+    });
+    assert_eq!(
+        aegis_oracle_merkle_verify(pad_leaf.as_ptr(), pad_root.as_ptr(), std::ptr::null(), 0),
+        0
+    );
     // Single-leaf tree -> zero-length proof valid
     let single = leaf_bytes(7, 1, 2, 3);
     let mut sroot = [0u8; 32];

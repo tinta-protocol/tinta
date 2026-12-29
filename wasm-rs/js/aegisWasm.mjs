@@ -601,11 +601,14 @@ async function loadBytesFromSource(source) {
   if (source instanceof WebAssembly.Module) {
     return { module: source };
   }
-  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+  if (source instanceof ArrayBuffer) {
+    return { bytes: new Uint8Array(source) };
+  }
+  if (ArrayBuffer.isView(source)) {
     const bytes =
       source instanceof Uint8Array
         ? source
-        : new Uint8Array(source.buffer, source.byteOffset || 0, source.byteLength);
+        : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     return { bytes };
   }
   if (typeof source === 'string' || source instanceof URL) {
