@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 
 use crate::env::{optional_env, parse_integer_env, EnvMap};
 use crate::error::{CoreError, CoreResult};
-use crate::http::{redact_secret, validate_https_url, HttpRequest, HttpTransport};
+use crate::http::{
+    redact_secret, redact_url_for_log, redact_urls_in_text, validate_https_url, HttpRequest,
+    HttpTransport,
+};
 use crate::oracle::sources::system_now_sec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,15 @@ pub struct DispatchBatchResult {
     pub results: Vec<DispatchResult>,
 }
 
+/// Maximum tolerated clock skew for future-dated cooldown timestamps.
+/// Timestamps beyond `now + 300s` (including `u64::MAX`) are treated as
+/// corrupted/expired so they can never silence critical alerts indefinitely.
+const MAX_FUTURE_COOLDOWN_SKEW_SECS: u64 = 300;
+
+fn cooldown_timestamp_is_valid(ts: u64, now: u64) -> bool {
+    ts <= now.saturating_add(MAX_FUTURE_COOLDOWN_SKEW_SECS)
+}
+
 pub struct AlertDispatcher {
     sender: Arc<dyn AlertSender>,
     cooldown_sec: u64,
@@ -223,7 +235,10 @@ impl AlertDispatcher {
     }
 
     fn prune(&self, map: &mut BTreeMap<String, u64>, now: u64) {
-        map.retain(|_, ts| *ts > now || now.saturating_sub(*ts) < self.cooldown_sec);
+        map.retain(|_, ts| {
+            cooldown_timestamp_is_valid(*ts, now)
+                && (*ts > now || now.saturating_sub(*ts) < self.cooldown_sec)
+        });
         while map.len() > self.max_keys {
             let oldest = map
                 .iter()
@@ -250,14 +265,16 @@ impl AlertDispatcher {
         {
             let map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&last) = map.get(&alert.key) {
-                let elapsed = now.saturating_sub(last);
-                if elapsed < self.cooldown_sec {
-                    return Ok(DispatchResult {
-                        key: alert.key.clone(),
-                        status: DispatchStatus::Suppressed,
-                        retry_after_sec: Some(self.cooldown_sec - elapsed),
-                        error: None,
-                    });
+                if cooldown_timestamp_is_valid(last, now) {
+                    let elapsed = now.saturating_sub(last);
+                    if elapsed < self.cooldown_sec {
+                        return Ok(DispatchResult {
+                            key: alert.key.clone(),
+                            status: DispatchStatus::Suppressed,
+                            retry_after_sec: Some(self.cooldown_sec - elapsed),
+                            error: None,
+                        });
+                    }
                 }
             }
         }
@@ -326,9 +343,10 @@ impl AlertDispatcher {
     }
 
     pub fn restore_cooldowns(&self, state: BTreeMap<String, u64>) {
+        let now = system_now_sec();
         let mut map = self.last_sent_by_key.lock().unwrap_or_else(|e| e.into_inner());
         for (k, v) in state {
-            if k.len() <= 512 {
+            if k.len() <= 512 && cooldown_timestamp_is_valid(v, now) {
                 map.insert(k, v);
             }
         }
@@ -423,10 +441,9 @@ impl AlertSender for TelegramBotSender {
         }))?;
         let req = HttpRequest::post_json(url, body, self.timeout_ms, 1_000_000);
         let resp = self.http.send(req).await.map_err(|e| {
-            CoreError::Http(format!(
-                "Telegram alert failed: {}",
-                redact_secret(&e.to_string(), &self.bot_token)
-            ))
+            let msg = redact_secret(&e.to_string(), &self.bot_token);
+            let msg = truncate_chars(&redact_urls_in_text(&msg), 300);
+            CoreError::Http(format!("Telegram alert failed: {msg}"))
         })?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(CoreError::Http(format!(
@@ -448,11 +465,8 @@ pub struct WebhookSender {
 impl fmt::Debug for WebhookSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookSender")
-            .field("webhook_url", &self.webhook_url)
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map(|_| "<redacted>"),
-            )
+            .field("webhook_url", &redact_url_for_log(&self.webhook_url))
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -495,10 +509,11 @@ impl AlertSender for WebhookSender {
             }
         }
         let resp = self.http.send(req).await.map_err(|e| {
-            let msg = match &self.bearer_token {
-                Some(t) => redact_secret(&e.to_string(), t),
-                None => e.to_string(),
-            };
+            let mut msg = redact_secret(&e.to_string(), &self.webhook_url);
+            if let Some(t) = &self.bearer_token {
+                msg = redact_secret(&msg, t);
+            }
+            let msg = truncate_chars(&redact_urls_in_text(&msg), 300);
             CoreError::Http(format!("Webhook alert failed: {msg}"))
         })?;
         if resp.status < 200 || resp.status >= 300 {
@@ -1166,10 +1181,101 @@ mod tests {
         dispatcher.restore_cooldowns(big);
         let exported = dispatcher.export_cooldowns();
         assert!(exported.len() <= 3);
-        assert!(exported.contains_key("future"));
+        // SA-11: u64::MAX future timestamp is expired, never retained.
+        assert!(!exported.contains_key("future"));
         assert!(!exported.keys().any(|k| k.len() > 512));
         // Time moving backwards must not panic or crash.
         let _ = dispatcher.dispatch(&sample_alert("k2"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn future_cooldown_timestamps_cannot_silence_critical_keys() {
+        let sender = Arc::new(MockSender::new());
+        let dispatcher = AlertDispatcher::new(sender.clone(), 300).unwrap();
+        // A poisoned/forward-clock timestamp (u64::MAX or > now+300) must not
+        // suppress dispatch even when present in the in-memory map.
+        let mut initial = BTreeMap::new();
+        initial.insert("cb-trip:0".to_string(), u64::MAX);
+        initial.insert("cb-trip:1".to_string(), 1_000 + 301);
+        let dispatcher = dispatcher.with_initial_cooldowns(initial);
+        let r = dispatcher
+            .dispatch(&sample_alert("cb-trip:0"), Some(1_000))
+            .await
+            .unwrap();
+        assert_eq!(r.status, DispatchStatus::Sent);
+        let r2 = dispatcher
+            .dispatch(&sample_alert("cb-trip:1"), Some(1_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.status, DispatchStatus::Sent);
+        // restore_cooldowns also drops u64::MAX and far-future timestamps.
+        let mut restored = BTreeMap::new();
+        restored.insert("cb-trip:2".to_string(), u64::MAX);
+        restored.insert("cb-trip:3".to_string(), system_now_sec() + 10_000);
+        dispatcher.restore_cooldowns(restored);
+        let exported = dispatcher.export_cooldowns();
+        assert!(!exported.contains_key("cb-trip:2"));
+        assert!(!exported.contains_key("cb-trip:3"));
+        let r3 = dispatcher
+            .dispatch(&sample_alert("cb-trip:2"), Some(1_000))
+            .await
+            .unwrap();
+        assert_eq!(r3.status, DispatchStatus::Sent);
+        // Normal cooldown immediately after send still suppresses.
+        let r4 = dispatcher
+            .dispatch(&sample_alert("cb-trip:0"), Some(1_010))
+            .await
+            .unwrap();
+        assert_eq!(r4.status, DispatchStatus::Suppressed);
+        // Future timestamp within 300s clock-skew tolerance expires after skew.
+        let r5 = dispatcher
+            .dispatch(&sample_alert("cb-trip:0"), Some(1_310))
+            .await
+            .unwrap();
+        assert_eq!(r5.status, DispatchStatus::Sent);
+    }
+
+    #[tokio::test]
+    async fn webhook_debug_and_error_paths_redact_url_and_secrets() {
+        struct FailHttp;
+        #[async_trait]
+        impl HttpTransport for FailHttp {
+            async fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
+                Err(CoreError::Http(format!(
+                    "connect failed for {} authorization={}",
+                    request.url, "Bearer super-secret-bearer"
+                )))
+            }
+        }
+        let webhook = WebhookSender::new(
+            "https://hooks.example.com/services/T000/B000/very-secret-path?token=query-secret",
+            Some("super-secret-bearer".to_string()),
+            5_000,
+            Arc::new(FailHttp),
+        )
+        .unwrap();
+        let dbg = format!("{webhook:?}");
+        for secret in [
+            "very-secret-path",
+            "query-secret",
+            "super-secret-bearer",
+        ] {
+            assert!(!dbg.contains(secret), "debug leaked {secret}: {dbg}");
+        }
+        assert!(dbg.contains("hooks.example.com"));
+        let err = webhook
+            .send(&sample_alert("quarantine:0"))
+            .await
+            .unwrap_err()
+            .to_string();
+        for secret in [
+            "very-secret-path",
+            "query-secret",
+            "super-secret-bearer",
+        ] {
+            assert!(!err.contains(secret), "error leaked {secret}: {err}");
+        }
+        assert!(!err.contains("hooks.example.com"), "{err}");
     }
 
 }

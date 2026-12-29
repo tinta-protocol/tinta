@@ -893,6 +893,7 @@ mod tests {
         get_transactions_calls: Mutex<Vec<(Option<u64>, Option<String>)>>,
         latest_calls: Mutex<usize>,
         latest_txs: Vec<TonTransaction>,
+        reason: String,
     }
 
     #[async_trait]
@@ -919,9 +920,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((after_lt, after_hash.map(str::to_string)));
-            Err(CoreError::CursorTooOld(
-                "lt 10 pruned from archive".to_string(),
-            ))
+            Err(CoreError::CursorTooOld(self.reason.clone()))
         }
         async fn get_latest_transactions(
             &self,
@@ -944,6 +943,7 @@ mod tests {
                 1_700_000_500,
                 queue_body(9, &pool(), 1_000_000_000, 0),
             )],
+            reason: "lt 10 pruned from archive".to_string(),
         });
         let transport_arc: Arc<dyn TonRpcTransport> = transport.clone();
         let stale_cursor = GovCursor {
@@ -988,6 +988,54 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, Some(10));
         assert_eq!(calls[0].1.as_deref(), Some("old-cursor"));
+        assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_prune_cursor_too_old_reseeds_and_emits_monitoring_degraded() {
+        let g = guardian();
+        let transport = Arc::new(CursorTooOldGovTransport {
+            get_transactions_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(0),
+            latest_txs: vec![tx(
+                600,
+                1_700_000_600,
+                queue_body(11, &pool(), 2_000_000_000, 0),
+            )],
+            reason: "ADNL history pruned before reaching requested cursor lt 42 (partial pages discarded)"
+                .to_string(),
+        });
+        let transport_arc: Arc<dyn TonRpcTransport> = transport.clone();
+        let stale_cursor = GovCursor {
+            last_lt: 42,
+            last_hash: "stale-partial-hash".to_string(),
+        };
+        let (findings, cursor) = poll_gov_transactions(
+            &transport_arc,
+            &g,
+            Some(&stale_cursor),
+            86_400,
+            10,
+            4,
+            1_700_000_700,
+        )
+        .await
+        .unwrap();
+        assert_eq!(findings.len(), 2);
+        let degraded = findings
+            .iter()
+            .find(|f| f.alert.kind == AlertKind::MonitoringDegraded)
+            .expect("partial prune reseed must emit MonitoringDegraded");
+        assert_eq!(degraded.alert.severity, AlertSeverity::Critical);
+        assert!(degraded.alert.key.contains("gov-cursor-reseed"));
+        assert!(degraded.alert.message.contains("partial pages discarded"));
+        assert!(degraded.alert.message.contains("skipped"));
+        let cursor = cursor.unwrap();
+        assert_eq!(cursor.last_lt, 600);
+        assert_eq!(cursor.last_hash, "h600");
+        let calls = transport.get_transactions_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Some(42));
         assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
     }
 

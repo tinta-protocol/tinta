@@ -1,8 +1,9 @@
 //! Injectable async HTTP transport with a production `ureq` implementation.
 //! All adapters and alert senders accept this trait so tests run offline.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -59,11 +60,15 @@ impl std::fmt::Debug for HttpRequest {
                 }
             })
             .collect();
+        let redacted_body = self
+            .body
+            .as_ref()
+            .map(|b| format!("<redacted {} bytes>", b.len()));
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("url", &redact_url_for_log(&self.url))
             .field("headers", &redacted_headers)
-            .field("body", &self.body)
+            .field("body", &redacted_body)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("dedust_pools_catalog", &self.dedust_pools_catalog)
@@ -216,19 +221,33 @@ fn validate_response_cap(
     Ok(())
 }
 
-/// Shared `ureq` agent providing HTTP keep-alive and TLS session reuse across
-/// requests. Built once with redirects disabled (SSRF guard), a bounded idle
-/// connection pool, and no cookie store (`ureq` has no `cookies` feature here,
-/// so no cross-request cookie leakage is possible).
-fn shared_ureq_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(8)
-            .build()
-    })
+/// Largest power-of-two bucket `<= timeout_ms`. Used to key cached `ureq`
+/// agents so each agent's connect timeout is always `<= request.timeout_ms`
+/// while preserving connection reuse for typical timeout values.
+fn ureq_timeout_bucket(timeout_ms: u64) -> u64 {
+    debug_assert!(timeout_ms >= 1);
+    1u64 << (63 - timeout_ms.leading_zeros())
+}
+
+/// Cached `ureq` agent bound to a connect-timeout bucket (`<= timeout_ms`),
+/// providing HTTP keep-alive and TLS session reuse with redirects disabled
+/// (SSRF guard), a bounded idle connection pool, and no cookie store.
+fn ureq_agent_for_timeout(timeout_ms: u64) -> ureq::Agent {
+    static AGENTS: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let bucket_ms = ureq_timeout_bucket(timeout_ms);
+    let agents = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = agents.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(bucket_ms)
+        .or_insert_with(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(8)
+                .timeout_connect(Duration::from_millis(bucket_ms))
+                .build()
+        })
+        .clone()
 }
 
 fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
@@ -259,7 +278,7 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
     // Location headers; 3xx responses are returned/treated as non-2xx errors.
     // Reuse the shared agent for keep-alive/TLS reuse while applying the
     // per-request timeout override on each request.
-    let mut req = shared_ureq_agent()
+    let mut req = ureq_agent_for_timeout(request.timeout_ms)
         .request(&request.method, &request.url)
         .timeout(Duration::from_millis(request.timeout_ms));
     for (name, value) in &request.headers {
@@ -301,16 +320,38 @@ fn execute_blocking(request: HttpRequest) -> CoreResult<HttpResponse> {
             });
         }
         Err(ureq::Error::Transport(t)) => {
-            let msg = t.to_string();
-            if msg.to_ascii_lowercase().contains("timed out")
-                || msg.to_ascii_lowercase().contains("timeout")
-            {
+            // Never format `t`/`t.to_string()`: ureq appends `t.url()` which
+            // may contain credentials/tokens. Format only kind + sanitized,
+            // truncated message (falling back to sanitized source) with
+            // URL-like tokens redacted.
+            let kind = t.kind();
+            let source_error = std::error::Error::source(&t);
+            let io_timed_out = source_error
+                .and_then(|e| e.downcast_ref::<std::io::Error>())
+                .map(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+                })
+                .unwrap_or(false);
+            let raw_message = match t.message() {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => source_error
+                    .map(|e| e.to_string())
+                    .unwrap_or_default(),
+            };
+            let message = truncate_log_text(&redact_urls_in_text(&raw_message), 300);
+            let lower = message.to_ascii_lowercase();
+            if io_timed_out || lower.contains("timed out") || lower.contains("timeout") {
                 return Err(CoreError::Timeout(format!(
                     "request timed out after {}ms",
                     request.timeout_ms
                 )));
             }
-            return Err(CoreError::Http(format!("request failed: {msg}")));
+            return Err(CoreError::Http(format!(
+                "request failed ({kind:?}): {message}"
+            )));
         }
     };
     let status = response.status();
@@ -384,6 +425,47 @@ pub fn validate_https_url(raw: &str, field: &str, allow_loopback_http: bool) -> 
     }
 }
 
+/// Returns a log-safe URL representation with path/query/fragment/userinfo
+/// stripped (host + port only), never leaking secret-bearing path/query data.
+pub fn redact_url_for_log(raw: &str) -> String {
+    match Url::parse(raw.trim()) {
+        Ok(url) => {
+            let host = url.host_str().unwrap_or("<redacted>");
+            match url.port() {
+                Some(port) => format!("{}://{}:{}/<redacted>", url.scheme(), host, port),
+                None => format!("{}://{}/<redacted>", url.scheme(), host),
+            }
+        }
+        Err(_) => "<redacted-url>".to_string(),
+    }
+}
+
+/// Replaces whitespace-delimited URL-like tokens (`scheme://...`) in free-form
+/// error/log text with `[url]` so embedded URLs/secrets cannot leak.
+pub fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, token) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if token.contains("://") {
+            out.push_str("[url]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn truncate_log_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 /// Redacts a secret from error/log text (both raw and percent-encoded forms).
 pub fn redact_secret(text: &str, secret: &str) -> String {
     if secret.is_empty() {
@@ -434,6 +516,40 @@ mod tests {
         }
         assert!(debug.contains("<redacted>"));
         assert!(debug.contains("visible-value"));
+    }
+
+    #[test]
+    fn http_request_debug_redacts_url_path_query_and_body() {
+        let req = HttpRequest::post_json(
+            "https://hooks.example.com/secret-path?token=secret-query",
+            b"super-secret-body".to_vec(),
+            1_000,
+            1_000,
+        );
+        let debug = format!("{req:?}");
+        for secret in ["secret-path", "secret-query", "super-secret-body"] {
+            assert!(!debug.contains(secret), "secret leaked in {debug}");
+        }
+        assert!(debug.contains("hooks.example.com"));
+    }
+
+    #[test]
+    fn transport_errors_redact_urls_and_connect_timeout_is_bounded() {
+        for timeout_ms in [1u64, 50, 1_000, 2_000, 5_000, 120_000] {
+            let bucket = ureq_timeout_bucket(timeout_ms);
+            assert!(bucket <= timeout_ms, "{bucket} > {timeout_ms}");
+            assert!(bucket.is_power_of_two());
+        }
+        // Connection refused to a loopback URL whose path contains a token:
+        // transport error formatting must never embed the URL.
+        let err = execute_blocking(HttpRequest::get(
+            "http://127.0.0.1:1/very-secret-url-token",
+            300,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("very-secret-url-token"), "{err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
     }
 
     #[test]

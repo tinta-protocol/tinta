@@ -472,8 +472,8 @@ pub fn evaluate_oracle_staleness(
 }
 
 /// Sanity bounds for a healthy tsTON/TON LST exchange rate.
-const LST_ANCHOR_SANITY_MIN_WAD: u128 = 900_000_000_000_000_000; // 0.90
-const LST_ANCHOR_SANITY_MAX_WAD: u128 = 1_500_000_000_000_000_000; // 1.50
+pub const LST_ANCHOR_SANITY_MIN_WAD: u128 = 900_000_000_000_000_000; // 0.90
+pub const LST_ANCHOR_SANITY_MAX_WAD: u128 = 1_500_000_000_000_000_000; // 1.50
 
 /// Returns the tsTON/TON ratio `tsTON * WAD / TON` when both canonical feeds
 /// are present and the ratio lies within sanity bounds `[0.90, 1.50]`.
@@ -506,7 +506,9 @@ pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u1
                 o.security_guards.anchor_loan_price_wad,
             )
             .ok()
-            .filter(|v| *v > 0)
+            .filter(|v| {
+                *v >= LST_ANCHOR_SANITY_MIN_WAD && *v <= LST_ANCHOR_SANITY_MAX_WAD
+            })
         })
 }
 
@@ -1621,4 +1623,47 @@ mod tests {
         assert_eq!(default_prev[&1].epoch_id, 101);
         assert_eq!(default_prev[&1].price_wad, 5 * WAD);
     }
+
+    #[test]
+    fn sa7_guarded_anchor_sanity_bounds_and_out_of_range_persisted_ignored() {
+        let mut m2 = obs(2, 0x13);
+        m2.has_security_guards = true;
+        // 10 / 5 = 2.0 WAD is outside [0.90, 1.50] and must be rejected.
+        m2.security_guards.anchor_col_price_wad = 10_000_000_000_000_000_000;
+        m2.security_guards.anchor_loan_price_wad = 5_000_000_000_000_000_000;
+        let observations = vec![obs(0, 0x11), obs(1, 0x12), m2.clone()];
+        assert!(resolve_guarded_lst_anchor(&observations).is_none());
+        // 1.08 WAD inside bounds is accepted.
+        m2.security_guards.anchor_col_price_wad = 5_400_000_000_000_000_000;
+        let valid_observations = vec![obs(0, 0x11), obs(1, 0x12), m2];
+        assert_eq!(
+            resolve_guarded_lst_anchor(&valid_observations),
+            Some(1_080_000_000_000_000_000)
+        );
+
+        // Out-of-range persisted anchor is ignored; healthy current feeds are used.
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.lst_anchor_auto = true;
+        let now = 1_700_000_100u64;
+        let healthy = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 1_080_000_000_000_000_000, 1_700_000_000),
+        ];
+        let found = evaluate_price_anomalies(
+            &healthy,
+            &BTreeMap::new(),
+            Some(100),
+            &cfg,
+            &[obs(0, 0x11), obs(1, 0x12), obs(2, 0x13)],
+            2_000_000_000_000_000_000,
+            now,
+        );
+        assert!(
+            found.iter().all(|f| f.alert.kind != AlertKind::LstDepeg),
+            "{found:?}"
+        );
+    }
+
 }

@@ -95,6 +95,13 @@ fn same_file_and_not_symlink(path: &Path, file: &fs::File) -> CoreResult<()> {
             path.display()
         )));
     }
+    if path_meta.nlink() > 1 || file_meta.nlink() > 1 {
+        return Err(CoreError::Io(format!(
+            "refusing hardlink checkpoint path {} (nlink={}); hardlink aliases can bypass locking",
+            path.display(),
+            file_meta.nlink().max(path_meta.nlink())
+        )));
+    }
     Ok(())
 }
 
@@ -167,12 +174,70 @@ fn validate_existing_target(path: &Path) -> CoreResult<Option<fs::File>> {
                     path.display()
                 )));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.nlink() > 1 {
+                    return Err(CoreError::Io(format!(
+                        "refusing hardlink checkpoint path {} (nlink={})",
+                        path.display(),
+                        md.nlink()
+                    )));
+                }
+            }
+            #[cfg(unix)]
+            let existing = {
+                use std::os::unix::fs::OpenOptionsExt;
+                match OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(CoreError::Io(format!(
+                            "refusing symlink checkpoint path {}",
+                            path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(CoreError::Io(format!(
+                            "failed to open existing checkpoint {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            };
+            #[cfg(not(unix))]
             let existing = fs::File::open(path).map_err(|e| {
                 CoreError::Io(format!(
                     "failed to open existing checkpoint {}: {e}",
                     path.display()
                 ))
             })?;
+            let file_meta = existing.metadata().map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to stat existing checkpoint {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if !file_meta.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "checkpoint path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if file_meta.nlink() > 1 {
+                    return Err(CoreError::Io(format!(
+                        "refusing hardlink checkpoint path {} (nlink={})",
+                        path.display(),
+                        file_meta.nlink()
+                    )));
+                }
+            }
             same_file_and_not_symlink(path, &existing)?;
             Ok(Some(existing))
         }
@@ -202,8 +267,10 @@ fn write_backup_bytes(backup_path: &Path, bytes: &[u8], max_bytes: usize) -> Cor
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    let mut created = false;
     let result = (|| -> CoreResult<()> {
         let mut file = opts.open(&tmp_path)?;
+        created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -238,10 +305,17 @@ fn write_backup_bytes(backup_path: &Path, bytes: &[u8], max_bytes: usize) -> Cor
                     backup_path.display()
                 )));
             }
+            if final_meta.nlink() > 1 {
+                return Err(CoreError::Io(format!(
+                    "refusing hardlink checkpoint backup path {} after rename (nlink={})",
+                    backup_path.display(),
+                    final_meta.nlink()
+                )));
+            }
         }
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -251,6 +325,7 @@ fn read_previous_good_for_backup(
     path: &Path,
     existing: &mut fs::File,
     max_bytes: usize,
+    validate: Option<fn(&[u8]) -> bool>,
 ) -> CoreResult<Option<Vec<u8>>> {
     let meta = existing.metadata()?;
     if meta.len() > max_bytes as u64 {
@@ -273,12 +348,16 @@ fn read_previous_good_for_backup(
     if bytes.len() > max_bytes {
         return Ok(None);
     }
-    if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
-        // Never rotate a corrupt primary over a good previous-good backup.
+    let valid = match validate {
+        Some(validate) => validate(&bytes),
+        None => serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok(),
+    };
+    if !valid {
+        // Never rotate a corrupt/schema-invalid primary over a good backup.
         crate::daemon::log_warn(
             "checkpoint",
             &format!(
-                "checkpoint_backup_skip path={} reason=primary_corrupt_json",
+                "checkpoint_backup_skip path={} reason=primary_corrupt_or_invalid_json",
                 path.display()
             ),
         );
@@ -287,11 +366,16 @@ fn read_previous_good_for_backup(
     Ok(Some(bytes))
 }
 
+fn validate_checkpoint_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<T>(bytes).is_ok()
+}
+
 fn write_json_atomic_capped<T: Serialize>(
     path: &Path,
     value: &T,
     max_bytes: usize,
     rotate_backup: bool,
+    validate_prev: Option<fn(&[u8]) -> bool>,
 ) -> CoreResult<()> {
     // R-H4: compact JSON is ~3x smaller than pretty-printed JSON.
     let mut json = serde_json::to_string(value)?;
@@ -316,8 +400,10 @@ fn write_json_atomic_capped<T: Serialize>(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    let mut created = false;
     let result = (|| -> CoreResult<()> {
         let mut file = opts.open(&tmp_path)?;
+        created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -337,9 +423,12 @@ fn write_json_atomic_capped<T: Serialize>(
             // no previous primary is available yet.
             let _ = validate_existing_target(&bak_path)?;
             if let Some(existing_file) = existing.as_mut() {
-                if let Some(prev_bytes) =
-                    read_previous_good_for_backup(path, existing_file, max_bytes)?
-                {
+                if let Some(prev_bytes) = read_previous_good_for_backup(
+                    path,
+                    existing_file,
+                    max_bytes,
+                    validate_prev,
+                )? {
                     write_backup_bytes(&bak_path, &prev_bytes, max_bytes)?;
                     backup_written = true;
                 }
@@ -401,7 +490,7 @@ fn write_json_atomic_capped<T: Serialize>(
         }
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -412,7 +501,7 @@ fn write_json_atomic_capped<T: Serialize>(
 /// propagated). On any error the previous checkpoint is preserved and the temp
 /// file removed. Default cap is the 4 MiB [`MAX_CHECKPOINT_BYTES`] bound.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
-    write_json_atomic_capped(path, value, MAX_CHECKPOINT_BYTES, false)
+    write_json_atomic_capped(path, value, MAX_CHECKPOINT_BYTES, false, None)
 }
 
 fn read_json_file_capped<T: serde::de::DeserializeOwned>(
@@ -448,6 +537,16 @@ fn read_json_file_capped<T: serde::de::DeserializeOwned>(
                 "checkpoint path is not a regular file: {}",
                 path.display()
             )));
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(CoreError::Io(format!(
+                    "refusing hardlink checkpoint path {} (nlink={})",
+                    path.display(),
+                    meta.nlink()
+                )));
+            }
         }
         same_file_and_not_symlink(path, &file)?;
         file
@@ -638,7 +737,13 @@ impl<T: Serialize + serde::de::DeserializeOwned> CheckpointStore<T> {
     }
 
     pub fn save(&self, value: &T) -> CoreResult<()> {
-        write_json_atomic_capped(&self.path, value, self.max_bytes, true)
+        write_json_atomic_capped(
+            &self.path,
+            value,
+            self.max_bytes,
+            true,
+            Some(validate_checkpoint_json::<T>),
+        )
     }
 
     pub fn load_or_default(&self, factory: impl FnOnce() -> T) -> CoreResult<T> {
@@ -980,4 +1085,94 @@ mod tests {
             assert!(path.exists(), "rename itself completed before fsync failure");
         }
     }
+
+    #[test]
+    fn schema_invalid_primary_never_overwrites_valid_backup() {
+        for invalid_primary in ["{}", "null"] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            let store = CheckpointStore::<TestCheckpoint>::new(&path);
+            let cp1 = TestCheckpoint {
+                version: 1,
+                total: 1,
+                max: 2,
+                zero: 0,
+                label: "good-bak".to_string(),
+            };
+            let cp2 = TestCheckpoint {
+                label: "second".to_string(),
+                ..cp1.clone()
+            };
+            let cp3 = TestCheckpoint {
+                label: "third".to_string(),
+                ..cp1.clone()
+            };
+            store.save(&cp1).unwrap();
+            store.save(&cp2).unwrap();
+            let bak = backup_path_for(&path);
+            assert_eq!(
+                read_json_file_capped::<TestCheckpoint>(&bak, MAX_CHECKPOINT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+                cp1
+            );
+            // Primary becomes valid JSON but schema-invalid for T.
+            fs::write(&path, invalid_primary).unwrap();
+            store.save(&cp3).unwrap();
+            // Valid previous-good .bak must be preserved, not replaced by {} / null.
+            assert_eq!(
+                read_json_file_capped::<TestCheckpoint>(&bak, MAX_CHECKPOINT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+                cp1
+            );
+            fs::write(&path, "{corrupt").unwrap();
+            let recovered = store.load().unwrap().unwrap();
+            assert_eq!(recovered, cp1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_rejects_hardlink_primary_and_backup_paths() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let alias = dir.path().join("alias.json");
+        let store = CheckpointStore::<TestCheckpoint>::new(&path);
+        let cp = TestCheckpoint {
+            version: 1,
+            total: 3,
+            max: 4,
+            zero: 0,
+            label: "hl".to_string(),
+        };
+        store.save(&cp).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let alias_store = CheckpointStore::<TestCheckpoint>::new(&alias);
+        let err = alias_store.load().unwrap_err();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+        let err = alias_store.save(&cp).unwrap_err();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+        fs::remove_file(&alias).unwrap();
+
+        // Backup hardlink must be refused before rotation.
+        let bak = backup_path_for(&path);
+        let bak_alias = dir.path().join("bak-alias.json");
+        fs::hard_link(&bak, &bak_alias).unwrap();
+        let cp2 = TestCheckpoint {
+            label: "next".to_string(),
+            ..cp
+        };
+        let err = store.save(&cp2).unwrap_err();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+        // Also fail-closed when reading a corrupt primary whose .bak is hardlinked.
+        fs::remove_file(&bak_alias).unwrap();
+        fs::remove_file(&bak).unwrap();
+        fs::write(&bak, b"{}").unwrap();
+        fs::hard_link(&bak, &bak_alias).unwrap();
+        fs::write(&path, "{broken").unwrap();
+        let err = store.load().unwrap_err();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+    }
+
 }

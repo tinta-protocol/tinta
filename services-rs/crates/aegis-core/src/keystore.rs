@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use aegis_pq::{
     compute_msg_hash, leaf_slot_and_offset, DeviceSlotTracker, Hash32, PqError, SlotState,
@@ -41,6 +42,25 @@ pub const MAX_PASSPHRASE_BYTES: usize = 4096;
 pub const MIN_HEIGHT: u8 = 2;
 pub const MAX_HEIGHT: u8 = 16;
 pub const DEFAULT_HEIGHT: u8 = 12;
+
+/// Shared passphrase validation across every keystore entry point.
+/// Rejects empty, whitespace-only, and oversized passphrases.
+pub fn validate_passphrase(passphrase: &[u8]) -> CoreResult<()> {
+    if passphrase.is_empty() {
+        return Err(CoreError::invalid("passphrase must not be empty"));
+    }
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(CoreError::invalid(format!(
+            "passphrase exceeds max size {MAX_PASSPHRASE_BYTES} bytes"
+        )));
+    }
+    if passphrase.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(CoreError::invalid(
+            "passphrase must not be empty or whitespace-only",
+        ));
+    }
+    Ok(())
+}
 
 // ============================================================================
 // Volatile zeroization helpers
@@ -380,7 +400,19 @@ fn validate_keystore_header(ks: &Keystore) -> CoreResult<(Hash32, Hash32)> {
             ks.cipher
         )));
     }
-    validate_public(&ks.public)
+    let (root, pk_seed) = validate_public(&ks.public)?;
+    let aad = keystore_aad(&ks.public)?;
+    let stored_aad_hash = parse_hash32(&ks.crypto.aad_sha256_hex, "crypto.aad_sha256_hex")
+        .map_err(|_| CoreError::keystore("crypto.aad_sha256_hex must be 64 hex characters"))?;
+    let mut aad_hash = Sha256::new();
+    aad_hash.update(&aad);
+    let computed_aad_hash: Hash32 = aad_hash.finalize().into();
+    if stored_aad_hash != computed_aad_hash {
+        return Err(CoreError::keystore(
+            "public metadata AAD hash mismatch (keystore was modified)",
+        ));
+    }
+    Ok((root, pk_seed))
 }
 
 // ============================================================================
@@ -491,6 +523,7 @@ fn build_keystore(
     public: PublicMetadata,
     passphrase: &[u8],
 ) -> CoreResult<Keystore> {
+    validate_passphrase(passphrase)?;
     validate_public(&public)?;
     let crypto = encrypt_master_seed(master_seed, &public, passphrase)?;
     Ok(Keystore {
@@ -507,6 +540,7 @@ fn build_keystore(
 /// Decrypts the 32-byte `master_seed` from a validated keystore. Returned
 /// seed is volatile-zeroized on drop.
 pub fn decrypt_master_seed(ks: &Keystore, passphrase: &[u8]) -> CoreResult<SecretSeed> {
+    validate_passphrase(passphrase)?;
     validate_keystore_header(ks)?;
     let salt = parse_fixed_hex::<SALT_LEN>(&ks.crypto.salt_hex, "crypto.salt_hex")
         .map_err(|_| CoreError::keystore("crypto.salt_hex must be 16 bytes of hex"))?;
@@ -587,6 +621,13 @@ fn same_file_and_not_symlink(path: &Path, file: &File) -> CoreResult<()> {
             "keystore path changed while opening (symlink/TOCTOU refused)".to_string(),
         ));
     }
+    if path_meta.nlink() > 1 || file_meta.nlink() > 1 {
+        return Err(CoreError::keystore(format!(
+            "refusing hardlink keystore path {} (nlink={}); hardlink aliases can bypass locking",
+            path.display(),
+            file_meta.nlink().max(path_meta.nlink())
+        )));
+    }
     Ok(())
 }
 
@@ -622,13 +663,31 @@ fn reject_symlink_target(path: &Path, label: &str) -> CoreResult<()> {
                 path.display()
             )))
         }
-        Ok(_) => Ok(()),
+        Ok(md) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.nlink() > 1 {
+                    return Err(CoreError::keystore(format!(
+                        "refusing hardlink {label} path {} (nlink={})",
+                        path.display(),
+                        md.nlink()
+                    )));
+                }
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(CoreError::Io(e.to_string())),
     }
 }
 
-fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<Vec<u8>> {
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    require_private_mode: bool,
+) -> CoreResult<Vec<u8>> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -668,6 +727,28 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<V
             path.display()
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(CoreError::keystore(format!(
+                "refusing hardlink {label} path {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            )));
+        }
+        if require_private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(CoreError::keystore(format!(
+                    "{label} {} has insecure permissions {:o}; expected 0600 (no group/other access)",
+                    path.display(),
+                    mode
+                )));
+            }
+        }
+    }
     same_file_and_not_symlink(path, &file)?;
     if meta.len() > max_bytes as u64 {
         return Err(CoreError::keystore(format!(
@@ -687,7 +768,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<V
 }
 
 pub fn load_keystore(path: &Path) -> CoreResult<Keystore> {
-    let bytes = read_bounded_file(path, MAX_KEYSTORE_BYTES, "keystore file")?;
+    let bytes = read_bounded_file(path, MAX_KEYSTORE_BYTES, "keystore file", false)?;
     let text = String::from_utf8(bytes).map_err(|_| {
         CoreError::keystore(format!("keystore {} is not valid UTF-8", path.display()))
     })?;
@@ -715,9 +796,7 @@ pub fn validate_signer_slot(
             SLOT_COUNT - 1
         )));
     }
-    if passphrase.is_empty() {
-        return Err(CoreError::invalid("keystore passphrase must not be empty"));
-    }
+    validate_passphrase(passphrase)?;
     let ks = load_keystore(keystore_path)?;
     let _seed = decrypt_master_seed(&ks, passphrase)?;
     let tracker = slots_to_tracker(&ks.public)?;
@@ -743,6 +822,7 @@ pub fn create_keystore_from_seeds(
     height: u8,
     passphrase: &[u8],
 ) -> CoreResult<Keystore> {
+    validate_passphrase(passphrase)?;
     validate_height(height)?;
     let tree = XmssTree::new(*master_seed, *pk_seed, height)?;
     let root = tree.root();
@@ -759,9 +839,7 @@ pub struct GeneratedKey {
 
 pub fn keygen(height: u8, passphrase: &[u8]) -> CoreResult<GeneratedKey> {
     validate_height(height)?;
-    if passphrase.is_empty() {
-        return Err(CoreError::invalid("passphrase must not be empty"));
-    }
+    validate_passphrase(passphrase)?;
     let master = SecretSeed(random_bytes::<SEED_LEN>()?);
     let pk_seed = random_bytes::<SEED_LEN>()?;
     let tree = XmssTree::new(master.to_hash32(), pk_seed, height)?;
@@ -787,6 +865,74 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+const KEYSTORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+fn has_reserved_lock_suffix(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".lock") {
+        return true;
+    }
+    // Unicode case-folding (e.g. APFS folds U+212A KELVIN SIGN to 'k') plus
+    // stripping default-ignorable/format characters before checking `.lock`.
+    let folded: String = name
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !is_default_ignorable(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    folded.ends_with(".lock")
+}
+
+fn path_has_reserved_lock_suffix(path: &Path) -> bool {
+    path.file_name().is_some_and(has_reserved_lock_suffix)
+}
+
+fn canonical_path_candidate(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let name = path.file_name()?;
+    Some(canon_parent.join(name))
+}
+
+fn reject_reserved_lock_suffix(path: &Path, label: &str) -> CoreResult<()> {
+    let literal_reserved = path_has_reserved_lock_suffix(path);
+    let canonical_reserved = canonical_path_candidate(path)
+        .as_deref()
+        .is_some_and(path_has_reserved_lock_suffix);
+    if literal_reserved || canonical_reserved {
+        return Err(CoreError::keystore(format!(
+            "refusing {label} {}: path must not use the reserved .lock keystore-lock suffix",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Exclusive advisory lock over `<keystore>.lock` (mode 0600 on Unix), held
 /// across the read-modify-write reservation cycle to prevent concurrent leaf
 /// reuse.
@@ -796,6 +942,7 @@ pub struct KeystoreLock {
 
 impl KeystoreLock {
     pub fn acquire(path: &Path) -> CoreResult<Self> {
+        reject_reserved_lock_suffix(path, "keystore path")?;
         let lock_path = append_suffix(path, ".lock");
         if let Some(parent) = lock_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -808,17 +955,63 @@ impl KeystoreLock {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = opts.open(&lock_path)?;
-        // Refuse symlink/TOCTOU lock paths before tightening permissions.
+        #[cfg(unix)]
+        let file = match opts.open(&lock_path) {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CoreError::keystore(format!(
+                    "refusing symlink keystore lock path {}",
+                    lock_path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to open keystore lock {}: {err}",
+                    lock_path.display()
+                )));
+            }
+        };
+        #[cfg(not(unix))]
+        let file = opts.open(&lock_path).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to open keystore lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+        // Refuse symlink/hardlink/TOCTOU lock paths before tightening permissions.
         same_file_and_not_symlink(&lock_path, &file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.lock_exclusive()
-            .map_err(|e| CoreError::Lock(format!("failed to lock {}: {e}", lock_path.display())))?;
+        let started = Instant::now();
+        loop {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() >= KEYSTORE_LOCK_TIMEOUT {
+                        return Err(CoreError::Lock(format!(
+                            "timed out after {:?} waiting for keystore lock {}",
+                            KEYSTORE_LOCK_TIMEOUT,
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    return Err(CoreError::Lock(format!(
+                        "failed to lock {}: {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+        // Revalidate lock identity (dev, ino) and single-link status after
+        // acquiring the lock so a path replaced while waiting is refused.
+        same_file_and_not_symlink(&lock_path, &file)?;
         Ok(Self { file })
     }
 }
@@ -858,6 +1051,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> CoreResult<()> {
     if let Some(dir) = parent {
         fs::create_dir_all(dir)?;
     }
+    reject_reserved_lock_suffix(path, "keystore path")?;
     reject_symlink_target(path, "keystore")?;
     let tmp_path = unique_tmp_path(path);
     let mut opts = OpenOptions::new();
@@ -867,8 +1061,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> CoreResult<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    let mut created = false;
     let result = (|| -> CoreResult<()> {
         let mut file = opts.open(&tmp_path)?;
+        created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -892,6 +1088,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> CoreResult<()> {
                     "keystore path became a symlink/non-file after rename".to_string(),
                 ));
             }
+            {
+                use std::os::unix::fs::MetadataExt;
+                if final_meta.nlink() > 1 {
+                    return Err(CoreError::keystore(format!(
+                        "refusing hardlink keystore path {} after rename (nlink={})",
+                        path.display(),
+                        final_meta.nlink()
+                    )));
+                }
+            }
             if final_meta.permissions().mode() & 0o777 != mode & 0o777 {
                 return Err(CoreError::keystore(format!(
                     "keystore final mode is {:o}, expected {:o}",
@@ -907,7 +1113,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> CoreResult<()> {
         }
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -963,6 +1169,7 @@ pub fn reserve_leaf(
     requested_leaf: Option<u32>,
     passphrase: &[u8],
 ) -> CoreResult<Reservation> {
+    validate_passphrase(passphrase)?;
     if slot_arg.is_none() && requested_leaf.is_none() {
         return Err(CoreError::invalid(
             "either slot (0..=3) or explicit leaf index is required",
@@ -1226,12 +1433,21 @@ pub fn signature_json_to_wots(sig: &SignatureJson) -> CoreResult<WotsSignature> 
 /// Reads a passphrase file and strips a single trailing newline (LF/CRLF),
 /// returning a volatile-wiped buffer.
 pub fn load_passphrase_file(path: &Path) -> CoreResult<SecretVec> {
-    let mut bytes = read_bounded_file(path, MAX_PASSPHRASE_BYTES, "passphrase file")?;
+    let mut bytes = read_bounded_file(
+        path,
+        MAX_PASSPHRASE_BYTES,
+        "passphrase file",
+        true,
+    )?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
+    }
+    if let Err(err) = validate_passphrase(&bytes) {
+        zeroize_bytes(&mut bytes);
+        return Err(err);
     }
     Ok(SecretVec::new(bytes))
 }
@@ -1244,6 +1460,15 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../tests/fixtures/cli_keystore_v1.json");
     const FIXTURE_PASSPHRASE: &[u8] = b"correct horse battery staple";
+
+    fn write_private_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
 
     #[test]
     fn aad_and_fingerprint_match_cli_rs_schema() {
@@ -1461,7 +1686,7 @@ mod tests {
     fn keygen_and_passphrase_file_roundtrip() {
         let dir = tempdir().unwrap();
         let pfile = dir.path().join("pass.txt");
-        fs::write(&pfile, b"my secret pass\n").unwrap();
+        write_private_file(&pfile, b"my secret pass\n");
         let pass = load_passphrase_file(&pfile).unwrap();
         assert_eq!(pass.as_bytes(), b"my secret pass");
         let generated = keygen(2, pass.as_bytes()).unwrap();
@@ -1519,12 +1744,12 @@ mod tests {
         assert!(err.to_string().contains("exceeds max size"), "{err}");
         // Oversized passphrase file rejected.
         let big_pass = dir.path().join("big.pass");
-        fs::write(&big_pass, vec![b'x'; MAX_PASSPHRASE_BYTES + 1]).unwrap();
+        write_private_file(&big_pass, &vec![b'x'; MAX_PASSPHRASE_BYTES + 1]);
         let err = load_passphrase_file(&big_pass).unwrap_err();
         assert!(err.to_string().contains("exceeds max size"), "{err}");
         // Valid passphrase file still works.
         let pfile = dir.path().join("pass.txt");
-        fs::write(&pfile, b"secret\r\n").unwrap();
+        write_private_file(&pfile, b"secret\r\n");
         let p = load_passphrase_file(&pfile).unwrap();
         assert_eq!(p.as_bytes(), b"secret");
     }
@@ -1600,4 +1825,183 @@ mod tests {
         assert!(err.to_string().contains("exhausted"), "{err}");
         assert!(validate_signer_slot(&path, 1, b"slot-pass").is_ok());
     }
+
+    #[test]
+    fn hardlink_alias_cannot_load_reserve_sign_or_overwrite_keystore() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("ks.json");
+        let alias = dir.path().join("alias.json");
+        let master = [0x12u8; 32];
+        let pk = [0x34u8; 32];
+        let ks = create_keystore_from_seeds(&master, &pk, 3, b"hardlink-pass").unwrap();
+        write_keystore_atomic(&real, &ks).unwrap();
+        #[cfg(unix)]
+        {
+            // Loading a hardlink alias must fail closed.
+            fs::hard_link(&real, &alias).unwrap();
+            let err = load_keystore(&alias).unwrap_err();
+            assert!(err.to_string().contains("hardlink"), "{err}");
+            let err = reserve_leaf(&alias, Some(0), None, b"hardlink-pass").unwrap_err();
+            assert!(err.to_string().contains("hardlink"), "{err}");
+            let err = sign_and_commit(
+                &alias,
+                Some(0),
+                None,
+                b"hardlink-pass",
+                1_760_000_000,
+                &[0x55u8; 32],
+            )
+            .err()
+            .expect("hardlink alias sign must fail");
+            assert!(err.to_string().contains("hardlink"), "{err}");
+            // Overwriting via hardlink alias is refused and content preserved.
+            let before = fs::read(&real).unwrap();
+            let err = write_keystore_atomic(&alias, &ks).unwrap_err();
+            assert!(err.to_string().contains("hardlink"), "{err}");
+            assert_eq!(fs::read(&real).unwrap(), before);
+            fs::remove_file(&alias).unwrap();
+            // Alias attempts did not consume a leaf in the real keystore.
+            assert_eq!(load_keystore(&real).unwrap().public.slots[0].next_leaf, 0);
+            // Lock sidecar hardlinks are also refused.
+            let lock_dir = dir.path().join("lock-hardlink");
+            fs::create_dir_all(&lock_dir).unwrap();
+            let ks_path = lock_dir.join("ks.json");
+            let lock_path = lock_dir.join("ks.json.lock");
+            let lock_alias = lock_dir.join("other.json.lock");
+            fs::write(&lock_path, b"lock").unwrap();
+            fs::hard_link(&lock_path, &lock_alias).unwrap();
+            let err = KeystoreLock::acquire(&ks_path).err().unwrap();
+            assert!(err.to_string().contains("hardlink"), "{err}");
+        }
+        let _ = alias;
+    }
+
+    #[test]
+    fn reserved_lock_suffix_rejected_on_literal_and_canonical_paths() {
+        let dir = tempdir().unwrap();
+        let names = [
+            "ks.lock",
+            "ks.LOCK",
+            "ks.LoCK",
+            "ks.loc\u{212A}",
+            "ks.lo\u{200B}ck",
+            "ks.\u{FEFF}lock",
+        ];
+        for name in names {
+            let path = dir.path().join(name);
+            let err = KeystoreLock::acquire(&path).err().unwrap();
+            assert!(err.to_string().contains("reserved .lock"), "{name}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            // Canonical path check: safe-looking symlink resolving to a
+            // reserved-suffix target must still be rejected.
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("real.lock");
+            fs::write(&target, b"x").unwrap();
+            let alias = dir.path().join("safe.json");
+            symlink(&target, &alias).unwrap();
+            let err = KeystoreLock::acquire(&alias).err().unwrap();
+            assert!(err.to_string().contains("reserved .lock"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keystore_lock_contention_times_out_bounded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lock-timeout.json");
+        let _held = KeystoreLock::acquire(&path).unwrap();
+        let started = Instant::now();
+        let err = KeystoreLock::acquire(&path).err().unwrap();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() >= Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn tampered_public_slots_rejected_by_header_validation() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tampered.json");
+        let ks = create_keystore_from_seeds(&[0x21u8; 32], &[0x22u8; 32], 3, b"aad-pass").unwrap();
+        write_keystore_atomic(&path, &ks).unwrap();
+        let mut tampered = ks.clone();
+        tampered.public.slots[0].next_leaf = 1;
+        tampered.public.slots[0].bitmap = "0x0000000000000001".to_string();
+        let bytes = serialize_keystore(&tampered).unwrap();
+        fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for result in [
+            load_keystore(&path).map(|_| ()),
+            load_keystore_public(&path).map(|_| ()),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+        }
+        let err = decrypt_master_seed(&tampered, b"aad-pass").unwrap_err();
+        assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+    }
+
+    #[test]
+    fn shared_passphrase_validation_and_private_passphrase_files() {
+        assert!(validate_passphrase(b"").is_err());
+        assert!(validate_passphrase(b" \t\r\n").is_err());
+        assert!(validate_passphrase(&vec![b'x'; MAX_PASSPHRASE_BYTES + 1]).is_err());
+        assert!(validate_passphrase(b"valid").is_ok());
+
+        let dir = tempdir().unwrap();
+        let master = [0x41u8; 32];
+        let pk = [0x42u8; 32];
+        assert!(create_keystore_from_seeds(&master, &pk, 2, b"   ").is_err());
+        assert!(keygen(2, b" \t ").is_err());
+        let ks = create_keystore_from_seeds(&master, &pk, 2, b"ok-pass").unwrap();
+        assert!(decrypt_master_seed(&ks, b"  ").is_err());
+
+        let ks_path = dir.path().join("ks.json");
+        write_keystore_atomic(&ks_path, &ks).unwrap();
+        let before = fs::read(&ks_path).unwrap();
+        for pass in [b"".as_slice(), b"   ".as_slice(), b"\n\t".as_slice()] {
+            assert!(validate_signer_slot(&ks_path, 0, pass).is_err());
+            assert!(reserve_leaf(&ks_path, Some(0), None, pass).is_err());
+            assert!(sign_and_commit(&ks_path, Some(0), None, pass, 1, &[0u8; 32]).is_err());
+        }
+        assert_eq!(fs::read(&ks_path).unwrap(), before);
+
+        let pfile = dir.path().join("pass.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            // Insecure group/other-readable modes rejected.
+            fs::write(&pfile, b"pass").unwrap();
+            fs::set_permissions(&pfile, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_passphrase_file(&pfile).unwrap_err();
+            assert!(err.to_string().contains("insecure permissions"), "{err}");
+            fs::set_permissions(&pfile, fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(load_passphrase_file(&pfile).is_err());
+            // Hardlink rejected.
+            write_private_file(&pfile, b"pass");
+            let hard = dir.path().join("pass-hard.txt");
+            fs::hard_link(&pfile, &hard).unwrap();
+            let err = load_passphrase_file(&pfile).unwrap_err();
+            assert!(err.to_string().contains("hardlink"), "{err}");
+            fs::remove_file(&hard).unwrap();
+            // Symlink rejected with O_NOFOLLOW.
+            let link = dir.path().join("pass-link.txt");
+            symlink(&pfile, &link).unwrap();
+            let err = load_passphrase_file(&link).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+            // Whitespace-only passphrase file rejected.
+            write_private_file(&pfile, b"   \n");
+            assert!(load_passphrase_file(&pfile).is_err());
+            // Valid private file accepted and newline stripped.
+            write_private_file(&pfile, b"good-pass\n");
+            assert_eq!(load_passphrase_file(&pfile).unwrap().as_bytes(), b"good-pass");
+        }
+        let _ = pfile;
+    }
+
 }

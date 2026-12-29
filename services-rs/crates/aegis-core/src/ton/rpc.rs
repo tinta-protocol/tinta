@@ -1604,7 +1604,14 @@ impl<L: LiteClientTrait + 'static> TonRpcTransport for AdnlTonRpcTransport<L> {
                 .get_transactions(address, page_count, cursor_lt, cursor_hash)
                 .await?
             {
-                LiteTxResult::HistoryPruned => break,
+                LiteTxResult::HistoryPruned => {
+                    if let Some(cursor) = after_lt {
+                        return Err(CoreError::CursorTooOld(format!(
+                            "ADNL history pruned before reaching requested cursor lt {cursor} (partial pages discarded)"
+                        )));
+                    }
+                    break;
+                }
                 LiteTxResult::Transactions(txs) => txs,
             };
             if txs.is_empty() {
@@ -4551,7 +4558,8 @@ mod tests {
             .unwrap();
         assert_eq!(latest_txs.iter().map(|t| t.lt).collect::<Vec<_>>(), vec![30, 40]);
 
-        // Stops cleanly on HistoryPruned
+        // HistoryPruned while catching up an explicit cursor MUST surface
+        // CursorTooOld (never silently return a partial empty page).
         let pruned_client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
             last_trans_lt: 40,
             last_trans_hash: [0x04; 32],
@@ -4559,11 +4567,57 @@ mod tests {
             status: crate::ton::boc_proof::AccountStatusKind::Active,
         }));
         *pruned_client.tx_pages.lock().unwrap() = vec![Ok(LiteTxResult::HistoryPruned)].into();
-        assert!(AdnlTonRpcTransport::new(pruned_client)
+        let err = AdnlTonRpcTransport::new(pruned_client)
             .get_transactions(&addr, 5, Some(10), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CursorTooOld(_)), "{err:?}");
+        // Latest (cursorless) fetch still stops cleanly on HistoryPruned.
+        let latest_pruned_client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {
+            last_trans_lt: 40,
+            last_trans_hash: [0x04; 32],
+            balance_nano: 10,
+            status: crate::ton::boc_proof::AccountStatusKind::Active,
+        }));
+        *latest_pruned_client.tx_pages.lock().unwrap() =
+            vec![Ok(LiteTxResult::HistoryPruned)].into();
+        assert!(AdnlTonRpcTransport::new(latest_pruned_client)
+            .get_transactions(&addr, 5, None, None)
             .await
             .unwrap()
             .is_empty());
+
+        // Partial pages then HistoryPruned before cursor => CursorTooOld.
+        let partial_pruned_client = Arc::new(MockLiteClient::new(
+            VerifiedAccountState::Present {
+                last_trans_lt: 40,
+                last_trans_hash: [0x04; 32],
+                balance_nano: 10,
+                status: crate::ton::boc_proof::AccountStatusKind::Active,
+            },
+        ));
+        *partial_pruned_client.tx_pages.lock().unwrap() = vec![
+            Ok(LiteTxResult::Transactions(vec![make_tlb_tx(
+                0x04,
+                40,
+                20,
+                0x02,
+                400,
+                Some(peer),
+                Some(addr),
+                body_boc.clone(),
+            )])),
+            Ok(LiteTxResult::HistoryPruned),
+        ]
+        .into();
+        let err = AdnlTonRpcTransport::new(partial_pruned_client)
+            .get_transactions(&addr, 5, Some(10), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::CursorTooOld(ref m) if m.contains("cursor lt 10")),
+            "{err:?}"
+        );
 
         // Non-decreasing prev_trans_lt rejected
         let bad_cursor_client = Arc::new(MockLiteClient::new(VerifiedAccountState::Present {

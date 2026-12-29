@@ -40,7 +40,7 @@ use crate::evaluate::{
     compute_healthy_lst_ratio, evaluate_oracle_staleness, evaluate_pool_accounting,
     evaluate_price_anomalies, evaluate_wton_backing, feed_sample_is_fresh,
     monitoring_degraded_finding, resolve_guarded_lst_anchor, update_feed_prev_with_max_age,
-    PoolObservation, SentinelFinding,
+    PoolObservation, SentinelFinding, LST_ANCHOR_SANITY_MAX_WAD, LST_ANCHOR_SANITY_MIN_WAD,
 };
 use crate::gov::{fetch_gov_delay_sec, poll_gov_transactions};
 use crate::prices::{
@@ -136,11 +136,10 @@ impl SentinelDaemon {
         let oracle_state = rpc.get_oracle_state().await?;
         let escrow = rpc.get_escrow_counts().await?;
         let guards = rpc.get_security_guards_optional().await?;
-        let resolved_market = if (pool_state.market_id as usize) < MAX_MARKET_COUNT {
-            pool_state.market_id
-        } else {
-            market_id
-        };
+        // SA-7: bind the observation to the canonical configured/registry
+        // market id (derived from the canonical pool address), NEVER the
+        // contract's self-reported `pool_state.market_id`.
+        let resolved_market = market_id;
         Ok(PoolObservation {
             market_id: resolved_market,
             pool_address: pool,
@@ -422,6 +421,22 @@ impl SentinelDaemon {
                 //   persisted anchor can never be poisoned by off-guard feeds.
                 // - Otherwise only pin from feeds when ALL 3 canonical feeds
                 //   are present and those feeds are fresh at `now`.
+                if self.config.lst_anchor_auto
+                    && next.bootstrapped_lst_anchor_wad != 0
+                    && (next.bootstrapped_lst_anchor_wad < LST_ANCHOR_SANITY_MIN_WAD
+                        || next.bootstrapped_lst_anchor_wad > LST_ANCHOR_SANITY_MAX_WAD)
+                {
+                    log_warn(
+                        "aegis-sentinel",
+                        &format!(
+                            "clearing out-of-range persisted bootstrapped LST anchor {} WAD (sanity bounds [{}, {}]); repinning",
+                            next.bootstrapped_lst_anchor_wad,
+                            LST_ANCHOR_SANITY_MIN_WAD,
+                            LST_ANCHOR_SANITY_MAX_WAD
+                        ),
+                    );
+                    next.bootstrapped_lst_anchor_wad = 0;
+                }
                 if self.config.lst_anchor_auto && next.bootstrapped_lst_anchor_wad == 0 {
                     if let Some(guard_anchor) = resolve_guarded_lst_anchor(&observations) {
                         next.bootstrapped_lst_anchor_wad = guard_anchor;
@@ -791,8 +806,10 @@ fn write_bytes_atomic_secure(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    let mut created = false;
     let result = (|| -> CoreResult<()> {
         let mut file = opts.open(&tmp_path)?;
+        created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -815,7 +832,7 @@ fn write_bytes_atomic_secure(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         }
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -2913,4 +2930,102 @@ mod tests {
         assert_eq!(r3.alerts_failed, 0);
         assert_eq!(sender.sent.lock().unwrap().len(), 1);
     }
+
+    #[tokio::test]
+    async fn sa7_canonical_market2_address_used_not_self_reported_market_id() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool0 = addr(0x11);
+        let pool2 = addr(0x31);
+        cfg.pool_addresses[0] = Some(pool0);
+        cfg.pool_addresses[2] = Some(pool2);
+        cfg.lst_anchor_auto = true;
+        let transport = Arc::new(SentinelMockTransport::new());
+        // Forged market-0 pool self-reports market_id=2 with a bogus 1.45 guard
+        // anchor; canonical market-2 pool misreports market_id=0 but holds the
+        // real 1.08 guard anchor. Only canonical address mapping may win.
+        transport.set_pool(
+            pool0,
+            PoolMock {
+                market_id: 2,
+                guards: Some(vec![
+                    StackValue::int(0),
+                    StackValue::int(7_250_000_000_000_000_000), // 1.45
+                    StackValue::int(5_000_000_000_000_000_000),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                ]),
+                ..PoolMock::default()
+            },
+        );
+        transport.set_pool(
+            pool2,
+            PoolMock {
+                market_id: 0,
+                guards: Some(vec![
+                    StackValue::int(0),
+                    StackValue::int(5_400_000_000_000_000_000), // 1.08
+                    StackValue::int(5_000_000_000_000_000_000),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                    StackValue::int(0),
+                ]),
+                ..PoolMock::default()
+            },
+        );
+        let feeds = feeds(WAD, WAD, 1_150_000_000_000_000_000, 1_700_000_000);
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds)),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert_eq!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            1_080_000_000_000_000_000
+        );
+        assert!(report
+            .findings
+            .iter()
+            .any(|a| a.kind == AlertKind::LstDepeg));
+    }
+
+    #[tokio::test]
+    async fn sa7_out_of_range_persisted_anchor_is_cleared_and_repinned() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        cfg.lst_anchor_auto = true;
+        let transport = Arc::new(SentinelMockTransport::new());
+        transport.set_pool(pool, PoolMock::default());
+        let mut seeded = SentinelCheckpointV1::default();
+        seeded.bootstrapped_lst_anchor_wad = 2_000_000_000_000_000_000;
+        CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .save(&seeded)
+            .unwrap();
+        let pinned = 1_080_000_000_000_000_000u128;
+        let mut daemon = SentinelDaemon::new(
+            cfg,
+            transport,
+            Arc::new(StaticPriceProvider::new(feeds(
+                WAD,
+                WAD,
+                pinned,
+                1_700_000_000,
+            ))),
+            None,
+        )
+        .unwrap();
+        let report = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(report.findings.iter().all(|a| a.kind != AlertKind::LstDepeg));
+        assert_eq!(
+            daemon.state().unwrap().bootstrapped_lst_anchor_wad,
+            pinned
+        );
+    }
+
 }

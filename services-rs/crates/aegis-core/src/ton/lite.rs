@@ -888,6 +888,7 @@ struct McVote {
     pubkey: [u8; 32],
     info: MasterchainInfo,
     elapsed: Duration,
+    generation: u64,
 }
 
 struct SmcVote {
@@ -895,6 +896,7 @@ struct SmcVote {
     pubkey: [u8; 32],
     result: GetMethodResult,
     elapsed: Duration,
+    generation: u64,
 }
 
 const MAX_TRUSTED_MC_BLOCKS: usize = 32;
@@ -905,6 +907,7 @@ struct NodeState {
     ewma_latency_us: Option<u64>,
     strikes: u32,
     cooldown_until: Option<Instant>,
+    quarantine_generation: u64,
     conn: Option<Arc<AdnlTcpConnection>>,
     dial_lock: Arc<TokioMutex<()>>,
     in_flight: usize,
@@ -918,6 +921,7 @@ impl NodeState {
             ewma_latency_us: None,
             strikes: 0,
             cooldown_until: None,
+            quarantine_generation: 0,
             conn: None,
             dial_lock: Arc::new(TokioMutex::new(())),
             in_flight: 0,
@@ -969,6 +973,7 @@ struct ConnectionLease<'a> {
     pool: &'a LiteClientPool,
     idx: usize,
     conn: Arc<AdnlTcpConnection>,
+    quarantine_generation: u64,
 }
 
 impl Drop for ConnectionLease<'_> {
@@ -1308,16 +1313,17 @@ impl LiteClientPool {
             match node.conn.as_ref() {
                 Some(conn) if !conn.is_closed() => {
                     node.in_flight = node.in_flight.saturating_add(1);
-                    Some(Arc::clone(conn))
+                    Some((Arc::clone(conn), node.quarantine_generation))
                 }
                 _ => None,
             }
         };
-        if let Some(conn) = existing {
+        if let Some((conn, quarantine_generation)) = existing {
             return Ok(ConnectionLease {
                 pool: self,
                 idx,
                 conn,
+                quarantine_generation,
             });
         }
 
@@ -1339,7 +1345,7 @@ impl LiteClientPool {
             match node.conn.as_ref() {
                 Some(conn) if !conn.is_closed() => {
                     node.in_flight = node.in_flight.saturating_add(1);
-                    Some(Arc::clone(conn))
+                    Some((Arc::clone(conn), node.quarantine_generation))
                 }
                 _ => {
                     node.conn = None;
@@ -1347,11 +1353,12 @@ impl LiteClientPool {
                 }
             }
         };
-        if let Some(conn) = existing {
+        if let Some((conn, quarantine_generation)) = existing {
             return Ok(ConnectionLease {
                 pool: self,
                 idx,
                 conn,
+                quarantine_generation,
             });
         }
 
@@ -1414,6 +1421,7 @@ impl LiteClientPool {
                 Ok(conn) => {
                     let conn = Arc::new(conn);
                     let mut installed = false;
+                    let mut quarantine_generation = 0;
                     if let Some(node) = state.nodes.get_mut(idx) {
                         if let Some(old) = node.conn.replace(Arc::clone(&conn)) {
                             if !Arc::ptr_eq(&old, &conn) {
@@ -1421,6 +1429,7 @@ impl LiteClientPool {
                             }
                         }
                         node.in_flight = node.in_flight.saturating_add(1);
+                        quarantine_generation = node.quarantine_generation;
                         installed = true;
                     }
                     if installed {
@@ -1439,7 +1448,7 @@ impl LiteClientPool {
                                 None => break,
                             }
                         }
-                        Ok(conn)
+                        Ok((conn, quarantine_generation))
                     } else {
                         Err(CoreError::invalid(format!(
                             "liteserver index {idx} out of range"
@@ -1455,10 +1464,11 @@ impl LiteClientPool {
             conn.close();
         }
         match result {
-            Ok(conn) => Ok(ConnectionLease {
+            Ok((conn, quarantine_generation)) => Ok(ConnectionLease {
                 pool: self,
                 idx,
                 conn,
+                quarantine_generation,
             }),
             Err(err) => Err(err),
         }
@@ -1470,25 +1480,48 @@ impl LiteClientPool {
         Ok(Arc::clone(&lease.conn))
     }
 
-    async fn query_node_raw(&self, idx: usize, request: &[u8]) -> CoreResult<(Vec<u8>, Duration)> {
-        let lease = self.ensure_connection_leased(idx).await?;
+    async fn query_node_raw(
+        &self,
+        idx: usize,
+        request: &[u8],
+    ) -> (CoreResult<(Vec<u8>, Duration)>, u64) {
+        let lease = match self.ensure_connection_leased(idx).await {
+            Ok(lease) => lease,
+            Err(err) => {
+                let generation = self
+                    .lock_state()
+                    .nodes
+                    .get(idx)
+                    .map(|n| n.quarantine_generation)
+                    .unwrap_or(0);
+                return (Err(err), generation);
+            }
+        };
+        let generation = lease.quarantine_generation;
         let started = Instant::now();
-        let raw = lease
+        let result = lease
             .conn
             .query_lite(
                 request,
                 Duration::from_millis(self.pool_config.query_timeout_ms),
             )
-            .await?;
-        Ok((raw, started.elapsed()))
+            .await;
+        (result.map(|raw| (raw, started.elapsed())), generation)
     }
 
-    fn record_success(&self, idx: usize, elapsed: Duration) {
+    fn record_success(&self, idx: usize, elapsed: Duration, generation: u64) {
         let mut state = self.lock_state();
         if let Some(node) = state.nodes.get_mut(idx) {
+            // NA-1: a completion from a query started before a quarantine was
+            // imposed (stale generation) must never clear the quarantine.
+            if node.quarantine_generation != generation {
+                return;
+            }
             node.weight = (node.weight + SUCCESS_WEIGHT_BONUS).clamp(0, MAX_WEIGHT);
             node.strikes = 0;
-            node.cooldown_until = None;
+            if !node.is_in_cooldown(Instant::now()) {
+                node.cooldown_until = None;
+            }
             let sample_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
             node.ewma_latency_us = Some(match node.ewma_latency_us {
                 None => sample_us,
@@ -1500,23 +1533,32 @@ impl LiteClientPool {
         }
     }
 
-    fn record_transient_failure(&self, idx: usize, close_conn: bool) {
+    fn record_transient_failure(&self, idx: usize, close_conn: bool, generation: u64) {
         let now = Instant::now();
         let conn_to_close = {
             let mut state = self.lock_state();
             let Some(node) = state.nodes.get_mut(idx) else {
                 return;
             };
-            node.weight = node
-                .weight
-                .saturating_sub(TRANSIENT_WEIGHT_PENALTY)
-                .clamp(0, MAX_WEIGHT);
-            node.strikes = node.strikes.saturating_add(1);
-            let exp = node.strikes.saturating_sub(1).min(20);
-            let cooldown_secs = BASE_COOLDOWN_SECS
-                .saturating_mul(1u64 << exp)
-                .min(MAX_COOLDOWN_SECS);
-            node.cooldown_until = Some(now + Duration::from_secs(cooldown_secs));
+            if node.quarantine_generation == generation {
+                node.weight = node
+                    .weight
+                    .saturating_sub(TRANSIENT_WEIGHT_PENALTY)
+                    .clamp(0, MAX_WEIGHT);
+                node.strikes = node.strikes.saturating_add(1);
+                let exp = node.strikes.saturating_sub(1).min(20);
+                let cooldown_secs = BASE_COOLDOWN_SECS
+                    .saturating_mul(1u64 << exp)
+                    .min(MAX_COOLDOWN_SECS);
+                let new_until = now + Duration::from_secs(cooldown_secs);
+                // Monotonic quarantine: never shorten an existing (e.g.
+                // Byzantine 900s) cooldown.
+                node.cooldown_until = Some(match node.cooldown_until {
+                    Some(existing) if existing > new_until => existing,
+                    _ => new_until,
+                });
+                node.quarantine_generation = node.quarantine_generation.wrapping_add(1);
+            }
             let conn_closed = node
                 .conn
                 .as_ref()
@@ -1542,7 +1584,12 @@ impl LiteClientPool {
                 .weight
                 .saturating_sub(BYZANTINE_WEIGHT_PENALTY)
                 .clamp(0, MAX_WEIGHT);
-            node.cooldown_until = Some(Instant::now() + Duration::from_secs(MAX_COOLDOWN_SECS));
+            let new_until = Instant::now() + Duration::from_secs(MAX_COOLDOWN_SECS);
+            node.cooldown_until = Some(match node.cooldown_until {
+                Some(existing) if existing > new_until => existing,
+                _ => new_until,
+            });
+            node.quarantine_generation = node.quarantine_generation.wrapping_add(1);
             (node.conn.take(), node.endpoint.ip, node.endpoint.port)
         };
         if let Some(conn) = conn_to_close {
@@ -1557,12 +1604,12 @@ impl LiteClientPool {
         );
     }
 
-    fn finish_transient_failure(&self, idx: usize, err: &CoreError) {
+    fn finish_transient_failure(&self, idx: usize, err: &CoreError, generation: u64) {
         let close_conn = matches!(
             err,
             CoreError::Io(_) | CoreError::Protocol(_) | CoreError::Timeout(_)
         );
-        self.record_transient_failure(idx, close_conn);
+        self.record_transient_failure(idx, close_conn, generation);
     }
 
     // ------------------------------------------------------------------
@@ -1580,10 +1627,10 @@ impl LiteClientPool {
             };
             tried.insert(idx);
             attempts += 1;
-            let (raw, elapsed) = match self.query_node_raw(idx, &encode_get_time()).await {
-                Ok(value) => value,
-                Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+            let (raw, elapsed, generation) = match self.query_node_raw(idx, &encode_get_time()).await {
+                (Ok((raw, elapsed)), generation) => (raw, elapsed, generation),
+                (Err(err), generation) => {
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                     continue;
                 }
@@ -1591,23 +1638,23 @@ impl LiteClientPool {
             match decode_lite_response(&raw, TL_LITESERVER_CURRENT_TIME, decode_current_time) {
                 Ok(LiteResponse::Ok(now_i32)) => match u32::try_from(now_i32) {
                     Ok(time) => {
-                        self.record_success(idx, elapsed);
+                        self.record_success(idx, elapsed, generation);
                         return Ok(time);
                     }
                     Err(_) => {
                         let err = CoreError::Protocol(format!(
                             "liteserver returned negative current time {now_i32}"
                         ));
-                        self.record_transient_failure(idx, true);
+                        self.record_transient_failure(idx, true, generation);
                         last_error = Some(err);
                     }
                 },
                 Ok(LiteResponse::ServerError(server_err)) => {
-                    self.record_transient_failure(idx, false);
+                    self.record_transient_failure(idx, false, generation);
                     last_error = Some(server_error_to_core(server_err));
                 }
                 Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                 }
             }
@@ -1655,11 +1702,11 @@ impl LiteClientPool {
                 async move { (idx, self.query_node_raw(idx, &request).await) }
             }))
             .await;
-            for (idx, result) in results {
+            for (idx, (result, generation)) in results {
                 let (raw, elapsed) = match result {
-                    Ok(value) => value,
+                    Ok((raw, elapsed)) => (raw, elapsed),
                     Err(err) => {
-                        self.finish_transient_failure(idx, &err);
+                        self.finish_transient_failure(idx, &err, generation);
                         last_error = Some(err);
                         continue;
                     }
@@ -1708,14 +1755,15 @@ impl LiteClientPool {
                             pubkey,
                             info,
                             elapsed,
+                            generation,
                         });
                     }
                     Ok(LiteResponse::ServerError(server_err)) => {
-                        self.record_transient_failure(idx, false);
+                        self.record_transient_failure(idx, false, generation);
                         last_error = Some(server_error_to_core(server_err));
                     }
                     Err(err) => {
-                        self.finish_transient_failure(idx, &err);
+                        self.finish_transient_failure(idx, &err, generation);
                         last_error = Some(err);
                     }
                 }
@@ -1745,7 +1793,7 @@ impl LiteClientPool {
                 };
                 let winner_info = winner_vote.info.clone();
                 let winner_seqno = winner_info.last.seqno;
-                let mut agreeing: Vec<(usize, Duration)> = Vec::new();
+                let mut agreeing: Vec<(usize, Duration, u64)> = Vec::new();
                 let mut equivocating: Vec<usize> = Vec::new();
                 {
                     let state = self.lock_state();
@@ -1759,7 +1807,7 @@ impl LiteClientPool {
                         };
                         if vote.info.last.seqno == winner_seqno {
                             if vote.info == winner_info {
-                                agreeing.push((idx, vote.elapsed));
+                                agreeing.push((idx, vote.elapsed, vote.generation));
                             } else {
                                 equivocating.push(idx);
                             }
@@ -1772,8 +1820,8 @@ impl LiteClientPool {
                         "masterchain info equivocation at same seqno",
                     );
                 }
-                for (idx, elapsed) in agreeing {
-                    self.record_success(idx, elapsed);
+                for (idx, elapsed, generation) in agreeing {
+                    self.record_success(idx, elapsed, generation);
                 }
                 let now = Instant::now();
                 {
@@ -1839,10 +1887,10 @@ impl LiteClientPool {
             };
             tried.insert(idx);
             attempts += 1;
-            let (raw, elapsed) = match self.query_node_raw(idx, &request).await {
-                Ok(value) => value,
-                Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+            let (raw, elapsed, generation) = match self.query_node_raw(idx, &request).await {
+                (Ok((raw, elapsed)), generation) => (raw, elapsed, generation),
+                (Err(err), generation) => {
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                     continue;
                 }
@@ -1851,7 +1899,7 @@ impl LiteClientPool {
                 Ok(LiteResponse::Ok(raw_state)) => {
                     match verify_and_extract_account_state(block, &raw_state, account) {
                         Ok(verified) => {
-                            self.record_success(idx, elapsed);
+                            self.record_success(idx, elapsed, generation);
                             return Ok(verified);
                         }
                         Err(err) => {
@@ -1881,11 +1929,11 @@ impl LiteClientPool {
                         last_error = Some(server_error_to_core(server_err));
                         continue;
                     }
-                    self.record_transient_failure(idx, false);
+                    self.record_transient_failure(idx, false, generation);
                     last_error = Some(server_error_to_core(server_err));
                 }
                 Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                 }
             }
@@ -1939,10 +1987,10 @@ impl LiteClientPool {
                 let state = self.lock_state();
                 state.nodes.get(idx).map(|n| n.endpoint.pubkey)
             };
-            let (raw, elapsed) = match self.query_node_raw(idx, &request).await {
-                Ok(value) => value,
-                Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+            let (raw, elapsed, generation) = match self.query_node_raw(idx, &request).await {
+                (Ok((raw, elapsed)), generation) => (raw, elapsed, generation),
+                (Err(err), generation) => {
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                     continue;
                 }
@@ -1993,7 +2041,7 @@ impl LiteClientPool {
                                 last_error = Some(err);
                                 continue;
                             }
-                            self.record_success(idx, elapsed);
+                            self.record_success(idx, elapsed, generation);
                             return Ok(LiteTxResult::Transactions(txs));
                         }
                         Err(err) => {
@@ -2014,12 +2062,12 @@ impl LiteClientPool {
                             return Ok(LiteTxResult::HistoryPruned);
                         }
                     } else {
-                        self.record_transient_failure(idx, false);
+                        self.record_transient_failure(idx, false, generation);
                         last_error = Some(server_error_to_core(server_err));
                     }
                 }
                 Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                 }
             }
@@ -2066,10 +2114,10 @@ impl LiteClientPool {
             };
             tried.insert(idx);
             attempts += 1;
-            let (raw, elapsed) = match self.query_node_raw(idx, &request).await {
-                Ok(value) => value,
-                Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+            let (raw, elapsed, generation) = match self.query_node_raw(idx, &request).await {
+                (Ok((raw, elapsed)), generation) => (raw, elapsed, generation),
+                (Err(err), generation) => {
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                     continue;
                 }
@@ -2077,10 +2125,10 @@ impl LiteClientPool {
             match decode_lite_response(&raw, TL_LITESERVER_SEND_MSG_STATUS, decode_send_msg_status) {
                 Ok(LiteResponse::Ok(status)) => {
                     if status == 1 {
-                        self.record_success(idx, elapsed);
+                        self.record_success(idx, elapsed, generation);
                         return Ok(status);
                     }
-                    self.record_transient_failure(idx, false);
+                    self.record_transient_failure(idx, false, generation);
                     last_error = Some(CoreError::Protocol(format!(
                         "liteserver sendMessage returned status {status}"
                     )));
@@ -2092,14 +2140,14 @@ impl LiteClientPool {
                     if is_block_unavailable_error(&server_err)
                         || is_transient_send_error(&server_err)
                     {
-                        self.record_transient_failure(idx, false);
+                        self.record_transient_failure(idx, false, generation);
                         last_error = Some(server_error_to_core(server_err));
                         continue;
                     }
                     return Err(server_error_to_core(server_err));
                 }
                 Err(err) => {
-                    self.finish_transient_failure(idx, &err);
+                    self.finish_transient_failure(idx, &err, generation);
                     last_error = Some(err);
                 }
             }
@@ -2175,11 +2223,11 @@ impl LiteClientPool {
                 async move { (idx, self.query_node_raw(idx, &request).await) }
             }))
             .await;
-            for (idx, result) in results {
+            for (idx, (result, generation)) in results {
                 let (raw, elapsed) = match result {
-                    Ok(value) => value,
+                    Ok((raw, elapsed)) => (raw, elapsed),
                     Err(err) => {
-                        self.finish_transient_failure(idx, &err);
+                        self.finish_transient_failure(idx, &err, generation);
                         last_error = Some(err);
                         continue;
                     }
@@ -2277,6 +2325,7 @@ impl LiteClientPool {
                                 gas_used: None,
                             },
                             elapsed,
+                            generation,
                         });
                     }
                     Ok(LiteResponse::ServerError(server_err)) => {
@@ -2294,11 +2343,11 @@ impl LiteClientPool {
                             last_error = Some(server_error_to_core(server_err));
                             continue;
                         }
-                        self.record_transient_failure(idx, false);
+                        self.record_transient_failure(idx, false, generation);
                         last_error = Some(server_error_to_core(server_err));
                     }
                     Err(err) => {
-                        self.finish_transient_failure(idx, &err);
+                        self.finish_transient_failure(idx, &err, generation);
                         last_error = Some(err);
                     }
                 }
@@ -2321,17 +2370,17 @@ impl LiteClientPool {
                 .find(|(_, members)| members.len() >= required_quorum)
             {
                 let winner = winner.clone();
-                let mut agreeing: Vec<(usize, Duration)> = Vec::new();
+                let mut agreeing: Vec<(usize, Duration, u64)> = Vec::new();
                 let mut conflicting: Vec<usize> = Vec::new();
                 for vote in votes.values() {
                     if vote.result == winner {
-                        agreeing.push((vote.idx, vote.elapsed));
+                        agreeing.push((vote.idx, vote.elapsed, vote.generation));
                     } else {
                         conflicting.push(vote.idx);
                     }
                 }
-                for (idx, elapsed) in agreeing {
-                    self.record_success(idx, elapsed);
+                for (idx, elapsed, generation) in agreeing {
+                    self.record_success(idx, elapsed, generation);
                 }
                 for idx in conflicting {
                     self.record_byzantine_failure(
@@ -6257,6 +6306,58 @@ mod tests {
         pool.close_all();
         err_task.abort();
         good2_task.abort();
+    }
+
+
+    #[test]
+    fn na1_byzantine_quarantine_is_monotonic_and_ignores_stale_in_flight_completions() {
+        let endpoint = LiteServerEndpoint {
+            ip: Ipv4Addr::LOCALHOST,
+            port: 19949,
+            pubkey: valid_pubkey_bytes(),
+        };
+        let cfg = GlobalConfig::from_endpoints(vec![endpoint]);
+        let mut pcfg = LiteClientPoolConfig::default();
+        pcfg.mc_info_quorum = 1;
+        let pool = LiteClientPool::new(cfg, pcfg).unwrap();
+        let pre_ban_generation = pool.lock_state().nodes[0].quarantine_generation;
+        pool.record_byzantine_failure(0, "unit-test byzantine behavior");
+        let (banned_until, post_ban_generation) = {
+            let state = pool.lock_state();
+            (
+                state.nodes[0].cooldown_until.expect("byzantine cooldown"),
+                state.nodes[0].quarantine_generation,
+            )
+        };
+        assert!(post_ban_generation > pre_ban_generation);
+        assert!(
+            banned_until >= Instant::now() + Duration::from_secs(800),
+            "Byzantine quarantine must be ~900s"
+        );
+
+        // Pre-ban in-flight query completion calling record_success cannot clear.
+        pool.record_success(0, Duration::from_millis(1), pre_ban_generation);
+        let after_success = pool.lock_state().nodes[0].cooldown_until.unwrap();
+        assert!(after_success >= banned_until);
+
+        // Pre-ban in-flight transient failure cannot shorten the quarantine.
+        pool.record_transient_failure(0, false, pre_ban_generation);
+        let after_stale_failure = pool.lock_state().nodes[0].cooldown_until.unwrap();
+        assert!(after_stale_failure >= banned_until);
+
+        // Even a current-generation transient failure uses max(existing, new)
+        // and cannot shorten the 900s Byzantine ban to a short transient one.
+        pool.record_transient_failure(0, false, post_ban_generation);
+        let after_current_failure = pool.lock_state().nodes[0].cooldown_until.unwrap();
+        assert!(after_current_failure >= banned_until);
+
+        // A success arriving while an active quarantine exists cannot clear it.
+        let current_generation = pool.lock_state().nodes[0].quarantine_generation;
+        pool.record_success(0, Duration::from_millis(1), current_generation);
+        let after_current_success = pool.lock_state().nodes[0].cooldown_until.unwrap();
+        assert!(after_current_success >= banned_until);
+        assert!(pool.lock_state().nodes[0].is_in_cooldown(Instant::now()));
+        pool.close_all();
     }
 
 }
