@@ -248,6 +248,10 @@ export class IndexerApiError extends Error {
 export interface HealthResponse {
   status: string;
   ready?: boolean;
+  degraded?: boolean;
+  degradedReasons?: string[];
+  oracleFresh?: boolean;
+  oracleAgeSec?: number;
   ticksCompleted?: number;
   uptimeSec: number;
   pqTlsRecommended: string;
@@ -258,6 +262,7 @@ export interface HealthResponse {
   kytEnabled?: boolean;
   kytProvider?: string;
   kytDenylistEntries?: number;
+  kytReady?: boolean;
 }
 
 export interface SecurityGuardsTelemetry {
@@ -941,6 +946,32 @@ function optionalStringField(
   return value;
 }
 
+function optionalDegradedReasonsField(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxItems = 16,
+  maxLen = 64
+): string[] | undefined {
+  const value = obj[key];
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) schemaFail(label, `${key} must be an array when present`);
+  if (value.length > maxItems) {
+    schemaFail(label, `${key} must contain at most ${maxItems} items`);
+  }
+  const reasons: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length < 1 || item.length > maxLen) {
+      schemaFail(
+        label,
+        `${key} entries must be non-empty strings with length <= ${maxLen}`
+      );
+    }
+    reasons.push(item);
+  }
+  return reasons;
+}
+
 function optionalUintStringField(
   obj: Record<string, unknown>,
   key: string,
@@ -1089,7 +1120,16 @@ export function parseHealthResponse(raw: unknown): HealthResponse {
   const status = requireStringField(raw, 'status', label, 1, 32);
   const epochId = requireStringField(raw, 'epochId', label, 1, 32);
   const ready = optionalBooleanField(raw, 'ready', label);
-  const degraded = status !== 'ok' || ready === false || epochId === '0';
+  const degradedFlag = optionalBooleanField(raw, 'degraded', label);
+  const oracleFresh = optionalBooleanField(raw, 'oracleFresh', label);
+  const kytReady = optionalBooleanField(raw, 'kytReady', label);
+  const degraded =
+    status !== 'ok' ||
+    ready === false ||
+    epochId === '0' ||
+    degradedFlag === true ||
+    oracleFresh === false ||
+    kytReady === false;
   const parsed: HealthResponse = {
     status,
     uptimeSec: requireNumberField(raw, 'uptimeSec', label, { min: 0, integer: true }),
@@ -1100,6 +1140,16 @@ export function parseHealthResponse(raw: unknown): HealthResponse {
     epochRootHex: parseEpochRootHexField(raw, 'epochRootHex', label, degraded),
   };
   if (ready !== undefined) parsed.ready = ready;
+  if (degradedFlag !== undefined) parsed.degraded = degradedFlag;
+  const degradedReasons = optionalDegradedReasonsField(raw, 'degradedReasons', label);
+  if (degradedReasons !== undefined) parsed.degradedReasons = degradedReasons;
+  if (oracleFresh !== undefined) parsed.oracleFresh = oracleFresh;
+  const oracleAgeSec = optionalFiniteField(raw, 'oracleAgeSec', label, {
+    min: 0,
+    max: 1_000_000_000,
+    integer: true,
+  });
+  if (oracleAgeSec !== undefined) parsed.oracleAgeSec = oracleAgeSec;
   const ticksCompleted = optionalFiniteField(raw, 'ticksCompleted', label, {
     min: 0,
     integer: true,
@@ -1115,7 +1165,43 @@ export function parseHealthResponse(raw: unknown): HealthResponse {
     integer: true,
   });
   if (kytDenylistEntries !== undefined) parsed.kytDenylistEntries = kytDenylistEntries;
+  if (kytReady !== undefined) parsed.kytReady = kytReady;
   return parsed;
+}
+
+export function resolveHealthState(
+  mode: string,
+  health: HealthResponse
+): 'demo' | 'ok' | 'degraded' | 'error' {
+  if (mode === 'demo') return 'demo';
+  if (health.status !== 'ok' && health.status !== 'degraded') return 'error';
+  if (
+    health.status === 'degraded' ||
+    health.ready === false ||
+    health.degraded === true ||
+    health.oracleFresh === false ||
+    health.kytReady === false
+  ) {
+    return 'degraded';
+  }
+  return 'ok';
+}
+
+export function formatHealthErrorSummary(health: HealthResponse): string | null {
+  if (resolveHealthState('live', health) === 'ok') return null;
+  const reasons = health.degradedReasons?.filter((reason) => reason.length > 0).join(', ');
+  if (reasons) return `Indexer degraded: ${reasons}`;
+  if (health.status !== 'ok' && health.status !== 'degraded') {
+    return `Indexer status: ${health.status}${health.ready === false ? ' (syncing)' : ''}`;
+  }
+  if (health.ready === false) {
+    return `Indexer status: ${health.status} (syncing)`;
+  }
+  if (health.status === 'degraded') return `Indexer status: ${health.status}`;
+  if (health.degraded === true) return 'Indexer degraded';
+  if (health.oracleFresh === false) return 'Indexer degraded: oracle stale';
+  if (health.kytReady === false) return 'Indexer degraded: KYT not ready';
+  return `Indexer status: ${health.status}`;
 }
 
 export function parseMarketTelemetry(raw: unknown, context = 'market telemetry'): MarketTelemetry {

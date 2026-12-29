@@ -74,6 +74,7 @@ import {
   computeMarketMetrics,
   createIndexerClient,
   DEMO_ADDRESS,
+  formatHealthErrorSummary,
   getConfiguredApiBaseUrl,
   HealthResponse,
   IndexerApiError,
@@ -88,6 +89,7 @@ import {
   RegistryMarket,
   resolveDefaultApiBaseUrl,
   resolveDefaultNetworkMode,
+  resolveHealthState,
   resolveMainnetApiBaseUrl,
   resolveMarketColDecimals,
   resolveMarketLoanDecimals,
@@ -1614,18 +1616,8 @@ async function reloadData(): Promise<void> {
     state.migrationStep1Sent = false;
     state.migrationStep2Sent = false;
     state.migrationError = null;
-    state.healthState =
-      client.mode === 'demo'
-        ? 'demo'
-        : health.status === 'ok'
-          ? 'ok'
-          : health.status === 'degraded'
-            ? 'degraded'
-            : 'error';
-    state.healthError =
-      health.status === 'ok'
-        ? null
-        : `Indexer status: ${health.status}${health.ready === false ? ' (syncing)' : ''}`;
+    state.healthState = resolveHealthState(client.mode, health);
+    state.healthError = formatHealthErrorSummary(health);
     if (!markets.markets.some((m) => m.marketId === state.selectedMarketId)) {
       state.selectedMarketId = markets.markets[0]?.marketId ?? 0;
     }
@@ -1709,18 +1701,8 @@ async function refreshData(): Promise<void> {
     state.marketsResp = markets;
     state.loading = false;
     state.dataError = null;
-    state.healthState =
-      client.mode === 'demo'
-        ? 'demo'
-        : health.status === 'ok'
-          ? 'ok'
-          : health.status === 'degraded'
-            ? 'degraded'
-            : 'error';
-    state.healthError =
-      health.status === 'ok'
-        ? null
-        : `Indexer status: ${health.status}${health.ready === false ? ' (syncing)' : ''}`;
+    state.healthState = resolveHealthState(client.mode, health);
+    state.healthError = formatHealthErrorSummary(health);
     if (!markets.markets.some((m) => m.marketId === state.selectedMarketId)) {
       state.selectedMarketId = markets.markets[0]?.marketId ?? 0;
     }
@@ -3368,7 +3350,15 @@ function resolveLiveTokenPriceUsd(symbol: string): number | null {
 }
 
 function currentMetrics(market: MarketTelemetry): MarketMetrics {
-  const base = computeMarketMetrics(market);
+  const freshnessMode =
+    state.mode === 'demo'
+      ? 'demo'
+      : market.networkId === -3
+        ? 'testnet'
+        : state.mode === 'testnet'
+          ? 'testnet'
+          : 'mainnet';
+  const base = computeMarketMetrics(market, freshnessMode);
   const liveColPriceUsd = resolveLiveTokenPriceUsd(market.colSymbol);
   const liveLoanPriceUsd = resolveLiveTokenPriceUsd(market.loanSymbol);
   if (liveColPriceUsd === null && liveLoanPriceUsd === null) return base;
@@ -6337,8 +6327,15 @@ function oracleLines(): string[] {
     lines.push(
       `> epoch #${state.health.epochId} · root 0x${state.health.epochRootHex.slice(0, 16)}… · ${state.health.pqTlsRecommended}`
     );
+    const degradedReasons = state.health.degradedReasons?.filter((reason) => reason.length > 0);
+    const degradedSuffix =
+      degradedReasons && degradedReasons.length > 0
+        ? ` · degraded: ${degradedReasons.join(', ')}`
+        : state.health.degraded === true
+          ? ' · degraded'
+          : '';
     lines.push(
-      `> indexer status ${state.health.status}${state.health.ready === false ? ' (syncing)' : ''} · uptime ${state.health.uptimeSec}s · ${state.health.marketsCount} markets`
+      `> indexer status ${state.health.status}${state.health.ready === false ? ' (syncing)' : ''}${degradedSuffix} · uptime ${state.health.uptimeSec}s · ${state.health.marketsCount} markets`
     );
   }
   for (const market of sortedMarkets()) {
@@ -8004,9 +8001,7 @@ function openTerminalModal(
   if (opts.action && TX_ACTIONS.includes(opts.action)) {
     state.action = opts.action;
     state.guardInput = '0';
-    if (opts.action !== 'supply' && opts.action !== 'borrow') {
-      state.terminalMoreOpen = true;
-    }
+    state.terminalMoreOpen = false;
   }
   if (opts.amount !== undefined) {
     const clean = sanitizeAmountInput(opts.amount);
@@ -8302,7 +8297,7 @@ function buildTerminalBuilderCard(): HTMLElement {
     actionBtn.addEventListener('click', () => {
       if (state.action === action) return;
       state.action = action;
-      if (action !== 'supply' && action !== 'borrow') state.terminalMoreOpen = true;
+      state.terminalMoreOpen = false;
       state.guardInput = '0';
       state.built = null;
       state.buildError = null;
@@ -8314,10 +8309,18 @@ function buildTerminalBuilderCard(): HTMLElement {
   const tabsRow = el('div', 'modal-tabs-row');
   const primaryTabs = el('div', 'modal-tabs');
   addActionBtn(primaryTabs, 'supply');
+  addActionBtn(primaryTabs, 'deposit_col');
   addActionBtn(primaryTabs, 'borrow');
+  const isPrimaryAction =
+    state.action === 'supply' ||
+    state.action === 'borrow' ||
+    state.action === 'deposit_col';
+  const showSecondaryActionLabel = !isPrimaryAction && !state.terminalMoreOpen;
   const moreToggle = button(
-    `${t('modal_more_actions')} ${state.terminalMoreOpen ? '▴' : '▾'}`,
-    `action-more-toggle btn ghost sm${state.terminalMoreOpen ? ' active' : ''}`,
+    showSecondaryActionLabel
+      ? actionDisplayLabel(state.action)
+      : `${t('modal_more_actions')} ${state.terminalMoreOpen ? '▴' : '▾'}`,
+    `action-more-toggle btn ghost sm${state.terminalMoreOpen || showSecondaryActionLabel ? ' active' : ''}`,
     'btn-terminal-more-actions'
   );
   moreToggle.setAttribute('aria-expanded', state.terminalMoreOpen ? 'true' : 'false');
@@ -8330,7 +8333,7 @@ function buildTerminalBuilderCard(): HTMLElement {
   if (state.terminalMoreOpen) {
     const secondaryGrid = el('div', 'action-grid secondary-actions');
     for (const action of TX_ACTIONS) {
-      if (action === 'supply' || action === 'borrow') continue;
+      if (action === 'supply' || action === 'deposit_col' || action === 'borrow') continue;
       addActionBtn(secondaryGrid, action);
     }
     controlsSection.append(secondaryGrid);

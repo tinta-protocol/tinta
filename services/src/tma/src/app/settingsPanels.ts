@@ -11,9 +11,11 @@
 import {
   AegisIndexerClient,
   IndexerApiError,
+  formatHealthErrorSummary,
   getConfiguredApiBaseUrl,
   loadRegistryStatus,
   resolveDefaultNetworkMode,
+  resolveHealthState,
   resolveMarketColDecimals,
   resolveMarketLoanDecimals,
   resolveTestnetApiBaseUrl,
@@ -3371,10 +3373,20 @@ function oracleFeedLines(ctx: SettingsPanelsContext): string[] {
         `> epoch #${state.health.epochId} · root 0x${state.health.epochRootHex.slice(0, 16)}… · ${state.health.pqTlsRecommended}`
       )
     );
+    const degradedReasons = state.health.degradedReasons?.filter((reason) => reason.length > 0);
+    const degradedSuffix =
+      degradedReasons && degradedReasons.length > 0
+        ? ctx.tr(
+            ` · деградация: ${degradedReasons.join(', ')}`,
+            ` · degraded: ${degradedReasons.join(', ')}`
+          )
+        : state.health.degraded === true
+          ? ctx.tr(' · деградация', ' · degraded')
+          : '';
     lines.push(
       ctx.tr(
-        `> статус индексера ${state.health.status}${state.health.ready === false ? ' (синхронизация)' : ''} · аптайм ${state.health.uptimeSec}с · рынков ${state.health.marketsCount}`,
-        `> indexer status ${state.health.status}${state.health.ready === false ? ' (syncing)' : ''} · uptime ${state.health.uptimeSec}s · ${state.health.marketsCount} markets`
+        `> статус индексера ${state.health.status}${state.health.ready === false ? ' (синхронизация)' : ''}${degradedSuffix} · аптайм ${state.health.uptimeSec}с · рынков ${state.health.marketsCount}`,
+        `> indexer status ${state.health.status}${state.health.ready === false ? ' (syncing)' : ''}${degradedSuffix} · uptime ${state.health.uptimeSec}s · ${state.health.marketsCount} markets`
       )
     );
   }
@@ -4038,18 +4050,8 @@ export async function actionReloadData(ctx: SettingsPanelsContext): Promise<void
     state.migrationStep1 = null;
     state.migrationStep2 = null;
     state.migrationError = null;
-    state.healthState =
-      client.mode === 'demo'
-        ? 'demo'
-        : health.status === 'ok'
-          ? 'ok'
-          : health.status === 'degraded'
-            ? 'degraded'
-            : 'error';
-    state.healthError =
-      health.status === 'ok'
-        ? null
-        : `Indexer status: ${health.status}${health.ready === false ? ' (syncing)' : ''}`;
+    state.healthState = resolveHealthState(client.mode, health);
+    state.healthError = formatHealthErrorSummary(health);
     if (
       state.busy === null &&
       !markets.markets.some((m) => m.marketId === state.selectedMarketId)
@@ -4120,18 +4122,8 @@ export async function actionRefreshData(ctx: SettingsPanelsContext): Promise<voi
     state.marketsResp = markets;
     state.loading = false;
     state.dataError = null;
-    state.healthState =
-      client.mode === 'demo'
-        ? 'demo'
-        : health.status === 'ok'
-          ? 'ok'
-          : health.status === 'degraded'
-            ? 'degraded'
-            : 'error';
-    state.healthError =
-      health.status === 'ok'
-        ? null
-        : `Indexer status: ${health.status}${health.ready === false ? ' (syncing)' : ''}`;
+    state.healthState = resolveHealthState(client.mode, health);
+    state.healthError = formatHealthErrorSummary(health);
     if (
       state.busy === null &&
       !markets.markets.some((m) => m.marketId === state.selectedMarketId)

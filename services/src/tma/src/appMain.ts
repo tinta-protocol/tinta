@@ -326,7 +326,7 @@ function applyHashQueryParams(hash: string): void {
   if (actionRaw && TX_ACTIONS.includes(actionRaw as TxAction)) {
     state.action = actionRaw as TxAction;
     state.guardInput = '0';
-    if (state.action !== 'supply' && state.action !== 'borrow') state.terminalMoreOpen = true;
+    state.terminalMoreOpen = false;
     state.built = null;
     state.buildError = null;
     state.signError = null;
@@ -3757,7 +3757,7 @@ function openTradeForMarket(
     state.guardInput = '0';
     state.inlinePqPrompt = false;
     state.pendingPqActionResume = false;
-    if (opts.action !== 'supply' && opts.action !== 'borrow') state.terminalMoreOpen = true;
+    state.terminalMoreOpen = false;
   }
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
@@ -3799,12 +3799,12 @@ function handleActionSelect(action: TxAction): void {
   if (state.busy !== null) return;
   if (state.action === action) return;
   const market = currentMarket();
-  if (market && action !== 'supply' && action !== 'borrow') {
+  if (market && action !== 'supply' && action !== 'borrow' && action !== 'deposit_col') {
     const allowed = getVisibleSecondaryActions(tradeCtx(), market);
     if (!allowed.includes(action)) return;
   }
   state.action = action;
-  if (action !== 'supply' && action !== 'borrow') state.terminalMoreOpen = true;
+  state.terminalMoreOpen = false;
   state.inlinePqPrompt = false;
   state.pendingPqActionResume = false;
   state.guardInput = '0';

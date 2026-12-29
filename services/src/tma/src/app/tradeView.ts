@@ -1424,6 +1424,16 @@ export interface GuardMarketPricesResult {
   error: string | null;
 }
 
+function resolveFreshnessModeForMarket(
+  mode: string | undefined,
+  market: Pick<MarketTelemetry, 'networkId'>
+): 'demo' | 'testnet' | 'mainnet' {
+  if (mode === 'demo') return 'demo';
+  if (market.networkId === -3) return 'testnet';
+  if (mode === 'testnet') return 'testnet';
+  return 'mainnet';
+}
+
 /**
  * Fail-closed price resolution for borrow / debt-bearing withdraw HF guards:
  *   1. fresh client live snapshot (TTL-bounded);
@@ -1459,7 +1469,7 @@ export function resolveGuardMarketPricesUsd(
   if (metrics) {
     const freshness = resolveOracleFreshness(
       metrics.oracleAgeSec,
-      ctx.state.mode === 'testnet' ? 'testnet' : 'mainnet'
+      resolveFreshnessModeForMarket(ctx.state.mode, market)
     );
     const hasExplicitOraclePrice =
       market.oraclePriceUsd !== undefined || market.pairPrice !== undefined;
@@ -1573,7 +1583,6 @@ export function normalizeActionForCurrentMarket(ctx: TradeViewContext): void {
     const { refundCUnits, refundLUnits } = refundAmountsForMarket(ctx, market);
     state.claimIsCol = refundCUnits > 0n || !(refundLUnits > 0n);
   }
-  state.terminalMoreOpen = true;
 }
 
 interface PositionHumanAmounts {
@@ -5977,9 +5986,16 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
   addActionBtn(primaryTabs, 'deposit_col', ctx.tr('Залог', 'Collateral'));
   addActionBtn(primaryTabs, 'borrow', ctx.tr('Занять', 'Borrow'));
   controlsSection.append(primaryTabs);
+  const isPrimaryAction =
+    ctx.state.action === 'supply' ||
+    ctx.state.action === 'borrow' ||
+    ctx.state.action === 'deposit_col';
+  const showSecondaryActionLabel = !isPrimaryAction && !ctx.state.terminalMoreOpen;
   const moreToggle = button(
-    ctx.t('modal_more_actions'),
-    `action-more-toggle btn ghost sm${ctx.state.terminalMoreOpen ? ' active' : ''}`,
+    showSecondaryActionLabel
+      ? ctx.actionDisplayLabel(ctx.state.action)
+      : ctx.t('modal_more_actions'),
+    `action-more-toggle btn ghost sm${ctx.state.terminalMoreOpen || showSecondaryActionLabel ? ' active' : ''}`,
     'btn-terminal-more-actions'
   );
   moreToggle.setAttribute('aria-expanded', ctx.state.terminalMoreOpen ? 'true' : 'false');
@@ -7453,10 +7469,11 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
     addDepth(ctx.tr('Капы за 1 транзакцию', 'Per-tx caps'), capParts.join(' · '));
   }
   const mode = ctx.state.mode;
-  const freshnessMode = mode === 'testnet' ? 'testnet' : 'mainnet';
-  const freshness = resolveOracleFreshness(metrics.oracleAgeSec, { mode: freshnessMode });
+  const freshnessMode = resolveFreshnessModeForMarket(mode, market);
+  const isTestnetFreshness = freshnessMode === 'testnet';
+  const freshness = resolveOracleFreshness(metrics.oracleAgeSec, freshnessMode);
   const freshLabel =
-    mode === 'testnet'
+    isTestnetFreshness
       ? freshness === 'stale'
         ? ctx.tr('ПРОСРОЧЕНО', 'STALE')
         : ctx.tr('СИНХРОНИЗИРОВАНО', 'SYNCED')
@@ -7467,7 +7484,7 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
           : ctx.tr('ПРОСРОЧЕНЫ', 'STALE');
   const ageRaw = metrics.oracleAgeSec;
   let ageText: string;
-  if (mode === 'testnet') {
+  if (isTestnetFreshness) {
     if (!Number.isFinite(ageRaw) || ageRaw < 0) ageText = '—';
     else if (ageRaw < 60) ageText = `${Math.floor(ageRaw)}${ctx.tr('с', 's')} ago`;
     else if (ageRaw < 3_600) ageText = `${Math.max(1, Math.floor(ageRaw / 60))}m ago`;
@@ -7484,7 +7501,7 @@ function buildLiquidityTabContent(ctx: TradeViewContext, market: MarketTelemetry
   // render synthetic DEFAULT_ORACLE_PRICES values as an epoch price.
   let oracleEpochPriceText = '—';
   if (ctx.state.mode === 'demo') {
-    const epochPrice = computeMarketMetrics(market).oraclePairPrice;
+    const epochPrice = computeMarketMetrics(market, freshnessMode).oraclePairPrice;
     if (Number.isFinite(epochPrice) && epochPrice > 0) {
       oracleEpochPriceText = formatMarketPairPrice(market, epochPrice);
     }
@@ -9846,7 +9863,8 @@ export function createMarketDataHelpers(state: MarketDataState): MarketDataHelpe
     return resolveLiveSnapshotTokenEntry(snapshot, symbol);
   };
   const currentMetrics = (market: MarketTelemetry): MarketMetrics => {
-    const base = computeMarketMetrics(market, { mode: state.mode });
+    const freshnessMode = resolveFreshnessModeForMarket(state.mode, market);
+    const base = computeMarketMetrics(market, freshnessMode);
     const liveColPriceUsd = liveTokenEntry(market.colSymbol)?.priceUsd ?? null;
     const liveLoanPriceUsd = liveTokenEntry(market.loanSymbol)?.priceUsd ?? null;
     if (liveColPriceUsd === null && liveLoanPriceUsd === null) return base;

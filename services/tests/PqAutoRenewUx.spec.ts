@@ -22,9 +22,17 @@ import {
   createKeystoreAutoLock,
   KEYSTORE_IDLE_LOCK_MS,
 } from '../src/tma/src/app/keystoreAutoLock';
-import { DEMO_MARKETS } from '../src/tma/src/apiClient';
+import {
+  DEMO_HEALTH,
+  DEMO_MARKETS,
+  formatHealthErrorSummary,
+  parseHealthResponse,
+  parseMarketTelemetry,
+  resolveHealthState,
+} from '../src/tma/src/apiClient';
 import {
   buildTerminalBuilderCard,
+  normalizeActionForCurrentMarket,
   type TradeViewContext,
 } from '../src/tma/src/app/tradeView';
 
@@ -1385,6 +1393,133 @@ describe('Trade action card single-primary-blocker UX', () => {
       expect(borrowStatus!.hidden).toBe(true);
       expect(borrowStatus!.textContent).toBe('');
     });
+  });
+});
+
+describe('Health degraded/oracleFresh parity', () => {
+  it('parseHealthResponse + resolveHealthState + formatHealthErrorSummary honor degraded flags', () => {
+    const health = parseHealthResponse({
+      ...DEMO_HEALTH,
+      status: 'ok',
+      ready: true,
+      degraded: true,
+      degradedReasons: ['oracle_stale'],
+      oracleFresh: false,
+      oracleAgeSec: 171805,
+      kytReady: true,
+    });
+    expect(health.degraded).toBe(true);
+    expect(health.degradedReasons).toEqual(['oracle_stale']);
+    expect(health.oracleFresh).toBe(false);
+    expect(health.oracleAgeSec).toBe(171805);
+    expect(health.kytReady).toBe(true);
+    expect(resolveHealthState('live', health)).toBe('degraded');
+    const summary = formatHealthErrorSummary(health);
+    expect(summary).not.toBeNull();
+    expect(summary).toContain('oracle_stale');
+    expect(summary).toContain('Indexer degraded');
+
+    const healthy = parseHealthResponse({
+      ...DEMO_HEALTH,
+      ready: true,
+      degraded: false,
+      degradedReasons: [],
+      oracleFresh: true,
+      oracleAgeSec: 12,
+      kytReady: true,
+    });
+    expect(resolveHealthState('live', healthy)).toBe('ok');
+    expect(formatHealthErrorSummary(healthy)).toBeNull();
+    expect(resolveHealthState('demo', health)).toBe('demo');
+    expect(resolveHealthState('live', { ...health, status: 'booting' })).toBe('error');
+  });
+
+  it('parseHealthResponse validates bounded degradedReasons and oracleAgeSec', () => {
+    expect(() =>
+      parseHealthResponse({ ...DEMO_HEALTH, degradedReasons: 'oracle_stale' })
+    ).toThrow();
+    expect(() =>
+      parseHealthResponse({ ...DEMO_HEALTH, degradedReasons: Array(17).fill('x') })
+    ).toThrow();
+    expect(() => parseHealthResponse({ ...DEMO_HEALTH, degradedReasons: [''] })).toThrow();
+    expect(() => parseHealthResponse({ ...DEMO_HEALTH, oracleAgeSec: -1 })).toThrow();
+    expect(() =>
+      parseHealthResponse({ ...DEMO_HEALTH, oracleAgeSec: 1_000_000_001 })
+    ).toThrow();
+  });
+});
+
+describe('MarketTelemetry optional fields', () => {
+  it('parseMarketTelemetry preserves optional oracle, rate, cap, network and decimals fields', () => {
+    const parsed = parseMarketTelemetry({
+      ...DEMO_MARKETS[0],
+      oraclePriceUsd: 5.25,
+      pairPrice: 5.25,
+      supplyAprPct: 3.5,
+      borrowAprPct: 5.4,
+      guardedTvlCapUsd: 3_000_000,
+      networkId: -3,
+      colDecimals: 9,
+      loanDecimals: 6,
+    });
+    expect(parsed.oraclePriceUsd).toBe(5.25);
+    expect(parsed.pairPrice).toBe(5.25);
+    expect(parsed.supplyAprPct).toBe(3.5);
+    expect(parsed.borrowAprPct).toBe(5.4);
+    expect(parsed.guardedTvlCapUsd).toBe(3_000_000);
+    expect(parsed.networkId).toBe(-3);
+    expect(parsed.colDecimals).toBe(9);
+    expect(parsed.loanDecimals).toBe(6);
+  });
+});
+
+describe('More actions stays collapsed for secondary actions', () => {
+  it('normalizeActionForCurrentMarket never reopens the More actions menu', () => {
+    const ctx = makeTradeCardCtx({}, { action: 'repay', terminalMoreOpen: false });
+    normalizeActionForCurrentMarket(ctx);
+    expect(ctx.state.action).toBe('repay');
+    expect(ctx.state.terminalMoreOpen).toBe(false);
+  });
+
+  it('shows the active secondary action label on the collapsed More actions button', () => {
+    withFakeDom(() => {
+      const ctx = makeTradeCardCtx(
+        { actionDisplayLabel: (action) => (action === 'repay' ? 'Repay' : action) },
+        { action: 'repay', terminalMoreOpen: false }
+      );
+      const card = buildTerminalBuilderCard(ctx) as unknown as FakeElement;
+      const moreToggle = byId(card, 'btn-terminal-more-actions');
+      expect(moreToggle).not.toBeNull();
+      expect(collectText(moreToggle!)).toContain('Repay');
+      expect(moreToggle!.className.split(/\s+/)).toContain('active');
+      expect(byClass(card, 'secondary-actions')).toHaveLength(0);
+
+      const primaryCtx = makeTradeCardCtx({}, { action: 'supply', terminalMoreOpen: false });
+      const primaryCard = buildTerminalBuilderCard(primaryCtx) as unknown as FakeElement;
+      const primaryToggle = byId(primaryCard, 'btn-terminal-more-actions');
+      expect(primaryToggle).not.toBeNull();
+      expect(collectText(primaryToggle!)).toContain('modal_more_actions');
+      expect(primaryToggle!.className.split(/\s+/)).not.toContain('active');
+    });
+  });
+
+  it('never forces state.terminalMoreOpen = true in action normalization or selection', () => {
+    const tmaRoot = path.resolve(__dirname, '../src/tma/src');
+    const tradeSrc = fs.readFileSync(path.join(tmaRoot, 'app/tradeView.ts'), 'utf8');
+    const appMainSrc = fs.readFileSync(path.join(tmaRoot, 'appMain.ts'), 'utf8');
+    const mainSrc = fs.readFileSync(path.join(tmaRoot, 'main.ts'), 'utf8');
+
+    const normalizeStart = tradeSrc.indexOf('export function normalizeActionForCurrentMarket');
+    expect(normalizeStart).toBeGreaterThan(-1);
+    const normalizeEnd = tradeSrc.indexOf('\n}', normalizeStart);
+    const normalizeSlice = tradeSrc.slice(normalizeStart, normalizeEnd);
+    expect(normalizeSlice).not.toMatch(/terminalMoreOpen\s*=\s*true/);
+
+    expect(tradeSrc).not.toMatch(/terminalMoreOpen\s*=\s*true/);
+    expect(appMainSrc).not.toMatch(/terminalMoreOpen\s*=\s*true/);
+    expect(mainSrc).not.toMatch(/terminalMoreOpen\s*=\s*true/);
+    expect(appMainSrc).toContain("action !== 'deposit_col'");
+    expect(appMainSrc).toContain('state.terminalMoreOpen = false;');
   });
 });
 
