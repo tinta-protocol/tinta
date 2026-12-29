@@ -1,6 +1,6 @@
 //! Indexer state model, defaults and operational alert derivation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use aegis_core::address::TonAddress;
 use aegis_core::alerts::{
@@ -411,11 +411,11 @@ pub struct IndexerState {
     /// Real snapshots observed on completed live poll ticks only (never
     /// synthesized/interpolated/backfilled). Missing in legacy checkpoints.
     #[serde(default)]
-    pub market_history: BTreeMap<u16, Vec<MarketHistoryPoint>>,
+    pub market_history: BTreeMap<u16, VecDeque<MarketHistoryPoint>>,
     /// Real hourly rollups (latest genuine snapshot per hour, capped at 8760
     /// = 1 year) for 7d/30d/90d/1y queries. Missing in legacy checkpoints.
     #[serde(default)]
-    pub market_history_hourly: BTreeMap<u16, Vec<MarketHistoryPoint>>,
+    pub market_history_hourly: BTreeMap<u16, VecDeque<MarketHistoryPoint>>,
     /// In-memory only: timestamp of the last *appended* high-res point per
     /// market, anchoring the 2s dedup window so fast polls still append.
     /// `serde(skip)` keeps the on-disk JSON checkpoint schema unchanged.
@@ -578,10 +578,10 @@ impl IndexerState {
             let existing_anchor = self.history_last_append_sec.get(&market_id).copied();
             let history = self.market_history.entry(market_id).or_default();
             let mut anchor = existing_anchor.unwrap_or_else(|| {
-                history.last().map(|p| p.timestamp_sec).unwrap_or(now_sec)
+                history.back().map(|p| p.timestamp_sec).unwrap_or(now_sec)
             });
             let mut append_high_res = history.is_empty();
-            if let Some(last) = history.last_mut() {
+            if let Some(last) = history.back_mut() {
                 let within_dedup = now_sec <= last.timestamp_sec
                     || now_sec.saturating_sub(anchor) <= HISTORY_DEDUP_WINDOW_SEC;
                 if within_dedup {
@@ -599,10 +599,9 @@ impl IndexerState {
                 }
             }
             if append_high_res {
-                history.push(point.clone());
-                if history.len() > MAX_HISTORY_POINTS_PER_MARKET {
-                    let excess = history.len() - MAX_HISTORY_POINTS_PER_MARKET;
-                    history.drain(0..excess);
+                history.push_back(point.clone());
+                while history.len() > MAX_HISTORY_POINTS_PER_MARKET {
+                    history.pop_front();
                 }
                 anchor = point.timestamp_sec;
                 changed = true;
@@ -619,9 +618,12 @@ impl IndexerState {
     }
 }
 
-fn update_hourly_history_bucket(history: &mut Vec<MarketHistoryPoint>, point: &MarketHistoryPoint) -> bool {
+fn update_hourly_history_bucket(
+    history: &mut VecDeque<MarketHistoryPoint>,
+    point: &MarketHistoryPoint,
+) -> bool {
     let now_sec = point.timestamp_sec;
-    if let Some(last) = history.last_mut() {
+    if let Some(last) = history.back_mut() {
         let last_hour = last.timestamp_sec / HISTORY_HOUR_SEC;
         let now_hour = now_sec / HISTORY_HOUR_SEC;
         if now_sec <= last.timestamp_sec || now_hour <= last_hour {
@@ -639,10 +641,9 @@ fn update_hourly_history_bucket(history: &mut Vec<MarketHistoryPoint>, point: &M
             return false;
         }
     }
-    history.push(point.clone());
-    if history.len() > MAX_HOURLY_HISTORY_POINTS_PER_MARKET {
-        let excess = history.len() - MAX_HOURLY_HISTORY_POINTS_PER_MARKET;
-        history.drain(0..excess);
+    history.push_back(point.clone());
+    while history.len() > MAX_HOURLY_HISTORY_POINTS_PER_MARKET {
+        history.pop_front();
     }
     true
 }
@@ -1189,7 +1190,7 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
 fn validate_history_points(
     market_id: u16,
     label: &str,
-    points: &[MarketHistoryPoint],
+    points: &VecDeque<MarketHistoryPoint>,
     cap: usize,
 ) -> CoreResult<()> {
     if points.len() > cap {
@@ -1415,18 +1416,28 @@ mod tests {
         let h = state.market_history.get(&0).unwrap();
         assert_eq!(h.len(), MAX_HISTORY_POINTS_PER_MARKET);
         assert!(h
-            .windows(2)
-            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+            .iter()
+            .zip(h.iter().skip(1))
+            .all(|(a, b)| a.timestamp_sec < b.timestamp_sec));
         assert!(state.market_history.contains_key(&1));
         assert!(state.market_history.contains_key(&2));
         assert!(state.market_history_hourly.contains_key(&1));
         assert!(state.market_history_hourly.contains_key(&2));
         validate_indexer_state(&state).unwrap();
         let mut bad = state.clone();
-        bad.market_history.get_mut(&0).unwrap().reverse();
+        bad.market_history
+            .get_mut(&0)
+            .unwrap()
+            .make_contiguous()
+            .reverse();
         assert!(validate_indexer_state(&bad).is_err());
         let mut bad_hourly = state.clone();
-        bad_hourly.market_history_hourly.get_mut(&0).unwrap().reverse();
+        bad_hourly
+            .market_history_hourly
+            .get_mut(&0)
+            .unwrap()
+            .make_contiguous()
+            .reverse();
         assert!(validate_indexer_state(&bad_hourly).is_err());
     }
 
@@ -1502,8 +1513,9 @@ mod tests {
             vec![base + 2, base + 5, base + 8, base + 9]
         );
         assert!(high
-            .windows(2)
-            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+            .iter()
+            .zip(high.iter().skip(1))
+            .all(|(a, b)| a.timestamp_sec < b.timestamp_sec));
         // In-memory anchor is serde(skip): on-disk JSON schema is unchanged.
         let json = serde_json::to_value(&state).unwrap();
         assert!(!json
@@ -1576,20 +1588,21 @@ mod tests {
         assert_eq!(hourly.len(), MAX_HOURLY_HISTORY_POINTS_PER_MARKET);
         assert_eq!(hourly[0].timestamp_sec, base + 48 * HISTORY_HOUR_SEC);
         assert_eq!(
-            hourly.last().unwrap().timestamp_sec,
+            hourly.back().unwrap().timestamp_sec,
             base + (total_hours as u64 - 1) * HISTORY_HOUR_SEC
         );
         assert!(hourly
-            .windows(2)
-            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+            .iter()
+            .zip(hourly.iter().skip(1))
+            .all(|(a, b)| a.timestamp_sec < b.timestamp_sec));
         // High-res ring stays bounded and keeps the most recent points.
         let high = state.market_history.get(&0).unwrap();
         assert_eq!(high.len(), MAX_HISTORY_POINTS_PER_MARKET);
         assert_eq!(
-            high.last().unwrap().timestamp_sec,
-            hourly.last().unwrap().timestamp_sec
+            high.back().unwrap().timestamp_sec,
+            hourly.back().unwrap().timestamp_sec
         );
-        let last = hourly.last().unwrap().timestamp_sec;
+        let last = hourly.back().unwrap().timestamp_sec;
         // 7d / 30d / 90d / 1y lookback all retain hourly coverage.
         for window in [7 * 86_400u64, 30 * 86_400, 90 * 86_400, 365 * 86_400] {
             assert!(

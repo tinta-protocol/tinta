@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -484,24 +485,26 @@ pub enum IngestOutcome {
     Duplicate,
 }
 
+type SharedTxHash = Arc<str>;
+
 #[derive(Clone, Debug, PartialEq)]
 struct OrderKey {
     utime: u64,
     lt: u64,
-    tx_hash: String,
+    tx_hash: SharedTxHash,
 }
 
 impl OrderKey {
-    fn new(swap: &DecodedSwap) -> Self {
+    fn new(swap: &DecodedSwap, tx_hash: &SharedTxHash) -> Self {
         Self {
             utime: swap.utime,
             lt: swap.lt,
-            tx_hash: swap.tx_hash.clone(),
+            tx_hash: Arc::clone(tx_hash),
         }
     }
 
     fn cmp_swap(&self, swap: &DecodedSwap) -> std::cmp::Ordering {
-        (self.utime, self.lt, self.tx_hash.as_str()).cmp(&(
+        (self.utime, self.lt, self.tx_hash.as_ref()).cmp(&(
             swap.utime,
             swap.lt,
             swap.tx_hash.as_str(),
@@ -541,8 +544,8 @@ struct BucketUpdate {
 }
 
 impl BucketState {
-    fn new(swap: &DecodedSwap, open_time: u64) -> Self {
-        let key = OrderKey::new(swap);
+    fn new(swap: &DecodedSwap, open_time: u64, tx_hash: &SharedTxHash) -> Self {
+        let key = OrderKey::new(swap, tx_hash);
         Self {
             open_time,
             open: swap.price,
@@ -562,7 +565,11 @@ impl BucketState {
 
     /// Validate all checked arithmetic into locals before mutating anything so
     /// an overflow leaves the bucket completely untouched.
-    fn prepare_apply(&self, swap: &DecodedSwap) -> CoreResult<BucketUpdate> {
+    fn prepare_apply(
+        &self,
+        swap: &DecodedSwap,
+        tx_hash: &SharedTxHash,
+    ) -> CoreResult<BucketUpdate> {
         let quote_units_sum = self
             .quote_units_sum
             .checked_add(swap.quote_units)
@@ -593,12 +600,12 @@ impl BucketState {
         let high = self.high.max(swap.price);
         let low = self.low.min(swap.price);
         let open = if self.open_key.cmp_swap(swap) == std::cmp::Ordering::Greater {
-            Some((swap.price, OrderKey::new(swap)))
+            Some((swap.price, OrderKey::new(swap, tx_hash)))
         } else {
             None
         };
         let close = if self.close_key.cmp_swap(swap) == std::cmp::Ordering::Less {
-            Some((swap.price, OrderKey::new(swap)))
+            Some((swap.price, OrderKey::new(swap, tx_hash)))
         } else {
             None
         };
@@ -635,7 +642,8 @@ impl BucketState {
 
     #[cfg(test)]
     fn apply(&mut self, swap: &DecodedSwap) -> CoreResult<()> {
-        let update = self.prepare_apply(swap)?;
+        let tx_hash: SharedTxHash = Arc::from(swap.tx_hash.as_str());
+        let update = self.prepare_apply(swap, &tx_hash)?;
         self.apply_update(update);
         Ok(())
     }
@@ -666,11 +674,11 @@ impl BucketState {
         let open_update = if (
             other.open_key.utime,
             other.open_key.lt,
-            other.open_key.tx_hash.as_str(),
+            other.open_key.tx_hash.as_ref(),
         ) < (
             self.open_key.utime,
             self.open_key.lt,
-            self.open_key.tx_hash.as_str(),
+            self.open_key.tx_hash.as_ref(),
         ) {
             Some((other.open, other.open_key.clone()))
         } else {
@@ -679,11 +687,11 @@ impl BucketState {
         let close_update = if (
             other.close_key.utime,
             other.close_key.lt,
-            other.close_key.tx_hash.as_str(),
+            other.close_key.tx_hash.as_ref(),
         ) > (
             self.close_key.utime,
             self.close_key.lt,
-            self.close_key.tx_hash.as_str(),
+            self.close_key.tx_hash.as_ref(),
         ) {
             Some((other.close, other.close_key.clone()))
         } else {
@@ -721,10 +729,10 @@ impl BucketState {
             sell_count: self.sell_count,
             open_utime: self.open_key.utime,
             open_lt: self.open_key.lt,
-            open_tx_hash: self.open_key.tx_hash.clone(),
+            open_tx_hash: self.open_key.tx_hash.to_string(),
             close_utime: self.close_key.utime,
             close_lt: self.close_key.lt,
-            close_tx_hash: self.close_key.tx_hash.clone(),
+            close_tx_hash: self.close_key.tx_hash.to_string(),
             seeded: self.seeded,
         }
     }
@@ -850,38 +858,45 @@ fn apply_carry_forward(candles: &mut [Candle]) {
     }
 }
 
-fn rollup_buckets(buckets: &BTreeMap<u64, BucketState>, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
-    let mut out: BTreeMap<u64, RollupState> = BTreeMap::new();
+fn rollup_buckets(
+    buckets: &BTreeMap<u64, BucketState>,
+    timeframe: Timeframe,
+) -> Vec<RollupState> {
+    let mut out: Vec<RollupState> = Vec::new();
     for bucket in buckets.values() {
         let group_start = timeframe.bucket_start(bucket.open_time);
-        if let Some(acc) = out.get_mut(&group_start) {
-            if acc.merge_bucket(bucket).is_err() {
-                acc.high = acc.high.max(bucket.high);
-                acc.low = acc.low.min(bucket.low);
-                acc.close = bucket.close;
+        if let Some(acc) = out.last_mut() {
+            if acc.open_time == group_start {
+                if acc.merge_bucket(bucket).is_err() {
+                    acc.high = acc.high.max(bucket.high);
+                    acc.low = acc.low.min(bucket.low);
+                    acc.close = bucket.close;
+                }
+                continue;
             }
-        } else {
-            out.insert(group_start, RollupState::from_bucket(bucket, group_start));
         }
+        out.push(RollupState::from_bucket(bucket, group_start));
     }
     out
 }
 
-fn rollup_states(states: &BTreeMap<u64, RollupState>, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
-    let mut out: BTreeMap<u64, RollupState> = BTreeMap::new();
-    for state in states.values() {
+fn rollup_states(states: &[RollupState], timeframe: Timeframe) -> Vec<RollupState> {
+    let mut out: Vec<RollupState> = Vec::new();
+    for state in states {
         let group_start = timeframe.bucket_start(state.open_time);
-        if let Some(acc) = out.get_mut(&group_start) {
-            if acc.merge_rollup(state).is_err() {
-                acc.high = acc.high.max(state.high);
-                acc.low = acc.low.min(state.low);
-                acc.close = state.close;
+        if let Some(acc) = out.last_mut() {
+            if acc.open_time == group_start {
+                if acc.merge_rollup(state).is_err() {
+                    acc.high = acc.high.max(state.high);
+                    acc.low = acc.low.min(state.low);
+                    acc.close = state.close;
+                }
+                continue;
             }
-        } else {
-            let mut next = state.clone();
-            next.open_time = group_start;
-            out.insert(group_start, next);
         }
+        let mut next = state.clone();
+        next.open_time = group_start;
+        out.push(next);
     }
     out
 }
@@ -900,13 +915,14 @@ fn prepare_swap_plan(
     max_len: usize,
     open_time: u64,
     swap: &DecodedSwap,
+    tx_hash: &SharedTxHash,
     replace_seeded: bool,
 ) -> CoreResult<SwapPlan> {
     if let Some(bucket) = map.get(&open_time) {
         if replace_seeded && bucket.seeded {
             return Ok(SwapPlan::ReplaceSeeded);
         }
-        return Ok(SwapPlan::Update(bucket.prepare_apply(swap)?));
+        return Ok(SwapPlan::Update(bucket.prepare_apply(swap, tx_hash)?));
     }
     if map.len() >= max_len
         && map
@@ -924,12 +940,13 @@ fn commit_swap_plan(
     map: &mut BTreeMap<u64, BucketState>,
     open_time: u64,
     swap: &DecodedSwap,
+    tx_hash: &SharedTxHash,
     plan: SwapPlan,
 ) -> bool {
     match plan {
         SwapPlan::Skip => false,
         SwapPlan::Insert | SwapPlan::ReplaceSeeded => {
-            map.insert(open_time, BucketState::new(swap, open_time));
+            map.insert(open_time, BucketState::new(swap, open_time, tx_hash));
             true
         }
         SwapPlan::Update(update) => match map.get_mut(&open_time) {
@@ -1025,12 +1042,12 @@ fn parse_saved_buckets(
             open_key: OrderKey {
                 utime: b.open_utime,
                 lt: b.open_lt,
-                tx_hash: b.open_tx_hash,
+                tx_hash: Arc::from(b.open_tx_hash),
             },
             close_key: OrderKey {
                 utime: b.close_utime,
                 lt: b.close_lt,
-                tx_hash: b.close_tx_hash,
+                tx_hash: Arc::from(b.close_tx_hash),
             },
             seeded: b.seeded,
         };
@@ -1092,10 +1109,10 @@ pub struct OhlcvAggregator {
     /// (`1m`, `1h` or `1d`) up to [`MAX_SEEN_SWAPS`] entries so re-fetch/
     /// backfill of recent swaps never double-counts long-horizon volume/trade
     /// counts after `1m` eviction, while serialized checkpoints stay bounded.
-    seen: HashMap<(u64, String), u64>,
+    seen: HashMap<(u64, SharedTxHash), u64>,
     /// `(utime, lt, tx_hash)` ordered view of `seen` for deterministic
     /// oldest-first eviction at [`MAX_SEEN_SWAPS`].
-    seen_order: BTreeSet<(u64, u64, String)>,
+    seen_order: BTreeSet<(u64, u64, SharedTxHash)>,
     /// Persisted incremental sync cursor (highest observed transaction lt).
     last_seen_lt: Option<u64>,
     /// Persisted historical backfill cursor (`before_lt` for next older page).
@@ -1373,7 +1390,8 @@ impl OhlcvAggregator {
                 "swap price and volume_quote must be finite and positive",
             ));
         }
-        let seen_key = (swap.lt, swap.tx_hash.clone());
+        let tx_hash: SharedTxHash = Arc::from(swap.tx_hash.as_str());
+        let seen_key = (swap.lt, Arc::clone(&tx_hash));
         if self.seen.contains_key(&seen_key) {
             return Ok(IngestOutcome::Duplicate);
         }
@@ -1383,13 +1401,20 @@ impl OhlcvAggregator {
 
         // A12: validate every tier before mutating any of them or recording
         // `seen`; overflow must leave zero partial mutation.
-        let m1_plan =
-            prepare_swap_plan(&self.buckets, self.max_candles, m1_open, swap, false)?;
+        let m1_plan = prepare_swap_plan(
+            &self.buckets,
+            self.max_candles,
+            m1_open,
+            swap,
+            &tx_hash,
+            false,
+        )?;
         let h1_plan = prepare_swap_plan(
             &self.hourly_horizon,
             self.max_hourly_candles,
             h1_open,
             swap,
+            &tx_hash,
             true,
         )?;
         let d1_plan = prepare_swap_plan(
@@ -1397,19 +1422,36 @@ impl OhlcvAggregator {
             self.max_daily_candles,
             d1_open,
             swap,
+            &tx_hash,
             true,
         )?;
-        let inserted_m1 = commit_swap_plan(&mut self.buckets, m1_open, swap, m1_plan);
-        let inserted_h1 =
-            commit_swap_plan(&mut self.hourly_horizon, h1_open, swap, h1_plan);
-        let inserted_d1 =
-            commit_swap_plan(&mut self.daily_horizon, d1_open, swap, d1_plan);
+        let inserted_m1 = commit_swap_plan(
+            &mut self.buckets,
+            m1_open,
+            swap,
+            &tx_hash,
+            m1_plan,
+        );
+        let inserted_h1 = commit_swap_plan(
+            &mut self.hourly_horizon,
+            h1_open,
+            swap,
+            &tx_hash,
+            h1_plan,
+        );
+        let inserted_d1 = commit_swap_plan(
+            &mut self.daily_horizon,
+            d1_open,
+            swap,
+            &tx_hash,
+            d1_plan,
+        );
         // L2: record every accepted horizon swap in dedup tracking, not only
         // swaps that inserted into the (possibly overflowing) 1m ring.
         if inserted_m1 || inserted_h1 || inserted_d1 {
             self.seen.insert(seen_key, swap.utime);
             self.seen_order
-                .insert((swap.utime, swap.lt, swap.tx_hash.clone()));
+                .insert((swap.utime, swap.lt, Arc::clone(&tx_hash)));
         }
         self.enforce_retention();
         Ok(IngestOutcome::Inserted)
@@ -1457,7 +1499,7 @@ impl OhlcvAggregator {
         let order_key = OrderKey {
             utime: bucket_start,
             lt: 0,
-            tx_hash: "historical-seed".to_string(),
+            tx_hash: Arc::from("historical-seed"),
         };
         let state = BucketState {
             open_time: bucket_start,
@@ -1566,24 +1608,64 @@ impl OhlcvAggregator {
         debug_assert_eq!(self.seen.len(), self.seen_order.len());
     }
 
-    fn merged_horizon(&self, timeframe: Timeframe) -> BTreeMap<u64, RollupState> {
+    fn merged_horizon(&self, timeframe: Timeframe) -> Vec<RollupState> {
         let horizon = match timeframe {
             Timeframe::H1 => &self.hourly_horizon,
             Timeframe::D1 => &self.daily_horizon,
             _ => return rollup_buckets(&self.buckets, timeframe),
         };
-        let mut merged: BTreeMap<u64, RollupState> = horizon
+        let horizon_rollups: Vec<RollupState> = horizon
             .iter()
-            .map(|(&open_time, b)| (open_time, RollupState::from_bucket(b, open_time)))
+            .map(|(&open_time, b)| RollupState::from_bucket(b, open_time))
             .collect();
+        let m1_rollups = rollup_buckets(&self.buckets, timeframe);
         let earliest_1m = self.buckets.keys().next().copied().unwrap_or(0);
-        for (group_start, rollup) in rollup_buckets(&self.buckets, timeframe) {
-            // Current 1m rollups win for overlapping timestamps covered by the
-            // retained 1m ring. For a bucket that straddles `earliest_1m`
-            // (early minutes already aged out of 1m), keep the complete
-            // long-horizon rollup so evicted minutes are never lost.
-            if !merged.contains_key(&group_start) || group_start >= earliest_1m {
-                merged.insert(group_start, rollup);
+        let mut merged: Vec<RollupState> =
+            Vec::with_capacity(horizon_rollups.len() + m1_rollups.len());
+        let mut horizon_iter = horizon_rollups.into_iter().peekable();
+        let mut m1_iter = m1_rollups.into_iter().peekable();
+        loop {
+            let horizon_time = horizon_iter.peek().map(|state| state.open_time);
+            let m1_time = m1_iter.peek().map(|state| state.open_time);
+            match (horizon_time, m1_time) {
+                (None, None) => break,
+                (Some(ht), Some(mt)) if ht < mt => {
+                    if let Some(state) = horizon_iter.next() {
+                        merged.push(state);
+                    }
+                }
+                (Some(ht), Some(mt)) if mt < ht => {
+                    if let Some(state) = m1_iter.next() {
+                        merged.push(state);
+                    }
+                }
+                (Some(group_start), Some(_)) => {
+                    // Current 1m rollups win for overlapping timestamps covered
+                    // by the retained 1m ring. For a bucket that straddles
+                    // `earliest_1m` (early minutes already aged out of 1m),
+                    // keep the complete long-horizon rollup so evicted minutes
+                    // are never lost.
+                    let horizon_state = horizon_iter.next();
+                    let m1_state = m1_iter.next();
+                    let chosen = if group_start >= earliest_1m {
+                        m1_state.or(horizon_state)
+                    } else {
+                        horizon_state.or(m1_state)
+                    };
+                    if let Some(state) = chosen {
+                        merged.push(state);
+                    }
+                }
+                (Some(_), None) => {
+                    if let Some(state) = horizon_iter.next() {
+                        merged.push(state);
+                    }
+                }
+                (None, Some(_)) => {
+                    if let Some(state) = m1_iter.next() {
+                        merged.push(state);
+                    }
+                }
             }
         }
         merged
@@ -1612,7 +1694,7 @@ impl OhlcvAggregator {
             Timeframe::D1 => self.merged_horizon(Timeframe::D1),
         };
         let mut out: Vec<Candle> = merged
-            .into_values()
+            .into_iter()
             .map(|state| state.into_candle(&self.market))
             .collect();
         apply_carry_forward(&mut out);
@@ -1651,7 +1733,7 @@ impl OhlcvAggregator {
         let mut seen_pairs: Vec<(u64, String, u64)> = self
             .seen
             .iter()
-            .map(|((lt, hash), utime)| (*lt, hash.clone(), *utime))
+            .map(|((lt, hash), utime)| (*lt, hash.to_string(), *utime))
             .collect();
         seen_pairs.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
         let seen = seen_pairs
@@ -1772,11 +1854,12 @@ impl OhlcvAggregator {
             if s.tx_hash.trim().is_empty() || s.lt == 0 {
                 return Err(CoreError::invalid("checkpoint seen entry invalid"));
             }
-            if seen.contains_key(&(s.lt, s.tx_hash.clone())) {
+            let tx_hash: SharedTxHash = Arc::from(s.tx_hash.as_str());
+            if seen.contains_key(&(s.lt, Arc::clone(&tx_hash))) {
                 return Err(CoreError::invalid("checkpoint has duplicate seen entry"));
             }
-            seen_order.insert((s.utime, s.lt, s.tx_hash.clone()));
-            seen.insert((s.lt, s.tx_hash), s.utime);
+            seen_order.insert((s.utime, s.lt, Arc::clone(&tx_hash)));
+            seen.insert((s.lt, tx_hash), s.utime);
         }
         if saved.last_seen_lt == Some(0)
             || saved.last_seen_lt.is_some_and(|lt| lt > i64::MAX as u64)
@@ -2949,12 +3032,12 @@ mod tests {
             assert_eq!(agg.ingest_swap(&s).unwrap(), IngestOutcome::Inserted);
         }
         assert_eq!(agg.seen_count(), MAX_SEEN_SWAPS);
-        assert!(!agg.seen.contains_key(&(1, "s0".to_string())));
-        assert!(!agg.seen.contains_key(&(25, "s24".to_string())));
-        assert!(agg.seen.contains_key(&(26, "s25".to_string())));
+        assert!(!agg.seen.contains_key(&(1, Arc::from("s0"))));
+        assert!(!agg.seen.contains_key(&(25, Arc::from("s24"))));
+        assert!(agg.seen.contains_key(&(26, Arc::from("s25"))));
         let newest_lt = total as u64;
         let newest_hash = format!("s{}", total - 1);
-        assert!(agg.seen.contains_key(&(newest_lt, newest_hash.clone())));
+        assert!(agg.seen.contains_key(&(newest_lt, Arc::from(newest_hash.as_str()))));
 
         // Recent swaps remain deduped after cap eviction.
         let newest = swap(
@@ -2975,8 +3058,8 @@ mod tests {
         assert_eq!(raw["seen"].as_array().unwrap().len(), MAX_SEEN_SWAPS);
         let mut loaded = OhlcvAggregator::load_checkpoint(&path, market.clone()).unwrap();
         assert_eq!(loaded.seen_count(), MAX_SEEN_SWAPS);
-        assert!(!loaded.seen.contains_key(&(1, "s0".to_string())));
-        assert!(loaded.seen.contains_key(&(newest_lt, newest_hash.clone())));
+        assert!(!loaded.seen.contains_key(&(1, Arc::from("s0"))));
+        assert!(loaded.seen.contains_key(&(newest_lt, Arc::from(newest_hash.as_str()))));
         assert_eq!(loaded.ingest_swap(&newest).unwrap(), IngestOutcome::Duplicate);
         // Oldest entries were evicted from dedup tracking (re-ingest inserts),
         // keeping checkpoint/memory bounded on high-volume pools.
@@ -3273,7 +3356,12 @@ mod tests {
             20,
             true,
         );
-        let mut bucket = BucketState::new(&s0, Timeframe::M1.bucket_start(base_time));
+        let hash0: SharedTxHash = Arc::from(s0.tx_hash.as_str());
+        let mut bucket = BucketState::new(
+            &s0,
+            Timeframe::M1.bucket_start(base_time),
+            &hash0,
+        );
         bucket.base_units_sum = u128::MAX;
         let before = bucket_snapshot(&bucket);
         let s_bad = swap(&market, base_time + 1, 2, "bb", 2.0, 1, 1, false);
@@ -3317,7 +3405,9 @@ mod tests {
         assert_eq!(agg.daily_horizon[&d1_open].base_units_sum, u128::MAX);
         assert_eq!(agg.seen_count(), 1);
         assert_eq!(agg.seen_order.len(), 1);
-        assert!(!agg.seen.contains_key(&(s1.lt, s1.tx_hash.clone())));
+        assert!(!agg
+            .seen
+            .contains_key(&(s1.lt, Arc::from(s1.tx_hash.as_str()))));
     }
 
     #[test]

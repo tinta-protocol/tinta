@@ -274,6 +274,8 @@ pub struct OhlcvResponse {
     pub points: Vec<OhlcvPoint>,
     #[serde(skip)]
     pub etag: String,
+    #[serde(skip)]
+    body: Vec<u8>,
 }
 
 impl OhlcvResponse {
@@ -281,9 +283,23 @@ impl OhlcvResponse {
         &self.etag
     }
 
-    /// Serializes the response body exactly as served (etag omitted).
+    /// Serializes the response body exactly as served (etag omitted). The
+    /// serialized body is computed once alongside the ETag and reused.
     pub fn to_json_bytes(&self) -> CoreResult<Vec<u8>> {
+        if !self.body.is_empty() {
+            return Ok(self.body.clone());
+        }
         serde_json::to_vec(self)
+            .map_err(|e| CoreError::Json(format!("failed to serialize ohlcv response: {e}")))
+    }
+
+    /// Consumes the response and returns the already-serialized body bytes
+    /// without copying them.
+    pub fn into_json_bytes(self) -> CoreResult<Vec<u8>> {
+        if !self.body.is_empty() {
+            return Ok(self.body);
+        }
+        serde_json::to_vec(&self)
             .map_err(|e| CoreError::Json(format!("failed to serialize ohlcv response: {e}")))
     }
 }
@@ -317,9 +333,8 @@ fn effective_http_before_lt(
     }
 }
 
-fn compute_etag(response: &OhlcvResponse) -> String {
-    let body = serde_json::to_vec(response).unwrap_or_default();
-    let digest = Sha256::digest(&body);
+fn compute_etag_from_bytes(body: &[u8]) -> String {
+    let digest = Sha256::digest(body);
     format!("\"{}\"", hex::encode(digest))
 }
 
@@ -1543,30 +1558,39 @@ impl OhlcvRuntime {
         tf: Timeframe,
         limit: usize,
     ) -> Option<OhlcvResponse> {
-        let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
-        let aggregator = markets
-            .iter()
-            .find(|agg| u16::from(agg.market().market_id) == market_id)?;
-        let candles = aggregator.candles(tf);
-        let start = candles.len().saturating_sub(limit);
-        let points = candles[start..]
-            .iter()
-            .map(|candle| OhlcvPoint {
-                timestamp_sec: candle.open_time,
-                open: candle.open,
-                high: candle.high,
-                low: candle.low,
-                price: candle.close,
-                volume_usd: candle.volume_quote,
-            })
-            .collect();
+        let points: Vec<OhlcvPoint> = {
+            let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
+            let aggregator = markets
+                .iter()
+                .find(|agg| u16::from(agg.market().market_id) == market_id)?;
+            let candles = aggregator.candles(tf);
+            let start = candles.len().saturating_sub(limit);
+            candles[start..]
+                .iter()
+                .map(|candle| OhlcvPoint {
+                    timestamp_sec: candle.open_time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    price: candle.close,
+                    volume_usd: candle.volume_quote,
+                })
+                .collect()
+        };
+        // Read lock is dropped before serialization/ETag hashing.
         let mut response = OhlcvResponse {
             market_id,
             timeframe: tf.as_str().to_string(),
             points,
             etag: String::new(),
+            body: Vec::new(),
         };
-        response.etag = compute_etag(&response);
+        let body = match serde_json::to_vec(&response) {
+            Ok(body) => body,
+            Err(_) => Vec::new(),
+        };
+        response.etag = compute_etag_from_bytes(&body);
+        response.body = body;
         Some(response)
     }
 

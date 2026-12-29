@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -239,13 +239,13 @@ impl GatewayMetrics {
 // ============================================================================
 
 struct CacheEntry<V> {
-    value: V,
+    value: Arc<V>,
     inserted_at: Instant,
     expires_at: Instant,
     flight_generation: u64,
 }
 
-type InflightOutcome<V> = Result<V, GatewayError>;
+type InflightOutcome<V> = Result<Arc<V>, GatewayError>;
 
 struct CacheInner<V> {
     entries: HashMap<String, CacheEntry<V>>,
@@ -334,7 +334,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
         bypass_if_older_than: Option<Duration>,
         timeout: Duration,
         fetcher: F,
-    ) -> Result<V, GatewayError>
+    ) -> Result<Arc<V>, GatewayError>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, GatewayError>> + Send + 'static,
@@ -350,7 +350,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                     });
                     if !should_bypass {
                         self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(entry.value.clone());
+                        return Ok(Arc::clone(&entry.value));
                     }
                     bypassing = true;
                 }
@@ -433,6 +433,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                             Err(GatewayError::upstream("ton_upstream_error"))
                         }
                     };
+                    let outcome = outcome.map(Arc::new);
                     if let Err(err) = &outcome {
                         if err.kind() == GatewayErrorKind::Upstream {
                             metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
@@ -478,7 +479,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                                 locked.entries.insert(
                                     leader_key.clone(),
                                     CacheEntry {
-                                        value: value.clone(),
+                                        value: Arc::clone(value),
                                         inserted_at: now,
                                         expires_at: now + ttl,
                                         flight_generation,
@@ -544,33 +545,133 @@ struct AllowedJetton {
     decimals: u32,
 }
 
-#[derive(Default)]
+const EMPTY_ALLOWED_JETTON: AllowedJetton = AllowedJetton {
+    master: TonAddress {
+        workchain: 0,
+        hash: [0u8; 32],
+    },
+    decimals: 0,
+};
+const INLINE_JETTON_CAPACITY: usize = 4;
+
+/// Small inline list: no heap allocation for the canonical 1-4 entries per
+/// symbol; falls back to a `Vec` only for unusually large custom allowlists.
+struct JettonList {
+    inline: [AllowedJetton; INLINE_JETTON_CAPACITY],
+    len: usize,
+    overflow: Vec<AllowedJetton>,
+}
+
+impl Default for JettonList {
+    fn default() -> Self {
+        Self {
+            inline: [EMPTY_ALLOWED_JETTON; INLINE_JETTON_CAPACITY],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl JettonList {
+    fn iter(&self) -> impl Iterator<Item = AllowedJetton> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+
+    fn first(&self) -> Option<AllowedJetton> {
+        if self.len > 0 {
+            self.inline.first().copied()
+        } else {
+            self.overflow.first().copied()
+        }
+    }
+
+    fn contains(&self, master: TonAddress) -> bool {
+        self.iter().any(|entry| entry.master == master)
+    }
+
+    fn push_unique(&mut self, master: TonAddress, decimals: u32) {
+        if self.contains(master) {
+            return;
+        }
+        let entry = AllowedJetton { master, decimals };
+        if self.len < INLINE_JETTON_CAPACITY {
+            self.inline[self.len] = entry;
+            self.len += 1;
+        } else {
+            self.overflow.push(entry);
+        }
+    }
+
+}
+
 struct JettonAllowlist {
-    usdt: Vec<AllowedJetton>,
-    tston: Vec<AllowedJetton>,
-    ston: Vec<AllowedJetton>,
+    usdt: JettonList,
+    tston: JettonList,
+    ston: JettonList,
+}
+
+impl Default for JettonAllowlist {
+    fn default() -> Self {
+        Self {
+            usdt: JettonList::default(),
+            tston: JettonList::default(),
+            ston: JettonList::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MainnetMasters {
+    usdt: Option<AllowedJetton>,
+    tston: Option<AllowedJetton>,
+    ston: Option<AllowedJetton>,
+}
+
+static MAINNET_JETTON_MASTERS: OnceLock<MainnetMasters> = OnceLock::new();
+
+fn mainnet_jetton_masters() -> MainnetMasters {
+    *MAINNET_JETTON_MASTERS.get_or_init(|| MainnetMasters {
+        usdt: TonAddress::parse_basechain(MAINNET_USDT_MASTER)
+            .ok()
+            .map(|master| AllowedJetton { master, decimals: 6 }),
+        tston: TonAddress::parse_basechain(MAINNET_TSTON_MASTER)
+            .ok()
+            .map(|master| AllowedJetton { master, decimals: 9 }),
+        ston: TonAddress::parse_basechain(MAINNET_STON_MASTER)
+            .ok()
+            .map(|master| AllowedJetton { master, decimals: 9 }),
+    })
 }
 
 impl JettonAllowlist {
-    fn push_unique(list: &mut Vec<AllowedJetton>, master: TonAddress, decimals: u32) {
-        if !list.iter().any(|item| item.master == master) {
-            list.push(AllowedJetton { master, decimals });
-        }
+    fn push_unique(list: &mut JettonList, master: TonAddress, decimals: u32) {
+        list.push_unique(master, decimals);
     }
 
     /// Keeps per-symbol allowlist sets disjoint so an override targeting one
     /// symbol can never silently resolve to a different symbol's master.
     fn enforce_disjoint_symbols(&mut self) {
-        let usdt_masters: Vec<TonAddress> = self.usdt.iter().map(|entry| entry.master).collect();
-        self.tston
-            .retain(|entry| !usdt_masters.contains(&entry.master));
-        let mut used = usdt_masters;
-        used.extend(self.tston.iter().map(|entry| entry.master));
-        self.ston.retain(|entry| !used.contains(&entry.master));
+        let mut kept_tston = JettonList::default();
+        for entry in self.tston.iter() {
+            if !self.usdt.contains(entry.master) {
+                kept_tston.push_unique(entry.master, entry.decimals);
+            }
+        }
+        self.tston = kept_tston;
+        let mut kept_ston = JettonList::default();
+        for entry in self.ston.iter() {
+            if !self.usdt.contains(entry.master) && !self.tston.contains(entry.master) {
+                kept_ston.push_unique(entry.master, entry.decimals);
+            }
+        }
+        self.ston = kept_ston;
     }
 
     fn resolve_slot(
-        list: &[AllowedJetton],
+        list: &JettonList,
         query_override: Option<&str>,
     ) -> Result<Option<(AllowedJetton, bool)>, GatewayError> {
         if let Some(raw) = query_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -578,12 +679,11 @@ impl JettonAllowlist {
                 .map_err(|_| GatewayError::bad_request("unrecognized_jetton_master"))?;
             let matched = list
                 .iter()
-                .copied()
                 .find(|entry| entry.master == parsed)
                 .ok_or_else(|| GatewayError::bad_request("unrecognized_jetton_master"))?;
             Ok(Some((matched, true)))
         } else {
-            Ok(list.first().copied().map(|entry| (entry, false)))
+            Ok(list.first().map(|entry| (entry, false)))
         }
     }
 }
@@ -781,7 +881,11 @@ impl TonReadGateway {
         self.upstream_semaphore.available_permits()
     }
 
-    pub async fn get_pq_state(&self, raw_address: &str, fresh: bool) -> Result<Value, GatewayError> {
+    pub async fn get_pq_state(
+        &self,
+        raw_address: &str,
+        fresh: bool,
+    ) -> Result<Arc<Value>, GatewayError> {
         let trimmed = raw_address.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(GatewayError::bad_request("invalid_address"));
@@ -877,14 +981,19 @@ impl TonReadGateway {
     fn build_jetton_allowlist(&self) -> JettonAllowlist {
         let mut allowlist = JettonAllowlist::default();
         if self.network == TonNetwork::Mainnet {
-            if let Ok(addr) = TonAddress::parse_basechain(MAINNET_USDT_MASTER) {
-                JettonAllowlist::push_unique(&mut allowlist.usdt, addr, 6);
+            let masters = mainnet_jetton_masters();
+            if let Some(entry) = masters.usdt {
+                JettonAllowlist::push_unique(&mut allowlist.usdt, entry.master, entry.decimals);
             }
-            if let Ok(addr) = TonAddress::parse_basechain(MAINNET_TSTON_MASTER) {
-                JettonAllowlist::push_unique(&mut allowlist.tston, addr, 9);
+            if let Some(entry) = masters.tston {
+                JettonAllowlist::push_unique(
+                    &mut allowlist.tston,
+                    entry.master,
+                    entry.decimals,
+                );
             }
-            if let Ok(addr) = TonAddress::parse_basechain(MAINNET_STON_MASTER) {
-                JettonAllowlist::push_unique(&mut allowlist.ston, addr, 9);
+            if let Some(entry) = masters.ston {
+                JettonAllowlist::push_unique(&mut allowlist.ston, entry.master, entry.decimals);
             }
         }
         // Configured Basechain masters (e.g. testnet deployment metadata) are
@@ -927,7 +1036,7 @@ impl TonReadGateway {
         &self,
         raw_address: &str,
         query_masters: WalletMasterQuery,
-    ) -> Result<Value, GatewayError> {
+    ) -> Result<Arc<Value>, GatewayError> {
         let trimmed = raw_address.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(GatewayError::bad_request("invalid_address"));
@@ -1121,7 +1230,7 @@ impl TonReadGateway {
         &self,
         market_id: u16,
         limit: usize,
-    ) -> Result<Value, GatewayError> {
+    ) -> Result<Arc<Value>, GatewayError> {
         let effective_limit = limit.clamp(1, MARKET_ACTIVITY_FETCH_LIMIT);
         let meta = self.resolve_market_activity_meta(market_id)?;
         let pool_raw = meta.pool_address.to_raw_string();
@@ -1220,9 +1329,9 @@ impl TonReadGateway {
             })
             .await?;
 
-        let mut entries = cached.entries;
-        entries.truncate(effective_limit);
-        Ok(json!({
+        let entries_len = cached.entries.len().min(effective_limit);
+        let entries = &cached.entries[..entries_len];
+        Ok(Arc::new(json!({
             "marketId": market_id,
             "poolAddress": cached.pool_address,
             "network": self.network.as_str(),
@@ -1230,7 +1339,7 @@ impl TonReadGateway {
             "entries": entries,
             "rawEventCount": cached.raw_event_count,
             "pagesFetched": 1,
-        }))
+        })))
     }
 }
 
@@ -1258,11 +1367,13 @@ fn register_allowlist_entry(
     let Ok(master) = TonAddress::parse_basechain(raw) else {
         return;
     };
-    match symbol.trim().to_ascii_uppercase().as_str() {
-        "USDT" => JettonAllowlist::push_unique(&mut allowlist.usdt, master, decimals),
-        "TSTON" => JettonAllowlist::push_unique(&mut allowlist.tston, master, decimals),
-        "STON" => JettonAllowlist::push_unique(&mut allowlist.ston, master, decimals),
-        _ => {}
+    let symbol = symbol.trim();
+    if symbol.eq_ignore_ascii_case("USDT") {
+        JettonAllowlist::push_unique(&mut allowlist.usdt, master, decimals);
+    } else if symbol.eq_ignore_ascii_case("TSTON") {
+        JettonAllowlist::push_unique(&mut allowlist.tston, master, decimals);
+    } else if symbol.eq_ignore_ascii_case("STON") {
+        JettonAllowlist::push_unique(&mut allowlist.ston, master, decimals);
     }
 }
 
@@ -1348,6 +1459,7 @@ async fn resolve_jetton_wallet_address(
             Ok(addr)
         })
         .await
+        .map(|addr| *addr)
 }
 
 async fn fetch_jetton_balance_leg(
@@ -2422,7 +2534,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(v, i);
+            assert_eq!(*v, i);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert!(cache.entry_count() <= 4);
@@ -2859,7 +2971,7 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
         assert_eq!(cache.inflight_count(), 1);
         release_tx.send(()).unwrap();
-        assert_eq!(task.await.unwrap().unwrap(), 1);
+        assert_eq!(*task.await.unwrap().unwrap(), 1);
         assert_eq!(cache.inflight_count(), 0);
         let recovered = cache
             .get_or_fetch(
@@ -2870,7 +2982,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(recovered, 2);
+        assert_eq!(*recovered, 2);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
         // Case 2: global upstream semaphore saturation (max_inflight ample).
@@ -2918,7 +3030,7 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
         assert_eq!(cache.inflight_count(), 1);
         release_tx.send(()).unwrap();
-        assert_eq!(task.await.unwrap().unwrap(), 10);
+        assert_eq!(*task.await.unwrap().unwrap(), 10);
         assert_eq!(cache.inflight_count(), 0);
         let recovered = cache
             .get_or_fetch(
@@ -2929,7 +3041,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(recovered, 20);
+        assert_eq!(*recovered, 20);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
     }
 
@@ -2969,7 +3081,7 @@ mod tests {
             inner.entries.insert(
                 "k".to_string(),
                 CacheEntry {
-                    value: 1u64,
+                    value: Arc::new(1u64),
                     inserted_at: Instant::now() - Duration::from_millis(20),
                     expires_at: Instant::now() + Duration::from_secs(60),
                     flight_generation: 0,
@@ -2988,9 +3100,9 @@ mod tests {
         .await
         .expect("fresh bypass must not wait on older in-flight fetch")
         .unwrap();
-        assert_eq!(fresh, 22);
+        assert_eq!(*fresh, 22);
         release_tx.send(()).unwrap();
-        assert_eq!(older.await.unwrap().unwrap(), 11);
+        assert_eq!(*older.await.unwrap().unwrap(), 11);
         assert_eq!(cache.inflight_count(), 0);
         // Fresh generation-2 value must survive the stale generation-1 write.
         let cached = cache
@@ -3002,7 +3114,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(cached, 22);
+        assert_eq!(*cached, 22);
     }
 
     #[tokio::test]
@@ -3201,7 +3313,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(initial, 1);
+        assert_eq!(*initial, 1);
         {
             let mut inner = cache.inner.lock().unwrap();
             let entry = inner.entries.get_mut("k").unwrap();
@@ -3242,12 +3354,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(newer, 22);
+        assert_eq!(*newer, 22);
 
         // The older generation-2 flight completes after the newer generation-3
         // flight; it must not overwrite the newer cached entry.
         release_tx.send(()).unwrap();
-        assert_eq!(older.await.unwrap().unwrap(), 11);
+        assert_eq!(*older.await.unwrap().unwrap(), 11);
         assert_eq!(cache.inflight_count(), 0);
 
         let cached = cache
@@ -3259,7 +3371,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(cached, 22);
+        assert_eq!(*cached, 22);
     }
 
     #[tokio::test]
@@ -3495,7 +3607,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(got, value);
+            assert_eq!(*got, value);
         }
         assert_eq!(cache.entry_count(), 3);
         assert_eq!(cache.eviction_order_len(), 3);
@@ -3509,7 +3621,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(got, 4);
+        assert_eq!(*got, 4);
         assert_eq!(cache.entry_count(), 3);
         {
             let locked = cache.inner.lock().unwrap();
@@ -3529,7 +3641,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(got_a, 10);
+        assert_eq!(*got_a, 10);
         assert_eq!(cache.entry_count(), 3);
         {
             let locked = cache.inner.lock().unwrap();
@@ -3563,7 +3675,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(got, i);
+            assert_eq!(*got, i);
             assert!(cache.entry_count() <= max_entries);
             assert!(
                 cache.eviction_order_len() <= max_entries * 4,
@@ -3610,7 +3722,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(refreshed, 11);
+        assert_eq!(*refreshed, 11);
 
         let inserted = cache
             .get_or_fetch(
@@ -3621,7 +3733,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(inserted, 4);
+        assert_eq!(*inserted, 4);
         assert_eq!(cache.entry_count(), 2);
         {
             let locked = cache.inner.lock().unwrap();
@@ -3638,7 +3750,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(cached_a, 11);
+        assert_eq!(*cached_a, 11);
         assert_eq!(cache.entry_count(), 2);
     }
 

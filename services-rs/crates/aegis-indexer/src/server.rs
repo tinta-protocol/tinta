@@ -7,7 +7,7 @@
 //!   `/api/v1/positions/:owner`, `/api/v1/kyt/screen/:address`
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -469,6 +469,15 @@ impl IndexerServerState {
 // ============================================================================
 
 fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp
+}
+
+fn json_response_ref(status: StatusCode, body: &serde_json::Value) -> Response {
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1431,9 +1440,34 @@ async fn market_positions_handler(
     let limit = parsed_query.limit;
     let offset = parsed_query.offset;
     let liquidatable_only = parsed_query.liquidatable_only;
-    // R-H1: build only matching market position DTOs under the read guard,
-    // then drop the lock before sorting/paginating/serializing.
-    let mut items: Vec<serde_json::Value> = {
+    // H4: sort lightweight references under the read guard, slice the page,
+    // and only materialize `serde_json::Value` DTOs for the requested page.
+    let (page, total, has_more, next_offset) = {
+        enum PositionSortEntry<'a> {
+            Account {
+                owner: &'a str,
+                position: &'a UserPositionRecord,
+                is_sunset: Option<bool>,
+            },
+            Discovery {
+                owner: &'a str,
+                discovered: &'a aegis_core::ton::discovery::DiscoveredPosition,
+                is_sunset: bool,
+            },
+        }
+        impl PositionSortEntry<'_> {
+            fn sort_key(&self) -> (&str, &str) {
+                match self {
+                    PositionSortEntry::Account {
+                        owner, position, ..
+                    } => (owner, position.position_address.as_str()),
+                    PositionSortEntry::Discovery {
+                        owner, discovered, ..
+                    } => (owner, discovered.position_address.as_str()),
+                }
+            }
+        }
+
         let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.markets.iter().any(|m| m.market_id == market_id) {
             return error_json(StatusCode::NOT_FOUND, "market_not_found");
@@ -1444,7 +1478,9 @@ async fn market_positions_handler(
             .find(|m| m.market_id == market_id)
             .map(|m| m.name.clone())
             .unwrap_or_else(|| format!("Market {market_id}"));
-        let mut items: Vec<serde_json::Value> = Vec::new();
+        let mut entries: Vec<PositionSortEntry<'_>> = Vec::new();
+        let mut account_pos_index: HashSet<(&str, &str)> = HashSet::new();
+        let mut account_pool_index: HashSet<(&str, &str)> = HashSet::new();
         for (owner_key, account) in &state.accounts {
             for p in &account.positions {
                 if p.market_id != market_id {
@@ -1453,18 +1489,24 @@ async fn market_positions_handler(
                 if liquidatable_only && !p.is_liquidatable {
                     continue;
                 }
-                let mut value = serde_json::to_value(p).unwrap_or(json!({}));
-                if let serde_json::Value::Object(obj) = &mut value {
-                    obj.insert("owner".to_string(), json!(owner_key));
-                    if let Some(is_sunset) = registry_pool_sunset_flag(
-                        state.registry.as_ref(),
-                        p.market_id,
-                        &p.pool_address,
-                    ) {
-                        obj.insert("isSunset".to_string(), json!(is_sunset));
+                if !liquidatable_only {
+                    account_pos_index
+                        .insert((owner_key.as_str(), p.position_address.as_str()));
+                    if !p.pool_address.is_empty() {
+                        account_pool_index
+                            .insert((owner_key.as_str(), p.pool_address.as_str()));
                     }
                 }
-                items.push(value);
+                let is_sunset = registry_pool_sunset_flag(
+                    state.registry.as_ref(),
+                    p.market_id,
+                    &p.pool_address,
+                );
+                entries.push(PositionSortEntry::Account {
+                    owner: owner_key.as_str(),
+                    position: p,
+                    is_sunset,
+                });
             }
         }
         if !liquidatable_only {
@@ -1475,18 +1517,10 @@ async fn market_positions_handler(
                 let Some(owner_raw) = d.owner.as_deref() else {
                     continue;
                 };
-                if state
-                    .accounts
-                    .get(owner_raw)
-                    .map(|a| {
-                        a.positions.iter().any(|p| {
-                            p.market_id == market_id
-                                && (p.position_address == d.position_address
-                                    || (!d.pool_address.is_empty()
-                                        && p.pool_address == d.pool_address))
-                        })
-                    })
-                    .unwrap_or(false)
+                if account_pos_index.contains(&(owner_raw, d.position_address.as_str()))
+                    || (!d.pool_address.is_empty()
+                        && account_pool_index
+                            .contains(&(owner_raw, d.pool_address.as_str())))
                 {
                     continue;
                 }
@@ -1496,43 +1530,65 @@ async fn market_positions_handler(
                     &d.pool_address,
                 )
                 .unwrap_or(false);
-                let record = minimal_position_record(
-                    market_id,
-                    &market_name,
-                    &d.position_address,
-                    &d.pool_address,
+                entries.push(PositionSortEntry::Discovery {
+                    owner: owner_raw,
+                    discovered: d,
                     is_sunset,
-                );
-                let mut value = serde_json::to_value(&record).unwrap_or(json!({}));
-                if let serde_json::Value::Object(obj) = &mut value {
-                    obj.insert("owner".to_string(), json!(owner_raw));
-                    obj.insert("discovered".to_string(), json!(true));
-                }
-                items.push(value);
+                });
             }
         }
-        items
-    };
-    items.sort_by(|a, b| {
-        let ka = (
-            a.get("owner").and_then(|v| v.as_str()).unwrap_or(""),
-            a.get("positionAddress").and_then(|v| v.as_str()).unwrap_or(""),
-        );
-        let kb = (
-            b.get("owner").and_then(|v| v.as_str()).unwrap_or(""),
-            b.get("positionAddress").and_then(|v| v.as_str()).unwrap_or(""),
-        );
-        ka.cmp(&kb)
-    });
-    let total = items.len();
-    let page: Vec<serde_json::Value> = items.into_iter().skip(offset).take(limit).collect();
-    // API-L-03: expose explicit cursor-style pagination metadata.
-    let next_offset_value = offset.saturating_add(page.len());
-    let has_more = next_offset_value < total;
-    let next_offset = if has_more {
-        Some(next_offset_value)
-    } else {
-        None
+        entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        let total = entries.len();
+        let page_len = entries.len().saturating_sub(offset).min(limit);
+        let mut page: Vec<serde_json::Value> = Vec::with_capacity(page_len);
+        for entry in entries.iter().skip(offset).take(limit) {
+            match entry {
+                PositionSortEntry::Account {
+                    owner,
+                    position,
+                    is_sunset,
+                } => {
+                    let mut value =
+                        serde_json::to_value(*position).unwrap_or_else(|_| json!({}));
+                    if let serde_json::Value::Object(obj) = &mut value {
+                        obj.insert("owner".to_string(), json!(*owner));
+                        if let Some(is_sunset) = is_sunset {
+                            obj.insert("isSunset".to_string(), json!(*is_sunset));
+                        }
+                    }
+                    page.push(value);
+                }
+                PositionSortEntry::Discovery {
+                    owner,
+                    discovered,
+                    is_sunset,
+                } => {
+                    let record = minimal_position_record(
+                        market_id,
+                        &market_name,
+                        &discovered.position_address,
+                        &discovered.pool_address,
+                        *is_sunset,
+                    );
+                    let mut value =
+                        serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
+                    if let serde_json::Value::Object(obj) = &mut value {
+                        obj.insert("owner".to_string(), json!(*owner));
+                        obj.insert("discovered".to_string(), json!(true));
+                    }
+                    page.push(value);
+                }
+            }
+        }
+        // API-L-03: expose explicit cursor-style pagination metadata.
+        let next_offset_value = offset.saturating_add(page.len());
+        let has_more = next_offset_value < total;
+        let next_offset = if has_more {
+            Some(next_offset_value)
+        } else {
+            None
+        };
+        (page, total, has_more, next_offset)
     };
     json_response(
         StatusCode::OK,
@@ -1632,44 +1688,229 @@ fn downsample_history_points(
     out
 }
 
+trait HistoryPointsSource {
+    fn history_segments(&self) -> (&[MarketHistoryPoint], &[MarketHistoryPoint]);
+}
+
+impl HistoryPointsSource for [MarketHistoryPoint] {
+    fn history_segments(&self) -> (&[MarketHistoryPoint], &[MarketHistoryPoint]) {
+        (self, &[])
+    }
+}
+
+impl HistoryPointsSource for Vec<MarketHistoryPoint> {
+    fn history_segments(&self) -> (&[MarketHistoryPoint], &[MarketHistoryPoint]) {
+        (self.as_slice(), &[])
+    }
+}
+
+impl HistoryPointsSource for VecDeque<MarketHistoryPoint> {
+    fn history_segments(&self) -> (&[MarketHistoryPoint], &[MarketHistoryPoint]) {
+        self.as_slices()
+    }
+}
+
+fn history_points_get<S: HistoryPointsSource + ?Sized>(
+    source: &S,
+    idx: usize,
+) -> Option<&MarketHistoryPoint> {
+    let (first, second) = source.history_segments();
+    if idx < first.len() {
+        first.get(idx)
+    } else {
+        second.get(idx - first.len())
+    }
+}
+
+fn history_points_iter<S: HistoryPointsSource + ?Sized>(
+    source: &S,
+) -> std::iter::Chain<std::slice::Iter<'_, MarketHistoryPoint>, std::slice::Iter<'_, MarketHistoryPoint>>
+{
+    let (first, second) = source.history_segments();
+    first.iter().chain(second.iter())
+}
+
+fn history_points_strictly_sorted<S: HistoryPointsSource + ?Sized>(source: &S) -> bool {
+    let mut iter = history_points_iter(source);
+    let mut prev = match iter.next() {
+        Some(point) => point.timestamp_sec,
+        None => return true,
+    };
+    for point in iter {
+        if point.timestamp_sec <= prev {
+            return false;
+        }
+        prev = point.timestamp_sec;
+    }
+    true
+}
+
+fn next_history_point_in_window<'a, S: HistoryPointsSource + ?Sized>(
+    points: &'a S,
+    idx: &mut usize,
+    window_start: u64,
+    now_sec: u64,
+) -> Option<&'a MarketHistoryPoint> {
+    while let Some(point) = history_points_get(points, *idx) {
+        if point.timestamp_sec < window_start {
+            *idx += 1;
+            continue;
+        }
+        if point.timestamp_sec > now_sec {
+            return None;
+        }
+        return Some(point);
+    }
+    None
+}
+
 /// High-resolution ring serves recent windows when it covers the full window.
 /// Whenever the requested window starts before the oldest retained high-res
-/// point (or the ring is empty), or for >24h lookbacks, merge the yearly
-/// hourly tier with the recent high-res ring, deduped and monotonic by
-/// timestampSec, then evenly downsample to <= 256 points.
+/// point (or the ring is empty), or for >24h lookbacks, linearly merge the
+/// sorted yearly hourly tier with the sorted recent high-res ring (high-res
+/// overrides equal timestamps), then evenly downsample to <= 256 points.
+fn query_market_history_points_impl<H, O>(
+    high_res: &H,
+    hourly: &O,
+    timeframe: &str,
+    now_sec: u64,
+) -> Vec<MarketHistoryPoint>
+where
+    H: HistoryPointsSource + ?Sized,
+    O: HistoryPointsSource + ?Sized,
+{
+    let window_sec = timeframe_duration_sec(timeframe);
+    let window_start = now_sec.saturating_sub(window_sec);
+    let high_res_covers_window = history_points_get(high_res, 0)
+        .is_some_and(|first| first.timestamp_sec <= window_start);
+    let merge_hourly = window_sec > 86_400 || !high_res_covers_window;
+    let mut refs: Vec<&MarketHistoryPoint> = Vec::new();
+    if merge_hourly
+        && !(history_points_strictly_sorted(hourly)
+            && history_points_strictly_sorted(high_res))
+    {
+        // Defensive fallback for unsorted legacy fixtures: preserve exact
+        // timestamp-sorted override semantics.
+        let mut merged: std::collections::BTreeMap<u64, MarketHistoryPoint> =
+            std::collections::BTreeMap::new();
+        for point in history_points_iter(hourly).filter(|p| {
+            p.timestamp_sec >= window_start && p.timestamp_sec <= now_sec
+        }) {
+            merged.insert(point.timestamp_sec, point.clone());
+        }
+        for point in history_points_iter(high_res).filter(|p| {
+            p.timestamp_sec >= window_start && p.timestamp_sec <= now_sec
+        }) {
+            merged.insert(point.timestamp_sec, point.clone());
+        }
+        let points: Vec<MarketHistoryPoint> = merged.into_values().collect();
+        return downsample_history_points(&points, MARKET_HISTORY_MAX_RESPONSE_POINTS);
+    }
+    if merge_hourly {
+        let mut hi = 0usize;
+        let mut hr = 0usize;
+        loop {
+            let hourly_point =
+                next_history_point_in_window(hourly, &mut hi, window_start, now_sec);
+            let high_res_point =
+                next_history_point_in_window(high_res, &mut hr, window_start, now_sec);
+            match (hourly_point, high_res_point) {
+                (None, None) => break,
+                (Some(hp), None) => {
+                    let ts = hp.timestamp_sec;
+                    let mut chosen = hp;
+                    while let Some(next) = history_points_get(hourly, hi) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        chosen = next;
+                        hi += 1;
+                    }
+                    refs.push(chosen);
+                }
+                (None, Some(gp)) => {
+                    let ts = gp.timestamp_sec;
+                    let mut chosen = gp;
+                    while let Some(next) = history_points_get(high_res, hr) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        chosen = next;
+                        hr += 1;
+                    }
+                    refs.push(chosen);
+                }
+                (Some(hp), Some(gp)) if hp.timestamp_sec < gp.timestamp_sec => {
+                    let ts = hp.timestamp_sec;
+                    let mut chosen = hp;
+                    while let Some(next) = history_points_get(hourly, hi) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        chosen = next;
+                        hi += 1;
+                    }
+                    refs.push(chosen);
+                }
+                (Some(hp), Some(gp)) if hp.timestamp_sec > gp.timestamp_sec => {
+                    let ts = gp.timestamp_sec;
+                    let mut chosen = gp;
+                    while let Some(next) = history_points_get(high_res, hr) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        chosen = next;
+                        hr += 1;
+                    }
+                    refs.push(chosen);
+                }
+                (Some(hp), Some(gp)) => {
+                    let ts = hp.timestamp_sec;
+                    while let Some(next) = history_points_get(hourly, hi) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        hi += 1;
+                    }
+                    let mut chosen = gp;
+                    while let Some(next) = history_points_get(high_res, hr) {
+                        if next.timestamp_sec != ts {
+                            break;
+                        }
+                        chosen = next;
+                        hr += 1;
+                    }
+                    refs.push(chosen);
+                }
+            }
+        }
+    } else {
+        for point in history_points_iter(high_res) {
+            if point.timestamp_sec >= window_start && point.timestamp_sec <= now_sec {
+                refs.push(point);
+            }
+        }
+    }
+    let len = refs.len();
+    if len > MARKET_HISTORY_MAX_RESPONSE_POINTS {
+        let last_index = len - 1;
+        let max_points = MARKET_HISTORY_MAX_RESPONSE_POINTS;
+        (0..max_points)
+            .map(|i| refs[i * last_index / (max_points - 1)].clone())
+            .collect()
+    } else {
+        refs.into_iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
 fn query_market_history_points(
     high_res: &[MarketHistoryPoint],
     hourly: &[MarketHistoryPoint],
     timeframe: &str,
     now_sec: u64,
 ) -> Vec<MarketHistoryPoint> {
-    let window_sec = timeframe_duration_sec(timeframe);
-    let window_start = now_sec.saturating_sub(window_sec);
-    let in_window = |p: &&MarketHistoryPoint| {
-        p.timestamp_sec >= window_start && p.timestamp_sec <= now_sec
-    };
-    let high_res_covers_window = high_res
-        .first()
-        .is_some_and(|first| first.timestamp_sec <= window_start);
-    let merge_hourly = window_sec > 86_400 || !high_res_covers_window;
-    let mut points: Vec<MarketHistoryPoint> = if merge_hourly {
-        let mut merged: std::collections::BTreeMap<u64, MarketHistoryPoint> =
-            std::collections::BTreeMap::new();
-        for p in hourly.iter().filter(in_window) {
-            merged.insert(p.timestamp_sec, p.clone());
-        }
-        // High-res recent points override an hourly point with the same ts.
-        for p in high_res.iter().filter(in_window) {
-            merged.insert(p.timestamp_sec, p.clone());
-        }
-        merged.into_values().collect()
-    } else {
-        high_res.iter().filter(in_window).cloned().collect()
-    };
-    if points.len() > MARKET_HISTORY_MAX_RESPONSE_POINTS {
-        points = downsample_history_points(&points, MARKET_HISTORY_MAX_RESPONSE_POINTS);
-    }
-    points
+    query_market_history_points_impl(high_res, hourly, timeframe, now_sec)
 }
 
 async fn market_history_handler(
@@ -1688,28 +1929,26 @@ async fn market_history_handler(
         Ok(tf) => tf,
         Err(code) => return error_json(StatusCode::BAD_REQUEST, code),
     };
-    let (history, hourly) = {
+    let now_sec = aegis_core::oracle::sources::system_now_sec();
+    // Strict in-window filtering: no out-of-window latest-point fallback;
+    // genuinely empty windows return `points: []`. Merge while holding the
+    // read guard and clone only the final <= 256-point response vector.
+    let points = {
         let state = app.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.markets.iter().any(|m| m.market_id == market_id) {
             return error_json(StatusCode::NOT_FOUND, "market_not_found");
         }
-        (
-            state
-                .market_history
-                .get(&market_id)
-                .cloned()
-                .unwrap_or_default(),
-            state
-                .market_history_hourly
-                .get(&market_id)
-                .cloned()
-                .unwrap_or_default(),
-        )
+        let empty = VecDeque::new();
+        let history = state
+            .market_history
+            .get(&market_id)
+            .unwrap_or(&empty);
+        let hourly = state
+            .market_history_hourly
+            .get(&market_id)
+            .unwrap_or(&empty);
+        query_market_history_points_impl(history, hourly, timeframe, now_sec)
     };
-    let now_sec = aegis_core::oracle::sources::system_now_sec();
-    // Strict in-window filtering: no out-of-window latest-point fallback;
-    // genuinely empty windows return `points: []`.
-    let points = query_market_history_points(&history, &hourly, timeframe, now_sec);
     let points_value = serde_json::to_value(&points).unwrap_or_else(|_| json!([]));
     json_response(
         StatusCode::OK,
@@ -1929,12 +2168,11 @@ async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request)
     let Some(data) = runtime.query_candles(market_id, query.timeframe, query.limit) else {
         return error_json(StatusCode::NOT_FOUND, "ohlcv_unavailable");
     };
-    let etag = data.etag.clone();
-    let etag_header = match HeaderValue::from_str(&etag) {
+    let etag_header = match HeaderValue::from_str(data.etag()) {
         Ok(value) => value,
         Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "ohlcv_unavailable"),
     };
-    if if_none_match_matches(req.headers(), &etag) {
+    if if_none_match_matches(req.headers(), data.etag()) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         resp.headers_mut().insert(header::ETAG, etag_header);
@@ -1944,7 +2182,7 @@ async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request)
         );
         return resp;
     }
-    let body = match data.to_json_bytes() {
+    let body = match data.into_json_bytes() {
         Ok(body) => body,
         Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "ohlcv_unavailable"),
     };
@@ -2089,7 +2327,7 @@ async fn ton_pq_state_handler(
         return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
     };
     match gateway.get_pq_state(&address, fresh).await {
-        Ok(payload) => json_response(StatusCode::OK, payload),
+        Ok(payload) => json_response_ref(StatusCode::OK, &payload),
         Err(err) => gateway_error_response(err),
     }
 }
@@ -2110,7 +2348,7 @@ async fn wallet_balances_handler(
         return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
     };
     match gateway.get_wallet_balances(&address, query_masters).await {
-        Ok(payload) => json_response(StatusCode::OK, payload),
+        Ok(payload) => json_response_ref(StatusCode::OK, &payload),
         Err(err) => gateway_error_response(err),
     }
 }
@@ -2135,7 +2373,7 @@ async fn market_activity_handler(
         return error_json(StatusCode::SERVICE_UNAVAILABLE, "ton_gateway_unavailable");
     };
     match gateway.get_market_activity(market_id, limit).await {
-        Ok(payload) => json_response(StatusCode::OK, payload),
+        Ok(payload) => json_response_ref(StatusCode::OK, &payload),
         Err(err) => gateway_error_response(err),
     }
 }
@@ -4176,7 +4414,8 @@ mod tests {
                 vec![
                     make_point(now.saturating_sub(100), 1_000.0),
                     make_point(now.saturating_sub(40), 1_100.0),
-                ],
+                ]
+                .into(),
             );
         }
         // All supported timeframes accepted and return only in-window points.
@@ -4214,7 +4453,7 @@ mod tests {
             let mut s = state.state.write().unwrap();
             s.market_history.insert(
                 0,
-                vec![make_point(now.saturating_sub(200_000), 1_000.0)],
+                vec![make_point(now.saturating_sub(200_000), 1_000.0)].into(),
             );
         }
         for tf in ["1m", "5m", "15m", "30m", "1h"] {
@@ -4234,7 +4473,7 @@ mod tests {
             let pts: Vec<MarketHistoryPoint> = (0..300)
                 .map(|i| make_point(base + (i as u64) * 1_000, 1_000.0 + i as f64))
                 .collect();
-            s.market_history.insert(0, pts);
+            s.market_history.insert(0, pts.into());
         }
         let (status, body) = get_json(&app, "/api/v1/markets/0/history?timeframe=7d").await;
         assert_eq!(status, StatusCode::OK);
