@@ -70,6 +70,52 @@ function scrubVendorTokenPlugin(): Plugin {
   };
 }
 
+function ensureBufferShimFirstPlugin(): Plugin {
+  return {
+    name: 'tinta-ensure-buffer-shim-first',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      const shimChunk = Object.values(bundle).find(
+        (item) => item.type === 'chunk' && item.name === 'buffer-shim'
+      );
+      if (!shimChunk || shimChunk.type !== 'chunk') {
+        this.error('missing dedicated buffer-shim chunk in Rollup bundle');
+      }
+      if (shimChunk.imports.length > 0) {
+        this.error(
+          `buffer-shim chunk must be dependency-free, got imports: ${shimChunk.imports.join(', ')}`
+        );
+      }
+      for (const item of Object.values(bundle)) {
+        if (item.type !== 'chunk' || item.fileName === shimChunk.fileName) {
+          continue;
+        }
+        const needsShim =
+          item.name.startsWith('vendor-ton') ||
+          item.name === 'vendor-stonfi' ||
+          /\bBuffer\b/.test(item.code);
+        if (!needsShim) continue;
+        let rel = path.posix.relative(
+          path.posix.dirname(item.fileName),
+          shimChunk.fileName
+        );
+        if (!rel.startsWith('./') && !rel.startsWith('../')) {
+          rel = `./${rel}`;
+        }
+        const importStmt = `import"${rel}";`;
+        if (!item.code.startsWith(importStmt)) {
+          item.code = `${importStmt}${item.code}`;
+        }
+        item.imports = [
+          shimChunk.fileName,
+          ...item.imports.filter((imp) => imp !== shimChunk.fileName),
+        ];
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode, command }) => {
   const servicesRoot = path.resolve(__dirname, '../..');
   const env = {
@@ -113,6 +159,9 @@ export default defineConfig(({ mode, command }) => {
         },
         output: {
           manualChunks(id) {
+            if (/[\\/]src[\\/]tma[\\/]src[\\/]bufferShim\.ts$/.test(id)) {
+              return 'buffer-shim';
+            }
             if (!id.includes('node_modules')) return undefined;
             // Keep @tonconnect/ui in its lazy `lib-*` chunk: the release
             // manifest gate only allows its vendored example.com URL helper
@@ -154,6 +203,6 @@ export default defineConfig(({ mode, command }) => {
     plugins:
       command === 'serve'
         ? [devLoopbackCspPlugin()]
-        : [scrubVendorTokenPlugin()],
+        : [scrubVendorTokenPlugin(), ensureBufferShimFirstPlugin()],
   };
 });

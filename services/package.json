@@ -9,7 +9,7 @@
     "prebuild": "node scripts/sync-wasm.mjs",
     "test": "jest",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build --config src/tma/vite.config.ts && tsc -p tsconfig.build.json && node scripts/check-release-manifest.mjs",
+    "build": "tsc --noEmit && vite build --config src/tma/vite.config.ts && node scripts/check-tma-bundle-order.mjs && tsc -p tsconfig.build.json && node scripts/check-release-manifest.mjs",
     "check:release": "node scripts/check-release-manifest.mjs --release",
     "start:indexer": "node dist/runtime/indexerDaemon.js",
     "start:oracle": "node dist/runtime/oracleDaemon.js",
