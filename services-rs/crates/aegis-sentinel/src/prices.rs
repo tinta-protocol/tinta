@@ -348,12 +348,8 @@ fn normalize_usdt_quoted_quotes(
 impl SentinelPriceProvider for LivePriceProvider {
     async fn feed_snapshots(&self, now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
         let adapters = self.build_adapters(now_ts)?;
-        let min_inlier_sources = Some(
-            self.min_sources
-                .saturating_sub(1)
-                .max(2)
-                .min(self.min_sources),
-        );
+        // W1A F-01: no below-min_sources min_inlier override; the aggregator
+        // defaults to requiring min_sources surviving inliers.
         let mut aggs: Vec<AggregatedFeed> = Vec::with_capacity(3);
         let mut usdt_agg: Option<AggregatedFeed> = None;
         // Aggregate USDT/USD first so TON/USD and tsTON/USD quotes sourced in
@@ -371,7 +367,6 @@ impl SentinelPriceProvider for LivePriceProvider {
                 max_age_sec: self.max_source_age_sec,
                 future_skew_sec: 5,
                 min_sources: self.min_sources,
-                min_inlier_sources,
                 ..AggregatorOptions::default()
             };
             let normalized_quotes = if feed_id == FEED_ID_USDT {
@@ -813,6 +808,41 @@ mod tests {
             scenario.offline_source = offline;
             let http = Arc::new(LiveProviderMockHttp { now_ts, scenario });
             let provider = LivePriceProvider::new(http);
+            let adapters = provider.build_adapters(now_ts).unwrap();
+            if offline.is_some() {
+                // With Kraken offline, collapse leaves 3 effective votes
+                // (2 true-USD + 1 depegged USDC composite). Rejecting the
+                // composite leaves 2 inliers < min_sources=3 => fail closed
+                // (W1A F-01; no 2-of-3 bypass).
+                let err = provider.feed_snapshots(now_ts).await.unwrap_err();
+                assert!(err.to_string().contains("(2 < 3)"), "{err}");
+
+                // With explicit min_sources=2 (strict pair mode), collapse
+                // still rejects the depegged composite and uses the 2 USD anchors.
+                let list = &adapters[&FEED_ID_USDT];
+                let col = collect_quotes(list).await;
+                let opts = AggregatorOptions {
+                    now_ts,
+                    max_age_sec: 60,
+                    future_skew_sec: 5,
+                    min_sources: 2,
+                    ..AggregatorOptions::default()
+                };
+                let collapsed = collapse_correlated_usdc_crosses(
+                    col.quotes,
+                    list,
+                    opts.sigma_floor_wad,
+                    opts.outlier_k,
+                );
+                let agg = aggregate_feed(FEED_ID_USDT, &collapsed, &opts).unwrap();
+                assert_eq!(agg.median_price_wad, WAD);
+                assert_eq!(agg.used_sources, 2);
+                assert_eq!(
+                    agg.rejected_sources,
+                    vec!["usdc-cross-composite".to_string()]
+                );
+                continue;
+            }
             let snapshots = provider.feed_snapshots(now_ts).await.unwrap();
             assert_eq!(snapshots.len(), 3);
             let snap = |id: u16| snapshots.iter().find(|s| s.feed_id == id).unwrap();
@@ -836,9 +866,7 @@ mod tests {
             );
 
             // Verify correlated USDC crosses collapse into 1 composite vote:
-            // 5/5 online leaves 3 true-USD inliers; 4/5 (Kraken offline) still
-            // leaves 2 agreeing true-USD inliers at $1.00.
-            let adapters = provider.build_adapters(now_ts).unwrap();
+            // 5/5 online leaves 3 true-USD inliers at $1.00.
             let list = &adapters[&FEED_ID_USDT];
             let col = collect_quotes(list).await;
             let opts = AggregatorOptions {
@@ -846,7 +874,6 @@ mod tests {
                 max_age_sec: 60,
                 future_skew_sec: 5,
                 min_sources: 3,
-                min_inlier_sources: Some(2),
                 ..AggregatorOptions::default()
             };
             let collapsed = collapse_correlated_usdc_crosses(
@@ -857,15 +884,7 @@ mod tests {
             );
             let agg = aggregate_feed(FEED_ID_USDT, &collapsed, &opts).unwrap();
             assert_eq!(agg.median_price_wad, WAD);
-            if offline.is_none() {
-                assert_eq!(agg.used_sources, 3);
-            } else {
-                assert_eq!(agg.used_sources, 2);
-                assert_eq!(
-                    agg.rejected_sources,
-                    vec!["usdc-cross-composite".to_string()]
-                );
-            }
+            assert_eq!(agg.used_sources, 3);
         }
     }
 

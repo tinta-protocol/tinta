@@ -10,9 +10,9 @@ use tempfile::tempdir;
 const PASS: &str = "golden-vector-passphrase";
 const FULL_H12_ROOT: &str = "3419f4522d75c443de3d68d4bf4e4bb899901894760fd0eb9673f31d7108379c";
 const GOLDEN_MSG_HASH: &str =
-    "b45ffd9685c44f20c241ad3e795691d7898c54542fa5b4e4eb5d3843a78bd07d";
+    "b00c1105a1c784066dd8c129e6b286398242628908b420e3c108557f51dde6fc";
 const GOLDEN_CHAIN_0: &str =
-    "23bf3d292dc7996a0d1999d2afead5da1d1be4ed5d646db1af5f0f1997a412d7";
+    "722bbc13a839fbc96cc1f1bdd7246a1c72294c13ad7f735b32e537c35ec4adef";
 const GOLDEN_CHAIN_135: &str =
     "f6be6390c3652f3201a9378bb17714b4945927ccb595b3e7ae8226675647bdd6";
 
@@ -48,7 +48,7 @@ fn sign_and_verify_golden_vector_matches_crypto_rs() {
             "--network-id",
             "-239",
             "--valid-until",
-            "1766260000",
+            "4102444800",
             "--payload-hash",
             &payload,
             "--out",
@@ -68,8 +68,8 @@ fn sign_and_verify_golden_vector_matches_crypto_rs() {
     assert_eq!(sig["leaf_idx"], 5);
     assert_eq!(sig["slot"], 0);
     assert_eq!(sig["slot_offset"], 5);
-    assert_eq!(sig["valid_until"], 1766260000u64);
-    assert_eq!(sig["counter"], 49191);
+    assert_eq!(sig["valid_until"], 4102444800u64);
+    assert_eq!(sig["counter"], 21686);
     assert_eq!(sig["msg_hash"], GOLDEN_MSG_HASH);
     let chains = sig["chains"].as_array().unwrap();
     assert_eq!(chains.len(), 136);
@@ -112,7 +112,7 @@ fn sign_and_verify_golden_vector_matches_crypto_rs() {
     let ver_json: Value = serde_json::from_str(&stdout_string(&ver)).unwrap();
     assert_eq!(ver_json["valid"], true);
     assert_eq!(ver_json["leaf_idx"], 5);
-    assert_eq!(ver_json["counter"], 49191);
+    assert_eq!(ver_json["counter"], 21686);
     assert_eq!(ver_json["msg_hash"], GOLDEN_MSG_HASH);
     assert_eq!(ver_json["root_hex"], FULL_H12_ROOT);
     assert_eq!(ver_json["height"], 12);
@@ -149,7 +149,7 @@ fn sign_and_verify_golden_vector_matches_crypto_rs() {
             "--network-id",
             "-239",
             "--valid-until",
-            "1766260000",
+            "4102444800",
             "--payload-hash",
             &payload,
         ],
@@ -197,7 +197,7 @@ fn sign_and_verify_golden_vector_matches_crypto_rs() {
             "--network-id",
             "-239",
             "--valid-until",
-            "1766260001",
+            "4102444801",
             "--payload-hash",
             &payload,
         ],

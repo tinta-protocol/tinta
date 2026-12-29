@@ -1,4 +1,4 @@
-# Aegis TON-PQ — production compose stack (Pure Rust default + TypeScript reference profile)
+# Tinta Protocol — production compose stack (Pure Rust default + TypeScript reference profile)
 # Usage (from repo root):
 #   cp infra/.env.example infra/.env   # replace every placeholder
 #   npm --prefix services ci && npm --prefix services run build
@@ -70,7 +70,7 @@ x-oracle-env: &oracle-env
   HEALTHCHECK_PATH: "/tmp/aegis-oracle.healthy"
   ORACLE_POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
   POLL_INTERVAL_MS: "${ORACLE_POLL_INTERVAL_MS:-30000}"
-  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   MAX_SOURCE_AGE_SEC: "${MAX_SOURCE_AGE_SEC:-60}"
   SOURCE_FUTURE_SKEW_SEC: "${SOURCE_FUTURE_SKEW_SEC:-5}"
   SOURCE_TIMEOUT_MS: "${SOURCE_TIMEOUT_MS:-5000}"
@@ -79,6 +79,10 @@ x-oracle-env: &oracle-env
   ORACLE_EPOCH_ADDRESS: "${ORACLE_EPOCH_ADDRESS:-}"
   ORACLE_KEYSTORE_PATH: "${ORACLE_KEYSTORE_PATH:-}"
   ORACLE_KEYSTORE_SLOT: "${ORACLE_KEYSTORE_SLOT:-0}"
+  # Preferred: mount the passphrase via ORACLE_KEYSTORE_PASSPHRASE_FILE (secret
+  # file injection). AEGIS_PASSPHRASE is a legacy fallback only and must stay
+  # blank when file-based injection (or per-signer quorum passphrase sources)
+  # is used.
   ORACLE_KEYSTORE_PASSPHRASE_FILE: "${ORACLE_KEYSTORE_PASSPHRASE_FILE:-}"
   AEGIS_PASSPHRASE: "${AEGIS_PASSPHRASE:-}"
   ORACLE_SIGNER_ID: "${ORACLE_SIGNER_ID:-1}"
@@ -134,7 +138,7 @@ x-liquidator-env: &liquidator-env
   HEALTHCHECK_PATH: "/tmp/aegis-liquidator.healthy"
   LIQUIDATOR_POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
   POLL_INTERVAL_MS: "${LIQUIDATOR_POLL_INTERVAL_MS:-15000}"
-  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   POLICY_COOLDOWN_SEC: "${POLICY_COOLDOWN_SEC:-30}"
   POLICY_MIN_MARGIN_USD: "${POLICY_MIN_MARGIN_USD:-1.0}"
   POLICY_MAX_GLOBAL_TX_PER_MINUTE: "${POLICY_MAX_GLOBAL_TX_PER_MINUTE:-20}"
@@ -179,9 +183,11 @@ x-liquidator-env: &liquidator-env
 x-indexer-env: &indexer-env
   <<: *alert-env
   PROTOCOL_REGISTRY_ADDRESS: "${PROTOCOL_REGISTRY_ADDRESS:-}"
-  HOST: "0.0.0.0"
-  PORT: "8080"
-  CORS_ORIGIN: "https://${AEGIS_DOMAIN:-aegis-api.example.com}"
+  HOST: "${HOST:-0.0.0.0}"
+  PORT: "${PORT:-8080}"
+  # Blank CORS_ORIGIN/CORS_ORIGINS derive from AEGIS_DOMAIN; explicit values
+  # override. CORS_ORIGINS (comma-separated) takes precedence in the daemon.
+  CORS_ORIGIN: "${CORS_ORIGIN:-https://${AEGIS_DOMAIN:-aegis-api.example.com}}"
   CORS_ORIGINS: "${CORS_ORIGINS:-https://${AEGIS_DOMAIN:-aegis-api.example.com}}"
   CORS_ALLOW_CREDENTIALS: "${CORS_ALLOW_CREDENTIALS:-true}"
   RATE_LIMIT_PER_SEC: "${RATE_LIMIT_PER_SEC:-10}"
@@ -203,7 +209,7 @@ x-indexer-env: &indexer-env
   CHECKPOINT_PATH: "/app/data/indexer-state.json"
   INDEXER_POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
   POLL_INTERVAL_MS: "${INDEXER_POLL_INTERVAL_MS:-15000}"
-  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   HEALTHCHECK_PATH: "/tmp/aegis-indexer.healthy"
   EPOCH_MAX_AGE_SEC: "${EPOCH_MAX_AGE_SEC:-120}"
   # When true, /health returns 503 if the oracle epoch is stale/missing; default
@@ -274,8 +280,8 @@ x-indexer-env: &indexer-env
   INDEXER_OHLCV_BACKFILL_DAYS: "${INDEXER_OHLCV_BACKFILL_DAYS:-7}"
   INDEXER_OHLCV_SOURCE: "${INDEXER_OHLCV_SOURCE:-}"
   INDEXER_OHLCV_LITESERVER_CONFIG_PATH: "${INDEXER_OHLCV_LITESERVER_CONFIG_PATH:-}"
-  INDEXER_OHLCV_ADNL_MAX_CONNECTIONS: "${INDEXER_OHLCV_ADNL_MAX_CONNECTIONS:-}"
-  INDEXER_OHLCV_ADNL_TIMEOUT_MS: "${INDEXER_OHLCV_ADNL_TIMEOUT_MS:-}"
+  INDEXER_OHLCV_ADNL_MAX_CONNECTIONS: "${INDEXER_OHLCV_ADNL_MAX_CONNECTIONS:-6}"
+  INDEXER_OHLCV_ADNL_TIMEOUT_MS: "${INDEXER_OHLCV_ADNL_TIMEOUT_MS:-10000}"
   # Seed historical OHLCV candles on first sync. Left blank so the daemon
   # applies its source-dependent default: false for adnl (strict zero-HTTP
   # mode) and true for http / adnl_with_http_fallback.
@@ -315,15 +321,17 @@ x-sentinel-env: &sentinel-env
   SENTINEL_MAX_LST_DEPEG_BPS: "${SENTINEL_MAX_LST_DEPEG_BPS:-200}"
   SENTINEL_MAX_STABLE_DEPEG_BPS: "${SENTINEL_MAX_STABLE_DEPEG_BPS:-100}"
   SENTINEL_MAX_PRICE_JUMP_BPS: "${SENTINEL_MAX_PRICE_JUMP_BPS:-1500}"
-  # aegis-sentinel reads these canonical guard names; keep them mapped to the
-  # documented SENTINEL_MAX_* placeholders above.
+  # aegis-sentinel reads these direct daemon guard names; compose maps the
+  # canonical SENTINEL_MAX_* operator knobs above into them. Legacy MAX_*
+  # entries in infra/.env are bare-metal aliases and are intentionally not
+  # consulted by compose to avoid conflicting sources.
   MAX_LST_DEPEG_BPS: "${SENTINEL_MAX_LST_DEPEG_BPS:-200}"
   MAX_STABLE_DEPEG_BPS: "${SENTINEL_MAX_STABLE_DEPEG_BPS:-100}"
   MAX_PRICE_JUMP_BPS: "${SENTINEL_MAX_PRICE_JUMP_BPS:-1500}"
   SENTINEL_POLL_INTERVAL_MS: "${SENTINEL_POLL_INTERVAL_MS:-30000}"
   POLL_INTERVAL_MS: "${POLL_INTERVAL_MS:-}"
   HEALTHCHECK_PATH: "/tmp/aegis-sentinel.healthy"
-  MAX_CONSECUTIVE_ERRORS: "10"
+  MAX_CONSECUTIVE_ERRORS: "${MAX_CONSECUTIVE_ERRORS:-10}"
   MAX_ORACLE_AGE_SEC: "${MAX_ORACLE_AGE_SEC:-120}"
   TON_NETWORK: "${TON_NETWORK:-}"
   TON_RPC_SOURCE: "${TON_RPC_SOURCE:-}"

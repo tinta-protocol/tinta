@@ -13,7 +13,7 @@ use aegis_core::ton::stack::{PoolEscrowCounts, PoolOracleState, PoolState};
 use aegis_core::u256::mul_div_floor_u128;
 use serde_json::json;
 
-use crate::config::SentinelConfig;
+use crate::config::{SentinelConfig, DEFAULT_MAX_ORACLE_AGE_SEC};
 use crate::state::{FeedPrevState, PoolPrevState};
 
 #[derive(Clone, Debug)]
@@ -510,6 +510,16 @@ pub fn resolve_guarded_lst_anchor(observations: &[PoolObservation]) -> Option<u1
         })
 }
 
+/// Shared feed freshness/skew predicate (W1A F-14 / W3A-D2): a feed sample is
+/// usable only when its age is `<= max_oracle_age_sec` and it is not more than
+/// 60s ahead of `now_ts`.
+pub fn feed_sample_is_fresh(feed: &FeedSnapshot, max_oracle_age_sec: u64, now_ts: u64) -> bool {
+    let sample_ts = feed.sample_ts as u64;
+    let age = now_ts.saturating_sub(sample_ts);
+    let future_skew = sample_ts > now_ts.saturating_add(60);
+    age <= max_oracle_age_sec && !future_skew
+}
+
 /// Oracle depeg (tsTON/TON LST > max_lst_depeg_bps, USDT/USD > max_stable_depeg_bps)
 /// and epoch-to-epoch sudden price-jump detection (Moonwell-class anomaly).
 pub fn evaluate_price_anomalies(
@@ -523,8 +533,26 @@ pub fn evaluate_price_anomalies(
 ) -> Vec<SentinelFinding> {
     let mut out = Vec::new();
     let mut by_id: HashMap<u16, &FeedSnapshot> = HashMap::new();
+    // W1A F-14: enforce feed sample_ts freshness/skew before evaluating any
+    // depeg or epoch price-jump anomaly; stale feeds emit a degraded alert and
+    // are skipped rather than driving false/missed anomaly decisions.
     for f in feeds {
-        by_id.insert(f.feed_id, f);
+        let sample_ts = f.sample_ts as u64;
+        let age = now_ts.saturating_sub(sample_ts);
+        if !feed_sample_is_fresh(f, cfg.max_oracle_age_sec, now_ts) {
+            out.push(monitoring_degraded_finding(
+                &format!("price-feed-stale:{}", f.feed_id),
+                format!(
+                    "Feed {} sample timestamp {} is stale/skewed at now {} (age {}s > max {}s or futureSkew > 60s); price anomaly checks skipped",
+                    f.feed_id, f.sample_ts, now_ts, age, cfg.max_oracle_age_sec
+                ),
+                now_ts,
+                None,
+                None,
+            ));
+        } else {
+            by_id.insert(f.feed_id, f);
+        }
     }
 
     // Stable depeg: USDT/USD (feed 1) vs anchor (default 1.0 WAD).
@@ -654,6 +682,7 @@ pub fn evaluate_price_anomalies(
 
     // Sudden epoch-to-epoch price jumps across all feeds.
     let jump_threshold = effective_price_jump_bps(cfg, observations) as u128;
+    let real_epoch = current_epoch_id.filter(|e| *e > 0);
     let mut ordered: Vec<&FeedSnapshot> = by_id.values().copied().collect();
     ordered.sort_by_key(|f| f.feed_id);
     for feed in ordered {
@@ -663,9 +692,19 @@ pub fn evaluate_price_anomalies(
         if prev.price_wad == 0 || feed.price_wad == 0 {
             continue;
         }
-        let epoch_advanced = match current_epoch_id {
-            Some(epoch) => prev.epoch_id == 0 || prev.epoch_id != epoch,
-            None => true,
+        // W3A-D1: keep real on-chain epoch markers and fallback sample_ts
+        // markers in separate domains. Only compare prices when both sides are
+        // in the same domain and the marker strictly advances; a fallback ->
+        // real transition must never emit a false jump, and a frozen/older
+        // real baseline must not emit repeated jumps.
+        let (current_marker, current_is_real) = match real_epoch {
+            Some(epoch) => (epoch, true),
+            None => (feed.sample_ts as u64, false),
+        };
+        let prev_is_real = prev.is_real_epoch_marker();
+        let epoch_advanced = match (prev_is_real, current_is_real) {
+            (true, true) | (false, false) => current_marker > prev.epoch_id,
+            _ => false,
         };
         if !epoch_advanced {
             continue;
@@ -754,24 +793,71 @@ pub fn evaluate_wton_backing(
 
 /// Updates feed price history in place, keyed by feed id, preserving the
 /// previous epoch price for the next epoch-to-epoch comparison.
+///
+/// Backwards-compatible wrapper using the default freshness threshold; daemons
+/// should call [`update_feed_prev_with_max_age`] with their configured
+/// `max_oracle_age_sec` (W3A-D2).
 pub fn update_feed_prev(
     prev_feeds: &mut BTreeMap<u16, FeedPrevState>,
     feeds: &[FeedSnapshot],
     current_epoch_id: Option<u64>,
     now_ts: u64,
 ) {
+    update_feed_prev_with_max_age(
+        prev_feeds,
+        feeds,
+        current_epoch_id,
+        DEFAULT_MAX_ORACLE_AGE_SEC,
+        now_ts,
+    );
+}
+
+/// Updates feed baseline state only for fresh, non-future-skewed feeds
+/// (W3A-D2) while keeping real on-chain epoch markers and fallback sample
+/// timestamps in strictly separate domains (W3A-D1).
+pub fn update_feed_prev_with_max_age(
+    prev_feeds: &mut BTreeMap<u16, FeedPrevState>,
+    feeds: &[FeedSnapshot],
+    current_epoch_id: Option<u64>,
+    max_oracle_age_sec: u64,
+    now_ts: u64,
+) {
+    let real_epoch = current_epoch_id.filter(|e| *e > 0);
     for feed in feeds {
-        let epoch_marker = current_epoch_id.unwrap_or(feed.sample_ts as u64);
+        // W3A-D2: stale/future-skewed feeds must never poison the persisted
+        // baseline/marker; reuse the exact anomaly freshness predicate.
+        if !feed_sample_is_fresh(feed, max_oracle_age_sec, now_ts) {
+            continue;
+        }
+        let (epoch_marker, epoch_is_real) = match real_epoch {
+            Some(epoch) => (epoch, true),
+            None => (feed.sample_ts as u64, false),
+        };
+        // W1A F-04 / W3A-D1: only advance the persisted baseline when the
+        // marker actually advances within its own domain; a real on-chain
+        // epoch cleanly replaces any fallback/legacy timestamp baseline even
+        // when its numeric id is smaller, and same-epoch (or older) ticks must
+        // never overwrite the prior-epoch price baseline.
+        if let Some(prev) = prev_feeds.get(&feed.feed_id) {
+            let prev_is_real = prev.is_real_epoch_marker();
+            match (prev_is_real, epoch_is_real) {
+                (true, true) if epoch_marker <= prev.epoch_id => continue,
+                (false, true) => {}
+                (true, false) => continue,
+                (false, false) if epoch_marker <= prev.epoch_id => continue,
+                _ => {}
+            }
+        }
         prev_feeds.insert(
             feed.feed_id,
             FeedPrevState {
                 epoch_id: epoch_marker,
+                epoch_is_real,
                 price_wad: feed.price_wad,
                 sample_ts: feed.sample_ts,
             },
         );
     }
-    let _ = now_ts;
 }
 
 #[cfg(test)]
@@ -1332,5 +1418,207 @@ mod tests {
         o.oracle_state.epoch_ts = 0;
         let zero = evaluate_oracle_staleness(&[o], &cfg, 1_700_000_000);
         assert_eq!(zero[0].alert.severity, AlertSeverity::Critical);
+    }
+
+    #[test]
+    fn w1a_f04_feed_prev_baseline_only_advances_on_new_epoch() {
+        let mut prev = BTreeMap::new();
+        let now = 1_700_000_100u64;
+        let base = vec![
+            feed(0, 2 * WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 2 * WAD, 1_700_000_000),
+        ];
+        update_feed_prev(&mut prev, &base, Some(100), now);
+        assert_eq!(prev[&0].epoch_id, 100);
+        assert_eq!(prev[&0].price_wad, 2 * WAD);
+        // Same-epoch tick with a different price must NOT overwrite the
+        // prior-epoch baseline.
+        let same_epoch = vec![
+            feed(0, 2_100_000_000_000_000_000, 1_700_000_030),
+            feed(1, WAD, 1_700_000_030),
+            feed(2, 2 * WAD, 1_700_000_030),
+        ];
+        update_feed_prev(&mut prev, &same_epoch, Some(100), now);
+        assert_eq!(prev[&0].epoch_id, 100);
+        assert_eq!(prev[&0].price_wad, 2 * WAD);
+        assert_eq!(prev[&0].sample_ts, 1_700_000_000);
+        // An actually advancing epoch updates the baseline.
+        update_feed_prev(&mut prev, &same_epoch, Some(101), now);
+        assert_eq!(prev[&0].epoch_id, 101);
+        assert_eq!(prev[&0].price_wad, 2_100_000_000_000_000_000);
+    }
+
+    #[test]
+    fn w1a_f14_stale_or_future_skewed_feed_emits_degraded_and_skips_anomalies() {
+        let dir = tempdir().unwrap();
+        let cfg = default_test_config(dir.path());
+        let now = 1_700_000_100u64;
+        let observations = vec![obs(0, 0x11)];
+        // Feed 0 stale by max_oracle_age + 1, feed 1 future-skewed > 60s.
+        let stale = vec![
+            feed(
+                0,
+                3 * WAD,
+                (now - cfg.max_oracle_age_sec - 1) as u32,
+            ),
+            feed(1, WAD, (now + 61) as u32),
+            feed(2, 2 * WAD, (now - 1) as u32),
+        ];
+        let mut prev = BTreeMap::new();
+        update_feed_prev(&mut prev, &stale, Some(100), now);
+        let found = evaluate_price_anomalies(
+            &stale,
+            &prev,
+            Some(101),
+            &cfg,
+            &observations,
+            0,
+            now,
+        );
+        assert!(found.iter().any(|f| {
+            f.alert.kind == AlertKind::MonitoringDegraded
+                && f.alert.severity == AlertSeverity::Critical
+                && f.alert.key == "monitoring-degraded:price-feed-stale:0"
+        }));
+        assert!(found.iter().any(|f| {
+            f.alert.kind == AlertKind::MonitoringDegraded
+                && f.alert.severity == AlertSeverity::Critical
+                && f.alert.key == "monitoring-degraded:price-feed-stale:1"
+        }));
+        // No price-jump/depeg anomalies derived from stale feeds.
+        assert!(found
+            .iter()
+            .all(|f| f.alert.kind != AlertKind::PriceJump
+                && f.alert.kind != AlertKind::StableDepeg
+                && f.alert.kind != AlertKind::LstDepeg));
+    }
+
+    #[test]
+    fn w3a_d1_fallback_timestamp_baseline_switches_cleanly_to_real_epochs() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        cfg.max_price_jump_bps = DEFAULT_PRICE_JUMP_BPS;
+        let now = 1_700_000_100u64;
+        let observations = vec![obs(0, 0x11)];
+        let mut prev = BTreeMap::new();
+
+        // Tick 1: no real on-chain epoch (None) -> fallback sample_ts ~1.7e9.
+        let tick1 = vec![
+            feed(0, WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, WAD, 1_700_000_000),
+        ];
+        let found1 = evaluate_price_anomalies(&tick1, &prev, None, &cfg, &observations, 0, now);
+        assert!(found1.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+        update_feed_prev(&mut prev, &tick1, None, now);
+        assert_eq!(prev[&0].epoch_id, 1_700_000_000);
+        assert!(!prev[&0].epoch_is_real);
+        assert!(!prev[&0].is_real_epoch_marker());
+
+        // Tick 2: real epoch 100 arrives; it must cleanly replace the fallback
+        // baseline without firing a false fallback -> real transition jump.
+        let tick2 = vec![
+            feed(0, 3 * WAD, 1_700_000_020),
+            feed(1, WAD, 1_700_000_020),
+            feed(2, WAD, 1_700_000_020),
+        ];
+        let found2 =
+            evaluate_price_anomalies(&tick2, &prev, Some(100), &cfg, &observations, 0, now);
+        assert!(found2.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+        update_feed_prev(&mut prev, &tick2, Some(100), now);
+        assert_eq!(prev[&0].epoch_id, 100);
+        assert!(prev[&0].epoch_is_real);
+        assert_eq!(prev[&0].price_wad, 3 * WAD);
+
+        // Tick 3: same real epoch 100 with a huge price move must neither
+        // trigger nor overwrite the epoch-100 baseline.
+        let tick3 = vec![
+            feed(0, WAD / 2, 1_700_000_040),
+            feed(1, WAD, 1_700_000_040),
+            feed(2, WAD, 1_700_000_040),
+        ];
+        let found3 =
+            evaluate_price_anomalies(&tick3, &prev, Some(100), &cfg, &observations, 0, now);
+        assert!(found3.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+        update_feed_prev(&mut prev, &tick3, Some(100), now);
+        assert_eq!(prev[&0].epoch_id, 100);
+        assert_eq!(prev[&0].price_wad, 3 * WAD);
+
+        // Tick 4: real epoch 101 advances; compare against the preserved 3 WAD
+        // epoch-100 baseline and detect the genuine ~16.7% jump.
+        let tick4 = vec![
+            feed(0, 2_500_000_000_000_000_000, 1_700_000_060),
+            feed(1, WAD, 1_700_000_060),
+            feed(2, WAD, 1_700_000_060),
+        ];
+        let found4 =
+            evaluate_price_anomalies(&tick4, &prev, Some(101), &cfg, &observations, 0, now);
+        let jump = found4
+            .iter()
+            .find(|f| f.alert.kind == AlertKind::PriceJump)
+            .expect("real epoch jump finding");
+        let details = jump.alert.details.as_ref().unwrap();
+        assert_eq!(details["previousPriceWad"], json!("3000000000000000000"));
+        assert_eq!(details["priceWad"], json!("2500000000000000000"));
+        assert_eq!(details["previousEpochId"], json!("100"));
+        update_feed_prev(&mut prev, &tick4, Some(101), now);
+        assert_eq!(prev[&0].epoch_id, 101);
+        assert_eq!(prev[&0].price_wad, 2_500_000_000_000_000_000);
+
+        // Tick 5: frozen baseline at epoch 101 must not emit repeated jumps
+        // from a same/older marker even when the price differs dramatically.
+        let tick5 = vec![
+            feed(0, 100_000_000_000_000_000, 1_700_000_080),
+            feed(1, WAD, 1_700_000_080),
+            feed(2, WAD, 1_700_000_080),
+        ];
+        let found5 =
+            evaluate_price_anomalies(&tick5, &prev, Some(101), &cfg, &observations, 0, now);
+        assert!(found5.iter().all(|f| f.alert.kind != AlertKind::PriceJump));
+        let found_older =
+            evaluate_price_anomalies(&tick5, &prev, Some(100), &cfg, &observations, 0, now);
+        assert!(found_older
+            .iter()
+            .all(|f| f.alert.kind != AlertKind::PriceJump));
+        update_feed_prev(&mut prev, &tick5, Some(101), now);
+        assert_eq!(prev[&0].epoch_id, 101);
+        assert_eq!(prev[&0].price_wad, 2_500_000_000_000_000_000);
+    }
+
+    #[test]
+    fn w3a_d2_stale_and_future_skewed_feeds_do_not_mutate_feed_prev() {
+        let dir = tempdir().unwrap();
+        let cfg = default_test_config(dir.path());
+        let now = 1_700_000_100u64;
+        let mut prev = BTreeMap::new();
+        let base = vec![
+            feed(0, 2 * WAD, 1_700_000_000),
+            feed(1, WAD, 1_700_000_000),
+            feed(2, 2 * WAD, 1_700_000_000),
+        ];
+        update_feed_prev(&mut prev, &base, Some(100), now);
+        let snapshot = prev.clone();
+        let stale = vec![
+            feed(0, 9 * WAD, (now - cfg.max_oracle_age_sec - 1) as u32),
+            feed(1, 5 * WAD, 1_700_000_090),
+            feed(2, 4 * WAD, (now + 120) as u32),
+        ];
+        update_feed_prev_with_max_age(&mut prev, &stale, Some(101), cfg.max_oracle_age_sec, now);
+        assert_eq!(prev[&0], snapshot[&0], "stale feed must not mutate feed_prev");
+        assert_eq!(
+            prev[&2], snapshot[&2],
+            "future-skewed feed must not mutate feed_prev"
+        );
+        assert_eq!(prev[&1].epoch_id, 101);
+        assert_eq!(prev[&1].price_wad, 5 * WAD);
+        // The backwards-compatible wrapper enforces the same default
+        // freshness + >60s future-skew predicate.
+        let mut default_prev = snapshot.clone();
+        update_feed_prev(&mut default_prev, &stale, Some(101), now);
+        assert_eq!(default_prev[&0], snapshot[&0]);
+        assert_eq!(default_prev[&2], snapshot[&2]);
+        assert_eq!(default_prev[&1].epoch_id, 101);
+        assert_eq!(default_prev[&1].price_wad, 5 * WAD);
     }
 }

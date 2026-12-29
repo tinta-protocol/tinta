@@ -22,6 +22,8 @@ fn sign_slot(ks_path: &std::path::Path, slot: &str, msg_byte: u8) {
             slot,
             "--msg-hash",
             &hex_fill(msg_byte),
+            "--valid-until",
+            "4102444800",
         ],
         Some(PASS),
     );

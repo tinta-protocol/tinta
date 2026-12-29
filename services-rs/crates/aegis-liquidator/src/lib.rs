@@ -7,7 +7,7 @@ pub mod policy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aegis_core::address::{canonicalize_basechain, TonAddress};
@@ -56,7 +56,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{
-    LiquidationCandidate, PolicyConfig, PolicyDecision, PolicyEngine, PolicyEngineSnapshot,
+    is_valid_zombie_cleanup_candidate, LiquidationCandidate, PolicyConfig, PolicyDecision,
+    PolicyEngine, PolicyEngineSnapshot,
 };
 
 pub const DEFAULT_MAX_RELATIVE_SPREAD_WAD: u128 = 50_000_000_000_000_000; // 5%
@@ -260,6 +261,9 @@ pub struct LiquidatorConfig {
     pub oracle_bundle_path: Option<PathBuf>,
     /// Safe default is `true`; live broadcasting is opt-in via `LIQUIDATOR_DRY_RUN=false`.
     pub dry_run: bool,
+    /// Explicit opt-in for zombie bad-debt cleanup liquidations
+    /// (`LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP=true`, default false).
+    pub allow_zombie_cleanup: bool,
     pub wallet_address: Option<TonAddress>,
     /// Dynamic marketId-indexed liquidator loan jetton wallets (markets 0..=31).
     pub jetton_wallet_addresses: Vec<Option<TonAddress>>,
@@ -293,6 +297,7 @@ impl std::fmt::Debug for LiquidatorConfig {
             .field("pool_address", &self.pool_address)
             .field("market_pool_addresses", &self.market_pool_addresses)
             .field("dry_run", &self.dry_run)
+            .field("allow_zombie_cleanup", &self.allow_zombie_cleanup)
             .field("wallet_address", &self.wallet_address)
             .field("jetton_wallet_addresses", &self.jetton_wallet_addresses)
             .field(
@@ -490,6 +495,8 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
     let gas_cost_usd_wad = parse_wad_decimal_env(env, "POLICY_GAS_COST_USD", "0.05", true)?;
     let min_gas_reserve_nano = parse_ton_to_nano_env(env, "MIN_GAS_RESERVE_TON", "0.5")?;
     let dry_run = parse_boolean_env(env, "LIQUIDATOR_DRY_RUN", true)?;
+    let allow_zombie_cleanup =
+        parse_boolean_env(env, "LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP", false)?;
     let forward_ton_amount =
         parse_ton_to_nano_env(env, "LIQUIDATOR_FORWARD_TON_AMOUNT_TON", "0.25")?;
 
@@ -670,6 +677,7 @@ pub fn load_liquidator_config(env: &EnvMap) -> CoreResult<LiquidatorConfig> {
         watchlist_path,
         oracle_bundle_path,
         dry_run,
+        allow_zombie_cleanup,
         wallet_address,
         jetton_wallet_addresses,
         explicit_jetton_wallet_markets,
@@ -759,6 +767,14 @@ pub trait LiquidationBroadcaster: Send + Sync {
         candidate: &LiquidationCandidate,
         decision: &PolicyDecision,
     ) -> CoreResult<()>;
+
+    /// True only when the most recent `broadcast()` error was a definitive
+    /// pre-broadcast rejection (nothing signed/sent), so the daemon may safely
+    /// release its write-ahead in-flight reservation. Defaults to false
+    /// (ambiguous -> keep in-flight) for custom/mock broadcasters.
+    fn last_broadcast_error_pre_broadcast(&self) -> bool {
+        false
+    }
 
     /// Automatic claim-refund sweep (`OP_POOL_CLAIM_REFUND`) for pull-claimable
     /// `refundC`/`refundL` balances accrued by this broadcaster. Returns the
@@ -1063,6 +1079,9 @@ pub struct LiveTonBroadcaster {
     sweep_max_backoff_sec: u64,
     sweep_state: Mutex<BTreeMap<String, SweepBackoff>>,
     op_id_next: AtomicU64,
+    allow_zombie_cleanup: bool,
+    min_margin_usd_wad: u128,
+    last_error_pre_broadcast: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1273,6 +1292,9 @@ impl LiveTonBroadcaster {
             sweep_max_backoff_sec: MAX_REFUND_SWEEP_BACKOFF_SEC,
             sweep_state: Mutex::new(BTreeMap::new()),
             op_id_next: AtomicU64::new(seed.max(1)),
+            allow_zombie_cleanup: false,
+            min_margin_usd_wad: WAD,
+            last_error_pre_broadcast: AtomicBool::new(true),
         })
     }
 
@@ -1324,6 +1346,18 @@ impl LiveTonBroadcaster {
 
     pub fn with_op_id_seed(mut self, seed: u64) -> Self {
         self.op_id_next = AtomicU64::new(seed.max(1));
+        self
+    }
+
+    /// Sets policy parity limits used by broadcaster preflight and fresh
+    /// pre-signing re-scans: explicit zombie cleanup opt-in + min profit margin.
+    pub fn with_policy_limits(
+        mut self,
+        allow_zombie_cleanup: bool,
+        min_margin_usd_wad: u128,
+    ) -> Self {
+        self.allow_zombie_cleanup = allow_zombie_cleanup;
+        self.min_margin_usd_wad = min_margin_usd_wad;
         self
     }
 
@@ -1478,11 +1512,34 @@ impl LiveTonBroadcaster {
             )));
         }
         let _owner = TonAddress::parse_basechain(&candidate.owner)?;
-        if candidate.expected_profit_usd_wad <= candidate.gas_cost_usd_wad {
-            return Err(CoreError::invalid(format!(
-                "pre-flight rejected: estimated_profit {} <= estimated_gas_cost {}",
-                candidate.expected_profit_usd_wad, candidate.gas_cost_usd_wad
-            )));
+        if candidate.is_zombie {
+            if !self.allow_zombie_cleanup {
+                return Err(CoreError::invalid(
+                    "pre-flight rejected: zombie cleanup path is disabled (LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP=false)",
+                ));
+            }
+            if !is_valid_zombie_cleanup_candidate(candidate) {
+                return Err(CoreError::invalid(format!(
+                    "pre-flight rejected: invalid zombie cleanup shape (repay_amount={}, max_debt_repay={}, seize_amt={}, min_seize={}, expected_profit={})",
+                    candidate.repay_amount,
+                    candidate.max_debt_repay,
+                    candidate.seize_amt,
+                    candidate.min_seize,
+                    candidate.expected_profit_usd_wad
+                )));
+            }
+        } else {
+            let required_profit = candidate
+                .gas_cost_usd_wad
+                .saturating_add(self.min_margin_usd_wad);
+            if candidate.expected_profit_usd_wad <= required_profit {
+                return Err(CoreError::invalid(format!(
+                    "pre-flight rejected: estimated_profit {} <= estimated_gas_cost {} + min_margin {}",
+                    candidate.expected_profit_usd_wad,
+                    candidate.gas_cost_usd_wad,
+                    self.min_margin_usd_wad
+                )));
+            }
         }
         if candidate.repay_amount == 0
             || candidate.max_debt_repay == 0
@@ -1493,9 +1550,12 @@ impl LiveTonBroadcaster {
                 candidate.repay_amount, candidate.max_debt_repay
             )));
         }
-        if candidate.repay_amount > MAX_COINS || candidate.min_seize > MAX_COINS {
+        if candidate.repay_amount > MAX_COINS
+            || candidate.min_seize > MAX_COINS
+            || candidate.seize_amt > MAX_COINS
+        {
             return Err(CoreError::invalid(
-                "pre-flight rejected: amount/min_seize exceeds coins bound",
+                "pre-flight rejected: amount/min_seize/seize exceeds coins bound",
             ));
         }
         if candidate.min_seize > candidate.seize_amt {
@@ -1504,16 +1564,19 @@ impl LiveTonBroadcaster {
                 candidate.min_seize, candidate.seize_amt
             )));
         }
-        if candidate.seize_amt == 0 || candidate.seize_amt > MAX_COINS {
+        if !candidate.is_zombie && candidate.seize_amt == 0 {
             return Err(CoreError::invalid(
                 "pre-flight rejected: seize_amt must be in [1, MAX_COINS]",
             ));
         }
         // Re-check the H-8 seizure cap (`seize_shares <= actual_col_shares`)
-        // before any leaf/signature is spent.
+        // before any leaf/signature is spent. Zombie cleanup has zero
+        // collaterals/seize by exact shape above.
         match (candidate.seize_shares, candidate.actual_col_shares) {
             (Some(seize_shares), Some(actual_col_shares)) => {
-                if seize_shares == 0 || seize_shares > actual_col_shares {
+                let zero_collateral_violation = !candidate.is_zombie
+                    && (seize_shares == 0 || actual_col_shares == 0);
+                if zero_collateral_violation || seize_shares > actual_col_shares {
                     return Err(CoreError::Protocol(format!(
                         "pre-flight rejected: H-8 seizure cap violated (seize_shares {} > actual_col_shares {})",
                         seize_shares, actual_col_shares
@@ -1615,6 +1678,8 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
         candidate: &LiquidationCandidate,
         decision: &PolicyDecision,
     ) -> CoreResult<()> {
+        // Assume definitive pre-broadcast until we actually reach send_boc.
+        self.last_error_pre_broadcast.store(true, Ordering::SeqCst);
         if !decision.allow {
             return Err(CoreError::invalid(format!(
                 "policy denied liquidation: {}",
@@ -1713,6 +1778,13 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                 .ok_or_else(|| {
                     CoreError::NotFound(format!("oracle feed {}", market.loan_feed_id))
                 })?;
+            // W1A F-07: fresh pool halted-insolvent state invalidates any
+            // pre-signed liquidation candidate, including zombie cleanup.
+            if pool_snapshot.halted_insolvent {
+                return Err(CoreError::Protocol(
+                    "fresh on-chain re-scan: pool is halted_insolvent".to_string(),
+                ));
+            }
             let scan = scan_position(
                 &market,
                 &pool_snapshot,
@@ -1727,33 +1799,96 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         .to_string(),
                 ));
             }
-            if scan.seize_shares == 0 || scan.actual_col_shares == 0 {
-                return Err(CoreError::Protocol(
-                    "fresh on-chain re-scan: position has no seizable collateral"
-                        .to_string(),
-                ));
-            }
-            if let Some(seize_shares) = candidate.seize_shares {
-                if seize_shares == 0 || seize_shares > scan.actual_col_shares {
-                    return Err(CoreError::Protocol(format!(
-                        "fresh on-chain re-scan: H-8 seizure cap violated (seize_shares {} > actual_col_shares {})",
-                        seize_shares, scan.actual_col_shares
-                    )));
-                }
-            }
-            if let Some(actual_col_shares) = candidate.actual_col_shares {
-                if actual_col_shares != scan.actual_col_shares {
+            if candidate.is_zombie {
+                if !self.allow_zombie_cleanup
+                    || !is_valid_zombie_cleanup_candidate(candidate)
+                {
                     return Err(CoreError::Protocol(
-                        "fresh on-chain re-scan: candidate collateral shares are stale"
+                        "fresh on-chain re-scan: zombie cleanup is disabled or candidate shape is invalid"
                             .to_string(),
                     ));
                 }
-            }
-            if candidate.min_seize > scan.seize_amount_col_units {
-                return Err(CoreError::Protocol(
-                    "fresh on-chain re-scan: min_seize exceeds fresh seizable collateral"
-                        .to_string(),
-                ));
+                if !scan.is_zombie
+                    || scan.debt_amount == 0
+                    || scan.repay_amount_loan_units != 0
+                    || scan.seize_amount_col_units != 0
+                    || scan.expected_profit_usd_wad != 0
+                {
+                    return Err(CoreError::Protocol(
+                        "fresh on-chain re-scan: position no longer matches zombie cleanup path"
+                            .to_string(),
+                    ));
+                }
+                if let Some(seize_shares) = candidate.seize_shares {
+                    if seize_shares > scan.actual_col_shares {
+                        return Err(CoreError::Protocol(format!(
+                            "fresh on-chain re-scan: H-8 seizure cap violated (seize_shares {} > actual_col_shares {})",
+                            seize_shares, scan.actual_col_shares
+                        )));
+                    }
+                }
+                if let Some(actual_col_shares) = candidate.actual_col_shares {
+                    if actual_col_shares != scan.actual_col_shares {
+                        return Err(CoreError::Protocol(
+                            "fresh on-chain re-scan: candidate collateral shares are stale"
+                                .to_string(),
+                        ));
+                    }
+                }
+            } else {
+                if scan.is_zombie {
+                    return Err(CoreError::Protocol(
+                        "fresh on-chain re-scan: position became a zombie; normal liquidation rejected"
+                            .to_string(),
+                    ));
+                }
+                if scan.seize_shares == 0 || scan.actual_col_shares == 0 {
+                    return Err(CoreError::Protocol(
+                        "fresh on-chain re-scan: position has no seizable collateral"
+                            .to_string(),
+                    ));
+                }
+                if let Some(seize_shares) = candidate.seize_shares {
+                    if seize_shares == 0 || seize_shares > scan.actual_col_shares {
+                        return Err(CoreError::Protocol(format!(
+                            "fresh on-chain re-scan: H-8 seizure cap violated (seize_shares {} > actual_col_shares {})",
+                            seize_shares, scan.actual_col_shares
+                        )));
+                    }
+                }
+                if let Some(actual_col_shares) = candidate.actual_col_shares {
+                    if actual_col_shares != scan.actual_col_shares {
+                        return Err(CoreError::Protocol(
+                            "fresh on-chain re-scan: candidate collateral shares are stale"
+                                .to_string(),
+                        ));
+                    }
+                }
+                if candidate.min_seize > scan.seize_amount_col_units {
+                    return Err(CoreError::Protocol(
+                        "fresh on-chain re-scan: min_seize exceeds fresh seizable collateral"
+                            .to_string(),
+                    ));
+                }
+                // W1A F-07: fresh repay amount must still match the payload and
+                // fresh expected profit must clear gas + configured min margin.
+                if scan.repay_amount_loan_units != candidate.repay_amount {
+                    return Err(CoreError::Protocol(format!(
+                        "fresh on-chain re-scan: repay_amount changed ({} != candidate {})",
+                        scan.repay_amount_loan_units, candidate.repay_amount
+                    )));
+                }
+                let required_profit = candidate
+                    .gas_cost_usd_wad
+                    .saturating_add(self.min_margin_usd_wad);
+                if scan.expected_profit_usd_wad <= required_profit {
+                    return Err(CoreError::Protocol(format!(
+                        "fresh on-chain re-scan: expected_profit_usd_wad {} <= gas_cost {} + min_margin {}",
+                        scan.expected_profit_usd_wad,
+                        candidate.gas_cost_usd_wad,
+                        self.min_margin_usd_wad
+                    )));
+                }
             }
         }
         let col_proof = bundle.proof_for_feed(market.col_feed_id)?;
@@ -1795,6 +1930,9 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                 "signer returned empty or oversized BOC".to_string(),
             ));
         }
+        // From here on any RPC error is ambiguous (BOC may have been sent):
+        // the daemon must retain the write-ahead in-flight reservation.
+        self.last_error_pre_broadcast.store(false, Ordering::SeqCst);
         let result = self.transport.send_boc(&boc).await?;
         if !result.accepted {
             return Err(CoreError::RpcTransport(
@@ -1810,6 +1948,10 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
             ),
         );
         Ok(())
+    }
+
+    fn last_broadcast_error_pre_broadcast(&self) -> bool {
+        self.last_error_pre_broadcast.load(Ordering::SeqCst)
     }
 
     async fn sweep_refunds(&self, now_ts: u64) -> CoreResult<u64> {
@@ -2342,6 +2484,7 @@ impl LiquidationOpportunityProvider for RpcScanningProvider {
                 expected_profit_usd_wad: scan.expected_profit_usd_wad,
                 gas_cost_usd_wad: self.gas_cost_usd_wad,
                 market_halted_insolvent: pool.halted_insolvent,
+                is_zombie: scan.is_zombie,
                 now_ts,
                 pool_address: Some(*self.rpc.pool_address()),
                 position_address: Some(target.position_address),
@@ -3072,6 +3215,7 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
                     expected_profit_usd_wad: scan.expected_profit_usd_wad,
                     gas_cost_usd_wad: self.gas_cost_usd_wad,
                     market_halted_insolvent: pool.halted_insolvent,
+                    is_zombie: scan.is_zombie,
                     now_ts,
                     pool_address: Some(binding.pool_address),
                     position_address: Some(target.position_address),
@@ -3187,6 +3331,18 @@ impl LiquidationOpportunityProvider for MultiMarketScanningProvider {
 // Checkpoint and daemon
 // ============================================================================
 
+/// Write-ahead pending/in-flight reservation persisted BEFORE `send_boc`
+/// (W1A F-06). Ambiguous RPC errors keep the entry so retries remain blocked
+/// until the in-flight TTL expires; only definitive pre-broadcast failures or
+/// settlement release it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLiquidationBroadcast {
+    pub market_id: u32,
+    pub owner: String,
+    pub reserved_ts: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiquidatorCheckpointV1 {
     pub version: u32,
@@ -3204,6 +3360,8 @@ pub struct LiquidatorCheckpointV1 {
     pub policy_state: PolicyEngineSnapshot,
     #[serde(default)]
     pub discovery_state: DiscoveryState,
+    #[serde(default)]
+    pub pending_broadcasts: BTreeMap<String, PendingLiquidationBroadcast>,
 }
 
 impl Default for LiquidatorCheckpointV1 {
@@ -3218,6 +3376,7 @@ impl Default for LiquidatorCheckpointV1 {
             last_broadcast_keys: Vec::new(),
             policy_state: PolicyEngineSnapshot::default(),
             discovery_state: DiscoveryState::default(),
+            pending_broadcasts: BTreeMap::new(),
         }
     }
 }
@@ -3247,6 +3406,7 @@ impl LiquidatorDaemon {
             in_flight_ttl_sec: config.in_flight_ttl_sec,
             last_attempt_ttl_sec: config.last_attempt_ttl_sec,
             max_entries: config.max_entries,
+            allow_zombie_cleanup: config.allow_zombie_cleanup,
         })?;
         let store = CheckpointStore::new(config.checkpoint_path.clone());
         Ok(Self {
@@ -3305,6 +3465,13 @@ impl LiquidatorDaemon {
         let provider_discovery = self.provider.export_discovery_state().await?;
         let mut broadcast_keys: Vec<String> = Vec::new();
         let mut broadcast_count: u64 = 0;
+        let mut pending_broadcasts = prev.pending_broadcasts.clone();
+        pending_broadcasts.retain(|_, pending| {
+            pending
+                .reserved_ts
+                .saturating_add(self.config.in_flight_ttl_sec)
+                > now
+        });
         for raw_candidate in &candidates {
             let mut candidate = raw_candidate.clone();
             // Provider timestamps cannot fast-forward policy cooldowns/rate limits.
@@ -3313,21 +3480,61 @@ impl LiquidatorDaemon {
             if !decision.allow {
                 continue;
             }
+            let canonical_owner = canonicalize_basechain(&candidate.owner)?;
+            let key = format!("{}:{}", candidate.market_id, canonical_owner);
+            // W1A F-06: write-ahead reserve + persist checkpoint BEFORE
+            // broadcast()/send_boc so a crash or ambiguous RPC error cannot
+            // retry immediately or double-send.
+            self.engine
+                .reserve_broadcast(candidate.market_id, &candidate.owner, now)?;
+            pending_broadcasts.insert(
+                key.clone(),
+                PendingLiquidationBroadcast {
+                    market_id: candidate.market_id,
+                    owner: canonical_owner,
+                    reserved_ts: now,
+                },
+            );
+            let mut write_ahead = prev.clone();
+            write_ahead.policy_state = self.engine.export_state();
+            write_ahead.pending_broadcasts = pending_broadcasts.clone();
+            write_ahead.last_run_ts = now;
+            if let Err(err) = self.store.save(&write_ahead) {
+                let _ = self
+                    .engine
+                    .release_reservation(candidate.market_id, &candidate.owner);
+                pending_broadcasts.remove(&key);
+                return Err(err);
+            }
             match self.broadcaster.broadcast(&candidate, &decision).await {
                 Ok(()) => {
                     self.engine
                         .record_broadcast(candidate.market_id, &candidate.owner, now)?;
+                    pending_broadcasts.remove(&key);
                     broadcast_count += 1;
-                    let canonical = canonicalize_basechain(&candidate.owner)?;
-                    broadcast_keys.push(format!("{}:{}", candidate.market_id, canonical));
+                    broadcast_keys.push(key);
                 }
                 Err(err) => {
+                    if self.broadcaster.last_broadcast_error_pre_broadcast() {
+                        // Definitive pre-broadcast rejection: release reservation.
+                        self.engine
+                            .release_reservation(candidate.market_id, &candidate.owner)?;
+                        pending_broadcasts.remove(&key);
+                        let mut released = prev.clone();
+                        released.policy_state = self.engine.export_state();
+                        released.pending_broadcasts = pending_broadcasts.clone();
+                        released.last_run_ts = now;
+                        self.store.save(&released)?;
+                    }
+                    // Otherwise the RPC result is ambiguous (post-send): keep
+                    // the in-flight reservation/pending marker until TTL/settlement.
                     let short = truncate_chars(&err.to_string(), 200);
                     log_warn("aegis-liquidator", &format!("broadcast rejected: {short}"));
                 }
             }
         }
         let mut next = prev.clone();
+        next.pending_broadcasts = pending_broadcasts;
         let mut refunds_swept = 0u64;
         match self.broadcaster.sweep_refunds(now).await {
             Ok(n) => refunds_swept = n,
@@ -3562,7 +3769,11 @@ pub fn build_daemon_from_env(
                             config.forward_ton_amount,
                         )?
                         .with_optional_markets(optional_market_ids.iter().copied())
-                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+                        .with_policy_limits(
+                            config.allow_zombie_cleanup,
+                            config.min_margin_usd_wad,
+                        ),
                     )
                 } else {
                     Arc::new(
@@ -3575,7 +3786,11 @@ pub fn build_daemon_from_env(
                             feeds.clone(),
                             config.forward_ton_amount,
                         )?
-                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano),
+                        .with_min_gas_reserve_nano(config.min_gas_reserve_nano)
+                        .with_policy_limits(
+                            config.allow_zombie_cleanup,
+                            config.min_margin_usd_wad,
+                        ),
                     )
                 }
             };
@@ -3658,6 +3873,7 @@ mod tests {
             watchlist_path: None,
             oracle_bundle_path: None,
             dry_run: true,
+            allow_zombie_cleanup: false,
             wallet_address: None,
             jetton_wallet_addresses: vec![None; MAX_MARKET_COUNT],
             explicit_jetton_wallet_markets: BTreeSet::new(),
@@ -3692,6 +3908,7 @@ mod tests {
             expected_profit_usd_wad: 5_000_000_000_000_000_000,
             gas_cost_usd_wad: DEFAULT_GAS_COST_USD_WAD,
             market_halted_insolvent: false,
+            is_zombie: false,
             now_ts: now,
             pool_address: None,
             position_address: None,
@@ -4313,6 +4530,7 @@ mod tests {
 
     struct RoutingTransport {
         pools: HashMap<String, u16>,
+        halted_pools: std::collections::HashSet<String>,
         positions: HashMap<String, Vec<StackValue>>,
         transactions: HashMap<String, Vec<TonTransaction>>,
         oracle_root: U256,
@@ -4327,6 +4545,7 @@ mod tests {
         fn new(oracle_root: U256, oracle_ts: u32) -> Self {
             Self {
                 pools: HashMap::new(),
+                halted_pools: std::collections::HashSet::new(),
                 positions: HashMap::new(),
                 transactions: HashMap::new(),
                 oracle_root,
@@ -4355,9 +4574,13 @@ mod tests {
                         .pools
                         .get(&key)
                         .ok_or_else(|| CoreError::NotFound(format!("pool {key}")))?;
+                    let mut stack = pool_stack(market_id);
+                    if self.halted_pools.contains(&key) && stack.len() > 2 {
+                        stack[2] = StackValue::bool(true);
+                    }
                     Ok(GetMethodResult {
                         exit_code: 0,
-                        stack: pool_stack(market_id),
+                        stack,
                         gas_used: None,
                     })
                 }
@@ -4847,6 +5070,9 @@ mod tests {
         candidate.seize_shares = Some(1);
         candidate.seize_amt = 1_000_000_000;
         candidate.min_seize = 0;
+        candidate.repay_amount = 909_090_909_090_001;
+        candidate.max_debt_repay = 909_090_909_090_001;
+        candidate.debt_amt = 900_000_000_000_000_000;
         let decision = PolicyDecision {
             allow: true,
             reasons: Vec::new(),
@@ -6914,5 +7140,475 @@ mod tests {
         let http_cfg = load_liquidator_config(&http_ok).unwrap();
         let http_deps = build_daemon_from_env(&http_cfg, &http_ok, http).unwrap();
         assert!(http_deps.lite_pool.is_none());
+
+        // Explicit zombie cleanup opt-in defaults false and parses from env.
+        let mut zombie_env = EnvMap::new();
+        zombie_env.insert("POLL_INTERVAL_MS".to_string(), "1000".to_string());
+        assert!(!load_liquidator_config(&zombie_env)
+            .unwrap()
+            .allow_zombie_cleanup);
+        zombie_env.insert(
+            "LIQUIDATOR_ALLOW_ZOMBIE_CLEANUP".to_string(),
+            "true".to_string(),
+        );
+        assert!(load_liquidator_config(&zombie_env)
+            .unwrap()
+            .allow_zombie_cleanup);
+    }
+
+    #[tokio::test]
+    async fn w1a_f06_write_ahead_reservation_is_persisted_before_broadcast() {
+        let dir = tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let candidate = good_candidate(1000, &owner_raw(0));
+        let canonical = canonicalize_basechain(&candidate.owner).unwrap();
+        let key = format!("{}:{}", candidate.market_id, canonical);
+
+        struct CheckpointInspectingBroadcaster {
+            path: std::path::PathBuf,
+            observed: Mutex<bool>,
+        }
+        #[async_trait]
+        impl LiquidationBroadcaster for CheckpointInspectingBroadcaster {
+            async fn broadcast(
+                &self,
+                _candidate: &LiquidationCandidate,
+                _decision: &PolicyDecision,
+            ) -> CoreResult<()> {
+                let saved = CheckpointStore::<LiquidatorCheckpointV1>::new(&self.path)
+                    .load()
+                    .unwrap()
+                    .unwrap();
+                let key = format!(
+                    "{}:{}",
+                    _candidate.market_id,
+                    canonicalize_basechain(&_candidate.owner).unwrap()
+                );
+                *self.observed.lock().unwrap() = saved.pending_broadcasts.contains_key(&key)
+                    && saved.policy_state.in_flight_keys.contains_key(&key);
+                Ok(())
+            }
+        }
+
+        let broadcaster = Arc::new(CheckpointInspectingBroadcaster {
+            path: cfg.checkpoint_path.clone(),
+            observed: Mutex::new(false),
+        });
+        let provider = Arc::new(MockProvider {
+            candidates: Mutex::new(vec![candidate]),
+            snapshot: Mutex::new(None),
+        });
+        let mut daemon = LiquidatorDaemon::new(
+            cfg.clone(),
+            provider,
+            broadcaster.clone(),
+            None,
+        )
+        .unwrap();
+        let cp = daemon.run_cycle(Some(1000)).await.unwrap();
+        assert_eq!(cp.broadcasts, 1);
+        assert!(
+            *broadcaster.observed.lock().unwrap(),
+            "write-ahead pending/in-flight reservation must exist in checkpoint before broadcast"
+        );
+        // On success the pending marker is cleared at final save but the
+        // in-flight reservation remains in policy state.
+        let saved = CheckpointStore::<LiquidatorCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(!saved.pending_broadcasts.contains_key(&key));
+        assert!(saved.policy_state.in_flight_keys.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn w1a_f06_prebroadcast_release_and_ambiguous_rpc_retention() {
+        struct ClassifiedBroadcaster {
+            calls: AtomicUsize,
+            pre_broadcast: bool,
+            fail_first: AtomicUsize,
+        }
+        #[async_trait]
+        impl LiquidationBroadcaster for ClassifiedBroadcaster {
+            async fn broadcast(
+                &self,
+                _candidate: &LiquidationCandidate,
+                _decision: &PolicyDecision,
+            ) -> CoreResult<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_first.load(Ordering::SeqCst) > 0 {
+                    self.fail_first.fetch_sub(1, Ordering::SeqCst);
+                    return Err(CoreError::Http("simulated failure".to_string()));
+                }
+                Ok(())
+            }
+            fn last_broadcast_error_pre_broadcast(&self) -> bool {
+                self.pre_broadcast
+            }
+        }
+
+        // Definitive pre-broadcast rejection releases the reservation so the
+        // candidate is immediately retryable on the next cycle.
+        let dir = tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let provider = Arc::new(MockProvider {
+            candidates: Mutex::new(vec![good_candidate(1000, &owner_raw(0))]),
+            snapshot: Mutex::new(None),
+        });
+        let pre = Arc::new(ClassifiedBroadcaster {
+            calls: AtomicUsize::new(0),
+            pre_broadcast: true,
+            fail_first: AtomicUsize::new(10),
+        });
+        let mut daemon =
+            LiquidatorDaemon::new(cfg.clone(), provider.clone(), pre.clone(), None).unwrap();
+        let cp = daemon.run_cycle(Some(1000)).await.unwrap();
+        assert_eq!(pre.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cp.broadcasts, 0);
+        let saved = CheckpointStore::<LiquidatorCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(saved.pending_broadcasts.is_empty());
+        assert!(saved.policy_state.in_flight_keys.is_empty());
+        daemon.run_cycle(Some(1001)).await.unwrap();
+        assert_eq!(
+            pre.calls.load(Ordering::SeqCst),
+            2,
+            "pre-broadcast failure must release reservation for retry"
+        );
+
+        // Ambiguous/post-send failure keeps the reservation in-flight: the
+        // next cycle must NOT immediately retry; retry only after TTL expiry.
+        let dir2 = tempdir().unwrap();
+        let cfg2 = test_config(dir2.path());
+        let provider2 = Arc::new(MockProvider {
+            candidates: Mutex::new(vec![good_candidate(1000, &owner_raw(0))]),
+            snapshot: Mutex::new(None),
+        });
+        let ambiguous = Arc::new(ClassifiedBroadcaster {
+            calls: AtomicUsize::new(0),
+            pre_broadcast: false,
+            fail_first: AtomicUsize::new(1),
+        });
+        let mut daemon2 = LiquidatorDaemon::new(
+            cfg2.clone(),
+            provider2,
+            ambiguous.clone(),
+            None,
+        )
+        .unwrap();
+        let cp2 = daemon2.run_cycle(Some(1000)).await.unwrap();
+        assert_eq!(ambiguous.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cp2.broadcasts, 0);
+        let saved2 = CheckpointStore::<LiquidatorCheckpointV1>::new(&cfg2.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved2.pending_broadcasts.len(), 1);
+        assert_eq!(saved2.policy_state.in_flight_keys.len(), 1);
+        daemon2.run_cycle(Some(1001)).await.unwrap();
+        assert_eq!(
+            ambiguous.calls.load(Ordering::SeqCst),
+            1,
+            "ambiguous RPC failure must stay in-flight and not retry immediately"
+        );
+        let cp3 = daemon2.run_cycle(Some(1181)).await.unwrap();
+        assert_eq!(ambiguous.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cp3.broadcasts, 1);
+        let saved3 = CheckpointStore::<LiquidatorCheckpointV1>::new(&cfg2.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(saved3.pending_broadcasts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn w1a_f05_zombie_cleanup_broadcaster_path_succeeds_while_unprofitable_rejected() {
+        let now = 1_700_000_000u64;
+        let feeds = liquidator_feeds(now);
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let wallet = TonAddress::new(0, [0x51u8; 32]);
+        let jetton_wallet = TonAddress::new(0, [0x61u8; 32]);
+        let pos = TonAddress::new(0, [0x71u8; 32]);
+        let mut owner_hash = [0u8; 32];
+        owner_hash[31] = 1;
+        let owner = owner_raw(0);
+        let transport = Arc::new(RoutingTransport::new(U256::ZERO, now as u32));
+        let mut t = transport;
+        {
+            let inner = Arc::get_mut(&mut t).expect("unique test transport");
+            inner.pools.insert(pool.to_raw_string(), 0);
+            inner.positions.insert(
+                pos.to_raw_string(),
+                position_stack(&pool, owner_hash, 0, 1_000_000),
+            );
+        }
+        let signer = Arc::new(RecordingSigner {
+            requests: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let broadcaster = LiveTonBroadcaster::new(
+            t.clone(),
+            signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jetton_wallet)],
+            Arc::new(StaticFeedProvider::new(feeds)),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_policy_limits(true, WAD);
+
+        let mut zombie = good_candidate(now, &owner);
+        zombie.is_zombie = true;
+        zombie.health_factor_wad = 0;
+        zombie.debt_amt = 1_000_000;
+        zombie.repay_amount = 1;
+        zombie.max_debt_repay = 1_000_000;
+        zombie.min_seize = 0;
+        zombie.seize_amt = 0;
+        zombie.seize_shares = Some(0);
+        zombie.actual_col_shares = Some(0);
+        zombie.expected_profit_usd_wad = 0;
+        zombie.pool_address = Some(pool);
+        zombie.position_address = Some(pos);
+
+        // PolicyEngine with explicit opt-in allows exact zombie cleanup shape.
+        let mut engine = PolicyEngine::new(PolicyConfig {
+            allow_zombie_cleanup: true,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let decision = engine.evaluate(&zombie, false);
+        assert!(decision.allow, "{:?}", decision.reasons);
+
+        broadcaster
+            .broadcast(&zombie, &decision)
+            .await
+            .unwrap();
+        let requests = signer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].amount, 1);
+        assert_eq!(requests[0].min_seize, 0);
+        drop(requests);
+        assert_eq!(t.sends.lock().unwrap().len(), 1);
+
+        // Normal unprofitable liquidation is still rejected by both policy and
+        // broadcaster preflight when zombie cleanup is enabled.
+        let mut unprofitable = good_candidate(now, &owner);
+        unprofitable.expected_profit_usd_wad = unprofitable.gas_cost_usd_wad;
+        let policy_decision = engine.evaluate(&unprofitable, false);
+        assert!(!policy_decision.allow);
+        assert!(policy_decision
+            .reasons
+            .contains(&"ERR_UNPROFITABLE".to_string()));
+        let allow_decision = PolicyDecision {
+            allow: true,
+            reasons: Vec::new(),
+            net_profit_usd_wad: 0,
+        };
+        let err = broadcaster
+            .broadcast(&unprofitable, &allow_decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("pre-flight rejected"), "{err}");
+        assert_eq!(signer.requests.lock().unwrap().len(), 1);
+
+        // Zombie cleanup requires explicit opt-in: default broadcaster rejects.
+        let disabled_broadcaster = LiveTonBroadcaster::new(
+            t.clone(),
+            signer.clone(),
+            wallet,
+            vec![(0, pool)],
+            vec![(0, jetton_wallet)],
+            Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap();
+        let err = disabled_broadcaster
+            .broadcast(&zombie, &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("zombie cleanup"), "{err}");
+        assert_eq!(signer.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn w1a_f07_fresh_rescan_rejects_stale_repay_halted_pool_and_low_profit() {
+        let now = 1_700_000_000u64;
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let wallet = TonAddress::new(0, [0x51u8; 32]);
+        let jetton_wallet = TonAddress::new(0, [0x61u8; 32]);
+        let pos = TonAddress::new(0, [0x71u8; 32]);
+        let mut owner_hash = [0u8; 32];
+        owner_hash[31] = 1;
+        let owner = owner_raw(0);
+        let feeds = liquidator_feeds(now);
+        let candidate = || {
+            let mut c = good_candidate(now, &owner);
+            c.pool_address = Some(pool);
+            c.position_address = Some(pos);
+            c.actual_col_shares = Some(1_000_000_000_000_000_000);
+            c.seize_shares = Some(1);
+            c.seize_amt = 1_000_000_000;
+            c.min_seize = 0;
+            c.repay_amount = 909_090_909_090_001;
+            c.max_debt_repay = 909_090_909_090_001;
+            c.debt_amt = 900_000_000_000_000_000;
+            c
+        };
+        let decision = PolicyDecision {
+            allow: true,
+            reasons: Vec::new(),
+            net_profit_usd_wad: 1_000_000_000_000_000_000,
+        };
+        let build = |debt_shares: u128, halted: bool, margin: u128| {
+            let transport = Arc::new(RoutingTransport::new(U256::ZERO, now as u32));
+            let mut t = transport;
+            {
+                let inner = Arc::get_mut(&mut t).expect("unique test transport");
+                inner.pools.insert(pool.to_raw_string(), 0);
+                inner.positions.insert(
+                    pos.to_raw_string(),
+                    position_stack(
+                        &pool,
+                        owner_hash,
+                        1_000_000_000_000_000_000,
+                        debt_shares,
+                    ),
+                );
+                if halted {
+                    inner.halted_pools.insert(pool.to_raw_string());
+                }
+            }
+            let signer = Arc::new(RecordingSigner {
+                requests: Mutex::new(Vec::new()),
+                boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+            });
+            let broadcaster = LiveTonBroadcaster::new(
+                t.clone(),
+                signer.clone(),
+                wallet,
+                vec![(0, pool)],
+                vec![(0, jetton_wallet)],
+                Arc::new(StaticFeedProvider::new(feeds.clone())),
+                MIN_LIQUIDATOR_FORWARD_TON_NANO,
+            )
+            .unwrap()
+            .with_policy_limits(false, margin);
+            (t, signer, broadcaster)
+        };
+
+        // Fresh repay amount changed from the candidate -> reject before signing.
+        let (_t, signer, broadcaster) = build(900_000_000_000_000_000, false, WAD);
+        let mut stale_repay = candidate();
+        stale_repay.repay_amount += 1;
+        stale_repay.max_debt_repay += 1;
+        let err = broadcaster
+            .broadcast(&stale_repay, &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("repay_amount changed"), "{err}");
+        assert!(signer.requests.lock().unwrap().is_empty());
+
+        // Fresh pool became halted_insolvent -> reject before signing.
+        let (_t, signer, broadcaster) = build(900_000_000_000_000_000, true, WAD);
+        let err = broadcaster
+            .broadcast(&candidate(), &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("halted_insolvent"), "{err}");
+        assert!(signer.requests.lock().unwrap().is_empty());
+
+        // Fresh expected profit below gas + configured min margin -> reject
+        // (candidate itself passes preflight with a high reported profit).
+        let (_t, signer, broadcaster) =
+            build(900_000_000_000_000_000, false, u128::MAX / 2);
+        let mut optimistic = candidate();
+        optimistic.expected_profit_usd_wad = u128::MAX;
+        let err = broadcaster
+            .broadcast(&optimistic, &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expected_profit_usd_wad"), "{err}");
+        assert!(signer.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn w1a_f06_live_broadcaster_ambiguous_send_boc_error_stays_in_flight() {
+        struct FailingSendTransport {
+            attempts: AtomicUsize,
+        }
+        #[async_trait]
+        impl TonRpcTransport for FailingSendTransport {
+            async fn run_get_method(
+                &self,
+                _address: &TonAddress,
+                _method: &str,
+                _stack: Vec<StackValue>,
+            ) -> CoreResult<GetMethodResult> {
+                Err(CoreError::RpcTransport("unused".to_string()))
+            }
+            async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Err(CoreError::RpcTransport(
+                    "ambiguous timeout after broadcast".to_string(),
+                ))
+            }
+            async fn get_address_balance(
+                &self,
+                _address: &TonAddress,
+            ) -> CoreResult<Option<u128>> {
+                Ok(Some(1_000_000_000))
+            }
+        }
+        let dir = tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let now = 1_700_000_000u64;
+        let transport = Arc::new(FailingSendTransport {
+            attempts: AtomicUsize::new(0),
+        });
+        let signer = Arc::new(RecordingSigner {
+            requests: Mutex::new(Vec::new()),
+            boc: vec![0xb5, 0xee, 0x9c, 0x72, 0, 0, 0, 1],
+        });
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let wallet = TonAddress::new(0, [0x51u8; 32]);
+        let jetton_wallet = TonAddress::new(0, [0x61u8; 32]);
+        let broadcaster = Arc::new(
+            LiveTonBroadcaster::new(
+                transport.clone(),
+                signer,
+                wallet,
+                vec![(0, pool)],
+                vec![(0, jetton_wallet)],
+                Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+                MIN_LIQUIDATOR_FORWARD_TON_NANO,
+            )
+            .unwrap()
+            .with_policy_limits(false, 0),
+        );
+        let provider = Arc::new(MockProvider {
+            candidates: Mutex::new(vec![good_candidate(now, &owner_raw(0))]),
+            snapshot: Mutex::new(None),
+        });
+        let mut daemon =
+            LiquidatorDaemon::new(cfg.clone(), provider, broadcaster, None).unwrap();
+        let cp = daemon.run_cycle(Some(now)).await.unwrap();
+        assert_eq!(cp.broadcasts, 0);
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 1);
+        let saved = CheckpointStore::<LiquidatorCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.pending_broadcasts.len(), 1);
+        assert_eq!(saved.policy_state.in_flight_keys.len(), 1);
+        daemon.run_cycle(Some(now + 1)).await.unwrap();
+        assert_eq!(
+            transport.attempts.load(Ordering::SeqCst),
+            1,
+            "ambiguous send_boc error must remain in-flight and not retry immediately"
+        );
     }
 }

@@ -92,7 +92,10 @@ volatile-wiped with a compiler fence.
 
 `sign` passes either message fields (`--workchain`, `--contract-addr`,
 `--network-id`, `--valid-until`, `--payload-hash`) which are bound with the
-committed `leaf_idx` into `msg_hash`, or a precomputed `--msg-hash`.
+committed `leaf_idx` into `msg_hash`, or a precomputed `--msg-hash`. Both modes
+require an explicit future `--valid-until` Unix timestamp (`> 0` and strictly
+greater than current time, checked before any leaf reservation); missing/zero
+or expired timestamps are rejected with the keystore unchanged.
 
 ## Subcommands
 

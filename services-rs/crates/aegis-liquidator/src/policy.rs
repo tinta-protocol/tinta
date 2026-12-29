@@ -20,6 +20,10 @@ pub struct PolicyConfig {
     pub in_flight_ttl_sec: u64,
     pub last_attempt_ttl_sec: u64,
     pub max_entries: usize,
+    /// Explicit operator opt-in for the zombie bad-debt cleanup path
+    /// (repay_amount=1, seize_amt=0, min_seize=0, expected_profit=0).
+    /// Normal liquidations keep strict profit/min-margin/non-zero-seize guards.
+    pub allow_zombie_cleanup: bool,
 }
 
 impl Default for PolicyConfig {
@@ -31,6 +35,7 @@ impl Default for PolicyConfig {
             in_flight_ttl_sec: 180,
             last_attempt_ttl_sec: 3600,
             max_entries: 4096,
+            allow_zombie_cleanup: false,
         }
     }
 }
@@ -60,6 +65,9 @@ pub struct LiquidationCandidate {
     pub expected_profit_usd_wad: u128,
     pub gas_cost_usd_wad: u128,
     pub market_halted_insolvent: bool,
+    /// Explicit zombie 0-asset collateral bad-debt cleanup candidate
+    /// (`repay_amount=1, seize_amt=0, min_seize=0, expected_profit=0`).
+    pub is_zombie: bool,
     pub now_ts: u64,
     /// Concrete IsolatedPool address for this candidate (distinguishes active
     /// V2 from sunset V1 pools of the same market). `None` preserves legacy
@@ -94,6 +102,18 @@ pub struct PolicyEngine {
     last_attempt_by_key: BTreeMap<String, u64>,
     in_flight_keys: BTreeMap<String, u64>,
     recent_tx_timestamps: Vec<u64>,
+}
+
+/// Strict shape check for the explicit zombie bad-debt cleanup path
+/// (W1A F-05 / W1B A1). Never true for a normal liquidation.
+pub fn is_valid_zombie_cleanup_candidate(candidate: &LiquidationCandidate) -> bool {
+    candidate.is_zombie
+        && candidate.debt_amt > 0
+        && candidate.repay_amount == 1
+        && candidate.max_debt_repay >= 1
+        && candidate.min_seize == 0
+        && candidate.seize_amt == 0
+        && candidate.expected_profit_usd_wad == 0
 }
 
 fn sat_i128(v: u128) -> i128 {
@@ -227,9 +247,6 @@ impl PolicyEngine {
         if candidate.relative_spread_wad > candidate.max_relative_spread_wad {
             reasons.push("ERR_ORACLE_SPREAD_HIGH".to_string());
         }
-        if candidate.seize_amt == 0 {
-            reasons.push("ERR_ZERO_SEIZE_VALUE".to_string());
-        }
         if candidate.repay_amount == 0
             || candidate.max_debt_repay == 0
             || candidate.repay_amount > candidate.max_debt_repay
@@ -239,12 +256,24 @@ impl PolicyEngine {
         if candidate.min_seize > candidate.seize_amt {
             reasons.push("ERR_MIN_SEIZE_EXCEEDS_SEIZE".to_string());
         }
-        if candidate.expected_profit_usd_wad
-            <= candidate
-                .gas_cost_usd_wad
-                .saturating_add(self.cfg.min_margin_usd_wad)
-        {
-            reasons.push("ERR_UNPROFITABLE".to_string());
+        if candidate.is_zombie {
+            if !self.cfg.allow_zombie_cleanup {
+                reasons.push("ERR_ZOMBIE_CLEANUP_DISABLED".to_string());
+            }
+            if !is_valid_zombie_cleanup_candidate(candidate) {
+                reasons.push("ERR_INVALID_ZOMBIE_CLEANUP".to_string());
+            }
+        } else {
+            if candidate.seize_amt == 0 {
+                reasons.push("ERR_ZERO_SEIZE_VALUE".to_string());
+            }
+            if candidate.expected_profit_usd_wad
+                <= candidate
+                    .gas_cost_usd_wad
+                    .saturating_add(self.cfg.min_margin_usd_wad)
+            {
+                reasons.push("ERR_UNPROFITABLE".to_string());
+            }
         }
         if self.in_flight_keys.contains_key(&key) {
             reasons.push("ERR_DUPLICATE_IN_FLIGHT".to_string());
@@ -267,6 +296,32 @@ impl PolicyEngine {
             reasons,
             net_profit_usd_wad,
         }
+    }
+
+    /// Write-ahead in-flight reservation persisted BEFORE `send_boc` (W1A F-06).
+    /// Does not record cooldown/rate-limit slots yet; call `record_broadcast`
+    /// once submission is confirmed, or `release_reservation` only on a
+    /// definitive pre-broadcast failure.
+    pub fn reserve_broadcast(
+        &mut self,
+        market_id: u32,
+        owner: &str,
+        now_ts: u64,
+    ) -> CoreResult<()> {
+        let key = Self::key(market_id, owner)?;
+        self.prune(now_ts);
+        let expires = now_ts.saturating_add(self.cfg.in_flight_ttl_sec);
+        self.in_flight_keys.insert(key, expires);
+        self.prune(now_ts);
+        Ok(())
+    }
+
+    /// Releases a write-ahead in-flight reservation after a definitive
+    /// pre-broadcast rejection (nothing was signed/sent).
+    pub fn release_reservation(&mut self, market_id: u32, owner: &str) -> CoreResult<()> {
+        let key = Self::key(market_id, owner)?;
+        self.in_flight_keys.remove(&key);
+        Ok(())
     }
 
     pub fn record_broadcast(&mut self, market_id: u32, owner: &str, now_ts: u64) -> CoreResult<()> {
@@ -376,6 +431,7 @@ mod tests {
             expected_profit_usd_wad: 5_000_000_000_000_000_000,
             gas_cost_usd_wad: 100_000_000_000_000_000,
             market_halted_insolvent: false,
+            is_zombie: false,
             now_ts: now,
             pool_address: None,
             position_address: None,
@@ -549,6 +605,67 @@ mod tests {
             .export_state()
             .last_attempt_by_key
             .contains_key(&format!("0:{}", owner(99))));
+    }
+
+    #[test]
+    fn w1a_f05_zombie_cleanup_path_is_explicit_and_strictly_shaped() {
+        let zombie = |now: u64, owner_addr: &str| {
+            let mut c = candidate(now, owner_addr);
+            c.is_zombie = true;
+            c.health_factor_wad = 0;
+            c.repay_amount = 1;
+            c.max_debt_repay = 1_000_000;
+            c.min_seize = 0;
+            c.seize_amt = 0;
+            c.seize_shares = Some(0);
+            c.actual_col_shares = Some(0);
+            c.expected_profit_usd_wad = 0;
+            c
+        };
+
+        // Default flag disabled: explicit zombie cleanup is rejected.
+        let mut default_engine = PolicyEngine::new(PolicyConfig::default()).unwrap();
+        let d = default_engine.evaluate(&zombie(1000, &owner(0)), false);
+        assert!(!d.allow);
+        assert!(d
+            .reasons
+            .contains(&"ERR_ZOMBIE_CLEANUP_DISABLED".to_string()));
+
+        // Opt-in flag allows exact zombie cleanup shape.
+        let mut engine = PolicyEngine::new(PolicyConfig {
+            allow_zombie_cleanup: true,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let d = engine.evaluate(&zombie(1000, &owner(0)), false);
+        assert!(d.allow, "{:?}", d.reasons);
+
+        // Non-conforming zombie shapes are rejected even with the flag.
+        let mut bad_shape = zombie(1000, &owner(1));
+        bad_shape.repay_amount = 2;
+        assert!(!engine.evaluate(&bad_shape, false).allow);
+        let mut bad_profit = zombie(1000, &owner(2));
+        bad_profit.expected_profit_usd_wad = 1;
+        assert!(!engine.evaluate(&bad_profit, false).allow);
+        let mut bad_seize = zombie(1000, &owner(3));
+        bad_seize.seize_amt = 1;
+        assert!(!engine.evaluate(&bad_seize, false).allow);
+        let mut bad_min_seize = zombie(1000, &owner(4));
+        bad_min_seize.min_seize = 1;
+        assert!(!engine.evaluate(&bad_min_seize, false).allow);
+
+        // Normal unprofitable liquidation remains strictly rejected even when
+        // zombie cleanup is enabled.
+        let mut unprofitable = candidate(1000, &owner(5));
+        unprofitable.expected_profit_usd_wad = unprofitable.gas_cost_usd_wad;
+        let d = engine.evaluate(&unprofitable, false);
+        assert!(!d.allow);
+        assert!(d.reasons.contains(&"ERR_UNPROFITABLE".to_string()));
+        let mut normal_zero_seize = candidate(1000, &owner(6));
+        normal_zero_seize.seize_amt = 0;
+        let d = engine.evaluate(&normal_zero_seize, false);
+        assert!(!d.allow);
+        assert!(d.reasons.contains(&"ERR_ZERO_SEIZE_VALUE".to_string()));
     }
 
     #[test]

@@ -43,8 +43,9 @@ pub struct AggregatorOptions {
     pub alpha_wad: u128,
     pub min_sources: usize,
     /// Optional minimum number of surviving inliers after outlier filtering
-    /// (defaults to `min_sources`). Allows e.g. 3 fresh quotes with 2 agreeing
-    /// inliers after rejecting one Byzantine outlier.
+    /// (defaults to `min_sources`). W1A F-01: must be >= `min_sources`; silently
+    /// lowering it below `min_sources` enabled a 2-of-3 collusion bypass
+    /// (`[2.00, 2.00, 2.10]` rejects the outlier and accepts the two colluders).
     pub min_inlier_sources: Option<usize>,
 }
 
@@ -147,10 +148,15 @@ pub fn aggregate_feed(
         )));
     }
     let min_inliers = opts.min_inlier_sources.unwrap_or(opts.min_sources);
-    if min_inliers == 0 || min_inliers > opts.min_sources {
+    if min_inliers < opts.min_sources {
         return Err(CoreError::invalid(format!(
-            "Feed {feed_id}: minInlierSources must be in 1..={}",
+            "Feed {feed_id}: minInlierSources ({min_inliers}) must be >= minSources ({})",
             opts.min_sources
+        )));
+    }
+    if min_inliers == 0 || min_inliers > 32 {
+        return Err(CoreError::invalid(format!(
+            "Feed {feed_id}: minInlierSources must be in 1..=32"
         )));
     }
     if opts.outlier_k == 0 {
@@ -236,10 +242,10 @@ pub fn aggregate_feed(
     }
 
     // When MAD outlier rejection leaves exactly 2 inliers out of >= 3 fresh
-    // quotes (permitted only when min_inlier_sources <= 2), re-run the strict
-    // 2-source pair-divergence gate on those survivors so a pair that only
-    // survived because the tighter 3-source MAD gate rejected the third quote
-    // can never pass with an unbounded spread.
+    // quotes (reachable only for min_sources <= 2 after the F-01 hardening),
+    // re-run the strict 2-source pair-divergence gate on those survivors so a
+    // pair that only survived because the tighter 3-source MAD gate rejected
+    // the third quote can never pass with an unbounded spread.
     if fresh.len() >= 3 && inliers.len() == 2 {
         let diff = abs_diff(inliers[0].price_wad, inliers[1].price_wad);
         let pair_median = bigint_median(&[inliers[0].price_wad, inliers[1].price_wad])?;
@@ -452,9 +458,12 @@ mod tests {
 
     #[test]
     fn min_inlier_sources_split_enforces_pair_divergence_after_mad_filtering() {
-        let o = |sigma_floor_wad: u128, min_inlier_sources: Option<usize>| AggregatorOptions {
+        let o = |sigma_floor_wad: u128,
+                 min_sources: usize,
+                 min_inlier_sources: Option<usize>| AggregatorOptions {
             now_ts: 100,
             sigma_floor_wad,
+            min_sources,
             min_inlier_sources,
             ..AggregatorOptions::default()
         };
@@ -465,13 +474,27 @@ mod tests {
             q("b", 2 * WAD + 1_000_000_000_000_000, 0, 100),
             q("evil", 100 * WAD, 0, 100),
         ];
-        let err = aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, None)).unwrap_err();
+        let err = aggregate_feed(
+            0,
+            &quotes,
+            &o(1_000_000_000_000_000, 3, None),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("(2 < 3)"), "{err}");
-        // Explicit min_inlier_sources=2 allows the agreeing pair.
+        // Explicit below-min override is rejected (W1A F-01).
+        let err = aggregate_feed(
+            0,
+            &quotes,
+            &o(1_000_000_000_000_000, 3, Some(2)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("minInlierSources"), "{err}");
+        // With min_sources=2 (strict 2-source mode), the agreeing pair passes
+        // the pair-divergence gate.
         let agg = aggregate_feed(
             0,
             &quotes,
-            &o(1_000_000_000_000_000, Some(2)),
+            &o(1_000_000_000_000_000, 2, Some(2)),
         )
         .unwrap();
         assert_eq!(agg.used_sources, 2);
@@ -488,7 +511,7 @@ mod tests {
         let err = aggregate_feed(
             0,
             &divergent,
-            &o(10_000_000_000_000, Some(2)),
+            &o(10_000_000_000_000, 2, Some(2)),
         )
         .unwrap_err();
         assert!(
@@ -497,8 +520,48 @@ mod tests {
             "{err}"
         );
         // Invalid min_inlier_sources bounds fail cleanly.
-        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, Some(0))).is_err());
-        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, Some(4))).is_err());
+        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, 3, Some(0))).is_err());
+        assert!(aggregate_feed(0, &quotes, &o(1_000_000_000_000_000, 3, Some(4))).is_err());
+    }
+
+    #[test]
+    fn w1a_f01_two_of_three_collusion_fails_closed_with_min_sources_three() {
+        let collusion = vec![
+            q("colluder-a", 2 * WAD, 0, 100),
+            q("colluder-b", 2 * WAD, 0, 100),
+            q("honest-outlier", 2_100_000_000_000_000_000u128, 0, 100),
+        ];
+        let o = opts(100, 3);
+        let err = aggregate_feed(0, &collusion, &o).unwrap_err();
+        assert!(
+            err.to_string().contains("insufficient inlier quotes after outlier filtering (2 < 3)"),
+            "{err}"
+        );
+        // The silent min_inlier_sources=2 override is rejected at validation.
+        let override_opts = AggregatorOptions {
+            now_ts: 100,
+            min_sources: 3,
+            min_inlier_sources: Some(2),
+            ..AggregatorOptions::default()
+        };
+        let err = aggregate_feed(0, &collusion, &override_opts).unwrap_err();
+        assert!(err.to_string().contains("minInlierSources"), "{err}");
+
+        // Valid 4-source and 5-source configs still tolerate one outlier:
+        // 4 fresh -> 3 inliers >= 3; 5 fresh -> 4 inliers >= 3.
+        let four = vec![
+            q("a", 2 * WAD, 0, 100),
+            q("b", 2 * WAD, 0, 100),
+            q("c", 2 * WAD, 0, 100),
+            q("evil", 10 * WAD, 0, 100),
+        ];
+        let agg4 = aggregate_feed(0, &four, &o).unwrap();
+        assert_eq!(agg4.used_sources, 3);
+        assert_eq!(agg4.rejected_sources, vec!["evil".to_string()]);
+        let mut five = four.clone();
+        five.push(q("d", 2 * WAD, 0, 100));
+        let agg5 = aggregate_feed(0, &five, &o).unwrap();
+        assert_eq!(agg5.used_sources, 4);
     }
 
     #[test]
@@ -527,6 +590,7 @@ mod tests {
         ];
         let o = AggregatorOptions {
             now_ts: 100,
+            min_sources: 2,
             min_inlier_sources: Some(2),
             ..AggregatorOptions::default()
         };
@@ -536,10 +600,12 @@ mod tests {
                 .contains("insufficient inlier quotes after outlier filtering (0 < 2)"),
             "{err}"
         );
-        // Even with minInlierSources=1, the adversarial pair must be rejected
-        // (leaving zero inliers) rather than accepted at an unbounded spread.
+        // Even with minInlierSources=1 (allowed only when minSources=1), the
+        // adversarial pair must be rejected (leaving zero inliers) rather than
+        // accepted at an unbounded spread.
         let o_one = AggregatorOptions {
             now_ts: 100,
+            min_sources: 1,
             min_inlier_sources: Some(1),
             ..AggregatorOptions::default()
         };

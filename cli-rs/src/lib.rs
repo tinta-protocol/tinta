@@ -705,27 +705,55 @@ fn read_bounded_bytes(
     label: &str,
     reject_symlink: bool,
 ) -> Result<Vec<u8>, CliError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = if reject_symlink {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK
+        } else {
+            libc::O_NONBLOCK
+        };
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if reject_symlink && e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CliError::keystore(format!(
+                    "refusing symlink {label} path {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(CliError::Io(io::Error::new(
+                    e.kind(),
+                    format!("failed to open {label} {}: {e}", path.display()),
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
     let file = File::open(path).map_err(|e| {
         CliError::Io(io::Error::new(
             e.kind(),
             format!("failed to open {label} {}: {e}", path.display()),
         ))
     })?;
-    if reject_symlink {
-        same_file_and_not_symlink(path, &file, label)?;
-    } else {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            // Symlinks for public JSON inputs are still allowed, but verify the
-            // opened handle is regular and size-bounded.
-        }
-    }
-    let meta = file.metadata()?;
+    let meta = file.metadata().map_err(|e| {
+        CliError::Io(io::Error::new(
+            e.kind(),
+            format!("failed to stat {label} {}: {e}", path.display()),
+        ))
+    })?;
     if !meta.file_type().is_file() {
         return Err(CliError::invalid(format!(
             "{label} path is not a regular file: {}",
             path.display()
         )));
+    }
+    if reject_symlink {
+        same_file_and_not_symlink(path, &file, label)?;
     }
     if meta.len() > max_bytes as u64 {
         return Err(CliError::invalid(format!(
@@ -1361,6 +1389,24 @@ fn sign_reserved(
     })
 }
 
+/// Rejects zero or non-future `valid_until` timestamps before any stateful
+/// leaf reservation occurs. The comparison is done in `u64` so u32/unix-time
+/// width differences cannot wrap.
+pub fn validate_valid_until_future(valid_until: u32) -> Result<(), CliError> {
+    if valid_until == 0 {
+        return Err(CliError::invalid(
+            "--valid-until must be > 0 and in the future (got 0)",
+        ));
+    }
+    let now = cosign::now_unix_secs()?;
+    if u64::from(valid_until) <= now {
+        return Err(CliError::invalid(format!(
+            "--valid-until {valid_until} is expired: must be greater than current Unix time {now}"
+        )));
+    }
+    Ok(())
+}
+
 /// Reserves + durably commits the next leaf, then signs a precomputed
 /// `msg_hash` offline with `WOTS+C-256-Fast` using the committed leaf index.
 pub fn sign_and_commit(
@@ -1371,6 +1417,7 @@ pub fn sign_and_commit(
     valid_until: u32,
     msg_hash: &Hash32,
 ) -> Result<SignedOutput, CliError> {
+    validate_valid_until_future(valid_until)?;
     let reservation = reserve_leaf(keystore_path, slot_arg, requested_leaf, passphrase)?;
     sign_reserved(reservation, valid_until, msg_hash)
 }
@@ -1385,6 +1432,7 @@ pub fn sign_with_message_fields(
     passphrase: &[u8],
     fields: &MessageFields,
 ) -> Result<SignedOutput, CliError> {
+    validate_valid_until_future(fields.valid_until)?;
     let reservation = reserve_leaf(keystore_path, slot_arg, requested_leaf, passphrase)?;
     let msg_hash = compute_msg_hash(
         fields.workchain,
@@ -2386,5 +2434,82 @@ mod security_hardening_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn zero_or_expired_valid_until_never_reserves_a_leaf() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ks.json");
+        let ks = create_keystore_from_seeds(&[0x33u8; 32], &[0x44u8; 32], 3, b"pass").unwrap();
+        write_keystore_atomic(&path, &ks).unwrap();
+        let before = fs::read(&path).unwrap();
+        let now_u32 = u32::try_from(crate::cosign::now_unix_secs().unwrap()).unwrap_or(u32::MAX);
+        for valid_until in [0u32, now_u32] {
+            let err = sign_and_commit(
+                &path,
+                Some(0),
+                None,
+                b"pass",
+                valid_until,
+                &[0x55u8; 32],
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("valid-until"),
+                "unexpected error: {err}"
+            );
+            let fields = MessageFields {
+                workchain: 0,
+                contract_addr: [0x66u8; 32],
+                network_id: -239,
+                valid_until,
+                payload_hash: [0x77u8; 32],
+            };
+            let err = sign_with_message_fields(&path, Some(0), None, b"pass", &fields)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("valid-until"),
+                "unexpected error: {err}"
+            );
+            let after = load_keystore(&path).unwrap();
+            assert_eq!(after.public.slots[0].next_leaf, 0);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fifo_input_is_refused_nonblocking_and_regular_file_is_enforced() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("input.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        // Opening a FIFO without O_NONBLOCK would block forever; these must
+        // return promptly with a regular-file refusal.
+        let err = load_keystore(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let err = load_passphrase_file(&fifo).err().unwrap();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let err = read_utf8_file_limited(&fifo, MAX_JSON_INPUT_BYTES).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let err =
+            read_utf8_file_strict_limited(&fifo, MAX_JSON_INPUT_BYTES, "keystore").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // Strict readers refuse symlinks via O_NOFOLLOW/ELOOP before reading.
+        let real = dir.path().join("real.json");
+        fs::write(&real, b"{}").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = load_keystore(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let err =
+            read_utf8_file_strict_limited(&link, MAX_JSON_INPUT_BYTES, "keystore").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 }

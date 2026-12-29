@@ -7,13 +7,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # Supply-chain note (AUD2-L10):
 # - All third-party GitHub Actions are pinned to commit SHAs verified with
 #   `git ls-remote` (comments record the upstream tag/branch).
 # - Rust jobs are pinned to 1.99.0 (satisfies Cargo.lock MSRV 1.88 and yields
 #   bit-exact WASM parity with the checked-in artifact).
 # - Container base images in infra/Dockerfiles + Compose are pinned to OCI
-#   index digests verified via the Docker Hub registry API (never invented).
+#   index digests verified via the Docker Hub registry API (never invented);
+#   the rust:1.99-bookworm builder is tag-pinned pending release digest
+#   verification (Cargo builds use --locked).
 
 jobs:
   formal:
@@ -79,7 +85,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run Rust tests (release)
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --locked -- --nocapture
 
   cli-rs:
     name: cli-rs (air-gapped keystore/signer CLI)
@@ -96,7 +102,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run CLI tests (release)
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --locked -- --nocapture
 
   wasm-rs:
     name: wasm-rs (Pure WASM module + JS loader parity)
@@ -114,12 +120,12 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Run native ABI parity tests
         working-directory: wasm-rs
-        run: cargo test --release
+        run: cargo test --release --locked
       - name: Build wasm32 release artifact
         working-directory: wasm-rs
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src
-        run: cargo build --release --target wasm32-unknown-unknown
+        run: cargo build --release --locked --target wasm32-unknown-unknown
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -150,7 +156,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
       - name: Run Rust service tests and build release workspace binaries
-        run: cargo test --release -- --nocapture && cargo build --release --workspace
+        run: cargo test --release --locked -- --nocapture && cargo build --release --locked --workspace
       - name: Verify all four release binaries exist
         run: |
           for bin in aegis-indexer aegis-oracle-relayer aegis-liquidator aegis-sentinel; do
@@ -181,3 +187,19 @@ jobs:
         run: npm test
       - name: Build runtime + TMA
         run: npm run build
+      - name: Run release manifest guard
+        run: npm run check:release
+
+  infra:
+    name: infra (docker-compose config validation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Validate default compose profile
+        run: docker compose -f infra/docker-compose.yml --env-file infra/.env.example config --quiet
+      - name: Validate ts-ref compose profile
+        run: docker compose -f infra/docker-compose.yml --env-file infra/.env.example --profile ts-ref config --quiet

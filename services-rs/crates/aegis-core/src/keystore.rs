@@ -614,8 +614,8 @@ fn reject_symlink_target(path: &Path, label: &str) -> CoreResult<()> {
             "refusing symlink {label} path {}",
             path.display()
         ))),
-        Ok(md) if !md.file_type().is_file() && label != "keystore" => {
-            // Existing non-regular targets (directory/device) are never valid.
+        Ok(md) if !md.file_type().is_file() => {
+            // Existing non-regular targets (FIFO/device/directory) are never valid.
             let _ = md;
             Err(CoreError::keystore(format!(
                 "{label} path is not a regular file: {}",
@@ -699,6 +699,40 @@ pub fn load_keystore(path: &Path) -> CoreResult<Keystore> {
 pub fn load_keystore_public(path: &Path) -> CoreResult<PublicMetadata> {
     let ks = load_keystore(path)?;
     Ok(ks.public)
+}
+
+/// Read-only preflight for a keystore signer: validates header, decrypts the
+/// master seed (proves readability + passphrase correctness), and verifies the
+/// requested slot still has capacity, WITHOUT reserving/burning any leaf.
+pub fn validate_signer_slot(
+    keystore_path: &Path,
+    slot: u8,
+    passphrase: &[u8],
+) -> CoreResult<()> {
+    if slot as usize >= SLOT_COUNT {
+        return Err(CoreError::invalid(format!(
+            "slot must be in 0..={}, got {slot}",
+            SLOT_COUNT - 1
+        )));
+    }
+    if passphrase.is_empty() {
+        return Err(CoreError::invalid("keystore passphrase must not be empty"));
+    }
+    let ks = load_keystore(keystore_path)?;
+    let _seed = decrypt_master_seed(&ks, passphrase)?;
+    let tracker = slots_to_tracker(&ks.public)?;
+    let capacity = 1u32 << (ks.public.height - 2);
+    let state = tracker
+        .slots
+        .get(slot as usize)
+        .ok_or_else(|| CoreError::keystore(format!("slot {slot} out of range")))?;
+    if state.next_leaf as u32 >= capacity {
+        return Err(CoreError::invalid(format!(
+            "slot {slot} is exhausted: {}/{capacity} leaves consumed",
+            state.next_leaf
+        )));
+    }
+    Ok(())
 }
 
 /// Creates a keystore from explicit seeds (deterministic test vectors /
@@ -1542,5 +1576,28 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(1),
             "FIFO rejection must complete in < 1s"
         );
+        // Atomic write to an existing FIFO target is rejected uniformly.
+        let ks = create_keystore_from_seeds(&[0x11u8; 32], &[0x22u8; 32], 2, b"p").unwrap();
+        let err = write_keystore_atomic(&fifo, &ks).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn validate_signer_slot_checks_decryption_and_capacity_without_burning_leaf() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ks.json");
+        let ks = create_keystore_from_seeds(&[0x31u8; 32], &[0x41u8; 32], 2, b"slot-pass").unwrap();
+        write_keystore_atomic(&path, &ks).unwrap();
+        validate_signer_slot(&path, 0, b"slot-pass").unwrap();
+        assert_eq!(load_keystore(&path).unwrap().public.slots[0].next_leaf, 0);
+        // Wrong passphrase / wrong slot rejected without changing keystore.
+        assert!(validate_signer_slot(&path, 0, b"wrong").is_err());
+        assert!(validate_signer_slot(&path, 4, b"slot-pass").is_err());
+        assert_eq!(load_keystore(&path).unwrap().public.slots[0].next_leaf, 0);
+        // Exhaust slot 0 (height 2 => capacity 1) then preflight rejects it.
+        let _ = reserve_leaf(&path, Some(0), None, b"slot-pass").unwrap();
+        let err = validate_signer_slot(&path, 0, b"slot-pass").unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert!(validate_signer_slot(&path, 1, b"slot-pass").is_ok());
     }
 }

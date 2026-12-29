@@ -11,6 +11,11 @@ pub const SENTINEL_INCIDENT_FORMAT: &str = "aegis-sentinel-incident";
 pub const SENTINEL_INCIDENT_VERSION: u32 = 1;
 pub const MAX_CHECKPOINT_INCIDENTS: usize = 256;
 pub const MAX_INCIDENT_MARKERS: usize = 4096;
+/// Legacy sentinel checkpoints stored a unix `sample_ts` fallback in
+/// `FeedPrevState.epoch_id` when no on-chain oracle epoch was available.
+/// Any legacy marker at or above this threshold without an explicit real-epoch
+/// flag is classified as a fallback timestamp marker (W3A-D1).
+pub const LEGACY_FALLBACK_EPOCH_MARKER_MIN: u64 = 1_000_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,9 +42,25 @@ pub struct PoolPrevState {
 #[serde(rename_all = "camelCase")]
 pub struct FeedPrevState {
     pub epoch_id: u64,
+    /// `true` when `epoch_id` is a real on-chain oracle epoch id, `false` when
+    /// it is a fallback feed `sample_ts` marker (W3A-D1). `serde(default)`
+    /// keeps legacy checkpoints readable; their fallback timestamps are
+    /// classified using [`LEGACY_FALLBACK_EPOCH_MARKER_MIN`].
+    #[serde(default)]
+    pub epoch_is_real: bool,
     #[serde(with = "u128_serde")]
     pub price_wad: u128,
     pub sample_ts: u32,
+}
+
+impl FeedPrevState {
+    /// Classifies the marker domain, including legacy checkpoints written
+    /// before `epoch_is_real` existed: legacy unix-timestamp markers are
+    /// `>= 1_000_000_000` while real on-chain epoch ids are small positive
+    /// integers. Marker domains must never be compared directly (W3A-D1).
+    pub fn is_real_epoch_marker(&self) -> bool {
+        self.epoch_is_real || self.epoch_id < LEGACY_FALLBACK_EPOCH_MARKER_MIN
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +95,10 @@ pub struct SentinelCheckpointV1 {
     pub incidents: Vec<IncidentRef>,
     #[serde(default)]
     pub alert_cooldowns: BTreeMap<String, u64>,
+    /// Last dispatched severity per alert key (W1A F-15): a severity escalation
+    /// on the same key bypasses the alert cooldown.
+    #[serde(default)]
+    pub alert_severity_by_key: BTreeMap<String, String>,
     #[serde(default = "default_next_pause_op_id")]
     pub next_pause_op_id: u64,
     #[serde(default)]
@@ -100,6 +125,7 @@ impl Default for SentinelCheckpointV1 {
             incident_markers: BTreeMap::new(),
             incidents: Vec::new(),
             alert_cooldowns: BTreeMap::new(),
+            alert_severity_by_key: BTreeMap::new(),
             next_pause_op_id: 1,
             retired_sunset_pools: Vec::new(),
             bootstrapped_lst_anchor_wad: 0,
@@ -129,6 +155,19 @@ impl SentinelCheckpointV1 {
         if self.retired_sunset_pools.len() > 128 {
             let excess = self.retired_sunset_pools.len() - 128;
             self.retired_sunset_pools.drain(0..excess);
+        }
+        while self.alert_severity_by_key.len() > 4096 {
+            let oldest = self
+                .alert_severity_by_key
+                .keys()
+                .next()
+                .cloned();
+            match oldest {
+                Some(k) => {
+                    self.alert_severity_by_key.remove(&k);
+                }
+                None => break,
+            }
         }
     }
 }
@@ -217,5 +256,41 @@ mod tests {
         );
         let parsed2: SentinelCheckpointV1 = serde_json::from_value(json2).unwrap();
         assert_eq!(parsed2, with_values);
+    }
+
+    #[test]
+    fn legacy_feed_prev_fallback_timestamp_is_classified_as_non_real() {
+        let legacy = r#"{
+            "version": 1,
+            "tickCount": 1,
+            "lastRunTs": 1700000000,
+            "feedPrev": {
+                "0": {
+                    "epochId": 1700000000,
+                    "priceWad": "1000000000000000000",
+                    "sampleTs": 1700000000
+                },
+                "1": {
+                    "epochId": 100,
+                    "priceWad": "2000000000000000000",
+                    "sampleTs": 1700000000
+                }
+            }
+        }"#;
+        let cp: SentinelCheckpointV1 = serde_json::from_str(legacy).unwrap();
+        let fallback = cp.feed_prev.get(&0).unwrap();
+        assert!(!fallback.epoch_is_real);
+        assert!(!fallback.is_real_epoch_marker());
+        let legacy_real = cp.feed_prev.get(&1).unwrap();
+        assert!(!legacy_real.epoch_is_real);
+        assert!(legacy_real.is_real_epoch_marker());
+        // Explicit real-epoch flag round-trips and overrides the threshold.
+        let mut explicit = fallback.clone();
+        explicit.epoch_is_real = true;
+        assert!(explicit.is_real_epoch_marker());
+        let json = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(json["epochIsReal"], serde_json::json!(true));
+        let parsed: FeedPrevState = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, explicit);
     }
 }

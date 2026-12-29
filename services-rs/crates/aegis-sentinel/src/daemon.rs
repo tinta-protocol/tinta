@@ -15,6 +15,7 @@ use std::sync::Arc;
 use aegis_core::address::TonAddress;
 use aegis_core::alerts::{
     create_alert_dispatcher_from_env, format_alert_text, AlertDispatcher, AlertEvent,
+    DispatchStatus,
 };
 use aegis_core::checkpoint::{write_json_atomic, CheckpointStore};
 use aegis_core::daemon::{log_info, log_warn, run_daemon_loop};
@@ -37,8 +38,9 @@ use crate::config::{
 };
 use crate::evaluate::{
     compute_healthy_lst_ratio, evaluate_oracle_staleness, evaluate_pool_accounting,
-    evaluate_price_anomalies, evaluate_wton_backing, monitoring_degraded_finding,
-    resolve_guarded_lst_anchor, update_feed_prev, PoolObservation, SentinelFinding,
+    evaluate_price_anomalies, evaluate_wton_backing, feed_sample_is_fresh,
+    monitoring_degraded_finding, resolve_guarded_lst_anchor, update_feed_prev_with_max_age,
+    PoolObservation, SentinelFinding,
 };
 use crate::gov::{fetch_gov_delay_sec, poll_gov_transactions};
 use crate::prices::{
@@ -389,18 +391,15 @@ impl SentinelDaemon {
                         None,
                     ));
                 }
+                // W3A-D1: `current_epoch` carries ONLY real on-chain oracle
+                // epoch ids. When none are available, update_feed_prev_with_max_age
+                // records a separate fallback `sample_ts` marker domain rather
+                // than persisting a unix timestamp as if it were an epoch id.
                 let current_epoch = observations
                     .iter()
                     .map(|o| o.oracle_state.epoch_id)
                     .max()
-                    .filter(|e| *e > 0)
-                    .or_else(|| {
-                        feeds
-                            .iter()
-                            .map(|f| f.sample_ts as u64)
-                            .max()
-                            .filter(|t| *t > 0)
-                    });
+                    .filter(|e| *e > 0);
                 findings.extend(evaluate_price_anomalies(
                     &feeds,
                     &prev.feed_prev,
@@ -410,7 +409,13 @@ impl SentinelDaemon {
                     prev.bootstrapped_lst_anchor_wad,
                     now,
                 ));
-                update_feed_prev(&mut next.feed_prev, &feeds, current_epoch, now);
+                update_feed_prev_with_max_age(
+                    &mut next.feed_prev,
+                    &feeds,
+                    current_epoch,
+                    self.config.max_oracle_age_sec,
+                    now,
+                );
                 // Pin the auto LST anchor once from the first healthy observed
                 // ratio; never overwrite it on subsequent ticks (R2-M2/L5):
                 // - Prefer an active Market 2 SecurityGuards anchor so the
@@ -427,8 +432,11 @@ impl SentinelDaemon {
                                 .find(|f| f.feed_id == feed_id)
                                 .map(|f| {
                                     f.sample_ts > 0
-                                        && now.saturating_sub(f.sample_ts as u64)
-                                            <= self.config.max_oracle_age_sec
+                                        && feed_sample_is_fresh(
+                                            f,
+                                            self.config.max_oracle_age_sec,
+                                            now,
+                                        )
                                 })
                                 .unwrap_or(false)
                         };
@@ -617,8 +625,79 @@ impl SentinelDaemon {
         // 6) Cooldown-deduped alert dispatch.
         let alerts: Vec<AlertEvent> = findings.iter().map(|f| f.alert.clone()).collect();
         let (alerts_sent, alerts_suppressed, alerts_failed) = if let Some(dispatcher) = &self.dispatcher {
-            let batch = dispatcher.dispatch_many(&alerts, Some(now)).await?;
+            // W1A F-15: allow severity escalation (e.g. Warning -> Critical) on
+            // the same alert key to bypass an active cooldown by clearing the
+            // dispatcher's last-sent timestamp for that key.
+            let mut escalation_reset: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            // W3A-D3: snapshot the original cooldown timestamp for every key
+            // we reset to 0 so a failed escalation can restore it instead of
+            // persisting an erased (0) cooldown.
+            let mut original_cooldowns: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for alert in &alerts {
+                let Some(original_ts) = next.alert_cooldowns.get(&alert.key).copied() else {
+                    continue;
+                };
+                let current_rank = alert_severity_rank(alert.severity.as_upper());
+                let previous_rank = next
+                    .alert_severity_by_key
+                    .get(&alert.key)
+                    .map(|s| alert_severity_rank(s))
+                    .unwrap_or(0);
+                if current_rank > previous_rank {
+                    original_cooldowns
+                        .entry(alert.key.clone())
+                        .or_insert(original_ts);
+                    escalation_reset.insert(alert.key.clone(), 0);
+                }
+            }
+            if !escalation_reset.is_empty() {
+                dispatcher.restore_cooldowns(escalation_reset);
+            }
+            let batch = match dispatcher.dispatch_many(&alerts, Some(now)).await {
+                Ok(batch) => batch,
+                Err(err) => {
+                    // Restore any pre-dispatch reset keys before propagating.
+                    if !original_cooldowns.is_empty() {
+                        dispatcher.restore_cooldowns(original_cooldowns.clone());
+                    }
+                    return Err(err);
+                }
+            };
+            let sent_keys: std::collections::BTreeSet<String> = batch
+                .results
+                .iter()
+                .filter(|r| r.status == DispatchStatus::Sent)
+                .map(|r| r.key.clone())
+                .collect();
+            for result in &batch.results {
+                if result.status == DispatchStatus::Sent {
+                    if let Some(alert) = alerts.iter().find(|a| a.key == result.key) {
+                        next.alert_severity_by_key
+                            .insert(alert.key.clone(), alert.severity.as_upper().to_string());
+                    }
+                }
+            }
+            // W3A-D3: restore the original cooldown timestamp for every reset
+            // key whose dispatch result was NOT Sent before exporting so a
+            // failed escalation never erases the prior cooldown.
+            if !original_cooldowns.is_empty() {
+                let mut restore: std::collections::BTreeMap<String, u64> =
+                    std::collections::BTreeMap::new();
+                for (key, original_ts) in &original_cooldowns {
+                    if !sent_keys.contains(key) {
+                        restore.insert(key.clone(), *original_ts);
+                    }
+                }
+                if !restore.is_empty() {
+                    dispatcher.restore_cooldowns(restore);
+                }
+            }
             next.alert_cooldowns = dispatcher.export_cooldowns();
+            let active_cooldowns = next.alert_cooldowns.clone();
+            next.alert_severity_by_key
+                .retain(|k, _| active_cooldowns.contains_key(k));
             (batch.sent, batch.suppressed, batch.failed)
         } else {
             (0, 0, 0)
@@ -636,6 +715,15 @@ impl SentinelDaemon {
             incidents: incidents_written,
             monitored_pools: pools,
         })
+    }
+}
+
+fn alert_severity_rank(severity: &str) -> u8 {
+    match severity {
+        "INFO" => 0,
+        "WARNING" => 1,
+        "CRITICAL" => 2,
+        _ => 0,
     }
 }
 
@@ -1179,6 +1267,33 @@ mod tests {
         async fn send(&self, alert: &AlertEvent) -> CoreResult<()> {
             self.sent.lock().unwrap().push(alert.clone());
             Ok(())
+        }
+    }
+
+    struct FlakySender {
+        sent: Mutex<Vec<AlertEvent>>,
+        fail: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl AlertSender for FlakySender {
+        async fn send(&self, alert: &AlertEvent) -> CoreResult<()> {
+            if *self.fail.lock().unwrap() {
+                return Err(CoreError::RpcTransport("simulated sender failure".to_string()));
+            }
+            self.sent.lock().unwrap().push(alert.clone());
+            Ok(())
+        }
+    }
+
+    struct MutablePriceFeed {
+        feeds: Mutex<Vec<FeedSnapshot>>,
+    }
+
+    #[async_trait]
+    impl SentinelPriceProvider for MutablePriceFeed {
+        async fn feed_snapshots(&self, _now_ts: u64) -> CoreResult<Vec<FeedSnapshot>> {
+            Ok(self.feeds.lock().unwrap().clone())
         }
     }
 
@@ -2489,5 +2604,313 @@ mod tests {
         http_cfg.ton_rpc_source = TonRpcSource::Http;
         let built_http = build_transport_from_config(&http_cfg, http).unwrap();
         assert!(built_http.lite_pool.is_none());
+    }
+
+    #[tokio::test]
+    async fn w1a_f15_severity_escalation_bypasses_alert_cooldown_on_same_key() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let now1 = 1_700_000_000u64;
+        transport.set_pool(
+            pool,
+            PoolMock {
+                epoch_ts: (now1 - 150) as u32, // >120s => Warning
+                ..PoolMock::default()
+            },
+        );
+        let sender = Arc::new(RecordingSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(
+                WAD,
+                WAD,
+                WAD,
+                (now1 - 1) as u32,
+            ))),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let r1 = daemon.run_tick(Some(now1)).await.unwrap();
+        assert_eq!(r1.alerts_sent, 1, "{:?}", r1.findings);
+        assert_eq!(sender.sent.lock().unwrap().len(), 1);
+        assert_eq!(sender.sent.lock().unwrap()[0].severity, AlertSeverity::Warning);
+        let stale_key = format!("oracle-stale:{}", pool.to_raw_string());
+        assert_eq!(sender.sent.lock().unwrap()[0].key, stale_key);
+
+        // Within the 300s cooldown, severity escalates Warning -> Critical for
+        // the same key/age (>2x max age): must bypass cooldown and send.
+        let now2 = now1 + 100;
+        let r2 = daemon.run_tick(Some(now2)).await.unwrap();
+        assert_eq!(r2.alerts_sent, 1, "{:?}", r2.findings);
+        assert_eq!(sender.sent.lock().unwrap().len(), 2);
+        assert_eq!(
+            sender.sent.lock().unwrap()[1].severity,
+            AlertSeverity::Critical
+        );
+        assert_eq!(sender.sent.lock().unwrap()[1].key, stale_key);
+
+        // Once already Critical, the same severity within cooldown is suppressed.
+        let r3 = daemon.run_tick(Some(now2 + 10)).await.unwrap();
+        assert_eq!(r3.alerts_sent, 0);
+        assert_eq!(r3.alerts_suppressed, 1);
+        assert_eq!(sender.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn w3a_d1_daemon_replaces_fallback_marker_with_real_epoch_and_detects_real_jump() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let mut pm = PoolMock {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            ..PoolMock::default()
+        };
+        transport.set_pool(pool, pm.clone());
+        let prices = Arc::new(MutablePriceFeed {
+            feeds: Mutex::new(feeds(WAD, WAD, WAD, 1_700_000_000)),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(r1
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+        let saved1 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved1.feed_prev[&0].epoch_id, 1_700_000_000);
+        assert!(!saved1.feed_prev[&0].epoch_is_real);
+        assert!(!saved1.feed_prev[&0].is_real_epoch_marker());
+
+        // Real epoch 100 arrives: baseline must switch to 100 and a large
+        // transition price move must not emit a false PriceJump.
+        pm.epoch_id = 100;
+        pm.epoch_ts = 1_700_000_030;
+        transport.set_pool(pool, pm.clone());
+        *prices.feeds.lock().unwrap() = feeds(2 * WAD, WAD, WAD, 1_700_000_030);
+        let r2 = daemon.run_tick(Some(1_700_000_040)).await.unwrap();
+        assert!(
+            r2.findings
+                .iter()
+                .all(|a| a.kind != AlertKind::PriceJump),
+            "{:?}",
+            r2.findings
+        );
+        let saved2 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved2.feed_prev[&0].epoch_id, 100);
+        assert!(saved2.feed_prev[&0].epoch_is_real);
+        assert_eq!(saved2.feed_prev[&0].price_wad, 2 * WAD);
+
+        // Same real epoch 100 with a huge price move neither overwrites the
+        // baseline nor emits a PriceJump.
+        *prices.feeds.lock().unwrap() = feeds(4 * WAD, WAD, WAD, 1_700_000_050);
+        let r3 = daemon.run_tick(Some(1_700_000_060)).await.unwrap();
+        assert!(r3
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+        let saved3 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved3.feed_prev[&0].epoch_id, 100);
+        assert_eq!(saved3.feed_prev[&0].price_wad, 2 * WAD);
+
+        // Real epoch 101 advances: genuine 20% jump vs preserved 2 WAD baseline.
+        pm.epoch_id = 101;
+        pm.epoch_ts = 1_700_000_080;
+        transport.set_pool(pool, pm);
+        *prices.feeds.lock().unwrap() =
+            feeds(2_400_000_000_000_000_000, WAD, WAD, 1_700_000_090);
+        let r4 = daemon.run_tick(Some(1_700_000_100)).await.unwrap();
+        assert!(
+            r4.findings.iter().any(|a| a.kind == AlertKind::PriceJump),
+            "{:?}",
+            r4.findings
+        );
+        let saved4 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved4.feed_prev[&0].epoch_id, 101);
+        assert_eq!(
+            saved4.feed_prev[&0].price_wad,
+            2_400_000_000_000_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn w3a_d2_daemon_stale_and_future_skewed_feeds_do_not_mutate_feed_prev() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let mut pm = PoolMock {
+            epoch_id: 100,
+            epoch_ts: 1_700_000_000,
+            ..PoolMock::default()
+        };
+        transport.set_pool(pool, pm.clone());
+        let prices = Arc::new(MutablePriceFeed {
+            feeds: Mutex::new(feeds(
+                2 * WAD,
+                WAD,
+                2 * WAD,
+                1_700_000_000,
+            )),
+        });
+        let mut daemon =
+            SentinelDaemon::new(cfg.clone(), transport.clone(), prices.clone(), None).unwrap();
+        let r1 = daemon.run_tick(Some(1_700_000_010)).await.unwrap();
+        assert!(r1.findings.is_empty(), "{:?}", r1.findings);
+        let saved1 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved1.feed_prev[&0].epoch_id, 100);
+        assert_eq!(saved1.feed_prev[&0].price_wad, 2 * WAD);
+
+        pm.epoch_id = 101;
+        pm.epoch_ts = 1_700_000_030;
+        transport.set_pool(pool, pm);
+        let now2 = 1_700_000_040u64;
+        *prices.feeds.lock().unwrap() = vec![
+            FeedSnapshot {
+                feed_id: 0,
+                price_wad: 9 * WAD,
+                sigma0_wad: 0,
+                sample_ts: (now2 - cfg.max_oracle_age_sec - 1) as u32,
+            },
+            FeedSnapshot {
+                feed_id: 1,
+                price_wad: 9 * WAD,
+                sigma0_wad: 0,
+                sample_ts: (now2 + 120) as u32,
+            },
+            FeedSnapshot {
+                feed_id: 2,
+                price_wad: 2 * WAD,
+                sigma0_wad: 0,
+                sample_ts: (now2 - 1) as u32,
+            },
+        ];
+        let r2 = daemon.run_tick(Some(now2)).await.unwrap();
+        assert!(r2.findings.iter().any(|a| {
+            a.kind == AlertKind::MonitoringDegraded
+                && a.key == "monitoring-degraded:price-feed-stale:0"
+        }));
+        assert!(r2.findings.iter().any(|a| {
+            a.kind == AlertKind::MonitoringDegraded
+                && a.key == "monitoring-degraded:price-feed-stale:1"
+        }));
+        assert!(r2
+            .findings
+            .iter()
+            .all(|a| a.kind != AlertKind::PriceJump));
+        let saved2 = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved2.feed_prev[&0], saved1.feed_prev[&0],
+            "stale feed must not mutate feed_prev"
+        );
+        assert_eq!(
+            saved2.feed_prev[&1], saved1.feed_prev[&1],
+            "future-skewed feed must not mutate feed_prev"
+        );
+        assert_eq!(saved2.feed_prev[&2].epoch_id, 101);
+        assert_eq!(saved2.feed_prev[&2].sample_ts, (now2 - 1) as u32);
+    }
+
+    #[tokio::test]
+    async fn w3a_d3_failed_escalation_preserves_original_cooldown_and_suppresses_retry() {
+        let dir = tempdir().unwrap();
+        let mut cfg = default_test_config(dir.path());
+        let pool = addr(0x11);
+        cfg.pool_addresses[0] = Some(pool);
+        let transport = Arc::new(SentinelMockTransport::new());
+        let now1 = 1_700_000_000u64;
+        transport.set_pool(
+            pool,
+            PoolMock {
+                epoch_ts: (now1 - 150) as u32, // >120s => Warning
+                ..PoolMock::default()
+            },
+        );
+        let sender = Arc::new(FlakySender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let mut daemon = SentinelDaemon::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(StaticPriceProvider::new(feeds(
+                WAD,
+                WAD,
+                WAD,
+                (now1 - 1) as u32,
+            ))),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let r1 = daemon.run_tick(Some(now1)).await.unwrap();
+        assert_eq!(r1.alerts_sent, 1, "{:?}", r1.findings);
+        let stale_key = format!("oracle-stale:{}", pool.to_raw_string());
+        assert_eq!(sender.sent.lock().unwrap()[0].key, stale_key);
+        assert_eq!(
+            sender.sent.lock().unwrap()[0].severity,
+            AlertSeverity::Warning
+        );
+
+        // Within cooldown, Warning escalates to Critical but the sender fails.
+        *sender.fail.lock().unwrap() = true;
+        let now2 = now1 + 100;
+        let r2 = daemon.run_tick(Some(now2)).await.unwrap();
+        assert_eq!(r2.alerts_sent, 0, "{:?}", r2.findings);
+        assert_eq!(r2.alerts_failed, 1, "{:?}", r2.findings);
+        assert_eq!(sender.sent.lock().unwrap().len(), 1);
+        let saved = CheckpointStore::<SentinelCheckpointV1>::new(&cfg.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.alert_cooldowns.get(&stale_key),
+            Some(&now1),
+            "failed escalation must restore the original cooldown timestamp"
+        );
+
+        // Return to the previously-sent Warning severity within the original
+        // cooldown: it must be suppressed rather than firing immediately.
+        let now3 = now2 + 10;
+        transport.set_pool(
+            pool,
+            PoolMock {
+                epoch_ts: (now3 - 150) as u32,
+                ..PoolMock::default()
+            },
+        );
+        let r3 = daemon.run_tick(Some(now3)).await.unwrap();
+        assert_eq!(r3.alerts_sent, 0, "{:?}", r3.findings);
+        assert_eq!(r3.alerts_suppressed, 1, "{:?}", r3.findings);
+        assert_eq!(r3.alerts_failed, 0);
+        assert_eq!(sender.sent.lock().unwrap().len(), 1);
     }
 }

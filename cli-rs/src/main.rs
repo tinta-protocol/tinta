@@ -14,8 +14,9 @@ use aegis_cli::{
     build_attestation, build_oracle_tree, combine_attestations, inspect_keystore, keygen,
     load_feeds_file, load_keystore_public, load_oracle_tree_file, load_passphrase_file,
     normalize_role, parse_hash32, read_stdin_text_limited, read_utf8_file_limited,
-    rotate_check, save_keystore, sign_and_commit, sign_with_message_fields, verify_oracle_tree,
-    verify_signature_json, write_bytes_atomic, zeroize_bytes, CliError, FeedInput, MessageFields,
+    rotate_check, save_keystore, sign_and_commit, sign_with_message_fields,
+    validate_valid_until_future, verify_oracle_tree, verify_signature_json, write_bytes_atomic,
+    zeroize_bytes, CliError, FeedInput, MessageFields,
     SecretVec, SignatureJson, DEFAULT_HEIGHT, DEFAULT_ROTATION_THRESHOLD_PERCENT,
     KEYSTORE_FORMAT, KEYSTORE_VERSION, MAX_HEIGHT, MAX_JSON_INPUT_BYTES, MAX_PASSPHRASE_BYTES,
     MIN_HEIGHT, SCHEME, SLOT_COUNT,
@@ -33,8 +34,9 @@ USAGE:
                              [--role <oracle|guardian>] [--out <manifest.json>]
                              (also accepts repeated --attestation <file> or positional files)
   aegis-cli sign --keystore <keystore.json> (--slot <0..=3> | --leaf <u32>) [--out <sig.json>]
-                 (--msg-hash <hex> | --contract-addr <hex> --network-id <i32> --valid-until <u32>
-                  --payload-hash <hex> [--workchain <i8>]) [passphrase opts]
+                 (--msg-hash <hex> | --contract-addr <hex> [--network-id <i32>]
+                  --payload-hash <hex> [--workchain <i8>])
+                 --valid-until <u32 future unix timestamp> [passphrase opts]
   aegis-cli verify --signature <sig.json|-> [--keystore <keystore.json> |
                    --root <hex> --pk-seed <hex> --height <h>]
                    [--msg-hash <hex> | --contract-addr <hex> --network-id <i32>
@@ -598,8 +600,14 @@ fn cmd_sign(args: &[String]) -> Result<(), CliError> {
             "either --slot <0..=3> or --leaf <index> is required",
         ));
     }
-    let passphrase = read_passphrase(&p)?;
-    let output = if let Some(msg_hash_hex) = p.get("msg-hash") {
+    enum SignMode {
+        Prehashed {
+            valid_until: u32,
+            msg_hash: [u8; 32],
+        },
+        Fields(MessageFields),
+    }
+    let mode = if let Some(msg_hash_hex) = p.get("msg-hash") {
         if p.has("contract-addr")
             || p.has("contract")
             || p.has("payload-hash")
@@ -611,21 +619,38 @@ fn cmd_sign(args: &[String]) -> Result<(), CliError> {
             ));
         }
         let msg_hash = parse_hash32(msg_hash_hex, "--msg-hash")?;
-        let valid_until = match p.get("valid-until") {
-            Some(v) => parse_u32(v, "--valid-until")?,
-            None => 0,
-        };
-        sign_and_commit(
+        let valid_until_raw = p.get("valid-until").ok_or_else(|| {
+            CliError::invalid(
+                "--msg-hash requires an explicit future --valid-until <u32> Unix timestamp",
+            )
+        })?;
+        let valid_until = parse_u32(valid_until_raw, "--valid-until")?;
+        validate_valid_until_future(valid_until)?;
+        SignMode::Prehashed {
+            valid_until,
+            msg_hash,
+        }
+    } else {
+        let fields = collect_msg_fields(&p)?;
+        validate_valid_until_future(fields.valid_until)?;
+        SignMode::Fields(fields)
+    };
+    let passphrase = read_passphrase(&p)?;
+    let output = match &mode {
+        SignMode::Prehashed {
+            valid_until,
+            msg_hash,
+        } => sign_and_commit(
             &keystore_path,
             slot,
             leaf,
             passphrase.as_bytes(),
-            valid_until,
-            &msg_hash,
-        )?
-    } else {
-        let fields = collect_msg_fields(&p)?;
-        sign_with_message_fields(&keystore_path, slot, leaf, passphrase.as_bytes(), &fields)?
+            *valid_until,
+            msg_hash,
+        )?,
+        SignMode::Fields(fields) => {
+            sign_with_message_fields(&keystore_path, slot, leaf, passphrase.as_bytes(), fields)?
+        }
     };
     drop(passphrase);
     maybe_write_out(p.get("out"), &output.signature)?;

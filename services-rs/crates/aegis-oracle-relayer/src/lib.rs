@@ -12,7 +12,7 @@ use aegis_core::address::{Hash32, TonAddress};
 use aegis_core::checkpoint::{u128_serde, write_json_atomic, CheckpointStore};
 use aegis_core::daemon::{log_info, log_warn, run_daemon_loop};
 use aegis_core::env::{
-    parse_healthcheck_path_env, parse_integer_env,
+    parse_boolean_env, parse_healthcheck_path_env, parse_integer_env,
     parse_non_negative_bigint_env, parse_ton_to_nano_env, parse_u64_env, parse_url_env,
     validate_path_env, EnvMap,
 };
@@ -25,7 +25,7 @@ use aegis_core::signer_hook::{
 use aegis_core::ton::cell::{Cell, CellBuilder};
 use aegis_core::keystore::{
     load_keystore, load_passphrase_file, sign_with_message_fields, signature_json_to_wots,
-    MessageFields, SecretVec, SignatureJson,
+    validate_signer_slot, MessageFields, SecretVec, SignatureJson,
 };
 use aegis_core::math::WAD;
 use aegis_core::oracle::aggregator::{
@@ -73,6 +73,10 @@ pub const DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO: u128 = 400_000_000;
 pub const ORACLE_FORWARD_GAS_MARGIN_NANO: u128 = 30_000_000;
 /// Canonical registered pool count on `OracleEpochVerifier` (Markets 0..2).
 pub const DEFAULT_REGISTERED_POOL_COUNT: usize = 3;
+/// Safe upper bound for `ORACLE_VALID_UNTIL_SEC` / per-signer `validUntilSec`.
+/// Rejects unbounded values at config load before they can overflow
+/// `now + validUntilSec` (uint32) at signing time (W1A F-08).
+pub const MAX_ORACLE_VALID_UNTIL_SEC: u64 = 86_400;
 
 /// Exact on-chain gas floor (0 extra pool pushes) plus safety margin required
 /// for an oracle epoch update carrying `sig_count` WOTS signatures.
@@ -180,6 +184,10 @@ pub struct OracleRelayerConfig {
     pub oracle_signer_hook_timeout_ms: u64,
     /// TON value forwarded to the wallet/oracle-epoch internal message.
     pub forward_ton_amount: u128,
+    /// Explicit opt-in to sign/burn WOTS+C leaves while broadcasting is
+    /// disabled (`NoopBroadcaster`), `ORACLE_DRY_RUN_SIGN=true`; defaults to
+    /// false so dry/unsigned runs never consume a leaf (W1A F-13).
+    pub dry_run_sign: bool,
     /// Staging/testnet multi-signer quorum configured via
     /// `ORACLE_QUORUM_SIGNERS_JSON` (array of keystore/slot/id entries).
     pub quorum_signers: Vec<QuorumSignerConfig>,
@@ -363,6 +371,13 @@ fn parse_extra_feed_ids_env(env: &EnvMap) -> CoreResult<Vec<u16>> {
     Ok(out)
 }
 
+fn canonical_keystore_path(path: &std::path::Path) -> PathBuf {
+    // Canonicalize existing paths to catch `./a`, symlink, and absolute alias
+    // duplicates; fall back to the configured path when the file is absent so
+    // exact duplicates are still rejected early during config validation.
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>> {
     let raw = env
         .get("ORACLE_QUORUM_SIGNERS_JSON")
@@ -434,6 +449,8 @@ fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>>
     };
     let mut out = Vec::with_capacity(arr.len());
     let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_keystore_slots: std::collections::BTreeSet<(PathBuf, u8)> =
+        std::collections::BTreeSet::new();
     for (i, item) in arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| {
             CoreError::Config(format!(
@@ -470,6 +487,14 @@ fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>>
         if !seen_ids.insert(signer_id) {
             return Err(CoreError::Config(format!(
                 "ORACLE_QUORUM_SIGNERS_JSON duplicate signerId {signer_id}"
+            )));
+        }
+        // W3A-D5: reject duplicate canonical (keystorePath, slot) entries so
+        // two logical signers can never target the same WOTS leaf capacity.
+        let keystore_slot_key = (canonical_keystore_path(&keystore_path), keystore_slot);
+        if !seen_keystore_slots.insert(keystore_slot_key) {
+            return Err(CoreError::Config(format!(
+                "ORACLE_QUORUM_SIGNERS_JSON duplicate keystorePath+slot entry at index {i} (slot {keystore_slot})"
             )));
         }
         if obj.get("passphrase").is_some() || obj.get("aegisPassphrase").is_some() {
@@ -531,7 +556,7 @@ fn parse_quorum_signers_env(env: &EnvMap) -> CoreResult<Vec<QuorumSignerConfig>>
             &["validUntilSec", "valid_until_sec"],
             &format!("[{i}].validUntilSec"),
             1,
-            u32::MAX as u64,
+            MAX_ORACLE_VALID_UNTIL_SEC,
         )?
         .map(|n| n as u32);
         out.push(QuorumSignerConfig {
@@ -724,8 +749,13 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
     } else {
         -239
     };
-    let valid_until_sec =
-        parse_u64_env(env, "ORACLE_VALID_UNTIL_SEC", 300, 1, u32::MAX as u64)? as u32;
+    let valid_until_sec = parse_u64_env(
+        env,
+        "ORACLE_VALID_UNTIL_SEC",
+        300,
+        1,
+        MAX_ORACLE_VALID_UNTIL_SEC,
+    )? as u32;
 
     if keystore_path.is_some() {
         if oracle_epoch_address.is_none() {
@@ -825,6 +855,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         "ORACLE_FORWARD_TON_AMOUNT_TON",
         "0.40",
     )?;
+    let dry_run_sign = parse_boolean_env(env, "ORACLE_DRY_RUN_SIGN", false)?;
 
     let mut inline_pools = Vec::new();
     if let Some(raw) = env.get("ORACLE_INLINE_POOLS") {
@@ -854,12 +885,9 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
             )
         })?;
         validate_signer_hook_file(hook, "ORACLE_SIGNER_HOOK_PATH")?;
-        if cosigner_signatures_dir.is_some()
-            && cosigner_allowed_roots.is_empty()
-            && cosigner_allowed_pk_seeds.is_empty()
-        {
+        if cosigner_signatures_dir.is_some() && cosigner_allowed_roots.is_empty() {
             return Err(CoreError::Config(
-                "ORACLE_COSIGNER_SIGNATURES_DIR in live broadcast mode requires ORACLE_COSIGNER_ALLOWED_ROOTS or ORACLE_COSIGNER_ALLOWED_PK_SEEDS (refusing unauthenticated cosigner attestations)"
+                "ORACLE_COSIGNER_SIGNATURES_DIR in live broadcast mode requires ORACLE_COSIGNER_ALLOWED_ROOTS (XMMS root allowlist; ORACLE_COSIGNER_ALLOWED_PK_SEEDS alone is rejected because pkSeed is public and can be reused with an attacker-controlled master seed to spoof a different root)"
                     .to_string(),
             ));
         }
@@ -983,6 +1011,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         oracle_signer_hook_path,
         oracle_signer_hook_timeout_ms,
         forward_ton_amount,
+        dry_run_sign,
         quorum_signers,
         cosigner_signatures_dir,
         cosigner_allowed_roots,
@@ -1550,6 +1579,9 @@ pub struct OracleSigner {
     pub contract_addr: Hash32,
     pub network_id: i32,
     pub valid_until_sec: u32,
+    /// Normalized 32-byte XMSS root hex from the keystore header; used for
+    /// cryptographic quorum deduplication (W1A F-09).
+    pub root_hex: String,
 }
 
 impl fmt::Debug for OracleSigner {
@@ -1582,7 +1614,8 @@ impl OracleSigner {
             return Err(CoreError::invalid("keystore passphrase must not be empty"));
         }
         // Validate public metadata/header without decrypting at startup.
-        let _ = load_keystore(&keystore_path)?;
+        let ks = load_keystore(&keystore_path)?;
+        let root_bytes = decode_hash32_hex(&ks.public.root_hex, "keystore public.root_hex")?;
         Ok(Self {
             keystore_path,
             slot,
@@ -1591,6 +1624,7 @@ impl OracleSigner {
             contract_addr,
             network_id,
             valid_until_sec,
+            root_hex: hex::encode(root_bytes),
         })
     }
 }
@@ -1608,12 +1642,21 @@ pub struct EpochSubmission {
 #[async_trait]
 pub trait EpochBroadcaster: Send + Sync {
     async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()>;
+
+    /// True for the no-op broadcaster used when live broadcasting is disabled.
+    fn is_noop(&self) -> bool {
+        false
+    }
 }
 
 pub struct NoopBroadcaster;
 
 #[async_trait]
 impl EpochBroadcaster for NoopBroadcaster {
+    fn is_noop(&self) -> bool {
+        true
+    }
+
     async fn broadcast(&self, submission: &EpochSubmission) -> CoreResult<()> {
         log_info(
             "aegis-oracle",
@@ -2352,13 +2395,8 @@ impl OracleDaemon {
             self.config.future_skew_sec,
         )?;
 
-        let min_inlier_sources = Some(
-            self.config
-                .min_sources
-                .saturating_sub(1)
-                .max(2)
-                .min(self.config.min_sources),
-        );
+        // W1A F-01: never lower min_inlier_sources below min_sources; the
+        // aggregator defaults to min_sources and rejects below-quorum overrides.
         let mut aggregated: Vec<AggregatedFeed> = Vec::with_capacity(CANONICAL_FEED_IDS.len());
         let mut usdt_agg: Option<AggregatedFeed> = None;
         // Aggregate USDT/USD first so TON/USD and tsTON/USD quotes sourced in
@@ -2385,7 +2423,6 @@ impl OracleDaemon {
                 max_age_sec: self.config.max_source_age_sec,
                 future_skew_sec: self.config.future_skew_sec,
                 min_sources: self.config.min_sources,
-                min_inlier_sources,
                 ..AggregatorOptions::default()
             };
             let normalized_quotes = if feed_id == FEED_ID_USDT {
@@ -2437,7 +2474,6 @@ impl OracleDaemon {
                 max_age_sec: self.config.max_source_age_sec,
                 future_skew_sec: self.config.future_skew_sec,
                 min_sources: self.config.min_sources,
-                min_inlier_sources,
                 ..AggregatorOptions::default()
             };
             join_set.spawn(async move {
@@ -2548,38 +2584,76 @@ impl OracleDaemon {
                 )));
             }
         }
-        let live_broadcast_enabled = self.config.is_live_broadcast_enabled();
-        if let Some(dir) = &self.config.cosigner_signatures_dir {
-            if live_broadcast_enabled
-                && self.config.cosigner_allowed_roots.is_empty()
-                && self.config.cosigner_allowed_pk_seeds.is_empty()
-            {
-                log_warn(
-                    "aegis-oracle",
-                    &format!(
-                        "SECURITY WARNING: ORACLE_COSIGNER_SIGNATURES_DIR {} is configured in live broadcast mode with no ORACLE_COSIGNER_ALLOWED_ROOTS or ORACLE_COSIGNER_ALLOWED_PK_SEEDS allowlist; accepting any valid WOTS cosigner attestation",
-                        dir.display()
-                    ),
-                );
+        // W3A-D5: reject duplicate local (keystore_path, slot) capacity and
+        // duplicate local XMSS roots before counting quorum or signing any
+        // leaf (two entries sharing a slot would burn leaf 0 then fail; two
+        // entries sharing a root would inflate local_ids.len()).
+        let mut local_keystore_slots: std::collections::BTreeSet<(PathBuf, u8)> =
+            std::collections::BTreeSet::new();
+        for signer in &self.signers {
+            let slot_key = (
+                canonical_keystore_path(&signer.keystore_path),
+                signer.slot,
+            );
+            if !local_keystore_slots.insert(slot_key) {
+                return Err(CoreError::Config(format!(
+                    "duplicate local oracle signer keystorePath/slot entry in quorum configuration (signer_id {}, slot {})",
+                    signer.signer_id, signer.slot
+                )));
             }
         }
-        let cosigner_entries = match &self.config.cosigner_signatures_dir {
-            Some(dir) => collect_cosigner_attestations(
-                dir,
-                bundle.epoch_id,
-                bundle.epoch_ts,
-                &bundle.root_hex,
-                &payload_hash,
-                &contract_addr,
-                self.config.network_id,
-                now,
-                &local_ids,
-                &self.config.cosigner_allowed_roots,
-                &self.config.cosigner_allowed_pk_seeds,
-            )?,
-            None => Vec::new(),
+        let mut local_roots: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for signer in &self.signers {
+            let normalized_root = signer.root_hex.to_ascii_lowercase();
+            if !local_roots.insert(normalized_root) {
+                return Err(CoreError::Config(format!(
+                    "duplicate local oracle signer root_hex in quorum configuration (signer_id {})",
+                    signer.signer_id
+                )));
+            }
+        }
+        let live_broadcast_enabled = self.config.is_live_broadcast_enabled();
+        if live_broadcast_enabled
+            && self.config.cosigner_signatures_dir.is_some()
+            && self.config.cosigner_allowed_roots.is_empty()
+        {
+            return Err(CoreError::Config(
+                "ORACLE_COSIGNER_SIGNATURES_DIR in live broadcast mode requires ORACLE_COSIGNER_ALLOWED_ROOTS (XMMS root allowlist; pkSeed-only allowlists are not sufficient)"
+                    .to_string(),
+            ));
+        }
+        // W1A F-13 / W3A-D4: never sign/burn WOTS+C leaves for a
+        // NoopBroadcaster unless ORACLE_DRY_RUN_SIGN=true was explicitly
+        // enabled, even when the daemon config is live-broadcast capable.
+        let signing_enabled = self.config.dry_run_sign || !self.broadcaster.is_noop();
+        let cosigner_entries = if signing_enabled {
+            match &self.config.cosigner_signatures_dir {
+                Some(dir) => collect_cosigner_attestations_inner(
+                    dir,
+                    bundle.epoch_id,
+                    bundle.epoch_ts,
+                    &bundle.root_hex,
+                    &payload_hash,
+                    &contract_addr,
+                    self.config.network_id,
+                    now,
+                    &local_ids,
+                    &local_roots,
+                    &self.config.cosigner_allowed_roots,
+                    &self.config.cosigner_allowed_pk_seeds,
+                )?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
-        let unique_signer_count = local_ids.len() + cosigner_entries.len();
+        let unique_signer_count = if signing_enabled {
+            // W3A-D5: count deduplicated local roots, never raw signer entries.
+            local_roots.len() + cosigner_entries.len()
+        } else {
+            0
+        };
         if unique_signer_count > aegis_core::ton::payloads::MAX_QUORUM_SIGS {
             return Err(CoreError::Protocol(format!(
                 "oracle quorum assembled {} unique signature(s) exceeds max {}",
@@ -2595,51 +2669,80 @@ impl OracleDaemon {
                     self.config.min_quorum_signatures
                 )));
             }
+        }
+        // W1A F-02/F-08: validate final effective pool count (including
+        // ProtocolRegistry-resolved inline pools), signer IDs, validUntil and
+        // every signer keystore/slot capacity BEFORE burning any WOTS leaf.
+        if signing_enabled {
             validate_oracle_forward_value_with_pools(
                 self.config.forward_ton_amount,
                 unique_signer_count,
-                DEFAULT_REGISTERED_POOL_COUNT.saturating_add(self.config.inline_pools.len()),
+                DEFAULT_REGISTERED_POOL_COUNT.saturating_add(effective_inline_pools.len()),
             )?;
+        }
+
+        let mut signer_valid_until: Vec<u32> = Vec::with_capacity(self.signers.len());
+        if signing_enabled {
+            for signer in &self.signers {
+                let valid_until = now
+                    .checked_add(signer.valid_until_sec as u64)
+                    .filter(|v| *v <= u32::MAX as u64)
+                    .ok_or_else(|| CoreError::overflow("valid_until exceeds uint32"))?
+                    as u32;
+                validate_signer_slot(
+                    &signer.keystore_path,
+                    signer.slot,
+                    signer.passphrase.as_bytes(),
+                )
+                .map_err(|err| {
+                    CoreError::Config(format!(
+                        "oracle signer {} preflight failed before signing: {err}",
+                        signer.signer_id
+                    ))
+                })?;
+                signer_valid_until.push(valid_until);
+            }
         }
 
         let mut signed_bundle: Option<SignedEpochBundle> = None;
         let mut sigs: Vec<QuorumSigEntry> = Vec::with_capacity(unique_signer_count);
         let mut seen_signer_ids: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
-        for signer in &self.signers {
-            debug_assert!(seen_signer_ids.insert(signer.signer_id));
-            let valid_until = now
-                .checked_add(signer.valid_until_sec as u64)
-                .filter(|v| *v <= u32::MAX as u64)
-                .ok_or_else(|| CoreError::overflow("valid_until exceeds uint32"))?
-                as u32;
-            let fields = MessageFields {
-                workchain: 0,
-                contract_addr: signer.contract_addr,
-                network_id: signer.network_id,
-                valid_until,
-                payload_hash,
-            };
-            let signed = sign_with_message_fields(
-                &signer.keystore_path,
-                Some(signer.slot),
-                None,
-                signer.passphrase.as_bytes(),
-                &fields,
-            )?;
-            let wots = signature_json_to_wots(&signed.signature)?;
-            sigs.push(QuorumSigEntry {
-                signer_id: signer.signer_id,
-                signature: wots,
-            });
-            if signed_bundle.is_none() {
-                signed_bundle = Some(SignedEpochBundle {
-                    epoch_id: bundle.epoch_id,
-                    epoch_ts: bundle.epoch_ts,
-                    root_hex: bundle.root_hex.clone(),
-                    payload_hash_hex: hex::encode(payload_hash),
+        if signing_enabled {
+            for (signer, valid_until) in self
+                .signers
+                .iter()
+                .zip(signer_valid_until.iter().copied())
+            {
+                debug_assert!(seen_signer_ids.insert(signer.signer_id));
+                let fields = MessageFields {
+                    workchain: 0,
+                    contract_addr: signer.contract_addr,
+                    network_id: signer.network_id,
+                    valid_until,
+                    payload_hash,
+                };
+                let signed = sign_with_message_fields(
+                    &signer.keystore_path,
+                    Some(signer.slot),
+                    None,
+                    signer.passphrase.as_bytes(),
+                    &fields,
+                )?;
+                let wots = signature_json_to_wots(&signed.signature)?;
+                sigs.push(QuorumSigEntry {
                     signer_id: signer.signer_id,
-                    signature: signed.signature,
+                    signature: wots,
                 });
+                if signed_bundle.is_none() {
+                    signed_bundle = Some(SignedEpochBundle {
+                        epoch_id: bundle.epoch_id,
+                        epoch_ts: bundle.epoch_ts,
+                        root_hex: bundle.root_hex.clone(),
+                        payload_hash_hex: hex::encode(payload_hash),
+                        signer_id: signer.signer_id,
+                        signature: signed.signature,
+                    });
+                }
             }
         }
         for (entry, bundle_json) in cosigner_entries {
@@ -2731,6 +2834,8 @@ fn decode_hash32_hex(raw: &str, label: &str) -> CoreResult<[u8; 32]> {
     Ok(out)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn collect_cosigner_attestations(
     dir: &std::path::Path,
     epoch_id: u64,
@@ -2741,6 +2846,37 @@ fn collect_cosigner_attestations(
     network_id: i32,
     now: u64,
     exclude_ids: &std::collections::BTreeSet<u8>,
+    allowed_roots: &[String],
+    allowed_pk_seeds: &[String],
+) -> CoreResult<Vec<(QuorumSigEntry, SignedEpochBundle)>> {
+    collect_cosigner_attestations_inner(
+        dir,
+        epoch_id,
+        epoch_ts,
+        root_hex,
+        payload_hash,
+        contract_addr,
+        network_id,
+        now,
+        exclude_ids,
+        &std::collections::BTreeSet::new(),
+        allowed_roots,
+        allowed_pk_seeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cosigner_attestations_inner(
+    dir: &std::path::Path,
+    epoch_id: u64,
+    epoch_ts: u32,
+    root_hex: &str,
+    payload_hash: &[u8; 32],
+    contract_addr: &[u8; 32],
+    network_id: i32,
+    now: u64,
+    exclude_ids: &std::collections::BTreeSet<u8>,
+    exclude_roots: &std::collections::BTreeSet<String>,
     allowed_roots: &[String],
     allowed_pk_seeds: &[String],
 ) -> CoreResult<Vec<(QuorumSigEntry, SignedEpochBundle)>> {
@@ -2789,6 +2925,10 @@ fn collect_cosigner_attestations(
     let expected_root = root_hex.to_ascii_lowercase();
     let mut out: Vec<(QuorumSigEntry, SignedEpochBundle)> = Vec::new();
     let mut seen_ids = exclude_ids.clone();
+    // W1A F-09: deduplicate accepted cosigner quorum votes by cryptographic
+    // XMSS root (not self-asserted signerId), including roots already owned by
+    // local signers.
+    let mut seen_roots = exclude_roots.clone();
     for path in paths {
         if out.len() + seen_ids.len() >= 64 {
             break;
@@ -2956,6 +3096,23 @@ fn collect_cosigner_attestations(
                 "aegis-oracle",
                 &format!(
                     "ignoring cosigner attestation with invalid WOTS signature {}",
+                    path.display()
+                ),
+            );
+            continue;
+        }
+        // Only record the root after cryptographic verification so a bogus
+        // early file can never shadow a later valid attestation with the same
+        // root, while a copied valid attestation under another signerId cannot
+        // inflate the quorum. Matching roots also cannot bypass ORACLE
+        // COSIGNER_ALLOWED_ROOTS with a pkSeed-only match.
+        if !seen_roots.insert(root_norm.clone()) {
+            log_warn(
+                "aegis-oracle",
+                &format!(
+                    "ignoring duplicate-root cosigner attestation root={} signerId={} {}",
+                    root_norm,
+                    signer_id,
                     path.display()
                 ),
             );
@@ -3464,7 +3621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_cycle_allows_two_inliers_after_one_outlier_rejected() {
+    async fn run_cycle_rejects_two_of_three_collusion_after_one_outlier_rejected() {
         use aegis_core::math::WAD;
         let dir = tempdir().unwrap();
         let mut config = base_config(dir.path());
@@ -3478,24 +3635,62 @@ mod tests {
             }) as Arc<dyn PriceSourceAdapter>
         };
         let mut adapters: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
-        // Agreeing pair + one wildly divergent outlier: MAD rejects the
-        // outlier, leaving 2 agreeing inliers (min_inlier_sources=2).
+        // W1A F-01 PoC: two colluding sources at 2.00 plus one at 2.10.
+        // MAD rejects 2.10 leaving only 2 inliers < min_sources=3 => fail closed.
         adapters.insert(
             FEED_ID_USDT,
             vec![mk("u-a", WAD), mk("u-b", WAD), mk("u-c", 50 * WAD)],
         );
         adapters.insert(
             FEED_ID_TON,
-            vec![mk("t-a", 2 * WAD), mk("t-b", 2 * WAD), mk("t-c", 100 * WAD)],
+            vec![
+                mk("t-a", 2 * WAD),
+                mk("t-b", 2 * WAD),
+                mk("t-c", 2_100_000_000_000_000_000u128),
+            ],
         );
         adapters.insert(
             FEED_ID_TSTON,
             vec![mk("s-a", 3 * WAD), mk("s-b", 3 * WAD), mk("s-c", 150 * WAD)],
         );
         let mut daemon = OracleDaemon::new(config, adapters, None, Arc::new(NoopBroadcaster));
-        let cp = daemon.run_cycle(Some(1_700_000_010)).await.unwrap();
+        let err = daemon.run_cycle(Some(1_700_000_010)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("(2 < 3)"),
+            "expected 2-of-3 collusion to fail closed: {err}"
+        );
+
+        // Valid 4-source config with one outlier still leaves 3 inliers and passes.
+        let dir2 = tempdir().unwrap();
+        let mut config2 = base_config(dir2.path());
+        config2.min_sources = 3;
+        let mut adapters2: HashMap<u16, Vec<Arc<dyn PriceSourceAdapter>>> = HashMap::new();
+        adapters2.insert(
+            FEED_ID_USDT,
+            vec![mk("u-a", WAD), mk("u-b", WAD), mk("u-c", WAD), mk("u-d", 50 * WAD)],
+        );
+        adapters2.insert(
+            FEED_ID_TON,
+            vec![
+                mk("t-a", 2 * WAD),
+                mk("t-b", 2 * WAD),
+                mk("t-c", 2 * WAD),
+                mk("t-d", 100 * WAD),
+            ],
+        );
+        adapters2.insert(
+            FEED_ID_TSTON,
+            vec![
+                mk("s-a", 3 * WAD),
+                mk("s-b", 3 * WAD),
+                mk("s-c", 3 * WAD),
+                mk("s-d", 150 * WAD),
+            ],
+        );
+        let mut daemon2 = OracleDaemon::new(config2, adapters2, None, Arc::new(NoopBroadcaster));
+        let cp = daemon2.run_cycle(Some(1_700_000_010)).await.unwrap();
         for f in &cp.feeds {
-            assert_eq!(f.used_sources, 2);
+            assert_eq!(f.used_sources, 3);
             assert_eq!(f.rejected_sources.len(), 1);
         }
     }
@@ -3593,6 +3788,7 @@ mod tests {
             oracle_signer_hook_path: None,
             oracle_signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
             forward_ton_amount: DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO,
+            dry_run_sign: false,
             quorum_signers: Vec::new(),
             cosigner_signatures_dir: None,
             cosigner_allowed_roots: Vec::new(),
@@ -4930,6 +5126,8 @@ mod tests {
         cfg_main.max_source_age_sec = 1000;
         cfg_main.quorum_signers = config.quorum_signers[..2].to_vec();
         cfg_main.cosigner_signatures_dir = Some(cosig_dir.clone());
+        cfg_main.cosigner_allowed_roots =
+            vec![witness_bundle.signature.root_hex.clone().unwrap()];
         cfg_main.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
         cfg_main.min_quorum_signatures = 2;
         let mut signer1_cfg = cfg_main.quorum_signers[0].clone();
@@ -5469,25 +5667,25 @@ mod tests {
             0
         );
 
-        // Overflow > MAX_QUORUM_SIGS (33 unique IDs sharing one keystore):
-        // reject before any WOTS leaf is consumed.
+        // Overflow > MAX_QUORUM_SIGS (33 unique IDs, roots, and paths):
+        // reject before any WOTS leaf is consumed or keystore is read.
         let mut over_cfg = base_config(dir.path());
         over_cfg.max_source_age_sec = 1000;
         over_cfg.checkpoint_path = dir.path().join("overflow-state.json");
         let over_signers: Vec<Arc<OracleSigner>> = (0..=32u8)
             .map(|id| {
-                Arc::new(
-                    OracleSigner::new(
-                        ks_paths[0].clone(),
-                        0,
-                        SecretVec::new(passphrase.to_vec()),
-                        id,
-                        contract,
-                        -239,
-                        300,
-                    )
-                    .unwrap(),
-                )
+                let mut root = [0u8; 32];
+                root[0] = id.wrapping_add(1);
+                Arc::new(OracleSigner {
+                    keystore_path: dir.path().join(format!("overflow-ks-{id}.json")),
+                    slot: 0,
+                    passphrase: SecretVec::new(passphrase.to_vec()),
+                    signer_id: id,
+                    contract_addr: contract,
+                    network_id: -239,
+                    valid_until_sec: 300,
+                    root_hex: hex::encode(root),
+                })
             })
             .collect();
         let mut daemon = OracleDaemon::new(
@@ -5597,6 +5795,23 @@ mod tests {
         )
         .unwrap();
         assert!(filtered.is_empty());
+        // A matching pkSeed allowlist entry must never bypass a set root
+        // allowlist (reject pkSeed-only spoofing).
+        let filtered = collect_cosigner_attestations(
+            &cosig_dir,
+            bundle.epoch_id,
+            bundle.epoch_ts,
+            &bundle.root_hex,
+            &payload_hash,
+            &contract,
+            -239,
+            now,
+            &local_ids,
+            &["11".repeat(32)],
+            &[bundle.signature.pk_seed_hex.clone().unwrap()],
+        )
+        .unwrap();
+        assert!(filtered.is_empty());
         // Symlinked cosigner directory is rejected.
         #[cfg(unix)]
         {
@@ -5636,6 +5851,522 @@ mod tests {
             "not-hex".to_string(),
         );
         assert!(load_oracle_relayer_config(&env).is_err());
+        // Unsafe validUntilSec is rejected at config load (W1A F-08).
+        let mut bad_valid = EnvMap::new();
+        bad_valid.insert(
+            "ORACLE_VALID_UNTIL_SEC".to_string(),
+            (u32::MAX).to_string(),
+        );
+        assert!(load_oracle_relayer_config(&bad_valid).is_err());
+        // dry_run_sign defaults false and parses explicit opt-in.
+        let default_cfg = load_oracle_relayer_config(&EnvMap::new()).unwrap();
+        assert!(!default_cfg.dry_run_sign);
+        let mut dry = EnvMap::new();
+        dry.insert("ORACLE_DRY_RUN_SIGN".to_string(), "true".to_string());
+        assert!(load_oracle_relayer_config(&dry).unwrap().dry_run_sign);
+    }
+
+    #[tokio::test]
+    async fn w1a_f02_registry_pools_gas_preflight_runs_before_leaf_burn() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"f02-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 1);
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let registry = TonAddress::new(0, [0x99; 32]);
+        let active = [
+            TonAddress::new(0, [0x11; 32]),
+            TonAddress::new(0, [0x21; 32]),
+            TonAddress::new(0, [0x31; 32]),
+        ];
+        let sunset = TonAddress::new(0, [0x12; 32]);
+        let transport = Arc::new(RegistryOracleTransport {
+            registry,
+            active,
+            sunset,
+            sunset_b_total: Mutex::new(1_000_000),
+            requested_markets: Mutex::new(Vec::new()),
+            fail_markets: Mutex::new(Vec::new()),
+        });
+        let mut config = base_config(dir.path());
+        config.oracle_epoch_address = Some(TonAddress::new(0, contract));
+        config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        config.protocol_registry_address = Some(registry);
+        config.max_source_age_sec = 1000;
+        config.min_quorum_signatures = 1;
+        // Config-time floor only accounts for 3 registered pools (225m for 1 sig).
+        config.forward_ton_amount =
+            oracle_forward_required_nano_with_pools(1, DEFAULT_REGISTERED_POOL_COUNT);
+        let signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[0].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                1,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            config,
+            fixed_adapters(now as u32),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(vec![signer])
+        .with_registry_transport(transport)
+        .unwrap();
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(err.to_string().contains("gas floor"), "{err}");
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0,
+            "registry-resolved pools must fail gas preflight before burning a leaf"
+        );
+    }
+
+    #[tokio::test]
+    async fn w1a_f08_second_signer_preflight_failure_leaves_first_leaf_unchanged() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"f08-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 2);
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let make_daemon = |checkpoint_name: &str, signer2: Arc<OracleSigner>| {
+            let mut cfg = base_config(dir.path());
+            cfg.max_source_age_sec = 1000;
+            cfg.checkpoint_path = dir.path().join(checkpoint_name);
+            let signer1 = Arc::new(
+                OracleSigner::new(
+                    ks_paths[0].clone(),
+                    0,
+                    SecretVec::new(passphrase.to_vec()),
+                    1,
+                    contract,
+                    -239,
+                    300,
+                )
+                .unwrap(),
+            );
+            OracleDaemon::new(
+                cfg,
+                fixed_adapters(now as u32),
+                None,
+                Arc::new(RecordingBroadcaster {
+                    submissions: Mutex::new(Vec::new()),
+                    fail: Mutex::new(false),
+                }),
+            )
+            .with_signers(vec![signer1, signer2])
+        };
+
+        // Signer #2 has a wrong passphrase: prevalidation must reject before
+        // signer #1 burns leaf 0.
+        let bad_pass_signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[1].clone(),
+                0,
+                SecretVec::new(b"wrong-passphrase".to_vec()),
+                2,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let mut daemon = make_daemon("bad-pass-state.json", bad_pass_signer);
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(err.to_string().contains("preflight failed"), "{err}");
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0
+        );
+
+        // Signer #2 valid_until overflows uint32: prevalidation rejects before
+        // signer #1 burns leaf 0.
+        let overflow_signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[1].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                2,
+                contract,
+                -239,
+                u32::MAX,
+            )
+            .unwrap(),
+        );
+        let mut daemon = make_daemon("overflow-state.json", overflow_signer);
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(err.to_string().contains("valid_until exceeds uint32"), "{err}");
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn w1a_f09_duplicate_root_cosigner_files_cannot_inflate_quorum_or_burn_leaves() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"f09-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 2);
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+
+        // Produce one valid cosigner attestation from keystore #2.
+        let witness_signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[1].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                2,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let mut witness_cfg = base_config(dir.path());
+        witness_cfg.oracle_epoch_address = Some(TonAddress::new(0, contract));
+        witness_cfg.max_source_age_sec = 1000;
+        witness_cfg.checkpoint_path = dir.path().join("witness-state.json");
+        let mut witness = OracleDaemon::new(
+            witness_cfg,
+            fixed_adapters(now as u32),
+            Some(witness_signer.clone()),
+            Arc::new(RecordingBroadcaster {
+                submissions: Mutex::new(Vec::new()),
+                fail: Mutex::new(false),
+            }),
+        );
+        let witness_bundle = witness
+            .run_cycle(Some(now))
+            .await
+            .unwrap()
+            .last_signed_bundle
+            .clone()
+            .unwrap();
+        let cosig_dir = dir.path().join("f09-cosigs");
+        std::fs::create_dir_all(&cosig_dir).unwrap();
+        std::fs::write(
+            cosig_dir.join("cosigner-a.json"),
+            serde_json::to_vec(&witness_bundle).unwrap(),
+        )
+        .unwrap();
+        // Copy the same valid attestation under a different self-asserted signerId.
+        let mut copied = serde_json::to_value(&witness_bundle).unwrap();
+        copied["signerId"] = serde_json::json!(3);
+        std::fs::write(
+            cosig_dir.join("cosigner-b.json"),
+            serde_json::to_vec(&copied).unwrap(),
+        )
+        .unwrap();
+
+        // Local signer #1 + duplicate-root cosigner files under ids 2 and 3:
+        // deduped quorum is 2 < min_quorum 3 => fail closed before burning leaves.
+        let local_signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[0].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                1,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let mut cfg = base_config(dir.path());
+        cfg.oracle_epoch_address = Some(TonAddress::new(0, contract));
+        cfg.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        cfg.max_source_age_sec = 1000;
+        cfg.min_quorum_signatures = 3;
+        cfg.cosigner_signatures_dir = Some(cosig_dir);
+        cfg.cosigner_allowed_roots = vec![witness_bundle.signature.root_hex.clone().unwrap()];
+        cfg.checkpoint_path = dir.path().join("f09-admin-state.json");
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            cfg,
+            fixed_adapters(now as u32),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(vec![local_signer]);
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(err.to_string().contains("quorum insufficient"), "{err}");
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0
+        );
+        assert!(!dir.path().join("f09-admin-state.json").exists());
+    }
+
+    #[tokio::test]
+    async fn w1a_f13_noop_broadcaster_preserves_leaf_unless_dry_run_sign_enabled() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"f13-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 1);
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[0].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                1,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let mut cfg = base_config(dir.path());
+        cfg.max_source_age_sec = 1000;
+        let mut daemon = OracleDaemon::new(
+            cfg,
+            fixed_adapters(now as u32),
+            Some(signer.clone()),
+            Arc::new(NoopBroadcaster),
+        );
+        let cp = daemon.run_cycle(Some(now)).await.unwrap();
+        assert!(cp.last_signed_bundle.is_none(), "default Noop must stay unsigned");
+        assert!(cp.last_unsigned_bundle.is_some());
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0,
+            "default NoopBroadcaster must not burn WOTS+C leaves"
+        );
+
+        // Explicit opt-in dry_run_sign burns exactly one leaf and signs.
+        let mut dry_cfg = base_config(dir.path());
+        dry_cfg.max_source_age_sec = 1000;
+        dry_cfg.dry_run_sign = true;
+        dry_cfg.checkpoint_path = dir.path().join("f13-dry-state.json");
+        let mut dry_daemon = OracleDaemon::new(
+            dry_cfg,
+            fixed_adapters(now as u32),
+            Some(signer),
+            Arc::new(NoopBroadcaster),
+        );
+        let dry_cp = dry_daemon.run_cycle(Some(now)).await.unwrap();
+        assert!(dry_cp.last_signed_bundle.is_some());
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn w3a_d4_live_config_with_noop_broadcaster_preserves_leaf() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"d4-pass";
+        let ks_paths = make_test_keystores(dir.path(), passphrase, 1);
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let signer = Arc::new(
+            OracleSigner::new(
+                ks_paths[0].clone(),
+                0,
+                SecretVec::new(passphrase.to_vec()),
+                1,
+                contract,
+                -239,
+                300,
+            )
+            .unwrap(),
+        );
+        let mut cfg = base_config(dir.path());
+        cfg.max_source_age_sec = 1000;
+        cfg.oracle_epoch_address = Some(TonAddress::new(0, contract));
+        cfg.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
+        cfg.dry_run_sign = false;
+        // Quorum 1 would have allowed the pre-fix live+Noop path to sign/burn.
+        cfg.min_quorum_signatures = 1;
+        assert!(cfg.is_live_broadcast_enabled());
+        let mut daemon = OracleDaemon::new(
+            cfg,
+            fixed_adapters(now as u32),
+            Some(signer),
+            Arc::new(NoopBroadcaster),
+        );
+        let err = daemon
+            .run_cycle(Some(now))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("quorum insufficient"),
+            "live NoopBroadcaster must fail quorum preflight without signing: {err}"
+        );
+        assert_eq!(
+            load_keystore(&ks_paths[0]).unwrap().public.slots[0].next_leaf,
+            0,
+            "live-configured NoopBroadcaster must not burn WOTS+C leaves"
+        );
+    }
+
+    #[tokio::test]
+    async fn w3a_d5a_duplicate_keystore_slot_rejected_before_burning_single_leaf() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"d5a-pass";
+        let ks_path = dir.path().join("single-leaf-ks.json");
+        let ks = create_keystore_from_seeds(&[0x51u8; 32], &[0x61u8; 32], 2, passphrase)
+            .unwrap();
+        assert_eq!(ks.public.slot_capacity, 1);
+        write_keystore_atomic(&ks_path, &ks).unwrap();
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let signers = vec![
+            Arc::new(
+                OracleSigner::new(
+                    ks_path.clone(),
+                    0,
+                    SecretVec::new(passphrase.to_vec()),
+                    1,
+                    contract,
+                    -239,
+                    300,
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                OracleSigner::new(
+                    ks_path.clone(),
+                    0,
+                    SecretVec::new(passphrase.to_vec()),
+                    2,
+                    contract,
+                    -239,
+                    300,
+                )
+                .unwrap(),
+            ),
+        ];
+        let mut cfg = base_config(dir.path());
+        cfg.max_source_age_sec = 1000;
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            cfg.clone(),
+            fixed_adapters(now as u32),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(signers);
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate local oracle signer keystorePath/slot"),
+            "{err}"
+        );
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        assert_eq!(
+            load_keystore(&ks_path).unwrap().public.slots[0].next_leaf,
+            0,
+            "duplicate keystore+slot must be rejected before burning the single leaf"
+        );
+        assert!(!cfg.checkpoint_path.exists());
+
+        // Config loading also rejects duplicate canonical (path, slot) entries.
+        let mut env = EnvMap::new();
+        env.insert(
+            "ORACLE_QUORUM_SIGNERS_JSON".to_string(),
+            serde_json::json!([
+                {"keystorePath": ks_path.to_string_lossy(), "slot": 0, "signerId": 1},
+                {"keystorePath": ks_path.to_string_lossy(), "slot": 0, "signerId": 2}
+            ])
+            .to_string(),
+        );
+        env.insert(
+            "AEGIS_PASSPHRASE".to_string(),
+            String::from_utf8(passphrase.to_vec()).unwrap(),
+        );
+        env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        let err = load_oracle_relayer_config(&env).unwrap_err();
+        assert!(err.to_string().contains("duplicate keystorePath+slot"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn w3a_d5b_duplicate_local_root_cannot_inflate_quorum_or_burn_leaves() {
+        let dir = tempdir().unwrap();
+        let passphrase = b"d5b-pass";
+        let ks = create_keystore_from_seeds(&[0x71u8; 32], &[0x81u8; 32], 4, passphrase)
+            .unwrap();
+        let ks_path_a = dir.path().join("dup-root-a.json");
+        let ks_path_b = dir.path().join("dup-root-b.json");
+        write_keystore_atomic(&ks_path_a, &ks).unwrap();
+        write_keystore_atomic(&ks_path_b, &ks).unwrap();
+        let contract = [0x33u8; 32];
+        let now = 1_700_000_000u64;
+        let signers = vec![
+            Arc::new(
+                OracleSigner::new(
+                    ks_path_a.clone(),
+                    0,
+                    SecretVec::new(passphrase.to_vec()),
+                    1,
+                    contract,
+                    -239,
+                    300,
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                OracleSigner::new(
+                    ks_path_b.clone(),
+                    0,
+                    SecretVec::new(passphrase.to_vec()),
+                    2,
+                    contract,
+                    -239,
+                    300,
+                )
+                .unwrap(),
+            ),
+        ];
+        assert_eq!(signers[0].root_hex, signers[1].root_hex);
+        let mut cfg = base_config(dir.path());
+        cfg.max_source_age_sec = 1000;
+        let broadcaster = Arc::new(RecordingBroadcaster {
+            submissions: Mutex::new(Vec::new()),
+            fail: Mutex::new(false),
+        });
+        let mut daemon = OracleDaemon::new(
+            cfg.clone(),
+            fixed_adapters(now as u32),
+            None,
+            broadcaster.clone(),
+        )
+        .with_signers(signers);
+        let err = daemon.run_cycle(Some(now)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate local oracle signer root_hex"),
+            "{err}"
+        );
+        assert!(broadcaster.submissions.lock().unwrap().is_empty());
+        assert_eq!(
+            load_keystore(&ks_path_a).unwrap().public.slots[0].next_leaf,
+            0
+        );
+        assert_eq!(
+            load_keystore(&ks_path_b).unwrap().public.slots[0].next_leaf,
+            0
+        );
+        assert!(!cfg.checkpoint_path.exists());
     }
 
     #[test]
@@ -5664,11 +6395,10 @@ mod tests {
         );
         let err = load_oracle_relayer_config(&env).unwrap_err();
         assert!(
-            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS")
-                && err.to_string().contains("ORACLE_COSIGNER_ALLOWED_PK_SEEDS"),
+            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS"),
             "{err}"
         );
-        // Either allowlist is sufficient in live broadcast mode.
+        // Root allowlist is sufficient in live broadcast mode.
         let mut with_roots = env.clone();
         with_roots.insert(
             "ORACLE_COSIGNER_ALLOWED_ROOTS".to_string(),
@@ -5676,13 +6406,18 @@ mod tests {
         );
         let cfg = load_oracle_relayer_config(&with_roots).unwrap();
         assert_eq!(cfg.cosigner_allowed_roots.len(), 1);
+        // pkSeed-only allowlist is rejected in live broadcast mode: pkSeed is
+        // public and does not bind a trusted XMSS root.
         let mut with_pk = env.clone();
         with_pk.insert(
             "ORACLE_COSIGNER_ALLOWED_PK_SEEDS".to_string(),
             "bb".repeat(32),
         );
-        let cfg = load_oracle_relayer_config(&with_pk).unwrap();
-        assert_eq!(cfg.cosigner_allowed_pk_seeds.len(), 1);
+        let err = load_oracle_relayer_config(&with_pk).unwrap_err();
+        assert!(
+            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS"),
+            "{err}"
+        );
         // Non-live (unsigned/dry) mode remains loadable without allowlists.
         let mut non_live = env;
         non_live.remove("RPC_ENDPOINT");
@@ -5955,19 +6690,26 @@ mod tests {
                 create_oracle_feed_adapters(&cfg, http, Some(now_ts)).unwrap();
             let mut daemon =
                 OracleDaemon::new(cfg, adapters, None, Arc::new(NoopBroadcaster));
+            if offline.is_some() {
+                // With Kraken offline, collapsing the correlated USDC crosses
+                // leaves 3 effective votes; rejecting the depegged composite
+                // leaves only 2 inliers < min_sources=3 => fail closed (F-01).
+                let err = daemon.run_cycle(Some(now_ts)).await.unwrap_err();
+                assert!(
+                    err.to_string().contains("(2 < 3)"),
+                    "offline={offline:?}: {err}"
+                );
+                continue;
+            }
             let cp = daemon.run_cycle(Some(now_ts)).await.unwrap();
             let feed = |id: u16| cp.feeds.iter().find(|f| f.feed_id == id).unwrap();
             let usdt = feed(FEED_ID_USDT);
             assert_eq!(usdt.median_price_wad, WAD, "offline={offline:?}");
-            if offline.is_none() {
-                assert_eq!(usdt.used_sources, 3);
-            } else {
-                assert_eq!(usdt.used_sources, 2);
-                assert_eq!(
-                    usdt.rejected_sources,
-                    vec!["usdc-cross-composite".to_string()]
-                );
-            }
+            assert_eq!(usdt.used_sources, 3);
+            assert_eq!(
+                usdt.rejected_sources,
+                vec!["usdc-cross-composite".to_string()]
+            );
             // TON = $5.00, tsTON = $5.40 with no USDC-cross skew / false depeg.
             let ton = feed(FEED_ID_TON);
             assert!(
@@ -6036,8 +6778,7 @@ mod tests {
         );
         let err = load_oracle_relayer_config(&no_allowlist).unwrap_err();
         assert!(
-            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS")
-                && err.to_string().contains("ORACLE_COSIGNER_ALLOWED_PK_SEEDS"),
+            err.to_string().contains("ORACLE_COSIGNER_ALLOWED_ROOTS"),
             "{err}"
         );
 

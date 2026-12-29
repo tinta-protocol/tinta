@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Aegis TON-PQ production services image (indexer / oracle-relayer / liquidator).
+# Tinta Protocol production services image (indexer / oracle-relayer / liquidator).
 # Build context: repository root
 #   docker build -f infra/Dockerfile.services -t aegis-ton-pq-services:local .
 

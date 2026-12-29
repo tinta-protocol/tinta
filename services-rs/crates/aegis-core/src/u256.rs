@@ -210,13 +210,68 @@ impl U256 {
         0
     }
 
-    /// Exact `floor(a * b / c)` for 256-bit values.
+    /// Exact 512-bit schoolbook product (`self * rhs`), low limb first.
+    fn mul_512(self, rhs: Self) -> [u64; 8] {
+        let mut tmp = [0u64; 8];
+        for i in 0..4 {
+            if self.0[i] == 0 {
+                continue;
+            }
+            let mut carry: u128 = 0;
+            for j in 0..4 {
+                let t = (self.0[i] as u128) * (rhs.0[j] as u128)
+                    + (tmp[i + j] as u128)
+                    + carry;
+                tmp[i + j] = t as u64;
+                carry = t >> 64;
+            }
+            let mut k = i + 4;
+            while carry != 0 && k < 8 {
+                let t = tmp[k] as u128 + carry;
+                tmp[k] = t as u64;
+                carry = t >> 64;
+                k += 1;
+            }
+        }
+        tmp
+    }
+
+    /// Exact binary long division of a 512-bit product by a 256-bit divisor.
+    /// Returns an overflow error when the quotient does not fit in 256 bits
+    /// (matching TVM `MULDIV` behavior for quotient overflow).
+    fn div_rem_512_by_256(prod: [u64; 8], divisor: Self) -> CoreResult<(Self, Self)> {
+        if divisor.is_zero() {
+            return Err(CoreError::math("U256 mul_div_floor division by zero"));
+        }
+        let mut q = Self::ZERO;
+        let mut r = Self::ZERO;
+        for bit in (0..512).rev() {
+            let next_bit = ((prod[bit / 64] >> (bit % 64)) & 1) as u64;
+            let overflow = (r.0[3] >> 63) != 0;
+            r = r.shl1_wrapping().bitor_bit(next_bit);
+            if overflow || r >= divisor {
+                r = r.wrapping_sub(divisor);
+                if bit >= 256 {
+                    return Err(CoreError::overflow(
+                        "U256 mul_div_floor quotient overflow",
+                    ));
+                }
+                let limb = bit / 64;
+                q.0[limb] |= 1u64 << (bit % 64);
+            }
+        }
+        Ok((q, r))
+    }
+
+    /// Exact `floor(a * b / c)` for 256-bit values using a true 512-bit
+    /// intermediate product (matches TVM `MULDIV`; no false overflow when
+    /// `a * b >= 2^256` but the quotient fits in `U256`).
     pub fn mul_div_floor(self, b: Self, c: Self) -> CoreResult<Self> {
         if c.is_zero() {
             return Err(CoreError::math("U256 mul_div_floor division by zero"));
         }
-        let prod = self.checked_mul(b)?;
-        let (q, _) = prod.div_rem(c)?;
+        let prod = self.mul_512(b);
+        let (q, _) = Self::div_rem_512_by_256(prod, c)?;
         Ok(q)
     }
 
@@ -362,16 +417,18 @@ pub fn mul3_div_floor_u128(a: u128, b: u128, c: u128, d: u128) -> CoreResult<u12
 }
 
 /// `floor(a * b / c)` where `a` is `u128` and `b`/`c` may exceed `u128`.
-/// Returns `None` when the quotient does not fit in `u128`.
+/// Uses a true 512-bit product and returns `None` when the quotient does not
+/// fit in `u128` (including quotient overflow beyond 256 bits).
 pub fn mul_div_floor_wide(a: u128, b: U256, c: U256) -> CoreResult<Option<u128>> {
     if c.is_zero() {
         return Err(CoreError::math("mul_div_floor_wide division by zero"));
     }
-    let prod = match U256::from_u128(a).checked_mul(b) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
+    let prod = U256::from_u128(a).mul_512(b);
+    let (q, _) = match U256::div_rem_512_by_256(prod, c) {
+        Ok(v) => v,
+        Err(CoreError::Overflow(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
-    let (q, _) = prod.div_rem(c)?;
     match q.to_u128() {
         Ok(v) => Ok(Some(v)),
         Err(_) => Ok(None),
@@ -482,5 +539,63 @@ mod tests {
         assert!(U256::ZERO.checked_sub(U256::ONE).is_err());
         assert!(U256::MAX.checked_mul(U256::from_u64(2)).is_err());
         assert!(U256::MAX.div_rem(U256::ZERO).is_err());
+    }
+
+    #[test]
+    fn mul_div_floor_uses_true_512bit_product_without_false_overflow() {
+        // Product is ~2^512 (> 2^256) but quotient fits in U256.
+        assert_eq!(
+            U256::MAX.mul_div_floor(U256::MAX, U256::MAX).unwrap(),
+            U256::MAX
+        );
+        // (2^256 - 1) * 2 / 2 = 2^256 - 1.
+        assert_eq!(
+            U256::MAX
+                .mul_div_floor(U256::from_u64(2), U256::from_u64(2))
+                .unwrap(),
+            U256::MAX
+        );
+        // Boundary quotient that fits vs overflows U256.
+        let max = U256::MAX;
+        let half = U256([0, 0, 0, 1u64 << 63]); // 2^255
+        // max * max / max = max; max * (max-1) / max = max-1 exactly.
+        let max_minus_1 = max.checked_sub(U256::ONE).unwrap();
+        assert_eq!(
+            max.mul_div_floor(max_minus_1, max).unwrap(),
+            max_minus_1
+        );
+        // (2^256-1)^2 / 2 > U256::MAX => quotient overflow.
+        assert!(max.mul_div_floor(max, U256::from_u64(2)).is_err());
+        // High-bit cancellation: 2^255 * 2 / 2^255 = 2.
+        assert_eq!(
+            half.mul_div_floor(U256::from_u64(2), half).unwrap(),
+            U256::from_u64(2)
+        );
+        // (2^200 * 2^200) / 2^200 = 2^200 with product > 2^256.
+        let pow2_200 = U256([0, 0, 0, 1u64 << 8]);
+        assert_eq!(
+            pow2_200.mul_div_floor(pow2_200, pow2_200).unwrap(),
+            pow2_200
+        );
+        // Quotient overflow is still rejected: max * max / 1.
+        assert!(max.mul_div_floor(max, U256::ONE).is_err());
+        // Quotient > U256::MAX: max * half / 1 overflows.
+        assert!(max.mul_div_floor(half, U256::ONE).is_err());
+
+        // Wide helper handles 512-bit product even when product >= 2^256.
+        assert_eq!(
+            mul_div_floor_wide(u128::MAX, U256::MAX, U256::MAX).unwrap(),
+            Some(u128::MAX)
+        );
+        // Quotient fits U256 but not u128 => None.
+        assert_eq!(
+            mul_div_floor_wide(u128::MAX, U256::from_u64(2), U256::ONE).unwrap(),
+            None
+        );
+        // Quotient exceeds U256 => None.
+        assert_eq!(
+            mul_div_floor_wide(u128::MAX, U256::MAX, U256::ONE).unwrap(),
+            None
+        );
     }
 }

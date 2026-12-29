@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Aegis TON-PQ pure-Rust production services image
+# Tinta Protocol pure-Rust production services image
 # (aegis-indexer / aegis-oracle-relayer / aegis-liquidator / aegis-sentinel).
 #
 # Build context: repository root (needed for the sibling path dependency
@@ -9,8 +9,10 @@
 # ------------------------------------------------------------
 # Stage 1: build exact release binaries with Cargo
 # ------------------------------------------------------------
-# Base image digests verified via Docker Hub registry API (multi-arch OCI index).
-FROM rust:1.85-bookworm@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4 AS build
+# Runtime base image digest verified via Docker Hub registry API (multi-arch
+# OCI index). Builder matches CI Rust 1.99.0 / MSRV 1.88; digest pinning for
+# rust:1.99-bookworm can be done on the release build (never invent a digest).
+FROM rust:1.99-bookworm AS build
 
 WORKDIR /build
 ENV CARGO_TERM_COLOR=never \
@@ -22,7 +24,7 @@ COPY services-rs/ /build/services-rs/
 
 WORKDIR /build/services-rs
 
-RUN cargo build --release \
+RUN cargo build --release --locked \
       --bin aegis-indexer \
       --bin aegis-oracle-relayer \
       --bin aegis-liquidator \

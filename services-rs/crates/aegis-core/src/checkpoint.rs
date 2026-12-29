@@ -386,9 +386,18 @@ fn write_json_atomic_capped<T: Serialize>(
             }
         }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(dir_handle) = fs::File::open(parent) {
-                let _ = dir_handle.sync_all();
-            }
+            let dir_handle = fs::File::open(parent).map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to open checkpoint parent directory {} for fsync: {e}",
+                    parent.display()
+                ))
+            })?;
+            dir_handle.sync_all().map_err(|e| {
+                CoreError::Io(format!(
+                    "failed to fsync checkpoint parent directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
         Ok(())
     })();
@@ -399,9 +408,9 @@ fn write_json_atomic_capped<T: Serialize>(
 }
 
 /// Writes JSON atomically: serialize first, write to a unique temp file in the
-/// same directory, fsync, rename over target, then best-effort fsync parent.
-/// On any error the previous checkpoint is preserved and the temp file removed.
-/// Default cap is the 4 MiB [`MAX_CHECKPOINT_BYTES`] bound.
+/// same directory, fsync, rename over target, then fsync parent (errors
+/// propagated). On any error the previous checkpoint is preserved and the temp
+/// file removed. Default cap is the 4 MiB [`MAX_CHECKPOINT_BYTES`] bound.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
     write_json_atomic_capped(path, value, MAX_CHECKPOINT_BYTES, false)
 }
@@ -509,7 +518,25 @@ fn load_json_with_backup<T: serde::de::DeserializeOwned>(
     max_bytes: usize,
 ) -> CoreResult<Option<T>> {
     match read_json_file_capped::<T>(path, max_bytes) {
-        Ok(value) => Ok(value),
+        Ok(Some(value)) => Ok(Some(value)),
+        Ok(None) => {
+            let bak = backup_path_for(path);
+            match read_json_file_capped::<T>(&bak, max_bytes) {
+                Ok(Some(recovered)) => {
+                    crate::daemon::log_warn(
+                        "checkpoint",
+                        &format!(
+                            "checkpoint_primary_missing_recovered path={} backup={}",
+                            path.display(),
+                            bak.display()
+                        ),
+                    );
+                    Ok(Some(recovered))
+                }
+                Ok(None) => Ok(None),
+                Err(other) => Err(other),
+            }
+        }
         Err(primary_err @ CoreError::Json(_)) => {
             let bak = backup_path_for(path);
             crate::daemon::log_warn(
@@ -896,5 +923,61 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(1),
             "FIFO rejection must complete in < 1s"
         );
+    }
+
+    #[test]
+    fn missing_primary_recovers_from_existing_bak() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = CheckpointStore::<TestCheckpoint>::new(&path);
+        let cp = TestCheckpoint {
+            version: 1,
+            total: 42,
+            max: 99,
+            zero: 0,
+            label: "from-backup".to_string(),
+        };
+        store.save(&cp).unwrap();
+        let bak = backup_path_for(&path);
+        assert!(bak.exists());
+        // Simulate a crash/loss where only the `.bak` remains.
+        fs::remove_file(&path).unwrap();
+        let recovered = store
+            .load()
+            .unwrap()
+            .expect("missing primary must recover existing .bak");
+        assert_eq!(recovered, cp);
+        // With neither primary nor backup, missing still means None.
+        fs::remove_file(&bak).unwrap();
+        assert!(store.load().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_directory_sync_errors_propagate_after_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("state-dir");
+        fs::create_dir(&sub).unwrap();
+        let path = sub.join("state.json");
+        let store = CheckpointStore::<TestCheckpoint>::new(&path);
+        let cp = TestCheckpoint {
+            version: 1,
+            total: 7,
+            max: 8,
+            zero: 0,
+            label: "sync".to_string(),
+        };
+        // Write+execute (no read) still permits temp creation and rename, but
+        // File::open(parent) for the post-rename directory fsync fails.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o300)).unwrap();
+        let open_fails = fs::File::open(&sub).is_err();
+        let result = store.save(&cp);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        if open_fails {
+            let err = result.expect_err("parent directory fsync failure must propagate");
+            assert!(err.to_string().contains("parent directory"), "{err}");
+            assert!(path.exists(), "rename itself completed before fsync failure");
+        }
     }
 }

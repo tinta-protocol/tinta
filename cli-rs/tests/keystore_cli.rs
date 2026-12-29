@@ -16,6 +16,7 @@ use tempfile::tempdir;
 const PASS: &str = "correct horse battery staple";
 const MASTER_SEED: [u8; 32] = [0x11; 32];
 const PK_SEED: [u8; 32] = [0x22; 32];
+const FUTURE_VALID_UNTIL: &str = "4102444800";
 
 #[test]
 fn keystore_encrypt_decrypt_roundtrip_and_wrong_password() {
@@ -221,7 +222,7 @@ fn cli_sign_persists_state_atomically_and_sequentially() {
             "--msg-hash",
             &hex_fill(0xa1),
             "--valid-until",
-            "1766260000",
+            FUTURE_VALID_UNTIL,
             "--out",
             sig0_path.to_str().unwrap(),
         ],
@@ -280,7 +281,7 @@ fn cli_sign_persists_state_atomically_and_sequentially() {
             "--msg-hash",
             &hex_fill(0xa2),
             "--valid-until",
-            "1766260001",
+            "4102444801",
             "--out",
             sig1_path.to_str().unwrap(),
         ],
@@ -339,6 +340,8 @@ fn cli_wrong_password_rejected_and_does_not_advance_state() {
             "0",
             "--msg-hash",
             &hex_fill(0x55),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some("definitely-wrong-passphrase"),
     );
@@ -364,6 +367,8 @@ fn cli_wrong_password_rejected_and_does_not_advance_state() {
             "0",
             "--msg-hash",
             &hex_fill(0x55),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -387,6 +392,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "0",
             "--msg-hash",
             &hex_fill(0x01),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
             "--out",
             dir.path().join("s0.json").to_str().unwrap(),
         ],
@@ -407,6 +414,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "0",
             "--msg-hash",
             &hex_fill(0x02),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -428,6 +437,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "0",
             "--msg-hash",
             &hex_fill(0x03),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -446,6 +457,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "4",
             "--msg-hash",
             &hex_fill(0x04),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -464,6 +477,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "1",
             "--msg-hash",
             &hex_fill(0x05),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -485,6 +500,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "2",
             "--msg-hash",
             &hex_fill(0x06),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -509,6 +526,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "2",
             "--msg-hash",
             &hex_fill(0x07),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -529,6 +548,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "0",
             "--msg-hash",
             &hex_fill(0x08),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -546,6 +567,8 @@ fn cli_strict_anti_reuse_and_exhaustion_and_out_of_range() {
             "0",
             "--msg-hash",
             &hex_fill(0x09),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
         ],
         Some(PASS),
     );
@@ -572,6 +595,8 @@ fn cli_concurrent_signs_never_reuse_leaf() {
             "0",
             "--msg-hash",
             &hex_fill(0xb0 + i),
+            "--valid-until",
+            FUTURE_VALID_UNTIL,
             "--out",
             dir.path().join(format!("sig{i}.json")).to_str().unwrap(),
         ]);
@@ -615,6 +640,105 @@ fn cli_concurrent_signs_never_reuse_leaf() {
         let outcome = verify_signature_json(&sig_json, &root_arr, &pk_arr, 4, None).unwrap();
         assert!(outcome.valid, "verification failed: {:?}", outcome.reason);
     }
+}
+
+#[test]
+fn cli_sign_rejects_missing_zero_and_expired_valid_until_without_burning_leaf() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = tempdir().unwrap();
+    let ks_path = dir.path().join("ks.json");
+    let ks = create_keystore_from_seeds(&MASTER_SEED, &PK_SEED, 3, PASS.as_bytes()).unwrap();
+    save_keystore(&ks_path, &ks).unwrap();
+    let before = fs::read(&ks_path).unwrap();
+
+    // --msg-hash without an explicit --valid-until must be rejected.
+    let missing = run_cli(
+        [
+            "sign",
+            "--keystore",
+            ks_path.to_str().unwrap(),
+            "--slot",
+            "0",
+            "--msg-hash",
+            &hex_fill(0x61),
+        ],
+        Some(PASS),
+    );
+    assert_fail(&missing, "missing valid-until");
+    let missing_err = stderr_string(&missing);
+    assert!(missing_err.contains("--valid-until"), "stderr: {missing_err}");
+
+    // Explicit zero is rejected.
+    let zero = run_cli(
+        [
+            "sign",
+            "--keystore",
+            ks_path.to_str().unwrap(),
+            "--slot",
+            "0",
+            "--msg-hash",
+            &hex_fill(0x62),
+            "--valid-until",
+            "0",
+        ],
+        Some(PASS),
+    );
+    assert_fail(&zero, "zero valid-until");
+    let zero_err = stderr_string(&zero);
+    assert!(zero_err.contains("valid-until"), "stderr: {zero_err}");
+
+    // Current/expired timestamp is rejected for both signing modes.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expired = u32::try_from(now).unwrap_or(u32::MAX).to_string();
+    let expired_msg = run_cli(
+        [
+            "sign",
+            "--keystore",
+            ks_path.to_str().unwrap(),
+            "--slot",
+            "0",
+            "--msg-hash",
+            &hex_fill(0x63),
+            "--valid-until",
+            expired.as_str(),
+        ],
+        Some(PASS),
+    );
+    assert_fail(&expired_msg, "expired valid-until with msg-hash");
+    let expired_err = stderr_string(&expired_msg);
+    assert!(expired_err.contains("expired"), "stderr: {expired_err}");
+
+    let expired_fields = run_cli(
+        [
+            "sign",
+            "--keystore",
+            ks_path.to_str().unwrap(),
+            "--slot",
+            "0",
+            "--contract-addr",
+            &hex_fill(0x33),
+            "--network-id",
+            "-239",
+            "--valid-until",
+            expired.as_str(),
+            "--payload-hash",
+            &hex_fill(0x44),
+        ],
+        Some(PASS),
+    );
+    assert_fail(&expired_fields, "expired valid-until with fields");
+    let expired_fields_err = stderr_string(&expired_fields);
+    assert!(
+        expired_fields_err.contains("expired"),
+        "stderr: {expired_fields_err}"
+    );
+
+    assert_eq!(load_keystore(&ks_path).unwrap().public.slots[0].next_leaf, 0);
+    assert_eq!(fs::read(&ks_path).unwrap(), before);
 }
 
 #[test]

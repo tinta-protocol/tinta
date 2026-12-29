@@ -19,7 +19,7 @@ use aegis_core::ton::rpc::{TonMessage, TonRpcTransport};
 use aegis_core::ton::stack::decode_gov_state;
 use serde_json::json;
 
-use crate::evaluate::SentinelFinding;
+use crate::evaluate::{monitoring_degraded_finding, SentinelFinding};
 use crate::state::GovCursor;
 
 pub const DEFAULT_TIMELOCK_DELAY_SEC: u32 = 86_400;
@@ -307,7 +307,12 @@ fn decode_body_cell(bytes: &[u8]) -> Option<Cell> {
     None
 }
 
-fn event_from_message(msg: &TonMessage) -> Option<GovEvent> {
+fn event_from_message(msg: &TonMessage, tx_success: bool, tx_aborted: bool) -> Option<GovEvent> {
+    // W1A F-16: a rejected/aborted transaction (or bounced message) must never
+    // produce Critical Gov* findings from its failed compute/action phase.
+    if !tx_success || tx_aborted {
+        return None;
+    }
     let cell = decode_body_cell(&msg.body_boc)?;
     decode_gov_body(&cell)
 }
@@ -541,13 +546,19 @@ pub async fn poll_gov_transactions(
             {
                 Ok(txs) => txs,
                 Err(CoreError::CursorTooOld(reason)) => {
-                    log_warn(
-                        "aegis-sentinel",
-                        &format!(
-                            "governance cursor too old for {} ({reason}); reseeding from latest transactions",
-                            guardian
-                        ),
+                    let message = format!(
+                        "governance cursor too old for {} ({reason}); reseeded from latest transactions — governance history between the stale cursor and latest transaction gap was skipped",
+                        guardian
                     );
+                    log_warn("aegis-sentinel", &message);
+                    // W1A F-10: skipped governance history must never be silent.
+                    findings.push(monitoring_degraded_finding(
+                        &format!("gov-cursor-reseed:{}", guardian.to_raw_string()),
+                        message,
+                        now_ts,
+                        None,
+                        None,
+                    ));
                     working_cursor = None;
                     transport
                         .get_latest_transactions(guardian, page_size)
@@ -583,7 +594,7 @@ pub async fn poll_gov_transactions(
                 .chain(tx.out_msgs.iter())
                 .collect();
             for msg in messages {
-                let Some(mut event) = event_from_message(msg) else {
+                let Some(mut event) = event_from_message(msg, tx.success, tx.aborted) else {
                     continue;
                 };
                 event.tx_lt = tx.lt;
@@ -950,9 +961,25 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].alert.kind, AlertKind::GovQueue);
-        let details = findings[0].alert.details.as_ref().unwrap();
+        // W1A F-10: reseed emits a Critical MonitoringDegraded gap finding in
+        // addition to the decoded GovQueue finding.
+        assert_eq!(findings.len(), 2);
+        let degraded = findings
+            .iter()
+            .find(|f| f.alert.kind == AlertKind::MonitoringDegraded)
+            .expect("CursorTooOld reseed must emit MonitoringDegraded");
+        assert_eq!(degraded.alert.severity, AlertSeverity::Critical);
+        assert!(degraded.alert.key.contains("gov-cursor-reseed"));
+        assert!(
+            degraded.alert.message.contains("skipped"),
+            "{}",
+            degraded.alert.message
+        );
+        let queue = findings
+            .iter()
+            .find(|f| f.alert.kind == AlertKind::GovQueue)
+            .unwrap();
+        let details = queue.alert.details.as_ref().unwrap();
         assert_eq!(details["opId"], json!("9"));
         let cursor = cursor.unwrap();
         assert_eq!(cursor.last_lt, 500);
@@ -962,6 +989,39 @@ mod tests {
         assert_eq!(calls[0].0, Some(10));
         assert_eq!(calls[0].1.as_deref(), Some("old-cursor"));
         assert_eq!(*transport.latest_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_or_aborted_transactions_never_emit_gov_alerts() {
+        let mut failed_queue = tx(100, 1_700_000_000, queue_body(7, &pool(), 1, 0));
+        failed_queue.success = false;
+        let mut aborted_pause = tx(101, 1_700_000_010, pause_body(8, &pool(), 3));
+        aborted_pause.aborted = true;
+        let ok_queue = tx(102, 1_700_000_020, queue_body(9, &pool(), 2, 0));
+        let mock = Arc::new(ScriptedGovTransport {
+            pages: Mutex::new(
+                vec![vec![failed_queue, aborted_pause, ok_queue]].into(),
+            ),
+            cursor_calls: Mutex::new(Vec::new()),
+            latest_calls: Mutex::new(Vec::new()),
+        });
+        let transport: Arc<dyn TonRpcTransport> = mock;
+        let (findings, cursor) = poll_gov_transactions(
+            &transport,
+            &guardian(),
+            None,
+            86_400,
+            10,
+            4,
+            1_700_000_300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].alert.kind, AlertKind::GovQueue);
+        assert!(findings[0].alert.message.contains("opId=9"));
+        // Cursor still advances across the failed/aborted transactions.
+        assert_eq!(cursor.unwrap().last_lt, 102);
     }
 
     #[test]
