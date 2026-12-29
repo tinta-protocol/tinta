@@ -367,6 +367,12 @@ pub struct UserAccountRecord {
 
 /// Dynamic off-chain market ceiling: markets 0..=31 are supported.
 pub const MAX_MARKET_COUNT: usize = 32;
+/// Hard fail-closed per-account positions bound for checkpoint validation.
+pub const MAX_POSITIONS_PER_ACCOUNT: usize = 1_024;
+/// Hard fail-closed per-account device slots bound for checkpoint validation.
+pub const MAX_SLOTS_PER_ACCOUNT: usize = 256;
+/// Hard fail-closed discovery positions bound for checkpoint validation.
+pub const MAX_DISCOVERY_POSITIONS: usize = 100_000;
 /// Hard upper bound on persisted real poll snapshots per market (high-res ring).
 pub const MAX_HISTORY_POINTS_PER_MARKET: usize = 2_048;
 /// Ticks within this window update the latest snapshot in place so timestamps
@@ -410,6 +416,11 @@ pub struct IndexerState {
     /// = 1 year) for 7d/30d/90d/1y queries. Missing in legacy checkpoints.
     #[serde(default)]
     pub market_history_hourly: BTreeMap<u16, Vec<MarketHistoryPoint>>,
+    /// In-memory only: timestamp of the last *appended* high-res point per
+    /// market, anchoring the 2s dedup window so fast polls still append.
+    /// `serde(skip)` keeps the on-disk JSON checkpoint schema unchanged.
+    #[serde(skip)]
+    history_last_append_sec: BTreeMap<u16, u64>,
 }
 
 struct MarketIrmParams {
@@ -560,12 +571,19 @@ impl IndexerState {
         }
         let mut changed = false;
         for (market_id, point) in snapshots {
-            // High-resolution ring: in-place update within 2s, otherwise append.
+            // High-resolution ring: in-place update within 2s of the last
+            // appended point, otherwise append. The anchor is stored in an
+            // in-memory skipped map so on-disk checkpoints stay unchanged and
+            // in-place timestamp sliding cannot stall appends on fast polls.
+            let existing_anchor = self.history_last_append_sec.get(&market_id).copied();
             let history = self.market_history.entry(market_id).or_default();
+            let mut anchor = existing_anchor.unwrap_or_else(|| {
+                history.last().map(|p| p.timestamp_sec).unwrap_or(now_sec)
+            });
             let mut append_high_res = history.is_empty();
             if let Some(last) = history.last_mut() {
                 let within_dedup = now_sec <= last.timestamp_sec
-                    || now_sec - last.timestamp_sec <= HISTORY_DEDUP_WINDOW_SEC;
+                    || now_sec.saturating_sub(anchor) <= HISTORY_DEDUP_WINDOW_SEC;
                 if within_dedup {
                     let ts = last.timestamp_sec.max(now_sec);
                     let updated = MarketHistoryPoint {
@@ -586,8 +604,10 @@ impl IndexerState {
                     let excess = history.len() - MAX_HISTORY_POINTS_PER_MARKET;
                     history.drain(0..excess);
                 }
+                anchor = point.timestamp_sec;
                 changed = true;
             }
+            self.history_last_append_sec.insert(market_id, anchor);
             // Hourly tier: update the current hour bucket in place with the
             // latest real snapshot, append a new bucket across hour boundaries.
             let hourly = self.market_history_hourly.entry(market_id).or_default();
@@ -921,6 +941,7 @@ pub fn create_empty_live_indexer_state(now_ts: u64) -> IndexerState {
         registry: None,
         market_history: BTreeMap::new(),
         market_history_hourly: BTreeMap::new(),
+        history_last_append_sec: BTreeMap::new(),
     }
 }
 
@@ -1029,6 +1050,7 @@ pub fn create_default_indexer_state(now_ts: u64) -> IndexerState {
         registry: None,
         market_history: BTreeMap::new(),
         market_history_hourly: BTreeMap::new(),
+        history_last_append_sec: BTreeMap::new(),
     }
 }
 
@@ -1039,6 +1061,23 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
         return Err(CoreError::invalid(format!(
             "indexer accounts map exceeds hard cap {MAX_ACCOUNTS_HARD_CAP}"
         )));
+    }
+    if state.discovery.positions.len() > MAX_DISCOVERY_POSITIONS {
+        return Err(CoreError::invalid(format!(
+            "indexer discovery positions exceed hard cap {MAX_DISCOVERY_POSITIONS}"
+        )));
+    }
+    for account in state.accounts.values() {
+        if account.positions.len() > MAX_POSITIONS_PER_ACCOUNT {
+            return Err(CoreError::invalid(format!(
+                "indexer account positions exceed per-account cap {MAX_POSITIONS_PER_ACCOUNT}"
+            )));
+        }
+        if account.slots.len() > MAX_SLOTS_PER_ACCOUNT {
+            return Err(CoreError::invalid(format!(
+                "indexer account slots exceed per-account cap {MAX_SLOTS_PER_ACCOUNT}"
+            )));
+        }
     }
     if state.markets.len() < 3 || state.markets.len() > MAX_MARKET_COUNT {
         return Err(CoreError::invalid(format!(
@@ -1441,6 +1480,79 @@ mod tests {
         assert_eq!(hourly[1].utilization_pct, 73.0);
         assert_eq!(state.market_history[&0].len(), 3);
         validate_indexer_state(&state).unwrap();
+    }
+
+    #[test]
+    fn history_1s_polls_append_anchored_to_last_appended_point() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+        let base = 1_700_000_000u64;
+        for i in 0..10u64 {
+            state.markets[0].utilization_pct = 70.0 + i as f64;
+            assert!(state.record_market_history_snapshot(base + i, Some(&prices)));
+        }
+        let high = state.market_history.get(&0).unwrap();
+        assert_eq!(high.len(), 4, "1s polls must append every ~3s, not stall");
+        assert_eq!(
+            high.iter().map(|p| p.timestamp_sec).collect::<Vec<_>>(),
+            vec![base + 2, base + 5, base + 8, base + 9]
+        );
+        assert!(high
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+        // In-memory anchor is serde(skip): on-disk JSON schema is unchanged.
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(!json
+            .as_object()
+            .unwrap()
+            .contains_key("historyLastAppendSec"));
+        let roundtrip: IndexerState = serde_json::from_value(json).unwrap();
+        validate_indexer_state(&roundtrip).unwrap();
+    }
+
+    #[test]
+    fn validate_indexer_state_enforces_account_and_discovery_collection_caps() {
+        let state = create_default_indexer_state(1_700_000_000);
+        validate_indexer_state(&state).unwrap();
+        let key = state.accounts.keys().next().unwrap().clone();
+        let base_account = state.accounts.get(&key).unwrap().clone();
+
+        let mut too_many_positions = state.clone();
+        too_many_positions
+            .accounts
+            .get_mut(&key)
+            .unwrap()
+            .positions = vec![
+            base_account.positions[0].clone();
+            MAX_POSITIONS_PER_ACCOUNT + 1
+        ];
+        assert!(validate_indexer_state(&too_many_positions).is_err());
+
+        let mut too_many_slots = state.clone();
+        too_many_slots.accounts.get_mut(&key).unwrap().slots =
+            vec![base_account.slots[0].clone(); MAX_SLOTS_PER_ACCOUNT + 1];
+        assert!(validate_indexer_state(&too_many_slots).is_err());
+
+        let mut too_many_discovery = state.clone();
+        too_many_discovery.discovery.positions = vec![
+            aegis_core::ton::discovery::DiscoveredPosition {
+                market_id: 0,
+                position_address: format!("0:{}", "11".repeat(32)),
+                pool_address: String::new(),
+                owner: None,
+                last_seen_lt: 0,
+                first_seen_ts: 0,
+                last_seen_ts: 0,
+            };
+            MAX_DISCOVERY_POSITIONS + 1
+        ];
+        assert!(validate_indexer_state(&too_many_discovery).is_err());
+        too_many_discovery.discovery.positions.pop();
+        validate_indexer_state(&too_many_discovery).unwrap();
     }
 
     #[test]

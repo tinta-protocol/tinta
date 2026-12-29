@@ -528,6 +528,18 @@ struct BucketState {
     seeded: bool,
 }
 
+struct BucketUpdate {
+    quote_units_sum: u128,
+    base_units_sum: u128,
+    trade_count: u64,
+    buy_count: u64,
+    sell_count: u64,
+    high: f64,
+    low: f64,
+    open: Option<(f64, OrderKey)>,
+    close: Option<(f64, OrderKey)>,
+}
+
 impl BucketState {
     fn new(swap: &DecodedSwap, open_time: u64) -> Self {
         let key = OrderKey::new(swap);
@@ -548,69 +560,110 @@ impl BucketState {
         }
     }
 
-    fn apply(&mut self, swap: &DecodedSwap) -> CoreResult<()> {
-        self.quote_units_sum = self
+    /// Validate all checked arithmetic into locals before mutating anything so
+    /// an overflow leaves the bucket completely untouched.
+    fn prepare_apply(&self, swap: &DecodedSwap) -> CoreResult<BucketUpdate> {
+        let quote_units_sum = self
             .quote_units_sum
             .checked_add(swap.quote_units)
             .ok_or_else(|| CoreError::overflow("quote units sum overflow"))?;
-        self.base_units_sum = self
+        let base_units_sum = self
             .base_units_sum
             .checked_add(swap.base_units)
             .ok_or_else(|| CoreError::overflow("base units sum overflow"))?;
-        self.trade_count = self
+        let trade_count = self
             .trade_count
             .checked_add(1)
             .ok_or_else(|| CoreError::overflow("trade count overflow"))?;
-        if swap.is_buy {
-            self.buy_count = self
-                .buy_count
-                .checked_add(1)
-                .ok_or_else(|| CoreError::overflow("buy count overflow"))?;
+        let (buy_count, sell_count) = if swap.is_buy {
+            (
+                self.buy_count
+                    .checked_add(1)
+                    .ok_or_else(|| CoreError::overflow("buy count overflow"))?,
+                self.sell_count,
+            )
         } else {
-            self.sell_count = self
-                .sell_count
-                .checked_add(1)
-                .ok_or_else(|| CoreError::overflow("sell count overflow"))?;
+            (
+                self.buy_count,
+                self.sell_count
+                    .checked_add(1)
+                    .ok_or_else(|| CoreError::overflow("sell count overflow"))?,
+            )
+        };
+        let high = self.high.max(swap.price);
+        let low = self.low.min(swap.price);
+        let open = if self.open_key.cmp_swap(swap) == std::cmp::Ordering::Greater {
+            Some((swap.price, OrderKey::new(swap)))
+        } else {
+            None
+        };
+        let close = if self.close_key.cmp_swap(swap) == std::cmp::Ordering::Less {
+            Some((swap.price, OrderKey::new(swap)))
+        } else {
+            None
+        };
+        Ok(BucketUpdate {
+            quote_units_sum,
+            base_units_sum,
+            trade_count,
+            buy_count,
+            sell_count,
+            high,
+            low,
+            open,
+            close,
+        })
+    }
+
+    fn apply_update(&mut self, update: BucketUpdate) {
+        self.quote_units_sum = update.quote_units_sum;
+        self.base_units_sum = update.base_units_sum;
+        self.trade_count = update.trade_count;
+        self.buy_count = update.buy_count;
+        self.sell_count = update.sell_count;
+        self.high = update.high;
+        self.low = update.low;
+        if let Some((open, open_key)) = update.open {
+            self.open = open;
+            self.open_key = open_key;
         }
-        self.high = self.high.max(swap.price);
-        self.low = self.low.min(swap.price);
-        let cmp_open = self.open_key.cmp_swap(swap);
-        if cmp_open == std::cmp::Ordering::Greater {
-            self.open = swap.price;
-            self.open_key = OrderKey::new(swap);
+        if let Some((close, close_key)) = update.close {
+            self.close = close;
+            self.close_key = close_key;
         }
-        let cmp_close = self.close_key.cmp_swap(swap);
-        if cmp_close == std::cmp::Ordering::Less {
-            self.close = swap.price;
-            self.close_key = OrderKey::new(swap);
-        }
+    }
+
+    #[cfg(test)]
+    fn apply(&mut self, swap: &DecodedSwap) -> CoreResult<()> {
+        let update = self.prepare_apply(swap)?;
+        self.apply_update(update);
         Ok(())
     }
 
     fn merge_bucket(&mut self, other: &BucketState) -> CoreResult<()> {
-        self.quote_units_sum = self
+        let quote_units_sum = self
             .quote_units_sum
             .checked_add(other.quote_units_sum)
             .ok_or_else(|| CoreError::overflow("quote units sum overflow"))?;
-        self.base_units_sum = self
+        let base_units_sum = self
             .base_units_sum
             .checked_add(other.base_units_sum)
             .ok_or_else(|| CoreError::overflow("base units sum overflow"))?;
-        self.trade_count = self
+        let trade_count = self
             .trade_count
             .checked_add(other.trade_count)
             .ok_or_else(|| CoreError::overflow("trade count overflow"))?;
-        self.buy_count = self
+        let buy_count = self
             .buy_count
             .checked_add(other.buy_count)
             .ok_or_else(|| CoreError::overflow("buy count overflow"))?;
-        self.sell_count = self
+        let sell_count = self
             .sell_count
             .checked_add(other.sell_count)
             .ok_or_else(|| CoreError::overflow("sell count overflow"))?;
-        self.high = self.high.max(other.high);
-        self.low = self.low.min(other.low);
-        if (
+        let high = self.high.max(other.high);
+        let low = self.low.min(other.low);
+        let open_update = if (
             other.open_key.utime,
             other.open_key.lt,
             other.open_key.tx_hash.as_str(),
@@ -619,10 +672,11 @@ impl BucketState {
             self.open_key.lt,
             self.open_key.tx_hash.as_str(),
         ) {
-            self.open = other.open;
-            self.open_key = other.open_key.clone();
-        }
-        if (
+            Some((other.open, other.open_key.clone()))
+        } else {
+            None
+        };
+        let close_update = if (
             other.close_key.utime,
             other.close_key.lt,
             other.close_key.tx_hash.as_str(),
@@ -631,8 +685,24 @@ impl BucketState {
             self.close_key.lt,
             self.close_key.tx_hash.as_str(),
         ) {
-            self.close = other.close;
-            self.close_key = other.close_key.clone();
+            Some((other.close, other.close_key.clone()))
+        } else {
+            None
+        };
+        self.quote_units_sum = quote_units_sum;
+        self.base_units_sum = base_units_sum;
+        self.trade_count = trade_count;
+        self.buy_count = buy_count;
+        self.sell_count = sell_count;
+        self.high = high;
+        self.low = low;
+        if let Some((open, open_key)) = open_update {
+            self.open = open;
+            self.open_key = open_key;
+        }
+        if let Some((close, close_key)) = close_update {
+            self.close = close;
+            self.close_key = close_key;
         }
         Ok(())
     }
@@ -816,33 +886,60 @@ fn rollup_states(states: &BTreeMap<u64, RollupState>, timeframe: Timeframe) -> B
     out
 }
 
-fn apply_swap_to_map(
-    map: &mut BTreeMap<u64, BucketState>,
+enum SwapPlan {
+    Skip,
+    Insert,
+    ReplaceSeeded,
+    Update(BucketUpdate),
+}
+
+/// Non-mutating validation pass for one tier. All overflow checks run before
+/// any bucket/tier is mutated so multi-tier ingestion stays atomic.
+fn prepare_swap_plan(
+    map: &BTreeMap<u64, BucketState>,
     max_len: usize,
     open_time: u64,
     swap: &DecodedSwap,
     replace_seeded: bool,
-) -> CoreResult<bool> {
-    if !map.contains_key(&open_time) && map.len() >= max_len {
-        if map
+) -> CoreResult<SwapPlan> {
+    if let Some(bucket) = map.get(&open_time) {
+        if replace_seeded && bucket.seeded {
+            return Ok(SwapPlan::ReplaceSeeded);
+        }
+        return Ok(SwapPlan::Update(bucket.prepare_apply(swap)?));
+    }
+    if map.len() >= max_len
+        && map
             .keys()
             .next()
             .copied()
             .is_some_and(|oldest| open_time < oldest)
-        {
-            return Ok(false);
-        }
+    {
+        return Ok(SwapPlan::Skip);
     }
-    if let Some(bucket) = map.get_mut(&open_time) {
-        if replace_seeded && bucket.seeded {
-            *bucket = BucketState::new(swap, open_time);
-        } else {
-            bucket.apply(swap)?;
+    Ok(SwapPlan::Insert)
+}
+
+fn commit_swap_plan(
+    map: &mut BTreeMap<u64, BucketState>,
+    open_time: u64,
+    swap: &DecodedSwap,
+    plan: SwapPlan,
+) -> bool {
+    match plan {
+        SwapPlan::Skip => false,
+        SwapPlan::Insert | SwapPlan::ReplaceSeeded => {
+            map.insert(open_time, BucketState::new(swap, open_time));
+            true
         }
-    } else {
-        map.insert(open_time, BucketState::new(swap, open_time));
+        SwapPlan::Update(update) => match map.get_mut(&open_time) {
+            Some(bucket) => {
+                bucket.apply_update(update);
+                true
+            }
+            None => false,
+        },
     }
-    Ok(true)
 }
 
 fn human_volume_to_units(value: f64, scale: u128) -> u128 {
@@ -962,6 +1059,20 @@ fn rebuild_horizon_from_m1(
         }
     }
     horizon
+}
+
+/// Owned serializable snapshot of an aggregator's checkpoint state, taken
+/// while holding the markets read lock and written later off-lock.
+pub struct OhlcvCheckpointSnapshot {
+    checkpoint: CheckpointFile,
+}
+
+impl OhlcvCheckpointSnapshot {
+    /// Atomically persist this snapshot using the same on-disk JSON schema
+    /// and bounded atomic writer as [`OhlcvAggregator::save_checkpoint`].
+    pub fn write_to_path(&self, path: &Path) -> CoreResult<()> {
+        write_checkpoint_atomic(path, &self.checkpoint)
+    }
 }
 
 /// Per-market OHLCV aggregator.
@@ -1270,22 +1381,29 @@ impl OhlcvAggregator {
         let h1_open = Timeframe::H1.bucket_start(swap.utime);
         let d1_open = Timeframe::D1.bucket_start(swap.utime);
 
-        let inserted_m1 =
-            apply_swap_to_map(&mut self.buckets, self.max_candles, m1_open, swap, false)?;
-        let inserted_h1 = apply_swap_to_map(
-            &mut self.hourly_horizon,
+        // A12: validate every tier before mutating any of them or recording
+        // `seen`; overflow must leave zero partial mutation.
+        let m1_plan =
+            prepare_swap_plan(&self.buckets, self.max_candles, m1_open, swap, false)?;
+        let h1_plan = prepare_swap_plan(
+            &self.hourly_horizon,
             self.max_hourly_candles,
             h1_open,
             swap,
             true,
         )?;
-        let inserted_d1 = apply_swap_to_map(
-            &mut self.daily_horizon,
+        let d1_plan = prepare_swap_plan(
+            &self.daily_horizon,
             self.max_daily_candles,
             d1_open,
             swap,
             true,
         )?;
+        let inserted_m1 = commit_swap_plan(&mut self.buckets, m1_open, swap, m1_plan);
+        let inserted_h1 =
+            commit_swap_plan(&mut self.hourly_horizon, h1_open, swap, h1_plan);
+        let inserted_d1 =
+            commit_swap_plan(&mut self.daily_horizon, d1_open, swap, d1_plan);
         // L2: record every accepted horizon swap in dedup tracking, not only
         // swaps that inserted into the (possibly overflowing) 1m ring.
         if inserted_m1 || inserted_h1 || inserted_d1 {
@@ -1560,11 +1678,18 @@ impl OhlcvAggregator {
         }
     }
 
+    /// Clone the serializable checkpoint state without performing disk I/O,
+    /// so callers can drop their lock before persisting on a blocking thread.
+    pub fn checkpoint_snapshot(&self) -> OhlcvCheckpointSnapshot {
+        OhlcvCheckpointSnapshot {
+            checkpoint: self.to_checkpoint(),
+        }
+    }
+
     /// Atomically save the full aggregator state as JSON using the crate-local
     /// 64 MiB writer ([`write_checkpoint_atomic`]).
     pub fn save_checkpoint(&self, path: &Path) -> CoreResult<()> {
-        let snapshot = self.to_checkpoint();
-        write_checkpoint_atomic(path, &snapshot)
+        self.checkpoint_snapshot().write_to_path(path)
     }
 
     /// Load a checkpoint saved for the same market/decimals using the
@@ -3117,6 +3242,82 @@ mod tests {
         assert_eq!(loaded.backfill_before_lt(), Some(500));
         assert_eq!(loaded.backfill_before_hash(), Some(hash.as_str()));
         assert_eq!(loaded.backfill_legacy_skip_lt(), Some(350));
+    }
+
+    #[test]
+    fn overflow_is_atomic_across_bucket_fields_and_three_tiers() {
+        let market = market0();
+        let bucket_snapshot = |b: &BucketState| {
+            (
+                b.quote_units_sum,
+                b.base_units_sum,
+                b.trade_count,
+                b.buy_count,
+                b.sell_count,
+                b.high.to_bits(),
+                b.low.to_bits(),
+                b.open.to_bits(),
+                b.close.to_bits(),
+                b.open_key.tx_hash.clone(),
+                b.close_key.tx_hash.clone(),
+            )
+        };
+        let base_time = 1_798_214_400u64; // aligned to minute/hour/day boundaries
+        let s0 = swap(
+            &market,
+            base_time,
+            1,
+            "aa",
+            1.0,
+            10,
+            20,
+            true,
+        );
+        let mut bucket = BucketState::new(&s0, Timeframe::M1.bucket_start(base_time));
+        bucket.base_units_sum = u128::MAX;
+        let before = bucket_snapshot(&bucket);
+        let s_bad = swap(&market, base_time + 1, 2, "bb", 2.0, 1, 1, false);
+        // Quoting addition succeeds but base addition overflows; no field may
+        // be partially mutated.
+        assert!(bucket.apply(&s_bad).is_err());
+        assert_eq!(bucket_snapshot(&bucket), before);
+
+        let mut agg = OhlcvAggregator::with_max_candles(market.clone(), 100);
+        assert_eq!(agg.ingest_swap(&s0).unwrap(), IngestOutcome::Inserted);
+        let h1_open = Timeframe::H1.bucket_start(base_time);
+        let d1_open = Timeframe::D1.bucket_start(base_time);
+        let h1_before = bucket_snapshot(&agg.hourly_horizon[&h1_open]);
+        agg.daily_horizon
+            .get_mut(&d1_open)
+            .unwrap()
+            .base_units_sum = u128::MAX;
+
+        // This swap would insert a new 1m bucket and update the 1h bucket
+        // before overflowing the 1d bucket; all three tiers plus dedup state
+        // must remain untouched.
+        let s1 = swap(
+            &market,
+            base_time + 60,
+            2,
+            "cc",
+            1.1,
+            10,
+            20,
+            false,
+        );
+        assert!(agg.ingest_swap(&s1).is_err());
+        assert_eq!(agg.buckets.len(), 1);
+        assert!(!agg
+            .buckets
+            .contains_key(&Timeframe::M1.bucket_start(s1.utime)));
+        assert_eq!(
+            bucket_snapshot(&agg.hourly_horizon[&h1_open]),
+            h1_before
+        );
+        assert_eq!(agg.daily_horizon[&d1_open].base_units_sum, u128::MAX);
+        assert_eq!(agg.seen_count(), 1);
+        assert_eq!(agg.seen_order.len(), 1);
+        assert!(!agg.seen.contains_key(&(s1.lt, s1.tx_hash.clone())));
     }
 
     #[test]

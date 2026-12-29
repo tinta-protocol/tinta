@@ -203,6 +203,10 @@ struct ProviderHealth {
 struct ProviderFailure {
     error: CoreError,
     retryable: bool,
+    /// Only config/URL validation failures abort failover early; provider
+    /// response failures (non-2xx / malformed JSON) continue to the next
+    /// configured healthy provider.
+    abort_failover: bool,
     daily_or_midnight: bool,
     retry_after_sec: Option<u64>,
 }
@@ -212,6 +216,17 @@ impl ProviderFailure {
         Self {
             error,
             retryable: false,
+            abort_failover: false,
+            daily_or_midnight: false,
+            retry_after_sec: None,
+        }
+    }
+
+    fn fatal_validation(error: CoreError) -> Self {
+        Self {
+            error,
+            retryable: false,
+            abort_failover: true,
             daily_or_midnight: false,
             retry_after_sec: None,
         }
@@ -405,7 +420,7 @@ impl<T: HttpTransport> TonApiClient<T> {
     ) -> Result<TonApiPage, ProviderFailure> {
         let url = self
             .endpoint_url(pool_address, before_lt, limit)
-            .map_err(ProviderFailure::non_retryable)?;
+            .map_err(ProviderFailure::fatal_validation)?;
         let mut request =
             HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
         if let Some(key) = self
@@ -453,7 +468,7 @@ impl<T: HttpTransport> TonApiClient<T> {
     ) -> Result<TonApiPage, ProviderFailure> {
         let url = self
             .toncenter_endpoint_url(pool_address, before_lt, limit)
-            .map_err(ProviderFailure::non_retryable)?;
+            .map_err(ProviderFailure::fatal_validation)?;
         let mut request =
             HttpRequest::get(url, self.config.timeout_ms).header("accept", "application/json");
         if let Some(key) = self
@@ -577,16 +592,18 @@ impl<T: HttpTransport> TonApiClient<T> {
                     return Ok(page);
                 }
                 Err(failure) => {
+                    if failure.abort_failover {
+                        return Err(failure.error);
+                    }
                     if failure.retryable {
                         self.record_provider_failure(
                             provider,
                             failure.daily_or_midnight,
                             failure.retry_after_sec,
                         );
-                        last_error = Some(failure.error);
-                        continue;
                     }
-                    return Err(failure.error);
+                    last_error = Some(failure.error);
+                    continue;
                 }
             }
         }
@@ -823,9 +840,11 @@ fn classify_transport_failure(error: CoreError) -> ProviderFailure {
         error,
         CoreError::Timeout(_) | CoreError::Http(_) | CoreError::RateLimited { .. }
     );
+    let abort_failover = matches!(error, CoreError::Config(_));
     ProviderFailure {
         error,
         retryable,
+        abort_failover,
         daily_or_midnight: false,
         retry_after_sec,
     }
@@ -846,6 +865,7 @@ fn classify_http_failure(
                 retry_after_sec: retry_after_sec.unwrap_or(1).max(1),
             },
             retryable: true,
+            abort_failover: false,
             daily_or_midnight,
             retry_after_sec,
         }
@@ -853,6 +873,7 @@ fn classify_http_failure(
         ProviderFailure {
             error: CoreError::Http(format!("{provider} HTTP {status} (server error)")),
             retryable: true,
+            abort_failover: false,
             daily_or_midnight: false,
             retry_after_sec: None,
         }
@@ -860,6 +881,7 @@ fn classify_http_failure(
         ProviderFailure {
             error: CoreError::Http(format!("{provider} HTTP {status} for pool request")),
             retryable: false,
+            abort_failover: false,
             daily_or_midnight: false,
             retry_after_sec: None,
         }
@@ -1684,6 +1706,72 @@ mod tests {
             .url
             .starts_with("https://tonapi.example/v2/blockchain/accounts/"));
         assert!(reqs[1].url.contains("before_lt=1000"));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_failover_continues_past_non_retryable_provider_errors() {
+        let market = pool_by_market_id(0).unwrap();
+        let tc_tx = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            common::V2_BUY_GRAM_LT,
+            common::V2_BUY_GRAM_UTIME,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        // Non-2xx provider-specific error on TonAPI still fails over.
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 404,
+                body: b"not found".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(json!({"transactions": [tc_tx.clone()]})),
+        ]);
+        let mut cfg = test_config();
+        cfg.api_key = Some("tonapi-test-key".to_string());
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        let mut client = TonApiClient::with_config(transport, cfg.clone());
+        let page = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.transactions.len(), 1);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].url.starts_with("https://tonapi.example/"));
+        assert!(reqs[1].url.starts_with("https://toncenter.example/"));
+
+        // Malformed 200 JSON from TonAPI is also provider-specific and fails over.
+        let transport = MockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: b"not-json".to_vec(),
+                headers: vec![],
+            }),
+            ok_json(json!({"transactions": [tc_tx]})),
+        ]);
+        let mut client = TonApiClient::with_config(transport, cfg.clone());
+        let page = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.transactions.len(), 1);
+        let reqs = client.transport().requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].url.starts_with("https://tonapi.example/"));
+        assert!(reqs[1].url.starts_with("https://toncenter.example/"));
+
+        // Config/URL validation errors abort early without trying failover.
+        let mut bad_cfg = cfg;
+        bad_cfg.base_url = "http://insecure.example".to_string();
+        let transport = MockTransport::new(vec![]);
+        let mut client = TonApiClient::with_config(transport, bad_cfg);
+        let err = client
+            .fetch_page(&market.pool_address, None, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTPS"), "{err}");
+        assert!(client.transport().requests().is_empty());
     }
 
     #[tokio::test]

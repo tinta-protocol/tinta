@@ -6,6 +6,7 @@
 //!   `/api/v1/markets/:id/positions`, `/api/v1/markets/:id/history`,
 //!   `/api/v1/positions/:owner`, `/api/v1/kyt/screen/:address`
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -244,48 +245,58 @@ impl RateLimiter {
             inner.allow_since_sweep = 0;
             inner.last_sweep_secs = now_secs;
         }
-        if !inner.buckets.contains_key(&ip) && inner.buckets.len() >= self.max_ips {
-            // Evict the least recently seen IP before inserting.
-            if let Some(oldest_ip) = inner
-                .buckets
-                .iter()
-                .min_by(|a, b| {
-                    a.1.last_seen
-                        .partial_cmp(&b.1.last_seen)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(k, _)| *k)
-            {
-                inner.buckets.remove(&oldest_ip);
+        // A3: never linearly scan/evict active buckets under the global lock.
+        // If the map is still full after the periodic stale sweep, fail closed
+        // for unseen IPs instead of resetting an active IP's token bucket.
+        let at_capacity = inner.buckets.len() >= self.max_ips;
+        match inner.buckets.entry(ip) {
+            Entry::Occupied(mut occupied) => {
+                let bucket = occupied.get_mut();
+                let elapsed = (now_secs - bucket.last_refill).max(0.0);
+                bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
+                bucket.last_refill = now_secs;
+                bucket.last_seen = now_secs;
+                if bucket.tokens >= 1.0 {
+                    bucket.tokens -= 1.0;
+                    RateLimitDecision {
+                        allowed: true,
+                        retry_after_sec: 0,
+                        remaining: bucket.tokens.floor() as u32,
+                    }
+                } else {
+                    let retry = ((1.0 - bucket.tokens) / self.rate_per_sec).ceil();
+                    let retry_after_sec = if retry.is_finite() && retry >= 1.0 {
+                        retry as u64
+                    } else {
+                        1
+                    };
+                    RateLimitDecision {
+                        allowed: false,
+                        retry_after_sec,
+                        remaining: 0,
+                    }
+                }
             }
-        }
-        let bucket = inner.buckets.entry(ip).or_insert(Bucket {
-            tokens: self.burst,
-            last_refill: now_secs,
-            last_seen: now_secs,
-        });
-        let elapsed = (now_secs - bucket.last_refill).max(0.0);
-        bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
-        bucket.last_refill = now_secs;
-        bucket.last_seen = now_secs;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            RateLimitDecision {
-                allowed: true,
-                retry_after_sec: 0,
-                remaining: bucket.tokens.floor() as u32,
-            }
-        } else {
-            let retry = ((1.0 - bucket.tokens) / self.rate_per_sec).ceil();
-            let retry_after_sec = if retry.is_finite() && retry >= 1.0 {
-                retry as u64
-            } else {
-                1
-            };
-            RateLimitDecision {
-                allowed: false,
-                retry_after_sec,
-                remaining: 0,
+            Entry::Vacant(vacant) => {
+                if at_capacity {
+                    return RateLimitDecision {
+                        allowed: false,
+                        retry_after_sec: 1,
+                        remaining: 0,
+                    };
+                }
+                let tokens_after = self.burst - 1.0;
+                let remaining = tokens_after.floor().max(0.0) as u32;
+                vacant.insert(Bucket {
+                    tokens: tokens_after,
+                    last_refill: now_secs,
+                    last_seen: now_secs,
+                });
+                RateLimitDecision {
+                    allowed: true,
+                    retry_after_sec: 0,
+                    remaining,
+                }
             }
         }
     }
@@ -650,6 +661,24 @@ fn insert_allow_header(resp: &mut Response) {
     );
 }
 
+/// Exact byte length of `Uri`'s `Display` output (scheme + "://" + authority
+/// + path + "?" + query) without allocating a `String`. `http::Uri` has no
+/// fragment component; any fragment bytes would be part of path/query.
+fn uri_display_byte_len(uri: &Uri) -> usize {
+    let mut len = 0usize;
+    if let Some(scheme) = uri.scheme_str() {
+        len = len.saturating_add(scheme.len()).saturating_add(3);
+    }
+    if let Some(authority) = uri.authority() {
+        len = len.saturating_add(authority.as_str().len());
+    }
+    len = len.saturating_add(uri.path().len());
+    if let Some(query) = uri.query() {
+        len = len.saturating_add(1).saturating_add(query.len());
+    }
+    len
+}
+
 async fn hardening_middleware(
     State(app): State<Arc<IndexerServerState>>,
     req: Request,
@@ -663,17 +692,16 @@ async fn hardening_middleware(
         OriginHeaderState::Allowed(origin) => Some(origin.as_str()),
         _ => None,
     };
-    // Cheap URI length guard first (before rate accounting/body reads).
-    let uri_len = req.uri().to_string().len();
-    if uri_len > app.max_url_length {
-        app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-        let resp = error_json(StatusCode::URI_TOO_LONG, "uri_too_long");
-        return finalize_response(resp, &app.cors, early_cors_origin);
-    }
+    // A1: compute the exact URI length without allocating. Oversized URIs
+    // still consume per-IP rate-limit tokens (including oversized ops paths)
+    // so a 414 flood cannot bypass the public bucket.
+    let uri_len = uri_display_byte_len(req.uri());
+    let uri_too_long = uri_len > app.max_url_length;
     // API-M-03: ops/probe routes are exempt from the public per-IP bucket;
-    // every other route consumes a token before method/body-cap/CORS rejects
-    // so POST/OPTIONS/405/413 floods cannot bypass rate accounting.
-    let is_ops = is_ops_path(req.uri().path());
+    // every other route consumes a token before 414/method/body-cap/CORS
+    // rejects so POST/OPTIONS/405/413/414 floods cannot bypass rate
+    // accounting.
+    let is_ops = !uri_too_long && is_ops_path(req.uri().path());
     if !is_ops {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -697,6 +725,11 @@ async fn hardening_middleware(
             }
             return finalize_response(resp, &app.cors, early_cors_origin);
         }
+    }
+    if uri_too_long {
+        app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let resp = error_json(StatusCode::URI_TOO_LONG, "uri_too_long");
+        return finalize_response(resp, &app.cors, early_cors_origin);
     }
     let allowed_origin = match origin_state {
         OriginHeaderState::Absent => None,
@@ -1599,8 +1632,10 @@ fn downsample_history_points(
     out
 }
 
-/// High-resolution ring serves windows <= 24h. Longer lookbacks merge the
-/// yearly hourly tier with the recent high-res ring, deduped and monotonic by
+/// High-resolution ring serves recent windows when it covers the full window.
+/// Whenever the requested window starts before the oldest retained high-res
+/// point (or the ring is empty), or for >24h lookbacks, merge the yearly
+/// hourly tier with the recent high-res ring, deduped and monotonic by
 /// timestampSec, then evenly downsample to <= 256 points.
 fn query_market_history_points(
     high_res: &[MarketHistoryPoint],
@@ -1613,7 +1648,11 @@ fn query_market_history_points(
     let in_window = |p: &&MarketHistoryPoint| {
         p.timestamp_sec >= window_start && p.timestamp_sec <= now_sec
     };
-    let mut points: Vec<MarketHistoryPoint> = if window_sec > 86_400 {
+    let high_res_covers_window = high_res
+        .first()
+        .is_some_and(|first| first.timestamp_sec <= window_start);
+    let merge_hourly = window_sec > 86_400 || !high_res_covers_window;
+    let mut points: Vec<MarketHistoryPoint> = if merge_hourly {
         let mut merged: std::collections::BTreeMap<u64, MarketHistoryPoint> =
             std::collections::BTreeMap::new();
         for p in hourly.iter().filter(in_window) {
@@ -2544,6 +2583,86 @@ mod tests {
         // newcomer bucket remains.
         assert!(limiter.allow("203.0.113.10".parse().unwrap(), 1_000.0).allowed);
         assert_eq!(limiter.bucket_count(), 1);
+    }
+
+    #[test]
+    fn uri_display_byte_len_matches_display_without_allocating() {
+        for raw in [
+            "/health",
+            "/api/v1/markets/0/history?timeframe=7d",
+            "https://example.com/api/v1/markets?x=1",
+            "http://user:pass@example.com:8080/path?q=a%20b",
+            "*",
+        ] {
+            let uri: Uri = raw.parse().unwrap();
+            assert_eq!(uri_display_byte_len(&uri), uri.to_string().len(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rate_limiter_capacity_never_evicts_active_bucket_for_unseen_ip_flood() {
+        let limiter = RateLimiter::new(1.0, 2.0, 1).unwrap();
+        let active: IpAddr = "203.0.113.20".parse().unwrap();
+        let unseen: IpAddr = "198.51.100.30".parse().unwrap();
+        assert!(limiter.allow(active, 100.0).allowed);
+        assert!(limiter.allow(active, 100.0).allowed);
+        assert!(!limiter.allow(active, 100.0).allowed);
+        // Unseen-IP flood at capacity must be rejected, not evict/reset the
+        // active bucket to a fresh full burst.
+        for _ in 0..100 {
+            let denied = limiter.allow(unseen, 100.0);
+            assert!(!denied.allowed, "unseen IP must be rejected at capacity");
+        }
+        assert_eq!(limiter.bucket_count(), 1);
+        assert!(
+            !limiter.allow(active, 100.0).allowed,
+            "active bucket tokens must remain exhausted"
+        );
+        // After the periodic stale sweep, stale buckets expire and new IPs fit.
+        assert!(limiter.allow(unseen, 10_000.0).allowed);
+        assert_eq!(limiter.bucket_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_uri_flood_is_rate_limited_after_burst() {
+        let (app, _state) = test_app(vec!["https://app.example.com"], 1.0, 10);
+        let long_uri = format!("/api/v1/markets/{}", "1".repeat(3000));
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(&long_uri)
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::URI_TOO_LONG);
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            "https://app.example.com"
+        );
+        assert!(resp.headers().contains_key("content-security-policy"));
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "uri_too_long");
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(&long_uri)
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get("retry-after").is_some());
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "rate_limited");
     }
 
     fn test_app_with_trust_hops(
@@ -4335,6 +4454,77 @@ mod tests {
         assert!(sampled
             .windows(2)
             .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+    }
+
+    #[test]
+    fn history_24h_window_merges_hourly_when_high_res_does_not_cover_window() {
+        let now = 1_800_000_000u64;
+        let pt = |ts: u64, tvl: f64| MarketHistoryPoint {
+            timestamp_sec: ts,
+            tvl_usd: tvl,
+            supply_apr_pct: 1.0,
+            borrow_apr_pct: 2.0,
+            utilization_pct: 50.0,
+        };
+        // Full high-res ring (2048 points at 20s spacing spans >11h, i.e.
+        // >8.53h) starts well inside a 24h window, so older hourly points
+        // would be silently dropped by the old >24h-only merge condition.
+        let high: Vec<MarketHistoryPoint> = (0..2_048u64)
+            .map(|i| pt(now - (2_047 - i) * 20, 5_000.0 + i as f64))
+            .collect();
+        let high_first = high.first().unwrap().timestamp_sec;
+        assert!(now - high_first > 8 * 3_600 + 32 * 60);
+        let hourly = vec![
+            pt(now - 23 * 3_600, 10.0),
+            pt(now - 20 * 3_600, 11.0),
+            pt(high_first, 999.0), // duplicate ts; high-res must win
+            pt(now - 25 * 3_600, 12.0),
+        ];
+        let merged = query_market_history_points(&high, &hourly, "24h", now);
+        assert_eq!(merged.len(), MARKET_HISTORY_MAX_RESPONSE_POINTS);
+        assert_eq!(merged[0].timestamp_sec, now - 23 * 3_600);
+        assert_eq!(merged[0].tvl_usd, 10.0);
+        assert!(merged[0].timestamp_sec < high_first);
+        assert_eq!(
+            merged.last().unwrap().timestamp_sec,
+            high.last().unwrap().timestamp_sec
+        );
+        assert!(merged
+            .windows(2)
+            .all(|w| w[0].timestamp_sec < w[1].timestamp_sec));
+        assert!(merged
+            .iter()
+            .all(|p| p.timestamp_sec >= now - 86_400 && p.timestamp_sec <= now));
+        assert!(!merged.iter().any(|p| p.timestamp_sec == now - 25 * 3_600));
+
+        // Smaller high-res series spanning >8.53h preserves both old hourly
+        // points and exact high-res override precedence.
+        let high_small = vec![
+            pt(now - 9 * 3_600, 20.0),
+            pt(now - 20 * 3_600, 21.0), // duplicates hourly ts; high-res wins
+            pt(now - 100, 22.0),
+        ];
+        let hourly_small = vec![
+            pt(now - 23 * 3_600, 10.0),
+            pt(now - 20 * 3_600, 11.0),
+            pt(now - 25 * 3_600, 12.0),
+        ];
+        let exact = query_market_history_points(&high_small, &hourly_small, "24h", now);
+        let timestamps: Vec<u64> = exact.iter().map(|p| p.timestamp_sec).collect();
+        assert_eq!(
+            timestamps,
+            vec![now - 23 * 3_600, now - 20 * 3_600, now - 9 * 3_600, now - 100]
+        );
+        assert_eq!(exact[1].tvl_usd, 21.0);
+        // 1d alias uses the same 24h window behavior.
+        let exact_1d = query_market_history_points(&high_small, &hourly_small, "1d", now);
+        assert_eq!(
+            exact_1d
+                .iter()
+                .map(|p| p.timestamp_sec)
+                .collect::<Vec<_>>(),
+            timestamps
+        );
     }
 
     fn app_with_proxy_trust(

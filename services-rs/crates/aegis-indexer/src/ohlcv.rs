@@ -43,6 +43,7 @@ use aegis_core::ton::lite::{
 };
 use aegis_core::ton::stack::GetMethodResult;
 use aegis_core::ton::tl::{BlockIdExt, MasterchainInfo};
+use aegis_ohlcv::aggregator::OhlcvCheckpointSnapshot;
 use aegis_ohlcv::{
     base_token_master, canonical_pools, AdnlBackfillOutcome, AdnlPoolFetcher, BackfillOutcome,
     Candle, IngestOutcome, IncrementalOutcome, OhlcvAggregator, OhlcvPoolConfig, Timeframe,
@@ -289,6 +290,31 @@ impl OhlcvResponse {
 
 fn checkpoint_path_for(data_dir: &Path, market_id: u8) -> PathBuf {
     data_dir.join(format!("market-{market_id}.json"))
+}
+
+/// Convert an inclusive ADNL `(before_lt, hash)` cursor (or legacy skip bound)
+/// into an exclusive HTTP `before_lt`. Fails closed on overflow instead of
+/// silently returning `None`, which would restart backfill from the newest tip.
+fn effective_http_before_lt(
+    before_lt: Option<u64>,
+    has_backfill_hash: bool,
+    legacy_skip_lt: Option<u64>,
+) -> CoreResult<Option<u64>> {
+    if let Some(bound) = legacy_skip_lt {
+        return Ok(Some(bound));
+    }
+    if !has_backfill_hash {
+        return Ok(before_lt);
+    }
+    match before_lt {
+        None => Ok(None),
+        Some(lt) => match lt.checked_add(1) {
+            Some(next) if next <= i64::MAX as u64 => Ok(Some(next)),
+            _ => Err(CoreError::invalid(format!(
+                "inclusive ADNL backfill cursor {lt} cannot be converted to exclusive HTTP before_lt"
+            ))),
+        },
+    }
 }
 
 fn compute_etag(response: &OhlcvResponse) -> String {
@@ -1370,6 +1396,10 @@ pub struct OhlcvRuntime {
     /// Optional caller-owned mainnet liteserver pool reused instead of dialing
     /// a second duplicate pool.
     shared_mainnet_pool: Option<Arc<LiteClientPool>>,
+    /// Test-only delay injected into the blocking checkpoint writer so tests
+    /// can verify the markets lock is released before disk I/O starts.
+    #[cfg(test)]
+    checkpoint_test_delay_ms: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for OhlcvRuntime {
@@ -1429,6 +1459,8 @@ impl OhlcvRuntime {
             markets: Arc::new(RwLock::new(markets)),
             dirty: Arc::new(AtomicU64::new(0)),
             shared_mainnet_pool: None,
+            #[cfg(test)]
+            checkpoint_test_delay_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1540,22 +1572,61 @@ impl OhlcvRuntime {
 
     /// Persists every market whose in-memory state changed since the last
     /// successful checkpoint. Failures are logged and keep the market dirty so
-    /// the next interval or shutdown retries.
-    pub fn save_dirty_checkpoints(&self) -> CoreResult<()> {
+    /// the next interval or shutdown retries. Serialization snapshots are
+    /// cloned under the markets read lock, then all disk I/O (write + fsync +
+    /// rename) runs on Tokio's blocking pool after the lock is released.
+    pub async fn save_dirty_checkpoints(&self) -> CoreResult<()> {
         let mask = self.dirty.swap(0, Ordering::SeqCst);
         if mask == 0 {
             return Ok(());
         }
-        let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
-        let mut first_err: Option<CoreError> = None;
-        for aggregator in markets.iter() {
-            let market_id = u16::from(aggregator.market().market_id);
-            let bit = 1u64 << market_id;
-            if mask & bit == 0 {
-                continue;
+        let mut jobs: Vec<(u16, u64, PathBuf, OhlcvCheckpointSnapshot)> = Vec::new();
+        {
+            let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
+            for aggregator in markets.iter() {
+                let market_id = u16::from(aggregator.market().market_id);
+                let bit = 1u64.checked_shl(u32::from(market_id)).unwrap_or(0);
+                if bit == 0 || mask & bit == 0 {
+                    continue;
+                }
+                let path =
+                    checkpoint_path_for(&self.config.data_dir, aggregator.market().market_id);
+                jobs.push((market_id, bit, path, aggregator.checkpoint_snapshot()));
             }
-            let path = checkpoint_path_for(&self.config.data_dir, aggregator.market().market_id);
-            if let Err(err) = aggregator.save_checkpoint(&path) {
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let attempted_mask = jobs
+            .iter()
+            .fold(0u64, |acc, (_, bit, _, _)| acc | *bit);
+        #[cfg(test)]
+        let test_delay_ms = self.checkpoint_test_delay_ms.load(Ordering::SeqCst);
+        let results = match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if test_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(test_delay_ms));
+            }
+            jobs.into_iter()
+                .map(|(market_id, bit, path, snapshot)| {
+                    let result = snapshot.write_to_path(&path);
+                    (market_id, bit, path, result)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            Ok(results) => results,
+            Err(err) => {
+                self.dirty.fetch_or(attempted_mask, Ordering::SeqCst);
+                return Err(CoreError::Io(format!(
+                    "ohlcv checkpoint save task failed: {err}"
+                )));
+            }
+        };
+        let mut first_err: Option<CoreError> = None;
+        for (market_id, bit, path, result) in results {
+            if let Err(err) = result {
                 self.dirty.fetch_or(bit, Ordering::SeqCst);
                 log_warn(
                     "aegis-indexer",
@@ -1868,16 +1939,23 @@ impl OhlcvRuntime {
                 self.market_adnl_backfill_cursor(market_id);
             // Convert the inclusive ADNL cursor (or legacy migration bound) to
             // the exclusive HTTP `before_lt` so transaction `lt` is never
-            // skipped when switching transports.
-            let effective_before_lt = if let Some(bound) = legacy_skip_lt {
-                Some(bound)
-            } else if before_hash.is_some() {
-                before_lt.and_then(|lt| {
-                    lt.checked_add(1)
-                        .filter(|&value| value <= i64::MAX as u64)
-                })
-            } else {
-                before_lt
+            // skipped when switching transports. Overflow is an explicit error
+            // that leaves the persisted cursor untouched (never restarts at tip).
+            let effective_before_lt = match effective_http_before_lt(
+                before_lt,
+                before_hash.is_some(),
+                legacy_skip_lt,
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "ohlcv backfill cursor conversion rejected for market {market_id}: {err}; leaving backfill cursor unchanged"
+                        ),
+                    );
+                    continue;
+                }
             };
             let mut pages_attempted = 0usize;
             match client
@@ -2191,7 +2269,7 @@ impl OhlcvRuntime {
     /// flushes dirty checkpoints before returning on graceful shutdown.
     pub async fn run_sync_loop(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
-            if let Err(err) = self.save_dirty_checkpoints() {
+            if let Err(err) = self.save_dirty_checkpoints().await {
                 log_warn(
                     "aegis-indexer",
                     &format!("ohlcv shutdown checkpoint flush failed: {err}"),
@@ -2319,7 +2397,7 @@ impl OhlcvRuntime {
                     }
                 }
                 _ = checkpoint_interval.tick() => {
-                    if let Err(err) = self.save_dirty_checkpoints() {
+                    if let Err(err) = self.save_dirty_checkpoints().await {
                         log_warn(
                             "aegis-indexer",
                             &format!("ohlcv periodic checkpoint flush failed: {err}"),
@@ -2345,7 +2423,7 @@ impl OhlcvRuntime {
                 fetcher.client().close_all();
             }
         }
-        if let Err(err) = self.save_dirty_checkpoints() {
+        if let Err(err) = self.save_dirty_checkpoints().await {
             log_warn(
                 "aegis-indexer",
                 &format!("ohlcv shutdown checkpoint flush failed: {err}"),
@@ -2753,7 +2831,7 @@ mod tests {
         assert_eq!(client.transport().requests().len(), 10);
         assert_eq!(budget.pages_used, 5);
 
-        runtime.save_dirty_checkpoints().unwrap();
+        runtime.save_dirty_checkpoints().await.unwrap();
         assert_eq!(runtime.dirty_mask(), 0);
         for market_id in 0..5u8 {
             assert!(
@@ -2772,6 +2850,41 @@ mod tests {
                 assert_eq!(agg.last_seen_lt(), Some(500 + id));
                 assert!(agg.backfill_complete());
             });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn save_dirty_checkpoints_releases_markets_lock_before_blocking_io() {
+        let dir = tempdir().unwrap();
+        let runtime = Arc::new(OhlcvRuntime::new(test_config(dir.path())));
+        runtime.mark_dirty(0);
+        runtime
+            .checkpoint_test_delay_ms
+            .store(150, Ordering::SeqCst);
+        let saver = Arc::clone(&runtime);
+        let save_task = tokio::spawn(async move { saver.save_dirty_checkpoints().await });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.dirty_mask() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(runtime.dirty_mask(), 0, "save task should have started");
+        let mut acquired_while_save_in_flight = false;
+        while Instant::now() < deadline {
+            if let Ok(guard) = runtime.markets.try_write() {
+                drop(guard);
+                if !save_task.is_finished() {
+                    acquired_while_save_in_flight = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            acquired_while_save_in_flight,
+            "markets lock must be released before blocking checkpoint disk I/O"
+        );
+        save_task.await.unwrap().unwrap();
+        assert_eq!(runtime.dirty_mask(), 0);
+        assert!(runtime.checkpoint_path(0).exists());
     }
 
     #[tokio::test]
@@ -2800,7 +2913,7 @@ mod tests {
             assert_eq!(aggregator.backfill_before_lt(), None);
             assert!(!aggregator.backfill_complete());
         }
-        runtime.save_dirty_checkpoints().unwrap();
+        runtime.save_dirty_checkpoints().await.unwrap();
         for market_id in 0..5u8 {
             assert!(!runtime.checkpoint_path(u16::from(market_id)).exists());
         }
@@ -2993,7 +3106,7 @@ mod tests {
             now - 30 * 86_400
         )));
 
-        runtime.save_dirty_checkpoints().unwrap();
+        runtime.save_dirty_checkpoints().await.unwrap();
         assert_eq!(runtime.dirty_mask(), 0);
         let reload_cfg = test_config(dir.path());
         let reloaded = OhlcvRuntime::new(reload_cfg);
@@ -3823,7 +3936,7 @@ mod tests {
             for idx in 0..5u16 {
                 runtime.mark_dirty(idx);
             }
-            runtime.save_dirty_checkpoints().unwrap();
+            runtime.save_dirty_checkpoints().await.unwrap();
         }
 
         // Reload from the 177-day checkpoint: Market 0 is no longer "sparse"
@@ -3868,7 +3981,7 @@ mod tests {
             .collect();
         // Raw stored OHLC lives in the checkpoint (query applies carry-forward
         // to `open`/extremes), so inspect the persisted daily buckets directly.
-        reloaded.save_dirty_checkpoints().unwrap();
+        reloaded.save_dirty_checkpoints().await.unwrap();
         let checkpoint_path = reloaded.checkpoint_path(0);
         let checkpoint: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
@@ -4537,7 +4650,7 @@ mod tests {
             assert!(!market0.backfill_complete());
         }
 
-        runtime.save_dirty_checkpoints().unwrap();
+        runtime.save_dirty_checkpoints().await.unwrap();
         assert!(runtime.checkpoint_path(0).exists());
         let reloaded = OhlcvRuntime::new(test_config(dir.path()));
         {
@@ -4588,7 +4701,7 @@ mod tests {
             assert_eq!(market0.backfill_before_lt(), None);
             assert_eq!(market0.backfill_before_hash(), None);
         }
-        runtime.save_dirty_checkpoints().unwrap();
+        runtime.save_dirty_checkpoints().await.unwrap();
         assert!(runtime.checkpoint_path(0).exists());
         let reloaded = OhlcvRuntime::new(test_config(dir.path()));
         let markets = reloaded.markets.read().unwrap();
@@ -5238,6 +5351,83 @@ mod tests {
             assert_eq!(market0.backfill_before_hash(), Some(hash250.as_str()));
             assert_eq!(market0.backfill_legacy_skip_lt(), None);
         }
+    }
+
+    #[test]
+    fn effective_http_before_lt_rejects_inclusive_max_overflow() {
+        let max_lt = i64::MAX as u64;
+        let err = effective_http_before_lt(Some(max_lt), true, None).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be converted"),
+            "{err}"
+        );
+        assert_eq!(
+            effective_http_before_lt(Some(299), true, None).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            effective_http_before_lt(Some(299), false, None).unwrap(),
+            Some(299)
+        );
+        assert_eq!(
+            effective_http_before_lt(Some(max_lt), true, Some(123)).unwrap(),
+            Some(123)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_switch_rejects_inclusive_cursor_overflow_without_mutating_state() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.sync_source = OhlcvSyncSource::Http;
+        let runtime = OhlcvRuntime::new(cfg);
+        let hash = "ab".repeat(32);
+        let max_lt = i64::MAX as u64;
+        {
+            let mut markets = runtime.markets.write().unwrap();
+            for agg in markets.iter_mut() {
+                agg.advance_last_seen_lt(1_000);
+                if agg.market().market_id == 0 {
+                    agg.set_backfill_cursor(Some(max_lt), Some(hash.clone()), None)
+                        .unwrap();
+                } else {
+                    agg.set_backfill_complete(true);
+                }
+            }
+        }
+        let transport = MockTransport::new(vec![ok_json(serde_json::json!({
+            "transactions": []
+        }))]);
+        let mut client = test_client_with_page_limit(transport, 1);
+        let mut budget = BackfillBudget::with_limit(5);
+        runtime
+            .sync_cycle_with_client_for_markets(
+                &mut client,
+                &mut budget,
+                FIXTURE_BUY_GRAM_UTIME + 3_600,
+                Some(&[0]),
+            )
+            .await;
+        let requests = client.transport().requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "overflowed backfill cursor must not issue an HTTP backfill request"
+        );
+        assert!(!requests[0].url.contains("before_lt="));
+        assert_eq!(budget.pages_used, 0);
+        {
+            let markets = runtime.markets.read().unwrap();
+            let market0 = markets
+                .iter()
+                .find(|agg| agg.market().market_id == 0)
+                .unwrap();
+            assert_eq!(market0.backfill_before_lt(), Some(max_lt));
+            assert_eq!(market0.backfill_before_hash(), Some(hash.as_str()));
+            assert_eq!(market0.backfill_legacy_skip_lt(), None);
+            assert!(!market0.backfill_complete());
+        }
+        assert_eq!(runtime.dirty_mask(), 0);
     }
 
     #[tokio::test]

@@ -358,19 +358,17 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                 // generation or evicted at the entry cap so they can still
                 // reject writes from older in-flight flights.
             }
-            // A fresh bypass must never coalesce onto a pre-existing (older)
-            // in-flight fetch. Give each bypass its own flight key while
-            // normal callers keep coalescing on the shared base key.
-            let lookup_flight_key = if bypassing {
-                format!(
-                    "fresh\u{0}{}\u{0}{}",
-                    key,
-                    locked.next_flight_generation.wrapping_add(1)
-                )
+            // A9: all concurrent fresh bypasses for the same key coalesce on
+            // a stable fresh namespace distinct from the normal base-key
+            // flight (so a fresh bypass still never joins an older normal
+            // fetch), while monotonic `flight_generation` keeps stale-write
+            // rejection intact.
+            let flight_key = if bypassing {
+                format!("fresh\u{0}{key}")
             } else {
                 key.clone()
             };
-            if let Some(existing_rx) = locked.inflight.get(&lookup_flight_key).cloned() {
+            if let Some(existing_rx) = locked.inflight.get(&flight_key).cloned() {
                 drop(locked);
                 self.metrics.coalesced_waits.fetch_add(1, Ordering::Relaxed);
                 existing_rx
@@ -394,11 +392,6 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                 };
                 let flight_generation = locked.next_flight_generation.wrapping_add(1);
                 locked.next_flight_generation = flight_generation;
-                let flight_key = if bypassing {
-                    format!("fresh\u{0}{}\u{0}{}", key, flight_generation)
-                } else {
-                    key.clone()
-                };
                 let (tx, rx) = watch::channel(None);
                 locked.inflight.insert(flight_key.clone(), rx.clone());
                 drop(locked);
@@ -2260,6 +2253,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pq_state_fresh_burst_coalesces_ten_requests_into_one_upstream_call() {
+        let transport = Arc::new(MockTransport::new().with_delay(Duration::from_millis(120)));
+        *transport.pq_result.lock().unwrap() = Ok(GetMethodResult {
+            exit_code: 0,
+            stack: sample_pq_stack(12, -239),
+            gas_used: None,
+        });
+        let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
+        let gw = Arc::new(
+            TonReadGateway::with_test_limits(
+                transport.clone(),
+                TonNetwork::Mainnet,
+                state,
+                32,
+                64,
+            )
+            .with_pq_state_min_fresh_age(Duration::from_millis(5)),
+        );
+        let target = TonAddress::new(0, [0xee; 32]).to_raw_string();
+        let initial = gw.get_pq_state(&target, false).await.unwrap();
+        assert_eq!(initial["initialized"], true);
+        assert_eq!(transport.pq_calls.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let gw = Arc::clone(&gw);
+            let addr = target.clone();
+            handles.push(tokio::spawn(async move { gw.get_pq_state(&addr, true).await }));
+        }
+        for handle in handles {
+            let value = handle.await.unwrap().unwrap();
+            assert_eq!(value["initialized"], true);
+        }
+        assert_eq!(
+            transport.pq_calls.load(Ordering::SeqCst),
+            2,
+            "10 concurrent fresh=1 requests for one key must coalesce into 1 refresh"
+        );
+        let snap = gw.metrics_snapshot();
+        assert_eq!(snap.pq_state.cache_misses, 2);
+        assert!(snap.pq_state.coalesced_waits >= 9);
+        assert_eq!(gw.available_upstream_permits(), 32);
+    }
+
+    #[tokio::test]
     async fn pq_state_zero_uninitialized_and_network_id_validation() {
         let transport = Arc::new(MockTransport::new());
         let state = Arc::new(RwLock::new(create_default_indexer_state(1_700_000_000)));
@@ -2905,25 +2944,14 @@ mod tests {
             Some(Arc::new(Semaphore::new(8))),
             Arc::new(CacheMetrics::default()),
         ));
-        let first = cache
-            .get_or_fetch(
-                "k".to_string(),
-                None,
-                Duration::from_secs(5),
-                move || async move { Ok(1u64) },
-            )
-            .await
-            .unwrap();
-        assert_eq!(first, 1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let c1 = Arc::clone(&cache);
+        // Older in-flight normal fetch on the base key.
         let older = tokio::spawn(async move {
             c1.get_or_fetch(
                 "k".to_string(),
-                Some(Duration::from_millis(5)),
+                None,
                 Duration::from_secs(5),
                 move || async move {
                     let _ = started_tx.send(());
@@ -2934,6 +2962,20 @@ mod tests {
             .await
         });
         started_rx.await.unwrap();
+        // Seed a valid-but-aged cache entry so the next caller is a fresh
+        // bypass while the older base-key flight is still in flight.
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            inner.entries.insert(
+                "k".to_string(),
+                CacheEntry {
+                    value: 1u64,
+                    inserted_at: Instant::now() - Duration::from_millis(20),
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    flight_generation: 0,
+                },
+            );
+        }
         let fresh = tokio::time::timeout(
             Duration::from_millis(250),
             cache.get_or_fetch(
@@ -2950,6 +2992,17 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(older.await.unwrap().unwrap(), 11);
         assert_eq!(cache.inflight_count(), 0);
+        // Fresh generation-2 value must survive the stale generation-1 write.
+        let cached = cache
+            .get_or_fetch(
+                "k".to_string(),
+                None,
+                Duration::from_secs(5),
+                move || async move { Ok(999u64) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached, 22);
     }
 
     #[tokio::test]
@@ -3149,7 +3202,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(initial, 1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            let entry = inner.entries.get_mut("k").unwrap();
+            entry.inserted_at = Instant::now() - Duration::from_millis(20);
+        }
 
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -3169,10 +3226,17 @@ mod tests {
         });
         started_rx.await.unwrap();
 
+        // Expire the cached entry so a newer normal flight can start on the
+        // base key (concurrent fresh bypasses now coalesce on fresh\0key).
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            inner.entries.get_mut("k").unwrap().expires_at =
+                Instant::now() - Duration::from_millis(1);
+        }
         let newer = cache
             .get_or_fetch(
                 "k".to_string(),
-                Some(Duration::from_millis(5)),
+                None,
                 Duration::from_secs(5),
                 move || async move { Ok(22u64) },
             )

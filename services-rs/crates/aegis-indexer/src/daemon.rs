@@ -2807,8 +2807,13 @@ impl IndexerDaemon {
             }
         }
         if dirty {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            self.store.save(&*state)?;
+            // A6: snapshot under lock, then move the blocking fsync/rename
+            // checkpoint write off the Tokio worker thread.
+            let snapshot = {
+                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                state.clone()
+            };
+            save_indexer_checkpoint_off_thread(self.store.clone(), snapshot).await?;
         }
         self.ticks_completed.fetch_add(1, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
@@ -2816,10 +2821,30 @@ impl IndexerDaemon {
     }
 
     pub async fn save_checkpoint(&self) -> CoreResult<()> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        validate_indexer_state(&state)?;
-        self.store.save(&*state)
+        let snapshot = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            validate_indexer_state(&state)?;
+            state.clone()
+        };
+        save_indexer_checkpoint_off_thread(self.store.clone(), snapshot).await
     }
+}
+
+async fn run_blocking_checkpoint_task<T, F>(task: F) -> CoreResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> CoreResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task).await.map_err(|err| {
+        CoreError::Io(format!("checkpoint save task failed: {err}"))
+    })?
+}
+
+async fn save_indexer_checkpoint_off_thread(
+    store: CheckpointStore<IndexerState>,
+    snapshot: IndexerState,
+) -> CoreResult<()> {
+    run_blocking_checkpoint_task(move || store.save(&snapshot)).await
 }
 
 pub struct IndexerDaemonDeps {
@@ -3168,6 +3193,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_checkpoint_helper_runs_off_tokio_worker() {
+        let heartbeat = Arc::new(AtomicBool::new(false));
+        let heartbeat_task = {
+            let flag = Arc::clone(&heartbeat);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let observed = run_blocking_checkpoint_task(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok(heartbeat.load(Ordering::SeqCst))
+        })
+        .await
+        .unwrap();
+        assert!(
+            observed,
+            "async worker must stay responsive while blocking checkpoint task runs"
+        );
+        heartbeat_task.abort();
+        let _ = heartbeat_task.await;
     }
 
     #[tokio::test]
