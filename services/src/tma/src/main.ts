@@ -10138,14 +10138,8 @@ function render(): void {
   shell.append(buildNav());
   const main = el('main', 'page-main');
   main.id = 'top';
-  if (state.dataError) {
-    if (state.route === 'home') {
-      const banner = el('div', 'banner error', t('api_status_unavailable'));
-      banner.title = state.dataError;
-      main.append(banner);
-    } else {
-      main.append(el('div', 'banner error', `Indexer error: ${state.dataError}`));
-    }
+  if (state.dataError && state.route !== 'home') {
+    main.append(el('div', 'banner error', `Indexer error: ${state.dataError}`));
   }
   if (state.loading) {
     main.append(el('div', 'meta-line loading-line', t('loading_indexer')));

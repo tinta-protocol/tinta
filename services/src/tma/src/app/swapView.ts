@@ -2147,7 +2147,10 @@ function buildSwapTestnetNotice(ctx: SwapViewContext): HTMLElement {
 
 function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
   const state = ctx.state;
-  const ticket = el('section', 'glass-card order-ticket-card swap-ticket-card');
+  const ticket = el(
+    'section',
+    `glass-card order-ticket-card swap-ticket-card${ctx.mode() === 'testnet' ? ' swap-testnet-locked' : ''}`
+  );
 
   const head = el('div', 'card-head swap-ticket-head');
   const titleWrap = el('div');
