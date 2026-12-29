@@ -10,6 +10,21 @@ use crate::error::{CoreError, CoreResult};
 
 pub type Hash32 = [u8; 32];
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, prefix: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let pre = prefix.as_bytes();
+    hay.len() >= pre.len() && hay[..pre.len()].eq_ignore_ascii_case(pre)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TonAddress {
     pub workchain: i8,
@@ -45,16 +60,21 @@ impl TonAddress {
                 "TON address exceeds 128 chars".to_string(),
             ));
         }
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        let trimmed_bytes = trimmed.as_bytes();
+        let ascii_ws_or_ctl = trimmed_bytes
+            .iter()
+            .any(|&byte| byte.is_ascii_control() || byte == b' ');
+        if ascii_ws_or_ctl
+            || (!trimmed.is_ascii()
+                && trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
+        {
             return Err(CoreError::Address(
                 "TON address contains whitespace/control characters".to_string(),
             ));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("anycast:")
-            || lower.starts_with("addr_")
-            || lower.starts_with("ton://")
-            || lower.starts_with("mc:")
+        if ["anycast:", "addr_", "ton://", "mc:"]
+            .iter()
+            .any(|prefix| starts_with_ascii_case_insensitive(trimmed, prefix))
         {
             return Err(CoreError::Address(
                 "unsupported or anycast TON address encoding".to_string(),
@@ -63,16 +83,16 @@ impl TonAddress {
 
         // Raw form: wc:hex64
         if let Some((wc_part, hash_part)) = trimmed.split_once(':') {
-            if hash_part.len() != 64 || !hash_part.chars().all(|c| c.is_ascii_hexdigit()) {
+            if hash_part.len() != 64 || !hash_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(CoreError::Address(
                     "raw TON address must be <wc>:<64 hex chars>".to_string(),
                 ));
             }
             if wc_part.is_empty()
                 || !wc_part
-                    .chars()
+                    .bytes()
                     .enumerate()
-                    .all(|(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+                    .all(|(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
             {
                 return Err(CoreError::Address("invalid raw workchain".to_string()));
             }
@@ -84,10 +104,14 @@ impl TonAddress {
                     "workchain out of int8 range".to_string(),
                 ));
             }
-            let bytes = hex::decode(hash_part)
-                .map_err(|_| CoreError::Address("invalid raw address hash".to_string()))?;
             let mut hash = [0u8; 32];
-            hash.copy_from_slice(&bytes);
+            for (slot, pair) in hash.iter_mut().zip(hash_part.as_bytes().chunks_exact(2)) {
+                let hi = hex_nibble(pair[0])
+                    .ok_or_else(|| CoreError::Address("invalid raw address hash".to_string()))?;
+                let lo = hex_nibble(pair[1])
+                    .ok_or_else(|| CoreError::Address("invalid raw address hash".to_string()))?;
+                *slot = (hi << 4) | lo;
+            }
             return Ok(Self {
                 workchain: wc as i8,
                 hash,
@@ -100,21 +124,22 @@ impl TonAddress {
                 "TON address must be raw wc:hex64 or 48-char friendly form".to_string(),
             ));
         }
-        let normalized: String = trimmed
-            .chars()
-            .map(|c| match c {
-                '-' => '+',
-                '_' => '/',
+        let mut normalized = [0u8; 48];
+        for (dst, &src) in normalized.iter_mut().zip(trimmed_bytes) {
+            *dst = match src {
+                b'-' => b'+',
+                b'_' => b'/',
                 other => other,
-            })
-            .collect();
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(normalized.as_bytes())
+            };
+        }
+        let mut raw = [0u8; 36];
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode_slice(&normalized[..], &mut raw)
             .map_err(|_| CoreError::Address("malformed base64 TON address".to_string()))?;
-        if raw.len() != 36 {
+        if decoded_len != 36 {
             return Err(CoreError::Address(format!(
                 "friendly TON address must decode to 36 bytes, got {}",
-                raw.len()
+                decoded_len
             )));
         }
         let expected_crc = crc16_ccitt(&raw[..34]);

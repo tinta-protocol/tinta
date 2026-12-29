@@ -593,9 +593,48 @@ impl<'a> CellBitReader<'a> {
                 self.remaining_bits()
             )));
         }
+        if bits == 0 {
+            return Ok(0);
+        }
         let mut out = 0u64;
-        for _ in 0..bits {
-            out = (out << 1) | u64::from(self.read_bit()?);
+        let mut remaining = bits;
+        let bit_off = self.pos & 7;
+        if bit_off != 0 {
+            let take = remaining.min(8 - bit_off);
+            let byte = self
+                .data
+                .get(self.pos >> 3)
+                .copied()
+                .ok_or_else(|| {
+                    CoreError::Protocol("TVM stack cell bit bounds error".to_string())
+                })?;
+            let shift = 8 - bit_off - take;
+            out = u64::from((byte >> shift) & ((1u8 << take) - 1));
+            remaining -= take;
+            self.pos += take;
+        }
+        while remaining >= 8 {
+            let byte = self
+                .data
+                .get(self.pos >> 3)
+                .copied()
+                .ok_or_else(|| {
+                    CoreError::Protocol("TVM stack cell bit bounds error".to_string())
+                })?;
+            out = (out << 8) | u64::from(byte);
+            remaining -= 8;
+            self.pos += 8;
+        }
+        if remaining > 0 {
+            let byte = self
+                .data
+                .get(self.pos >> 3)
+                .copied()
+                .ok_or_else(|| {
+                    CoreError::Protocol("TVM stack cell bit bounds error".to_string())
+                })?;
+            out = (out << remaining) | u64::from(byte >> (8 - remaining));
+            self.pos += remaining;
         }
         Ok(out)
     }
@@ -615,8 +654,18 @@ impl<'a> CellBitReader<'a> {
             ));
         }
         let mut out = [0u8; 32];
-        for slot in out.iter_mut() {
-            *slot = self.read_u8()?;
+        if self.pos & 7 == 0 {
+            let start = self.pos >> 3;
+            let src = self.data.get(start..start + 32).ok_or_else(|| {
+                CoreError::Protocol("TVM stack cell bit bounds error".to_string())
+            })?;
+            out.copy_from_slice(src);
+            self.pos += 256;
+        } else {
+            for chunk in out.chunks_mut(8) {
+                let word = self.read_u64_bits(64)?;
+                chunk.copy_from_slice(&word.to_be_bytes());
+            }
         }
         Ok(out)
     }

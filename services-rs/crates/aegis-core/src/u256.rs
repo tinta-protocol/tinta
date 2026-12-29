@@ -285,6 +285,19 @@ impl U256 {
         ])
     }
 
+    /// Exact `(self / d, self % d)` for a non-zero 64-bit divisor.
+    fn div_rem_u64(self, d: u64) -> (Self, u64) {
+        let d128 = u128::from(d);
+        let mut q = [0u64; 4];
+        let mut rem = 0u128;
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | u128::from(self.0[i]);
+            q[i] = (cur / d128) as u64;
+            rem = cur % d128;
+        }
+        (Self(q), rem as u64)
+    }
+
     pub fn to_hex_string(self) -> String {
         hex::encode(self.to_be_bytes())
     }
@@ -293,17 +306,25 @@ impl U256 {
         if self.is_zero() {
             return "0".to_string();
         }
+        const BASE: u64 = 10_000_000_000_000_000_000;
         let mut n = self;
-        let mut digits = Vec::new();
-        let ten = Self::from_u64(10);
-        while !n.is_zero() {
-            let Ok((q, r)) = n.div_rem(ten) else {
-                break;
-            };
-            digits.push((b'0' + r.low_u64() as u8) as char);
+        let mut chunks = [0u64; 5];
+        let mut count = 0usize;
+        while !n.is_zero() && count < chunks.len() {
+            let (q, r) = n.div_rem_u64(BASE);
+            chunks[count] = r;
+            count += 1;
             n = q;
         }
-        digits.iter().rev().collect()
+        if count == 0 {
+            return "0".to_string();
+        }
+        let mut out = String::with_capacity(78);
+        push_decimal_u64(&mut out, chunks[count - 1], 0);
+        for i in (0..count - 1).rev() {
+            push_decimal_u64(&mut out, chunks[i], 19);
+        }
+        out
     }
 
     pub fn from_dec_str(s: &str) -> CoreResult<Self> {
@@ -335,13 +356,43 @@ impl U256 {
                 "decimal integer exceeds 78 significant digits (U256 max)",
             ));
         }
-        let mut out = Self::ZERO;
-        let ten = Self::from_u64(10);
-        for &byte in significant {
-            let d = u64::from(byte - b'0');
-            out = out.checked_mul(ten)?.checked_add(Self::from_u64(d))?;
+        // Base-10^19 chunk assembly. Digit validation / leading-zero strip /
+        // 78-digit bound were already enforced in the single pass above.
+        const BASE: u64 = 10_000_000_000_000_000_000;
+        let first_len = {
+            let rem = significant.len() % 19;
+            if rem == 0 {
+                19
+            } else {
+                rem
+            }
+        };
+        let mut limbs = [0u64; 4];
+        let mut first_chunk = 0u64;
+        for &byte in &significant[..first_len] {
+            first_chunk = first_chunk * 10 + u64::from(byte - b'0');
         }
-        Ok(out)
+        limbs[0] = first_chunk;
+        let mut idx = first_len;
+        while idx < significant.len() {
+            let mut chunk = 0u64;
+            for &byte in &significant[idx..idx + 19] {
+                chunk = chunk * 10 + u64::from(byte - b'0');
+            }
+            let mut carry = u128::from(chunk);
+            for limb in limbs.iter_mut() {
+                let t = u128::from(*limb) * u128::from(BASE) + carry;
+                *limb = t as u64;
+                carry = t >> 64;
+            }
+            if carry != 0 {
+                // <=78-digit value above U256::MAX: run the legacy checked
+                // digit loop to reproduce the exact overflow error message.
+                return from_dec_digits_checked_legacy(significant);
+            }
+            idx += 19;
+        }
+        Ok(Self(limbs))
     }
 
     pub fn from_hex_str(s: &str) -> CoreResult<Self> {
@@ -353,18 +404,61 @@ impl U256 {
         if hexpart.is_empty() || hexpart.len() > 64 {
             return Err(CoreError::invalid("malformed hex integer"));
         }
-        let mut out = Self::ZERO;
-        let sixteen = Self::from_u64(16);
-        for ch in hexpart.chars() {
-            let d = ch
-                .to_digit(16)
-                .ok_or_else(|| CoreError::invalid("malformed hex integer"))?;
-            out = out
-                .checked_mul(sixteen)?
-                .checked_add(Self::from_u64(d as u64))?;
+        let bytes = hexpart.as_bytes();
+        let mut limbs = [0u64; 4];
+        let mut idx = bytes.len();
+        let mut limb = 0usize;
+        while idx > 0 {
+            let start = idx.saturating_sub(16);
+            let mut value = 0u64;
+            for &byte in &bytes[start..idx] {
+                let nibble = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    b'A'..=b'F' => byte - b'A' + 10,
+                    _ => return Err(CoreError::invalid("malformed hex integer")),
+                };
+                value = (value << 4) | u64::from(nibble);
+            }
+            if limb < limbs.len() {
+                limbs[limb] = value;
+            }
+            limb += 1;
+            idx = start;
         }
-        Ok(out)
+        Ok(Self(limbs))
     }
+}
+
+fn push_decimal_u64(out: &mut String, mut value: u64, width: usize) {
+    let mut buf = [b'0'; 20];
+    let mut pos = buf.len();
+    if value == 0 {
+        pos -= 1;
+    } else {
+        while value > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    let digits = buf.len() - pos;
+    for _ in digits..width {
+        out.push('0');
+    }
+    for &b in &buf[pos..] {
+        out.push(b as char);
+    }
+}
+
+fn from_dec_digits_checked_legacy(significant: &[u8]) -> CoreResult<U256> {
+    let mut out = U256::ZERO;
+    let ten = U256::from_u64(10);
+    for &byte in significant {
+        let d = u64::from(byte - b'0');
+        out = out.checked_mul(ten)?.checked_add(U256::from_u64(d))?;
+    }
+    Ok(out)
 }
 
 impl Ord for U256 {
@@ -402,6 +496,12 @@ pub fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> CoreResult<u128> {
     if c == 0 {
         return Err(CoreError::math("mul_div_floor division by zero"));
     }
+    if a == 0 || b == 0 {
+        return Ok(0);
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        return Ok(prod / c);
+    }
     let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
     let (q, _) = prod.div_rem(U256::from_u128(c))?;
     q.to_u128()
@@ -414,6 +514,15 @@ pub fn mul_div_ceil_u128(a: u128, b: u128, c: u128) -> CoreResult<u128> {
     }
     if a == 0 || b == 0 {
         return Ok(0);
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        let q = prod / c;
+        if prod % c == 0 {
+            return Ok(q);
+        }
+        if let Some(q1) = q.checked_add(1) {
+            return Ok(q1);
+        }
     }
     let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
     let (mut q, r) = prod.div_rem(U256::from_u128(c))?;

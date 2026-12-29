@@ -1170,11 +1170,46 @@ impl<'a> ProofSlice<'a> {
                 "cell slice bit underflow".to_string(),
             ));
         }
-        let mut value: u128 = 0;
-        for _ in 0..bits {
-            let bit = self.read_bit()?;
-            value = (value << 1) | bit as u128;
+        if bits == 0 {
+            return Ok(0);
         }
+        let end = self
+            .bit_pos
+            .checked_add(bits)
+            .ok_or_else(|| CoreError::Protocol("cell slice offset overflow".to_string()))?;
+        let data = self.cell.data();
+        let mut pos = self.bit_pos;
+        let mut remaining = bits;
+        let mut value: u128 = 0;
+        let bit_off = pos & 7;
+        if bit_off != 0 {
+            let take = remaining.min(8 - bit_off);
+            let byte = data
+                .get(pos >> 3)
+                .copied()
+                .ok_or_else(|| CoreError::Protocol("cell slice bit underflow".to_string()))?;
+            let shift = 8 - bit_off - take;
+            value = u128::from((byte >> shift) & ((1u8 << take) - 1));
+            remaining -= take;
+            pos += take;
+        }
+        while remaining >= 8 {
+            let byte = data
+                .get(pos >> 3)
+                .copied()
+                .ok_or_else(|| CoreError::Protocol("cell slice bit underflow".to_string()))?;
+            value = (value << 8) | u128::from(byte);
+            remaining -= 8;
+            pos += 8;
+        }
+        if remaining > 0 {
+            let byte = data
+                .get(pos >> 3)
+                .copied()
+                .ok_or_else(|| CoreError::Protocol("cell slice bit underflow".to_string()))?;
+            value = (value << remaining) | u128::from(byte >> (8 - remaining));
+        }
+        self.bit_pos = end;
         Ok(value)
     }
 
@@ -1208,10 +1243,25 @@ impl<'a> ProofSlice<'a> {
                 "cell slice bit underflow".to_string(),
             ));
         }
+        let data = self.cell.data();
         let mut out = [0u8; 32];
-        for b in &mut out {
-            *b = self.read_u8()?;
+        let start = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        if bit_off == 0 {
+            let src = data
+                .get(start..start + 32)
+                .ok_or_else(|| CoreError::Protocol("cell slice bit underflow".to_string()))?;
+            out.copy_from_slice(src);
+        } else {
+            let src = data
+                .get(start..start + 33)
+                .ok_or_else(|| CoreError::Protocol("cell slice bit underflow".to_string()))?;
+            let shift = bit_off;
+            for i in 0..32 {
+                out[i] = (src[i] << shift) | (src[i + 1] >> (8 - shift));
+            }
         }
+        self.bit_pos += 256;
         Ok(out)
     }
 

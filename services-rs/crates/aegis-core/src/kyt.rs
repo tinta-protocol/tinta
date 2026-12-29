@@ -13,7 +13,7 @@
 //! - strict secret redaction: `KYT_API_KEY` never appears in errors, logs or
 //!   JSON responses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1361,8 +1361,41 @@ struct CacheEntry {
 
 struct KytCache {
     entries: HashMap<String, CacheEntry>,
+    /// `(expires_at, sequence)` sorted index for incremental expiry purges.
+    by_expiry: BTreeSet<(u64, u64)>,
+    /// `sequence -> address` sorted index for oldest-sequence eviction.
+    by_seq: BTreeMap<u64, String>,
     max_entries: usize,
     next_seq: u64,
+}
+
+impl KytCache {
+    fn remove_address(&mut self, address: &str) -> Option<CacheEntry> {
+        let entry = self.entries.remove(address)?;
+        self.by_expiry.remove(&(entry.expires_at, entry.sequence));
+        self.by_seq.remove(&entry.sequence);
+        Some(entry)
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, address)) = self.by_seq.pop_first() {
+            if let Some(entry) = self.entries.remove(&address) {
+                self.by_expiry.remove(&(entry.expires_at, entry.sequence));
+            }
+        }
+    }
+
+    fn purge_expired(&mut self, now_sec: u64) {
+        while let Some(&(expires_at, sequence)) = self.by_expiry.first() {
+            if now_sec < expires_at {
+                break;
+            }
+            self.by_expiry.pop_first();
+            if let Some(address) = self.by_seq.remove(&sequence) {
+                self.entries.remove(&address);
+            }
+        }
+    }
 }
 
 pub struct KytGateway {
@@ -1452,6 +1485,8 @@ impl KytGateway {
             provider,
             cache: Mutex::new(KytCache {
                 entries: HashMap::new(),
+                by_expiry: BTreeSet::new(),
+                by_seq: BTreeMap::new(),
                 max_entries: KYT_MAX_CACHE_ENTRIES,
                 next_seq: 1,
             }),
@@ -1543,16 +1578,10 @@ impl KytGateway {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.max_entries = bounded;
             while cache.entries.len() > bounded {
-                if let Some(oldest) = cache
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.sequence)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.entries.remove(&oldest);
-                } else {
+                if cache.by_seq.is_empty() {
                     break;
                 }
+                cache.evict_oldest();
             }
         }
         self
@@ -1590,18 +1619,22 @@ impl KytGateway {
             return None;
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let expired = match cache.entries.get(canonical_address) {
-            Some(entry) => now_sec >= entry.expires_at,
+        let expired = match cache.entries.get_mut(canonical_address) {
+            Some(entry) => {
+                if now_sec >= entry.expires_at {
+                    true
+                } else {
+                    let mut result = entry.result.clone();
+                    result.cached = true;
+                    return Some(result);
+                }
+            }
             None => return None,
         };
         if expired {
-            cache.entries.remove(canonical_address);
-            return None;
+            cache.remove_address(canonical_address);
         }
-        let entry = cache.entries.get(canonical_address)?;
-        let mut result = entry.result.clone();
-        result.cached = true;
-        Some(result)
+        None
     }
 
     fn cache_insert(&self, canonical_address: String, result: KytScreenResult, now_sec: u64) {
@@ -1610,21 +1643,18 @@ impl KytGateway {
         }
         let expires_at = now_sec.saturating_add(self.config.cache_ttl_sec);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.entries.retain(|_, entry| now_sec < entry.expires_at);
-        if !cache.entries.contains_key(&canonical_address)
-            && cache.entries.len() >= cache.max_entries
-        {
-            if let Some(oldest) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.sequence)
-                .map(|(key, _)| key.clone())
-            {
-                cache.entries.remove(&oldest);
-            }
+        cache.purge_expired(now_sec);
+        let existed = cache.entries.contains_key(&canonical_address);
+        if !existed && cache.entries.len() >= cache.max_entries {
+            cache.evict_oldest();
+        }
+        if existed {
+            cache.remove_address(&canonical_address);
         }
         let sequence = cache.next_seq;
         cache.next_seq = cache.next_seq.wrapping_add(1);
+        cache.by_expiry.insert((expires_at, sequence));
+        cache.by_seq.insert(sequence, canonical_address.clone());
         cache.entries.insert(
             canonical_address,
             CacheEntry {
