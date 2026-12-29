@@ -955,8 +955,7 @@ fn has_reserved_lock_suffix(name: &std::ffi::OsStr) -> bool {
 }
 
 fn path_has_reserved_lock_suffix(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| has_reserved_lock_suffix(name))
+    path.file_name().is_some_and(has_reserved_lock_suffix)
 }
 
 /// Preflight for every CLI `--out` target BEFORE any passphrase read or

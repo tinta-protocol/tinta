@@ -706,6 +706,8 @@ fn out_preflight_rejects_case_insensitive_lock_suffix_before_burning_leaf() {
         dir.path().join("ks-lock.json.loc\u{212A}"),
         dir.path().join("ks-lock.json.LOC\u{212A}"),
         dir.path().join("ks-lock.json.lo\u{200B}c\u{212A}"),
+        dir.path().join("ks-lock.json.lock\u{200B}"),
+        dir.path().join("ks-lock.json.loc\u{212A}\u{FEFF}"),
     ];
     assert!(
         sidecars.iter().all(|path| !path.exists()),
@@ -726,6 +728,9 @@ fn out_preflight_rejects_case_insensitive_lock_suffix_before_burning_leaf() {
         "./ks-lock.json.LOC\u{212A}",
         "sub/../ks-lock.json.lo\u{200B}c\u{212A}",
         "ks-lock.json.loc\u{212A}/.",
+        "ks-lock.json.lock\u{200B}",
+        "./ks-lock.json.lock\u{FEFF}",
+        "sub/../ks-lock.json.loc\u{212A}\u{FEFF}",
     ];
 
     let assert_refused = |output: &std::process::Output, context: &str| {
@@ -819,6 +824,8 @@ fn out_preflight_rejects_case_insensitive_lock_suffix_before_burning_leaf() {
         "new.Lock",
         "new.loc\u{212A}",
         "new.lo\u{FEFF}c\u{212A}",
+        "new.lock\u{200B}",
+        "new.loc\u{212A}\u{FEFF}",
     ] {
         let keygen_cmd = run_cli_in(
             dir.path(),
@@ -837,6 +844,15 @@ fn out_preflight_rejects_case_insensitive_lock_suffix_before_burning_leaf() {
         assert!(
             !dir.path().join("new.loc\u{212A}").exists(),
             "keygen --out {out}: reserved .loc\u{212A} alias must not be created"
+        );
+        let mut entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries, initial_entries,
+            "keygen --out {out}: refused output must not create any file"
         );
     }
 }
