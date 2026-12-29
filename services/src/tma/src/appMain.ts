@@ -2234,8 +2234,10 @@ function runKytScreenedAction<T>(
 const realPoolHistoryInFlight = new Map<string, symbol>();
 const realPoolHistoryLastAttempt = new Map<string, number>();
 const REAL_POOL_HISTORY_RETRY_MS = 30_000;
+let realPoolHistoryGeneration = 0;
 
 function resetRealPoolHistoryCache(): void {
+  realPoolHistoryGeneration += 1;
   state.realPoolHistory = {};
   realPoolHistoryLastAttempt.clear();
   realPoolHistoryInFlight.clear();
@@ -2261,6 +2263,7 @@ function ensureRealPoolHistoryFor(market: { marketId: number }): void {
   const lastAttempt = realPoolHistoryLastAttempt.get(key) ?? 0;
   if (now - lastAttempt < REAL_POOL_HISTORY_RETRY_MS) return;
   const client = state.client;
+  const generation = realPoolHistoryGeneration;
   const historyClient = client as {
     fetchMarketHistory?: (id: number, tf: string) => Promise<unknown>;
   };
@@ -2286,7 +2289,12 @@ function ensureRealPoolHistoryFor(market: { marketId: number }): void {
   }
   void request
     .then((raw) => {
-      if (state.client !== client) return;
+      if (
+        state.client !== client ||
+        generation !== realPoolHistoryGeneration
+      ) {
+        return;
+      }
       const points = normalizeMarketHistoryPoints(raw);
       if (points.length >= 2) {
         state.realPoolHistory[key] = points;
@@ -2302,7 +2310,12 @@ function ensureRealPoolHistoryFor(market: { marketId: number }): void {
       }
     })
     .catch(() => {
-      if (state.client === client) state.realPoolHistory[key] = null;
+      if (
+        state.client === client &&
+        generation === realPoolHistoryGeneration
+      ) {
+        state.realPoolHistory[key] = null;
+      }
     })
     .finally(() => {
       if (realPoolHistoryInFlight.get(key) === token) realPoolHistoryInFlight.delete(key);
@@ -2418,6 +2431,7 @@ function applyCustomUrl(): void {
   state.walletBalances = null;
   state.livePriceHistory = {};
   clearOnchainMarketHistoryCache();
+  resetSparklineHistoryCache();
   resetRealPoolHistoryCache();
   clearLivePricesCache();
   resetTradePriceHistoryCaches();
@@ -2788,6 +2802,7 @@ function selectMode(mode: UiMode): void {
   state.swap.quoteStatusNotice = null;
   state.swap.quoteRefreshPending = false;
   resetRealPoolHistoryCache();
+  resetSparklineHistoryCache();
   clearOnchainMarketHistoryCache();
   clearLivePricesCache();
   state.livePriceHistory = {};
@@ -4141,10 +4156,18 @@ function settingsCtx(rerender: () => void = render): SettingsPanelsContext {
 // Dynamic widgets + render loop
 // ---------------------------------------------------------------------------
 
-const sparklineHistoryInFlight = new Set<number>();
+const sparklineHistoryInFlight = new Map<number, symbol>();
 const sparklineHistoryLastAttempt = new Map<number, number>();
 const sparklineHistoryFetchedAt = new Map<number, number>();
 const SPARKLINE_HISTORY_TTL_MS = 60_000;
+let sparklineHistoryGeneration = 0;
+
+function resetSparklineHistoryCache(): void {
+  sparklineHistoryGeneration += 1;
+  sparklineHistoryInFlight.clear();
+  sparklineHistoryLastAttempt.clear();
+  sparklineHistoryFetchedAt.clear();
+}
 
 function ensureMarketSparklineHistory(marketId: number, force = false): void {
   // Demo mode is synthetic: never fetch or cache real network price history.
@@ -4161,11 +4184,23 @@ function ensureMarketSparklineHistory(marketId: number, force = false): void {
   const lastAttempt = sparklineHistoryLastAttempt.get(marketId) ?? 0;
   if (!force && now - lastAttempt < 15_000) return;
   sparklineHistoryLastAttempt.set(marketId, now);
-  sparklineHistoryInFlight.add(marketId);
+  const token = Symbol(marketId);
+  sparklineHistoryInFlight.set(marketId, token);
   const requestMode = state.mode;
-  void fetchLivePairPriceHistory(marketId, '7d', { indexerBaseUrl: state.client.baseUrl })
+  const requestClient = state.client;
+  const requestGeneration = sparklineHistoryGeneration;
+  void fetchLivePairPriceHistory(marketId, '7d', {
+    indexerBaseUrl: requestClient?.baseUrl ?? null,
+  })
     .then((result) => {
-      if (state.mode === 'demo' || state.mode !== requestMode) return;
+      if (
+        state.mode === 'demo' ||
+        state.mode !== requestMode ||
+        state.client !== requestClient ||
+        requestGeneration !== sparklineHistoryGeneration
+      ) {
+        return;
+      }
       if (!result || result.points.length === 0) return;
       state.livePriceHistory[key] = result;
       sparklineHistoryFetchedAt.set(marketId, Date.now());
@@ -4183,7 +4218,9 @@ function ensureMarketSparklineHistory(marketId: number, force = false): void {
       // Leave the calm sparkline placeholder until real history is available.
     })
     .finally(() => {
-      sparklineHistoryInFlight.delete(marketId);
+      if (sparklineHistoryInFlight.get(marketId) === token) {
+        sparklineHistoryInFlight.delete(marketId);
+      }
     });
 }
 

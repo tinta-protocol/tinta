@@ -681,8 +681,20 @@ export function packQuorumSigListCell(sigs: QuorumSigEntry[]): Cell {
  * Linked list of addresses. Each cell: storeAddress(addr) | [ref nextCell].
  */
 export function packAddressListCell(addrs: Address[]): Cell {
+  if (!Array.isArray(addrs)) throw new Error('Address list must be an array');
   if (addrs.length === 0) throw new Error('Address list must be non-empty');
   if (addrs.length > 32) throw new Error('Address list exceeds max 32 entries');
+  for (let i = 0; i < addrs.length; i++) {
+    const addr = addrs[i];
+    if (!(addr instanceof Address)) {
+      throw new Error(`Address list entry ${i} must be an Address`);
+    }
+    if (addr.workChain !== 0) {
+      throw new Error(
+        `Address list entry ${i} must be Basechain (workchain 0), got workchain ${addr.workChain}`
+      );
+    }
+  }
   let cur: Cell | null = null;
   for (let i = addrs.length - 1; i >= 0; i--) {
     const b = beginCell().storeAddress(addrs[i]);
@@ -736,8 +748,10 @@ export function buildOracleUpdateEpoch(params: OracleEpochUpdateParams): BuiltOr
 
   const b = beginCell()
     .storeUint(OP_ORACLE_UPDATE_EPOCH, 32)
-    .storeUint(Number(opId), 64)
-    .storeUint(Number(newEpoch), 64)
+    // Pass validated bigint values directly: Number(opId) / Number(newEpoch)
+    // loses precision above 2^53-1 and corrupts the 64-bit header fields.
+    .storeUint(opId, 64)
+    .storeUint(newEpoch, 64)
     .storeUint(epochTs, 32)
     .storeUint(rootInt, 256)
     .storeUint(params.sigs.length, 8)
@@ -834,12 +848,17 @@ export function buildLiquidateForwardPayload(params: LiquidateForwardPayloadPara
   if (!(params.targetOwner instanceof Address)) {
     throw new Error('targetOwner must be an Address');
   }
+  if (params.targetOwner.workChain !== 0) {
+    throw new Error(
+      `targetOwner must be Basechain (workchain 0), got workchain ${params.targetOwner.workChain}`
+    );
+  }
   if (!(params.oracleDualProof instanceof Cell)) {
     throw new Error('oracleDualProof must be a Cell');
   }
   return beginCell()
     .storeUint(SUBOP_LIQUIDATE, 8)
-    .storeUint(Number(opId), 64)
+    .storeUint(opId, 64)
     .storeAddress(params.targetOwner)
     .storeCoins(minSeize)
     .storeRef(params.oracleDualProof)

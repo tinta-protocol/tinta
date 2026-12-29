@@ -5749,7 +5749,7 @@ describe('TMA Test Web App Transaction Builder & C1 HF Simulator', () => {
           recipient: addrOwner,
           poolAddress: addrPool,
           userPositionAddress: addrUserPos,
-          leafIdx: 3,
+          leafIdx: 5,
           validUntil: 2_000_000_000,
           signature:
             action === 'supply' ||
@@ -14514,19 +14514,36 @@ describe('Wave 6 #46a frontend regression fixes', () => {
   const realV2PoolRaw = `0:${'62'.repeat(32)}`;
   const realPosRaw = `0:${'63'.repeat(32)}`;
 
-  const makeProof = (overrides: Record<string, unknown> = {}) => ({
-    marketId: 0,
-    epochId: '200',
-    epochRootHex: 'aa'.repeat(32),
-    colFeedId: 0,
-    loanFeedId: 1,
-    colPriceWad: '5000000000000000000',
-    loanPriceWad: '1000000000000000000',
-    sampleTs: 1_000,
-    dualProofBocBase64: '',
-    dualProofCell: null,
-    ...overrides,
-  });
+  const makeProof = (overrides: Record<string, unknown> = {}) => {
+    const proof: Record<string, unknown> = {
+      marketId: 0,
+      epochId: '200',
+      epochRootHex: 'aa'.repeat(32),
+      colFeedId: 0,
+      loanFeedId: 1,
+      colPriceWad: '5000000000000000000',
+      loanPriceWad: '1000000000000000000',
+      sampleTs: 1_000,
+      dualProofBocBase64: '',
+      dualProofCell: null,
+      ...overrides,
+    };
+    if (proof.dualProofCell === null) {
+      const makeProofCell = (feedId: number, priceWad: bigint) =>
+        beginCell()
+          .storeUint(feedId, 16)
+          .storeUint(priceWad, 128)
+          .storeUint(1_000_000_000_000_000n, 128)
+          .storeUint(Number(proof.sampleTs), 32)
+          .storeUint(0, 8)
+          .endCell();
+      proof.dualProofCell = beginCell()
+        .storeRef(makeProofCell(Number(proof.colFeedId), BigInt(String(proof.colPriceWad))))
+        .storeRef(makeProofCell(Number(proof.loanFeedId), BigInt(String(proof.loanPriceWad))))
+        .endCell();
+    }
+    return proof;
+  };
 
   it('#46a P1-1: oracle proof freshness compares epochId and epochRootHex from health/marketsResp', () => {
     const market = DEMO_MARKETS[0]!;

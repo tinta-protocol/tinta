@@ -26,7 +26,7 @@ import {
   KYT_DISCLAIMER,
   KytActorScreening,
 } from './kytClient';
-import { canonicalizeTonAddress } from './walletAdapter';
+import { canonicalizeTonAddress, resolveBasechainAddress } from './walletAdapter';
 import {
   AddressInput,
   buildDepositColTx,
@@ -55,7 +55,8 @@ export type MigrationPanelErrorCode =
   | 'invalid_address'
   | 'invalid_code_hash'
   | 'invalid_amount'
-  | 'kyt_blocked';
+  | 'kyt_blocked'
+  | 'deadline_expired';
 
 export class MigrationPanelError extends Error {
   constructor(
@@ -115,6 +116,31 @@ export function assertBasechainPoolAddress(address: string, field: string): stri
     throw new MigrationPanelError(
       `${field} must be a Basechain (wc=0) address: ${detail}`,
       'invalid_address'
+    );
+  }
+}
+
+export function isMigrationDeadlineExpired(
+  deadlineSec: number,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): boolean {
+  return (
+    Number.isFinite(deadlineSec) &&
+    deadlineSec > 0 &&
+    Number.isFinite(nowSec) &&
+    Math.floor(nowSec) >= deadlineSec
+  );
+}
+
+/** Fail closed when the registry migration deadline has been reached. */
+export function assertMigrationDeadlineOpen(
+  verified: Pick<VerifiedMigrationMarket, 'migrationDeadline'>,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): void {
+  if (isMigrationDeadlineExpired(verified.migrationDeadline, nowSec)) {
+    throw new MigrationPanelError(
+      'Migration deadline has passed — build, sign and send are blocked.',
+      'deadline_expired'
     );
   }
 }
@@ -336,6 +362,14 @@ export function selectV1MigrationPosition(
 export type MigrationExitAsset = 'col' | 'sup' | 'repay';
 export type MigrationDepositAsset = 'col' | 'sup';
 
+export interface MigrationDraftSnapshot {
+  marketId: number;
+  asset: MigrationExitAsset | MigrationDepositAsset;
+  amount: string;
+  recipient: string;
+  owner: string;
+}
+
 export interface BuildMigrationExitTxParams {
   registryMarket: RegistryMarket;
   asset: MigrationExitAsset;
@@ -344,6 +378,10 @@ export interface BuildMigrationExitTxParams {
   amount: bigint;
   owner: AddressInput;
   recipient?: AddressInput;
+  /** Exact UI draft snapshot captured when the builder is invoked. */
+  draftSnapshot?: MigrationDraftSnapshot;
+  /** Optional deterministic clock for deadline checks (unix seconds). */
+  nowSec?: number;
   v1UserPositionAddress?: AddressInput;
   /** Live mode (non-demo) MUST supply a real v1UserPositionAddress (AUD2-L1). */
   demoMode?: boolean;
@@ -382,6 +420,10 @@ export interface BuildMigrationDepositTxParams {
   amount: bigint;
   owner: AddressInput;
   recipient?: AddressInput;
+  /** Exact UI draft snapshot captured when the builder is invoked. */
+  draftSnapshot?: MigrationDraftSnapshot;
+  /** Optional deterministic clock for deadline checks (unix seconds). */
+  nowSec?: number;
   /** Explicit Demo Mode allows placeholder registry fixtures; live mode rejects them. */
   demoMode?: boolean;
   liveMode?: boolean;
@@ -403,6 +445,58 @@ export interface MigrationTxResult {
   destinationAddr: string;
   verified: VerifiedMigrationMarket;
   tx: BuiltTransaction;
+  /** Exact draft fields (amount/asset/recipient/market/owner) this BOC was built from. */
+  draftSnapshot: MigrationDraftSnapshot;
+}
+
+function resolveDraftAddressRaw(input: AddressInput | undefined): string {
+  if (input === undefined || input === null) return '';
+  try {
+    return resolveBasechainAddress(input, 'draft address').toRawString();
+  } catch {
+    return String(input).trim();
+  }
+}
+
+function normalizeDraftSnapshot(
+  paramsDraft: MigrationDraftSnapshot | undefined,
+  verified: VerifiedMigrationMarket,
+  asset: MigrationExitAsset | MigrationDepositAsset,
+  amount: bigint,
+  owner: AddressInput,
+  recipient: AddressInput | undefined
+): MigrationDraftSnapshot {
+  if (paramsDraft !== undefined && paramsDraft !== null) {
+    if (typeof paramsDraft !== 'object') {
+      throw new MigrationPanelError('Migration draftSnapshot must be an object', 'invalid_market');
+    }
+    if (
+      paramsDraft.marketId !== verified.marketId ||
+      paramsDraft.asset !== asset ||
+      typeof paramsDraft.amount !== 'string' ||
+      typeof paramsDraft.recipient !== 'string' ||
+      typeof paramsDraft.owner !== 'string'
+    ) {
+      throw new MigrationPanelError(
+        'Migration draftSnapshot does not match the built market/asset/amount/owner',
+        'invalid_market'
+      );
+    }
+    return {
+      marketId: paramsDraft.marketId,
+      asset: paramsDraft.asset,
+      amount: paramsDraft.amount,
+      recipient: paramsDraft.recipient,
+      owner: paramsDraft.owner,
+    };
+  }
+  return {
+    marketId: verified.marketId,
+    asset,
+    amount: amount.toString(),
+    recipient: resolveDraftAddressRaw(recipient ?? owner),
+    owner: resolveDraftAddressRaw(owner),
+  };
 }
 
 /**
@@ -436,6 +530,10 @@ export function buildMigrationStep1ExitTx(
     params.demoMode === false ||
     (asset !== 'repay' && liveMode);
   const verified = verifyRegistryMarket(params.registryMarket, { liveMode: poolLiveMode });
+  assertMigrationDeadlineOpen(
+    verified,
+    params.nowSec ?? Math.floor(Date.now() / 1000)
+  );
   if (verified.marketId > 2) {
     throw new MigrationPanelError(
       'Execution unavailable for this market yet',
@@ -445,6 +543,14 @@ export function buildMigrationStep1ExitTx(
   if (typeof params.amount !== 'bigint' || params.amount <= 0n) {
     throw new MigrationPanelError('Exit amount must be a positive bigint', 'invalid_amount');
   }
+  const draftSnapshot = normalizeDraftSnapshot(
+    params.draftSnapshot,
+    verified,
+    asset,
+    params.amount,
+    params.owner,
+    params.recipient
+  );
   let tx: BuiltTransaction;
   let destinationAddr: string;
   if (asset === 'repay') {
@@ -539,6 +645,7 @@ export function buildMigrationStep1ExitTx(
     destinationAddr,
     verified,
     tx,
+    draftSnapshot,
   };
 }
 
@@ -561,6 +668,10 @@ export function buildMigrationStep2DepositTx(
   }
   const liveMode = params.liveMode === true || params.demoMode === false;
   const verified = verifyRegistryMarket(params.registryMarket, { liveMode });
+  assertMigrationDeadlineOpen(
+    verified,
+    params.nowSec ?? Math.floor(Date.now() / 1000)
+  );
   if (verified.marketId > 2) {
     throw new MigrationPanelError(
       'Execution unavailable for this market yet',
@@ -577,6 +688,14 @@ export function buildMigrationStep2DepositTx(
   if (typeof params.amount !== 'bigint' || params.amount <= 0n) {
     throw new MigrationPanelError('Deposit amount must be a positive bigint', 'invalid_amount');
   }
+  const draftSnapshot = normalizeDraftSnapshot(
+    params.draftSnapshot,
+    verified,
+    asset,
+    params.amount,
+    params.owner,
+    params.recipient
+  );
   const common = {
     marketId: verified.marketId,
     opId: params.opId,
@@ -606,6 +725,7 @@ export function buildMigrationStep2DepositTx(
     destinationAddr: verified.v2PoolAddr,
     verified,
     tx,
+    draftSnapshot,
   };
 }
 

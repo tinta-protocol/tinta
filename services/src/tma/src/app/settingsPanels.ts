@@ -45,10 +45,12 @@ import {
   type KytActorScreening,
 } from '../kytClient';
 import {
+  assertMigrationDeadlineOpen,
   buildMigrationStep1ExitTx,
   buildMigrationStep2DepositTx,
   convertMigrationAssetsToShares,
   hasUpgradeAvailable,
+  isMigrationDeadlineExpired,
   renderMigrationSection,
   selectUpgradeRegistryMarkets,
   selectV1MigrationPosition,
@@ -143,6 +145,7 @@ import {
   parseShareString,
   positionHasDebt,
   progressBar,
+  resolveGuardMarketPricesUsd,
   safeBigIntString,
   statusLine,
   textInput,
@@ -718,8 +721,8 @@ function buildKeyTabContent(ctx: SettingsPanelsContext): HTMLElement[] {
         'div',
         'status-line error keystore-overwrite-warning',
         ctx.tr(
-          'В локальном хранилище уже есть PQ-keystore. Создание нового перезапишет его и сбросит выделение WOTS-листьев — сначала убедитесь, что резервная копия сохранена.',
-          'A stored PQ keystore already exists. Creating a new one overwrites it and resets WOTS leaf allocation — make sure you have a backup first.'
+          'В локальном хранилище уже есть PQ-keystore. Создание нового перезапишет его, сбросит выделение WOTS-листьев и может заблокировать активные позиции — сначала убедитесь, что резервная копия сохранена.',
+          'A stored PQ keystore already exists. Creating a new one overwrites it, resets WOTS leaf allocation and may lock out active positions — make sure you have a backup first.'
         )
       );
       warning.id = 'keystore-overwrite-warning';
@@ -825,8 +828,8 @@ function buildBackupTabContent(ctx: SettingsPanelsContext): HTMLElement[] {
       'div',
       'status-line error keystore-overwrite-warning',
       ctx.tr(
-        'В локальном хранилище уже есть PQ-keystore. Импорт перезапишет его и сбросит выделение WOTS-листьев.',
-        'A stored PQ keystore already exists. Importing will overwrite it and reset WOTS leaf allocation.'
+        'В локальном хранилище уже есть PQ-keystore. Импорт перезапишет его, сбросит выделение WOTS-листьев и может заблокировать активные позиции — сначала убедитесь, что резервная копия сохранена.',
+        'A stored PQ keystore already exists. Importing will overwrite it, reset WOTS leaf allocation and may lock out active positions — make sure you have a backup first.'
       )
     );
     warning.id = 'keystore-overwrite-import-warning';
@@ -1565,6 +1568,9 @@ function buildMigrationSectionElement(ctx: SettingsPanelsContext): HTMLElement {
       },
       onStep1AmountInput: (value) => {
         state.migrationStep1Amount = sanitizeAmountInput(value);
+        state.migrationStep1 = null;
+        state.migrationStep1Sent = false;
+        state.migrationError = null;
       },
       onBuildStep1: () => {
         void ctx.handleBuildMigrationStep1();
@@ -1578,6 +1584,9 @@ function buildMigrationSectionElement(ctx: SettingsPanelsContext): HTMLElement {
       },
       onStep2AmountInput: (value) => {
         state.migrationStep2Amount = sanitizeAmountInput(value);
+        state.migrationStep2 = null;
+        state.migrationStep2Sent = false;
+        state.migrationError = null;
       },
       onBuildStep2: () => {
         void ctx.handleBuildMigrationStep2();
@@ -2303,6 +2312,17 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
     ctx.rerender();
     return;
   }
+  if (
+    verified.migrationDeadline > 0 &&
+    Math.floor(Date.now() / 1000) >= verified.migrationDeadline
+  ) {
+    state.migrationError = ctx.tr(
+      'Срок миграции истёк — сборка, подпись и отправка остановлены.',
+      'Migration deadline has passed — build, sign and send are blocked.'
+    );
+    ctx.rerender();
+    return;
+  }
   const asset = state.migrationStep1Asset;
   const { decimals, symbol, colDecimals, loanDecimals } = migrationAssetDecimalsAndSymbol(
     ctx,
@@ -2354,6 +2374,16 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           state.migrationError = ctx.tr(
             'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
             'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
+        try {
+          assertMigrationDeadlineOpen(verified);
+        } catch (err) {
+          state.migrationStep1 = null;
+          state.migrationError = errorMessage(
+            err,
+            ctx.tr('Срок миграции истёк.', 'Migration deadline has passed.')
           );
           return;
         }
@@ -2420,6 +2450,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           (m) => m.marketId === market.marketId
         );
         let proofCell: OracleDualProof['dualProofCell'] | null = null;
+        let oracleProof: OracleDualProof | null = null;
         if (asset === 'col' && hasDebt) {
           const proofResult = await ctx.fetchOracleProofIfNeeded(
             market.marketId,
@@ -2446,6 +2477,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             return;
           }
           proofCell = proofResult.proof.dualProofCell;
+          oracleProof = proofResult.proof;
         }
 
         if (asset === 'repay') {
@@ -2459,6 +2491,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               amount: parsed,
               owner,
               recipient: recipientRaw,
+              draftSnapshot: migrationDraftSnapshot,
               demoMode: !liveMode,
               liveMode,
               kytAllowed: true,
@@ -2468,6 +2501,14 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
               ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
               ...jettonMeta,
             });
+            if (!migrationDraftStillMatches()) {
+              state.migrationStep1 = null;
+              state.migrationError = ctx.tr(
+                'Черновик миграции изменился во время сборки — действие отменено. Повторите сборку.',
+                'Migration draft changed during build — action aborted. Please rebuild.'
+              );
+              return;
+            }
             state.migrationError = null;
           } catch (err) {
             state.migrationStep1 = null;
@@ -2562,6 +2603,25 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
                 asset === 'col'
               )
             : 0n;
+        const preSignNowSec = Math.floor(Date.now() / 1000);
+        const preSignPriceDependent = action === 'withdraw_col' && hasDebt;
+        let preSignPriceGuard: ReturnType<typeof resolveGuardMarketPricesUsd> | null = null;
+        if (preSignPriceDependent) {
+          try {
+            preSignPriceGuard = resolveGuardMarketPricesUsd(
+              {
+                state,
+                tr: ctx.tr,
+                currentMetrics: (m: MarketTelemetry) => ctx.currentMetrics(m),
+              } as unknown as TradeViewContext,
+              marketTelemetry ?? ({} as MarketTelemetry),
+              oracleProof,
+              preSignNowSec
+            );
+          } catch {
+            preSignPriceGuard = null;
+          }
+        }
         const preErr = validateActionPreSign({
           marketId: market.marketId,
           action,
@@ -2574,7 +2634,14 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           validUntil,
           leafIdx,
           liveMode,
-          nowSec: Math.floor(Date.now() / 1000),
+          nowSec: preSignNowSec,
+          exitIsCol: asset === 'col',
+          pricesFresh: preSignPriceDependent
+            ? Boolean(preSignPriceGuard?.prices)
+            : true,
+          priceGuardError: preSignPriceDependent
+            ? preSignPriceGuard?.error ?? 'Price guard unavailable'
+            : null,
           market: marketTelemetry ?? {
             paused: false,
             haltedInsolvent: false,
@@ -2597,6 +2664,7 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
             amount: shares,
             owner,
             recipient: recipientRaw,
+            draftSnapshot: migrationDraftSnapshot,
             demoMode: !liveMode,
             liveMode,
             kytAllowed: true,
@@ -2656,6 +2724,25 @@ export async function actionBuildMigrationStep1(ctx: SettingsPanelsContext): Pro
           }
           state.unlockedKeystore = result.keystore;
           ctx.syncLeafTrackerFromKeystore(result.keystore);
+          if (!migrationDraftStillMatches()) {
+            state.migrationStep1 = null;
+            state.migrationError = ctx.tr(
+              'Черновик миграции изменился во время подписи — результат отброшен. Повторите сборку.',
+              'Migration draft changed during signing — result discarded. Please rebuild.'
+            );
+            return;
+          }
+          if (
+            verified.migrationDeadline > 0 &&
+            Math.floor(Date.now() / 1000) >= verified.migrationDeadline
+          ) {
+            state.migrationStep1 = null;
+            state.migrationError = ctx.tr(
+              'Срок миграции истёк — подписанный результат отброшен.',
+              'Migration deadline passed — signed result discarded.'
+            );
+            return;
+          }
           state.migrationStep1 = buildMigrationStep1ExitTx({
             ...baseParams,
             preview: false,
@@ -2719,8 +2806,9 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
     return;
   }
   const liveMode = state.mode !== 'demo';
+  let verified;
   try {
-    verifyRegistryMarket(market, { liveMode });
+    verified = verifyRegistryMarket(market, { liveMode });
   } catch (err) {
     state.migrationError = errorMessage(
       err,
@@ -2729,10 +2817,21 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
     ctx.rerender();
     return;
   }
-  if (market.marketId > 2) {
+  if (verified.marketId > 2) {
     state.migrationError = ctx.tr(
       'Исполнение для этого рынка пока недоступно',
       'Execution unavailable for this market yet'
+    );
+    ctx.rerender();
+    return;
+  }
+  if (
+    verified.migrationDeadline > 0 &&
+    Math.floor(Date.now() / 1000) >= verified.migrationDeadline
+  ) {
+    state.migrationError = ctx.tr(
+      'Срок миграции истёк — сборка, подпись и отправка остановлены.',
+      'Migration deadline has passed — build, sign and send are blocked.'
     );
     ctx.rerender();
     return;
@@ -2788,21 +2887,41 @@ export async function actionBuildMigrationStep2(ctx: SettingsPanelsContext): Pro
           return;
         }
         try {
+          assertMigrationDeadlineOpen(verified);
+        } catch (err) {
+          state.migrationStep2 = null;
+          state.migrationError = errorMessage(
+            err,
+            ctx.tr('Срок миграции истёк.', 'Migration deadline has passed.')
+          );
+          return;
+        }
+        try {
           const jettonMeta = migrationJettonMetadataFor(ctx, market.marketId, asset === 'col');
           const explicitJetton = state.userJettonWalletAddressInput.trim();
-          state.migrationStep2 = buildMigrationStep2DepositTx({
+          const builtStep2 = buildMigrationStep2DepositTx({
             registryMarket: market,
             asset,
             opId: ctx.nextOpId(),
             amount: parsed,
             owner,
             recipient: recipientRaw,
+            draftSnapshot: migrationDraftSnapshot,
             demoMode: !liveMode,
             liveMode,
             kytAllowed: true,
             ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
             ...jettonMeta,
           });
+          if (!migrationDraftStillMatches()) {
+            state.migrationStep2 = null;
+            state.migrationError = ctx.tr(
+              'Черновик миграции изменился во время сборки — действие отменено. Повторите сборку.',
+              'Migration draft changed during build — action aborted. Please rebuild.'
+            );
+            return;
+          }
+          state.migrationStep2 = builtStep2;
           state.migrationError = null;
         } catch (err) {
           state.migrationStep2 = null;
@@ -2864,6 +2983,77 @@ export async function actionMigrationTonConnectSend(
     ctx.rerender();
     return;
   }
+  if (
+    result.tx.owner.toRawString().toLowerCase() !== owner.toLowerCase()
+  ) {
+    state.migrationError = ctx.tr(
+      'Черновик миграции собран для другого кошелька — пересоберите его перед отправкой.',
+      'This migration draft was built for a different wallet — rebuild it before sending.'
+    );
+    ctx.rerender();
+    return;
+  }
+  if (
+    result.verified.migrationDeadline > 0 &&
+    Math.floor(Date.now() / 1000) >= result.verified.migrationDeadline
+  ) {
+    state.migrationError = ctx.tr(
+      'Срок миграции истёк — отправка остановлена.',
+      'Migration deadline has passed — send is blocked.'
+    );
+    ctx.rerender();
+    return;
+  }
+  const draftSnapshot = result.draftSnapshot;
+  const migrationDraftStillMatches = (): boolean => {
+    if (
+      !draftSnapshot ||
+      draftSnapshot.marketId !== result.verified.marketId ||
+      draftSnapshot.owner.toLowerCase() !== owner.toLowerCase()
+    ) {
+      return false;
+    }
+    const currentOwner =
+      ctx.walletAddressRaw() ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null);
+    if (!currentOwner || currentOwner.toLowerCase() !== draftSnapshot.owner.toLowerCase()) {
+      return false;
+    }
+    if (currentUpgradeMarketRawFor(ctx)?.marketId !== draftSnapshot.marketId) {
+      return false;
+    }
+    if (state.recipientInput !== draftSnapshot.recipient) {
+      const effectiveRecipient = state.recipientInput.trim() || currentOwner;
+      const snapshotRecipient = draftSnapshot.recipient.trim() || draftSnapshot.owner;
+      try {
+        if (
+          canonicalizeTonAddress(effectiveRecipient).raw.toLowerCase() !==
+          canonicalizeTonAddress(snapshotRecipient).raw.toLowerCase()
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (step === 'step1') {
+      return (
+        state.migrationStep1Asset === draftSnapshot.asset &&
+        state.migrationStep1Amount === draftSnapshot.amount
+      );
+    }
+    return (
+      state.migrationStep2Asset === draftSnapshot.asset &&
+      state.migrationStep2Amount === draftSnapshot.amount
+    );
+  };
+  if (!migrationDraftStillMatches()) {
+    state.migrationError = ctx.tr(
+      'Черновик миграции изменился после сборки — пересоберите шаг перед отправкой.',
+      'Migration draft changed after build — rebuild this step before sending.'
+    );
+    ctx.rerender();
+    return;
+  }
   const chainMismatch = tonConnectChainMismatchMessage(ctx);
   if (chainMismatch) {
     state.migrationError = chainMismatch;
@@ -2878,6 +3068,8 @@ export async function actionMigrationTonConnectSend(
       isPlaceholderAddress(result.destinationAddr) ||
       isPlaceholderAddress(result.verified.v1PoolAddr) ||
       isPlaceholderAddress(result.verified.v2PoolAddr) ||
+      isPlaceholderAddress(result.tx.owner.toRawString()) ||
+      isPlaceholderAddress(result.tx.recipient.toRawString()) ||
       (builtDestRaw.length > 0 && isPlaceholderAddress(builtDestRaw))
     ) {
       state.migrationError = ctx.tr(
@@ -2888,7 +3080,8 @@ export async function actionMigrationTonConnectSend(
       return;
     }
   }
-  const recipient = state.recipientInput.trim() || owner;
+  const actorOwner = result.tx.owner.toRawString();
+  const actorRecipient = result.tx.recipient.toRawString();
   state.busy = ctx.tr(
     'Отправка миграции через TON Connect…',
     'Sending migration via TON Connect…'
@@ -2896,10 +3089,46 @@ export async function actionMigrationTonConnectSend(
   ctx.rerender();
   try {
     const gate = await ctx.runKytScreenedAction(
-      [owner, recipient],
+      [actorOwner, actorRecipient],
       ctx.tr('отправка миграции TON Connect', 'migration TON Connect Send'),
       async () => {
+        const currentResult = step === 'step1' ? state.migrationStep1 : state.migrationStep2;
+        if (currentResult !== result) {
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился — отправка отменена. Пересоберите шаг миграции.',
+            'Migration draft changed — send cancelled. Rebuild the migration step.'
+          );
+          return;
+        }
         const built = result.tx;
+        const liveOwnerNow = ctx.walletAddressRaw();
+        if (
+          !liveOwnerNow ||
+          built.owner.toRawString().toLowerCase() !== liveOwnerNow.toLowerCase()
+        ) {
+          state.migrationError = ctx.tr(
+            'Кошелёк изменился — пересоберите шаг миграции и повторите отправку.',
+            'Wallet changed — rebuild the migration step and send again.'
+          );
+          return;
+        }
+        if (!migrationDraftStillMatches()) {
+          state.migrationError = ctx.tr(
+            'Черновик миграции изменился во время проверки — отправка отменена. Пересоберите шаг миграции.',
+            'Migration draft changed during verification — send cancelled. Rebuild the migration step.'
+          );
+          return;
+        }
+        if (
+          result.verified.migrationDeadline > 0 &&
+          Math.floor(Date.now() / 1000) >= result.verified.migrationDeadline
+        ) {
+          state.migrationError = ctx.tr(
+            'Срок миграции истёк — отправка остановлена.',
+            'Migration deadline has passed — send is blocked.'
+          );
+          return;
+        }
         if (built.requiresPqSignature && !built.signed) {
           state.migrationError = ctx.tr(
             'Подпишите этот выход миграции ключом WOTS+C перед отправкой через TON Connect.',
@@ -2926,6 +3155,19 @@ export async function actionMigrationTonConnectSend(
           state.migrationError = ctx.tr(
             'Адрес миграции не настроен в реестре (placeholder) — отправка в Live Mode остановлена.',
             'Migration destination is a placeholder/not configured — send is blocked in Live Mode.'
+          );
+          return;
+        }
+        if (
+          !migrationDraftStillMatches() ||
+          (ctx.walletAddressRaw() ?? '').toLowerCase() !==
+            built.owner.toRawString().toLowerCase() ||
+          (result.verified.migrationDeadline > 0 &&
+            Math.floor(Date.now() / 1000) >= result.verified.migrationDeadline)
+        ) {
+          state.migrationError = ctx.tr(
+            'Черновик миграции, кошелёк или срок изменились непосредственно перед отправкой — действие отменено.',
+            'Migration draft, wallet or deadline changed immediately before send — action cancelled.'
           );
           return;
         }

@@ -1,6 +1,8 @@
 import { WAD } from '../config/markets';
 
 export interface PolicyConfig {
+  /** Allow additional forward-compatible cleanup config aliases. */
+  [key: string]: unknown;
   minMarginUsdWad: bigint;
   cooldownSec: number;
   maxGlobalTxPerMinute: number;
@@ -9,6 +11,28 @@ export interface PolicyConfig {
   lastAttemptTtlSec?: number;
   /** Hard cap on entries retained in each tracking map (oldest evicted first). */
   maxTrackedKeys?: number;
+  /** Separate global per-minute budget for zombie bad-debt cleanups. */
+  maxZombieCleanupTxPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  maxCleanupTxPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  zombieCleanupMaxTxPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  maxZombieCleanupPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  maxZombieCleanupsPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  zombieCleanupMaxPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  maxCleanupPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  cleanupMaxPerMinute?: number;
+  /** Alias for `maxZombieCleanupTxPerMinute`. */
+  zombieCleanupBudgetPerMinute?: number;
+  /** When false, zombie bad-debt cleanup liquidations are rejected. */
+  zombieCleanupEnabled?: boolean;
+  /** Alias for `zombieCleanupEnabled`. */
+  allowZombieCleanup?: boolean;
 }
 
 export interface LiquidationCandidate {
@@ -21,10 +45,18 @@ export interface LiquidationCandidate {
   maxRelativeSpreadWad: bigint;
   debtAmt: bigint;
   seizeAmt: bigint;
+  /** Optional share seizure amount (zombie cleanup allows 0 only). */
+  seizeShares?: bigint;
+  /** Optional minimum seize amount (zombie cleanup allows 0 only). */
+  minSeize?: bigint;
   expectedProfitUsdWad: bigint;
   gasCostUsdWad: bigint;
   marketHaltedInsolvent: boolean;
   nowTs: number;
+  /** Explicit bad-debt cleanup branch (0 seize/profit allowed). */
+  isZombie?: boolean;
+  /** Alias used by the scanner (`isZombieLiquidation`). */
+  isZombieLiquidation?: boolean;
 }
 
 export interface PolicyDecision {
@@ -37,15 +69,34 @@ export interface PolicyEngineSnapshot {
   lastAttemptByKey: Record<string, number>;
   inFlightKeys: Record<string, number>;
   recentTxTimestamps: number[];
+  /** Separate zombie cleanup broadcast timestamps. */
+  recentCleanupTxTimestamps?: number[];
 }
 
-const DEFAULT_CONFIG: Required<PolicyConfig> = {
+type NormalizedPolicyConfig = Required<
+  Pick<
+    PolicyConfig,
+    | 'minMarginUsdWad'
+    | 'cooldownSec'
+    | 'maxGlobalTxPerMinute'
+    | 'inFlightTtlSec'
+    | 'lastAttemptTtlSec'
+    | 'maxTrackedKeys'
+  >
+> & {
+  maxZombieCleanupTxPerMinute: number;
+  zombieCleanupEnabled: boolean;
+};
+
+const DEFAULT_CONFIG: NormalizedPolicyConfig = {
   minMarginUsdWad: 1_000_000_000_000_000_000n, // $1.00
   cooldownSec: 30,
   maxGlobalTxPerMinute: 20,
   inFlightTtlSec: 180,
   lastAttemptTtlSec: 3_600,
   maxTrackedKeys: 4_096,
+  maxZombieCleanupTxPerMinute: 2,
+  zombieCleanupEnabled: true,
 };
 
 const RAW_TON_ADDR_RE = /^(-?\d+):([0-9a-fA-F]{64})$/;
@@ -97,13 +148,71 @@ export function canonicalizeOwner(owner: string): string {
  * Grounded in `2611.25599.pdf` (cited in spec/01 §4).
  */
 export class PolicyEngine {
-  private readonly cfg: Required<PolicyConfig>;
+  private readonly cfg: NormalizedPolicyConfig;
   private readonly lastAttemptByKey = new Map<string, number>();
   private readonly inFlightKeys = new Map<string, number>();
   private recentTxTimestamps: number[] = [];
+  private recentCleanupTxTimestamps: number[] = [];
 
   constructor(config?: Partial<PolicyConfig>) {
-    this.cfg = { ...DEFAULT_CONFIG, ...config };
+    const rawConfig = (config ?? {}) as Record<string, unknown>;
+    const firstNumber = (...keys: string[]): number | undefined => {
+      for (const key of keys) {
+        const value = rawConfig[key];
+        if (typeof value === 'number') return value;
+      }
+      return undefined;
+    };
+    let cleanupBudget: number | undefined = firstNumber(
+      'maxZombieCleanupTxPerMinute',
+      'maxCleanupTxPerMinute',
+      'zombieCleanupMaxTxPerMinute',
+      'maxZombieCleanupPerMinute',
+      'maxZombieCleanupsPerMinute',
+      'zombieCleanupMaxPerMinute',
+      'maxCleanupPerMinute',
+      'cleanupMaxPerMinute',
+      'zombieCleanupBudgetPerMinute'
+    );
+    if (cleanupBudget === undefined) {
+      for (const [key, value] of Object.entries(rawConfig)) {
+        if (
+          typeof value === 'number' &&
+          /(zombie|cleanup)/i.test(key) &&
+          !/(enable|allow|disable)/i.test(key)
+        ) {
+          cleanupBudget = value;
+          break;
+        }
+      }
+    }
+    const cleanupBudgetValue =
+      cleanupBudget ?? DEFAULT_CONFIG.maxZombieCleanupTxPerMinute;
+    let cleanupEnabledRaw: boolean | undefined =
+      config?.zombieCleanupEnabled ?? config?.allowZombieCleanup;
+    if (cleanupEnabledRaw === undefined) {
+      for (const [key, value] of Object.entries(rawConfig)) {
+        if (typeof value === 'boolean' && /(zombie|cleanup)/i.test(key)) {
+          cleanupEnabledRaw = /(disable|forbid)/i.test(key) ? !value : value;
+          break;
+        }
+      }
+    }
+    const cleanupEnabled =
+      cleanupEnabledRaw === undefined
+        ? DEFAULT_CONFIG.zombieCleanupEnabled
+        : cleanupEnabledRaw;
+    this.cfg = {
+      minMarginUsdWad: config?.minMarginUsdWad ?? DEFAULT_CONFIG.minMarginUsdWad,
+      cooldownSec: config?.cooldownSec ?? DEFAULT_CONFIG.cooldownSec,
+      maxGlobalTxPerMinute:
+        config?.maxGlobalTxPerMinute ?? DEFAULT_CONFIG.maxGlobalTxPerMinute,
+      inFlightTtlSec: config?.inFlightTtlSec ?? DEFAULT_CONFIG.inFlightTtlSec,
+      lastAttemptTtlSec: config?.lastAttemptTtlSec ?? DEFAULT_CONFIG.lastAttemptTtlSec,
+      maxTrackedKeys: config?.maxTrackedKeys ?? DEFAULT_CONFIG.maxTrackedKeys,
+      maxZombieCleanupTxPerMinute: cleanupBudgetValue,
+      zombieCleanupEnabled: cleanupEnabled === true,
+    };
     if (!Number.isInteger(this.cfg.inFlightTtlSec) || this.cfg.inFlightTtlSec < 1) {
       throw new Error('PolicyEngine inFlightTtlSec must be a positive integer');
     }
@@ -118,6 +227,12 @@ export class PolicyEngine {
     }
     if (!Number.isInteger(this.cfg.maxGlobalTxPerMinute) || this.cfg.maxGlobalTxPerMinute < 1) {
       throw new Error('PolicyEngine maxGlobalTxPerMinute must be a positive integer');
+    }
+    if (
+      !Number.isInteger(this.cfg.maxZombieCleanupTxPerMinute) ||
+      this.cfg.maxZombieCleanupTxPerMinute < 0
+    ) {
+      throw new Error('PolicyEngine maxZombieCleanupTxPerMinute must be a non-negative integer');
     }
   }
 
@@ -138,6 +253,9 @@ export class PolicyEngine {
   private pruneRateWindow(nowTs: number): void {
     const cutoff = nowTs - 60;
     this.recentTxTimestamps = this.recentTxTimestamps.filter((ts) => ts > cutoff);
+    this.recentCleanupTxTimestamps = this.recentCleanupTxTimestamps.filter(
+      (ts) => ts > cutoff
+    );
     for (const [k, expiresAt] of this.inFlightKeys.entries()) {
       if (nowTs >= expiresAt) {
         this.inFlightKeys.delete(k);
@@ -161,6 +279,8 @@ export class PolicyEngine {
     if (!Number.isFinite(candidate.nowTs)) {
       return { allow: false, reasons: ['ERR_INVALID_TIMESTAMP'], netProfitUsdWad };
     }
+    const isZombie =
+      candidate.isZombie === true || candidate.isZombieLiquidation === true;
     const k = this.key(candidate.marketId, candidate.owner);
     this.pruneRateWindow(candidate.nowTs);
 
@@ -186,15 +306,38 @@ export class PolicyEngine {
     ) {
       reasons.push('ERR_ORACLE_SPREAD_HIGH');
     }
-    if (candidate.seizeAmt <= 0n) {
-      reasons.push('ERR_ZERO_SEIZE_VALUE');
-    }
 
-    if (
-      candidate.gasCostUsdWad < 0n ||
-      candidate.expectedProfitUsdWad <= candidate.gasCostUsdWad + this.cfg.minMarginUsdWad
-    ) {
-      reasons.push('ERR_UNPROFITABLE');
+    if (!isZombie) {
+      // Normal liquidations remain strictly profitable + positive-seize only.
+      if (
+        candidate.seizeAmt <= 0n ||
+        (candidate.seizeShares !== undefined && candidate.seizeShares <= 0n) ||
+        (candidate.minSeize !== undefined && candidate.minSeize <= 0n)
+      ) {
+        reasons.push('ERR_ZERO_SEIZE_VALUE');
+      }
+      if (
+        candidate.gasCostUsdWad < 0n ||
+        candidate.expectedProfitUsdWad <= candidate.gasCostUsdWad + this.cfg.minMarginUsdWad
+      ) {
+        reasons.push('ERR_UNPROFITABLE');
+      }
+    } else {
+      // Zombie bad-debt cleanup: zero seize / minSeize / expectedProfit is
+      // structurally valid, but negative bounds are still rejected.
+      if (!this.cfg.zombieCleanupEnabled) {
+        reasons.push('ERR_ZOMBIE_CLEANUP_DISABLED');
+      }
+      if (
+        candidate.seizeAmt < 0n ||
+        (candidate.seizeShares !== undefined && candidate.seizeShares < 0n) ||
+        (candidate.minSeize !== undefined && candidate.minSeize < 0n)
+      ) {
+        reasons.push('ERR_ZERO_SEIZE_VALUE');
+      }
+      if (candidate.gasCostUsdWad < 0n) {
+        reasons.push('ERR_UNPROFITABLE');
+      }
     }
 
     if (this.inFlightKeys.has(k)) {
@@ -206,25 +349,38 @@ export class PolicyEngine {
       reasons.push('ERR_COOLDOWN_ACTIVE');
     }
 
-    if (this.recentTxTimestamps.length >= this.cfg.maxGlobalTxPerMinute) {
+    if (isZombie) {
+      if (this.recentCleanupTxTimestamps.length >= this.cfg.maxZombieCleanupTxPerMinute) {
+        reasons.push('ERR_ZOMBIE_CLEANUP_BUDGET');
+      }
+    } else if (this.recentTxTimestamps.length >= this.cfg.maxGlobalTxPerMinute) {
       reasons.push('ERR_GLOBAL_RATE_LIMIT');
     }
 
     const allow = reasons.length === 0;
     if (allow && reserve) {
-      this.recordBroadcast(candidate.marketId, candidate.owner, candidate.nowTs);
+      this.recordBroadcast(candidate.marketId, candidate.owner, candidate.nowTs, isZombie);
     }
     return { allow, reasons, netProfitUsdWad };
   }
 
-  recordBroadcast(marketId: number, owner: string, nowTs: number): void {
+  recordBroadcast(
+    marketId: number,
+    owner: string,
+    nowTs: number,
+    isZombie = false
+  ): void {
     const k = this.key(marketId, owner);
     // Refresh insertion order (LRU-style) on every broadcast.
     this.inFlightKeys.delete(k);
     this.inFlightKeys.set(k, nowTs + this.cfg.inFlightTtlSec);
     this.lastAttemptByKey.delete(k);
     this.lastAttemptByKey.set(k, nowTs);
-    this.recentTxTimestamps.push(nowTs);
+    if (isZombie) {
+      this.recentCleanupTxTimestamps.push(nowTs);
+    } else {
+      this.recentTxTimestamps.push(nowTs);
+    }
     this.pruneRateWindow(nowTs);
   }
 
@@ -237,6 +393,7 @@ export class PolicyEngine {
       lastAttemptByKey: Object.fromEntries(this.lastAttemptByKey.entries()),
       inFlightKeys: Object.fromEntries(this.inFlightKeys.entries()),
       recentTxTimestamps: [...this.recentTxTimestamps],
+      recentCleanupTxTimestamps: [...this.recentCleanupTxTimestamps],
     };
   }
 
@@ -255,6 +412,11 @@ export class PolicyEngine {
     const recent = (snapshot.recentTxTimestamps ?? []).filter(
       (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
     );
+    const recentCleanup = (
+      snapshot.recentCleanupTxTimestamps ??
+      (snapshot as { recentZombieCleanupTxTimestamps?: number[] }).recentZombieCleanupTxTimestamps ??
+      []
+    ).filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
     this.lastAttemptByKey.clear();
     for (const [k, v] of Object.entries(last)) this.lastAttemptByKey.set(k, v);
     this.inFlightKeys.clear();
@@ -262,5 +424,6 @@ export class PolicyEngine {
     this.enforceMapCap(this.lastAttemptByKey, this.cfg.maxTrackedKeys);
     this.enforceMapCap(this.inFlightKeys, this.cfg.maxTrackedKeys);
     this.recentTxTimestamps = [...recent];
+    this.recentCleanupTxTimestamps = [...recentCleanup];
   }
 }

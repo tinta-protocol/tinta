@@ -59,6 +59,8 @@ export interface ScannedOpportunity {
   isFullLiquidation: boolean;
   /** Zombie 0-asset collateral debt branch (`pendingWdCol == 0 && colAmt == 0`). */
   isZombieLiquidation: boolean;
+  /** Explicit bad-debt cleanup flag matching PolicyEngine zombie branch. */
+  isZombie: boolean;
   repayValueUsdWad: bigint;
   repayAmountLoanUnits: bigint;
   /** Shares seized, hard-capped at `pos.colShares` (never touches pendingWdCol). */
@@ -235,6 +237,7 @@ export function scanPosition(
       isLiquidatable: false,
       isFullLiquidation: false,
       isZombieLiquidation: false,
+      isZombie: false,
       repayValueUsdWad: 0n,
       repayAmountLoanUnits: 0n,
       seizeShares: 0n,
@@ -252,6 +255,7 @@ export function scanPosition(
       isLiquidatable: true,
       isFullLiquidation: true,
       isZombieLiquidation: true,
+      isZombie: true,
       repayValueUsdWad: 0n,
       repayAmountLoanUnits: 0n,
       seizeShares: actualColShares,
@@ -382,6 +386,7 @@ export function scanPosition(
     isLiquidatable: true,
     isFullLiquidation,
     isZombieLiquidation: false,
+    isZombie: false,
     repayValueUsdWad,
     repayAmountLoanUnits,
     seizeShares,

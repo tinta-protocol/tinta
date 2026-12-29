@@ -32,6 +32,7 @@ import {
   actionRequiresPqSignature,
   HF_INFINITY_WAD,
   TX_ACTIONS,
+  TX_MARKETS,
   WAD,
   type BuiltTransaction,
   type HfSimulationResult,
@@ -44,6 +45,7 @@ import {
 } from '../txBuilder';
 import {
   computeMarketMetrics,
+  inspectOracleDualProofCell,
   normalizeMarketTokenSymbol,
   resolveMarketColDecimals,
   resolveMarketLoanDecimals,
@@ -946,6 +948,11 @@ export interface TradeState {
   sessionTxHistory: TradeSessionTx[];
   lastTxSent: boolean;
   pendingTradeTx?: PendingTradeTx | null;
+  migrationStep1?: unknown | null;
+  migrationStep2?: unknown | null;
+  migrationStep1Sent?: boolean;
+  migrationStep2Sent?: boolean;
+  migrationError?: string | null;
   localTestApplied: boolean;
   irmUtilPct: number | null;
   localLedger: LocalTestLedgerState;
@@ -2165,8 +2172,15 @@ function normalizeOracleRootHex(raw: unknown): string | null {
 function resolveCurrentOracleEpoch(ctx: TradeViewContext): {
   epochId: string | null;
   epochRootHex: string | null;
+  epochTs: number | null;
 } {
   const state = ctx.state;
+  const rawHealthTs = state.health?.epochTs;
+  const rawMarketsTs = (
+    state.marketsResp as { epochTs?: number | null } | null | undefined
+  )?.epochTs;
+  const pickTs = (raw: unknown): number | null =>
+    typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
   return {
     epochId:
       normalizeOracleEpochId(state.health?.epochId) ??
@@ -2174,7 +2188,40 @@ function resolveCurrentOracleEpoch(ctx: TradeViewContext): {
     epochRootHex:
       normalizeOracleRootHex(state.health?.epochRootHex) ??
       normalizeOracleRootHex(state.marketsResp?.epochRootHex),
+    epochTs: pickTs(rawHealthTs) ?? pickTs(rawMarketsTs),
   };
+}
+
+const ORACLE_GAMMA_WAD = 250_000_000_000_000n;
+
+function pade33M6Ray(xRay: bigint): bigint {
+  const RAY = 1_000_000_000_000_000_000_000_000_000n;
+  if (xRay <= 0n) return RAY;
+  const clamped = xRay > 4n * RAY ? 4n * RAY : xRay;
+  const y = clamped >> 6n;
+  const y2 = (y * y) / RAY;
+  const y3 = (y2 * y) / RAY;
+  const num = 120n * RAY + 60n * y + 12n * y2 + y3;
+  const den = 120n * RAY - 60n * y + 12n * y2 - y3;
+  let r = (num * RAY) / den;
+  for (let i = 0; i < 6; i++) {
+    r = (r * r) / RAY;
+  }
+  const lower = RAY + clamped;
+  return r > lower ? r : lower;
+}
+
+function computeOracleRelativeSigmaWad(
+  priceWad: bigint,
+  sigma0Wad: bigint,
+  ageSec: number
+): bigint {
+  if (priceWad <= 0n || sigma0Wad < 0n) return 1n << 256n;
+  const dt = BigInt(Math.max(0, Math.floor(ageSec)));
+  const xRay = ORACLE_GAMMA_WAD * dt * 1_000_000_000n;
+  const multRay = pade33M6Ray(xRay);
+  const sigmaExpandedWad = (sigma0Wad * multRay) / (1_000_000_000_000_000_000_000_000_000n);
+  return (sigmaExpandedWad * 1_000_000_000_000_000_000n) / priceWad;
 }
 
 function actionNeedsOracleProof(action: TxAction, hasDebt: boolean): boolean {
@@ -2199,7 +2246,6 @@ export function validateOracleProofFreshness(
   if (ctx.state.mode === 'demo') return null;
   if (!actionNeedsOracleProof(action, hasDebt)) return null;
   if (!proof) return null;
-  void market;
   const currentEpoch = resolveCurrentOracleEpoch(ctx);
   if (currentEpoch.epochId !== null && proof.epochId.trim() !== currentEpoch.epochId) {
     return ctx.tr(
@@ -2214,15 +2260,144 @@ export function validateOracleProofFreshness(
       'Oracle proof epoch root does not match the active epoch root — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).'
     );
   }
-  const sampleTs = Number(proof.sampleTs);
-  const ageSec = nowSec - sampleTs;
-  if (!Number.isFinite(sampleTs) || ageSec > ORACLE_PROOF_MAX_AGE_SEC) {
-    const ageText = Number.isFinite(sampleTs)
-      ? `${Math.max(0, Math.floor(ageSec))}s`
-      : 'unknown';
+  if (proof.marketId !== market.marketId) {
     return ctx.tr(
-      `Доказательство оракула устарело (возраст ${ageText} > ${ORACLE_PROOF_MAX_AGE_SEC}с). Дождитесь нового пуша эпохи оракула перед подписью — лист WOTS+C не будет потрачен.`,
-      `Oracle proof is stale (age ${ageText} > ${ORACLE_PROOF_MAX_AGE_SEC}s) — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).`
+      `Доказательство оракула относится к рынку #${proof.marketId}, а не к активному рынку #${market.marketId}.`,
+      `Oracle proof marketId #${proof.marketId} does not match active market #${market.marketId}.`
+    );
+  }
+  const marketConfig = TX_MARKETS[market.marketId];
+  if (!marketConfig) {
+    return ctx.tr(
+      `Для рынка #${market.marketId} не настроены границы доказательства оракула — подпись отклонена.`,
+      `No oracle proof bounds configured for market #${market.marketId} — signing refused.`
+    );
+  }
+  if (
+    proof.colFeedId !== marketConfig.colFeedId ||
+    proof.loanFeedId !== marketConfig.loanFeedId
+  ) {
+    return ctx.tr(
+      `FeedID доказательства оракула (${proof.colFeedId}/${proof.loanFeedId}) не соответствуют рынку #${market.marketId} (${marketConfig.colFeedId}/${marketConfig.loanFeedId}).`,
+      `Oracle proof feedIds (${proof.colFeedId}/${proof.loanFeedId}) do not match market #${market.marketId} (${marketConfig.colFeedId}/${marketConfig.loanFeedId}).`
+    );
+  }
+  let summary: ReturnType<typeof inspectOracleDualProofCell>;
+  try {
+    summary = inspectOracleDualProofCell(proof.dualProofCell);
+  } catch (err) {
+    return ctx.tr(
+      `Некорректная структура dualProofCell: ${errorMessage(err, 'invalid proof cell')}. Подпись отклонена до сжигания листа WOTS+C.`,
+      `Invalid oracle dualProofCell structure: ${errorMessage(err, 'invalid proof cell')}. Signing refused before burning a WOTS+C leaf.`
+    );
+  }
+  if (
+    summary.col.feedId !== marketConfig.colFeedId ||
+    summary.loan.feedId !== marketConfig.loanFeedId
+  ) {
+    return ctx.tr(
+      'FeedID внутри dualProofCell не соответствуют активному рынку — подпись отклонена.',
+      'FeedIds inside dualProofCell do not match the active market — signing refused.'
+    );
+  }
+  let topColPrice: bigint;
+  let topLoanPrice: bigint;
+  try {
+    topColPrice = BigInt(String(proof.colPriceWad));
+    topLoanPrice = BigInt(String(proof.loanPriceWad));
+  } catch {
+    return ctx.tr(
+      'Некорректные цены в доказательстве оракула — подпись отклонена.',
+      'Invalid oracle proof prices — signing refused.'
+    );
+  }
+  if (
+    summary.col.priceWad !== topColPrice ||
+    summary.loan.priceWad !== topLoanPrice ||
+    Math.max(summary.col.sampleTs, summary.loan.sampleTs) !== proof.sampleTs
+  ) {
+    return ctx.tr(
+      'Содержимое dualProofCell не совпадает с полями доказательства оракула (цена/время) — подпись отклонена.',
+      'Oracle dualProofCell contents do not match proof metadata fields (price/sampleTs) — signing refused.'
+    );
+  }
+  const sampleTs = Number(proof.sampleTs);
+  if (
+    !Number.isFinite(sampleTs) ||
+    sampleTs < 0 ||
+    !Number.isFinite(summary.col.sampleTs) ||
+    !Number.isFinite(summary.loan.sampleTs)
+  ) {
+    return ctx.tr(
+      'Некорректная метка времени sampleTs в доказательстве оракула.',
+      'Invalid sampleTs timestamp in oracle proof.'
+    );
+  }
+  const futureCutoff = nowSec + 30;
+  const epochFutureCutoff =
+    currentEpoch.epochTs !== null ? currentEpoch.epochTs + 5 : null;
+  if (
+    sampleTs > futureCutoff ||
+    summary.col.sampleTs > futureCutoff ||
+    summary.loan.sampleTs > futureCutoff ||
+    (epochFutureCutoff !== null &&
+      (sampleTs > epochFutureCutoff ||
+        summary.col.sampleTs > epochFutureCutoff ||
+        summary.loan.sampleTs > epochFutureCutoff))
+  ) {
+    return ctx.tr(
+      'Доказательство оракула имеет будущую метку sampleTs — подпись отклонена.',
+      'Oracle proof sampleTs is in the future — signing refused.'
+    );
+  }
+  const colAgeSec = Math.max(0, nowSec - summary.col.sampleTs);
+  const loanAgeSec = Math.max(0, nowSec - summary.loan.sampleTs);
+  const epochAgeSec =
+    currentEpoch.epochTs !== null ? Math.max(0, nowSec - currentEpoch.epochTs) : 0;
+  // Match the on-chain conservative band: both the staleness check and the
+  // age-expanded sigma band use max(epochAge, sampleAge) per leg.
+  const colAge = Math.max(epochAgeSec, colAgeSec);
+  const loanAge = Math.max(epochAgeSec, loanAgeSec);
+  const rawMarketMaxAge = (market as MarketTelemetry & { tMaxLiq?: unknown }).tMaxLiq;
+  const maxAgeLiq =
+    typeof rawMarketMaxAge === 'number' &&
+    Number.isFinite(rawMarketMaxAge) &&
+    rawMarketMaxAge > 0
+      ? rawMarketMaxAge
+      : marketConfig.tMaxLiq;
+  const effectiveMaxAge = Math.min(ORACLE_PROOF_MAX_AGE_SEC, maxAgeLiq);
+  if (colAge > effectiveMaxAge || loanAge > effectiveMaxAge) {
+    const ageText = `${colAge}s/${loanAge}s`;
+    return ctx.tr(
+      `Доказательство оракула устарело (возраст ${ageText} > ${effectiveMaxAge}с). Дождитесь нового пуша эпохи оракула перед подписью — лист WOTS+C не будет потрачен.`,
+      `Oracle proof is stale (age ${ageText} > ${effectiveMaxAge}s) — wait for a fresh oracle epoch push before signing (prevents wasting WOTS+C leaves).`
+    );
+  }
+  const rawDeltaMax = (market as MarketTelemetry & { deltaMaxLiqWad?: unknown })
+    .deltaMaxLiqWad;
+  let deltaMaxLiqWad = marketConfig.deltaMaxLiqWad;
+  if (typeof rawDeltaMax === 'bigint' && rawDeltaMax >= 0n) {
+    deltaMaxLiqWad = rawDeltaMax;
+  } else if (
+    typeof rawDeltaMax === 'string' &&
+    /^[0-9]+$/.test(rawDeltaMax.trim())
+  ) {
+    deltaMaxLiqWad = BigInt(rawDeltaMax.trim());
+  }
+  const colRelSigma = computeOracleRelativeSigmaWad(
+    summary.col.priceWad,
+    summary.col.sigmaWad,
+    colAge
+  );
+  const loanRelSigma = computeOracleRelativeSigmaWad(
+    summary.loan.priceWad,
+    summary.loan.sigmaWad,
+    loanAge
+  );
+  if (colRelSigma > deltaMaxLiqWad || loanRelSigma > deltaMaxLiqWad) {
+    return ctx.tr(
+      `Относительный спред доказательства оракула превышает предел рынка (${deltaMaxLiqWad.toString()}) — подпись отклонена.`,
+      `Oracle proof relative spread exceeds the market bound (${deltaMaxLiqWad.toString()}) — signing refused.`
     );
   }
   return null;
@@ -2694,18 +2869,14 @@ export async function prepareBuildParams(
     userPositionAddress: userPositionRaw || undefined,
     oracleDualProof: proof?.dualProofCell ?? null,
     requiresOracleProof: proof !== null,
-    hasDebt,
     validUntil: actionRequiresPqSignature(action) ? opts.validUntil : undefined,
     leafIdx: actionRequiresPqSignature(action) ? opts.leafIdx : undefined,
     liveMode: ctx.state.mode !== 'demo',
     nowSec,
+    hasDebt,
     exitIsCol: ctx.state.exitIsCol,
-    ...(priceDependent
-      ? {
-          pricesFresh: Boolean(priceGuardResult?.prices),
-          priceGuardError: priceGuardResult?.error ?? null,
-        }
-      : {}),
+    pricesFresh: priceDependent ? Boolean(priceGuardResult?.prices) : true,
+    priceGuardError: priceDependent ? priceGuardResult?.error ?? null : null,
     market,
   });
   if (preSignError) return { error: preSignError };
@@ -3506,12 +3677,15 @@ export function setPoolChartResizeObserver(observer: ResizeObserver | null): voi
   poolChartResizeObserver = observer;
 }
 
-const priceHistoryInFlight = new Set<string>();
+const priceHistoryInFlight = new Map<string, symbol>();
 const priceHistoryFailed = new Set<string>();
 const priceHistoryLastAttempt = new Map<string, number>();
 const priceHistoryFetchedAt = new Map<string, number>();
+let livePriceHistoryGeneration = 0;
 
 export function resetTradePriceHistoryCaches(): void {
+  livePriceHistoryGeneration += 1;
+  priceHistoryInFlight.clear();
   priceHistoryFailed.clear();
   priceHistoryLastAttempt.clear();
   priceHistoryFetchedAt.clear();
@@ -4222,6 +4396,7 @@ export async function ensureLivePriceHistory(
     return;
   }
   if (priceHistoryInFlight.has(key)) return;
+  // Capture the exact client + generation for stale-response rejection below.
   const lastAttempt = priceHistoryLastAttempt.get(key) ?? 0;
   if (!force && now - lastAttempt < 15_000) {
     if (hasUsableCache) priceHistoryFailed.delete(key);
@@ -4229,10 +4404,17 @@ export async function ensureLivePriceHistory(
   }
   priceHistoryLastAttempt.set(key, now);
   priceHistoryFailed.delete(key);
-  priceHistoryInFlight.add(key);
+  const token = Symbol(key);
+  priceHistoryInFlight.set(key, token);
   const requestMode = ctx.state.mode;
-  const stillRelevant = (): boolean =>
+  const requestClient = ctx.state.client;
+  const requestGen = livePriceHistoryGeneration;
+  const requestCurrent = (): boolean =>
     ctx.state.mode === requestMode &&
+    ctx.state.client === requestClient &&
+    livePriceHistoryGeneration === requestGen;
+  const stillRelevant = (): boolean =>
+    requestCurrent() &&
     !isDemoChartMode(ctx) &&
     ctx.state.route === 'trade' &&
     ctx.state.chartMetric === 'price' &&
@@ -4246,11 +4428,11 @@ export async function ensureLivePriceHistory(
     const result = await fetchLivePairPriceHistory(
       market.marketId,
       timeframe as Parameters<typeof fetchLivePairPriceHistory>[1],
-      { indexerBaseUrl: ctx.state.client?.baseUrl ?? null }
+      { indexerBaseUrl: requestClient?.baseUrl ?? null }
     );
-    if (ctx.state.mode !== requestMode || isDemoChartMode(ctx)) {
-      // Mode changed while the request was in flight: never leak real history
-      // into demo mode or another network's cache.
+    if (!requestCurrent() || isDemoChartMode(ctx)) {
+      // Mode/client/generation changed while the request was in flight:
+      // never leak stale exchange history into the current cache.
     } else if (!result || priceSeriesFromHistory(result).length === 0) {
       failed = true;
     } else {
@@ -4260,12 +4442,14 @@ export async function ensureLivePriceHistory(
       priceHistoryFailed.delete(key);
     }
   } catch {
-    if (ctx.state.mode === requestMode && !isDemoChartMode(ctx)) {
+    if (requestCurrent() && !isDemoChartMode(ctx)) {
       failed = true;
     }
   } finally {
-    priceHistoryInFlight.delete(key);
-    if (!loaded && failed && !hasUsableCache) priceHistoryFailed.add(key);
+    if (priceHistoryInFlight.get(key) === token) priceHistoryInFlight.delete(key);
+    if (!loaded && failed && !hasUsableCache && requestCurrent()) {
+      priceHistoryFailed.add(key);
+    }
     if (stillRelevant()) {
       redrawExchangeChart(ctx);
     }
@@ -6110,6 +6294,11 @@ export function buildTerminalBuilderCard(ctx: TradeViewContext): HTMLElement {
     recipientInput.autocomplete = 'off';
     recipientInput.addEventListener('input', () => {
       ctx.state.recipientInput = recipientInput.value;
+      ctx.state.migrationStep1 = null;
+      ctx.state.migrationStep2 = null;
+      ctx.state.migrationStep1Sent = false;
+      ctx.state.migrationStep2Sent = false;
+      ctx.state.migrationError = null;
       ctx.invalidateDraft();
     });
     const defaultPool =
@@ -8529,6 +8718,17 @@ async function handleSignAndBuild(): Promise<void> {
           state.built = null;
           return;
         }
+        const signHasDebt = positionHasDebt(
+          resolveActivePositionRecord(market.marketId),
+          marketLoanDecimals(market)
+        );
+        const signNowSec = Math.floor(Date.now() / 1000);
+        const signPriceDependent =
+          state.action === 'borrow' ||
+          (state.action === 'withdraw_col' && signHasDebt);
+        const signPriceGuard = signPriceDependent
+          ? resolveGuardMarketPricesUsd(tradeCtx(), market, prepared.proof ?? null, signNowSec)
+          : null;
         const preSignRefusal = validateActionPreSign({
           marketId: market.marketId,
           action: state.action,
@@ -8537,11 +8737,14 @@ async function handleSignAndBuild(): Promise<void> {
           userPositionAddress: prepared.params.userPositionAddress,
           oracleDualProof: prepared.proof?.dualProofCell ?? null,
           requiresOracleProof: prepared.proof !== null,
+          hasDebt: signHasDebt,
           validUntil,
           leafIdx,
           liveMode: state.mode !== 'demo',
-          nowSec: Math.floor(Date.now() / 1000),
+          nowSec: signNowSec,
           exitIsCol: state.exitIsCol,
+          pricesFresh: signPriceDependent ? Boolean(signPriceGuard?.prices) : true,
+          priceGuardError: signPriceDependent ? signPriceGuard?.error ?? null : null,
           market,
         });
         if (preSignRefusal) {
@@ -8582,17 +8785,13 @@ async function handleSignAndBuild(): Promise<void> {
           state.signError = state.buildError;
           return;
         }
-        const signHasDebt = positionHasDebt(
-          resolveActivePositionRecord(market.marketId),
-          marketLoanDecimals(market)
-        );
         const freshProofError = validateOracleProofFreshness(
           tradeCtx(),
           market,
           prepared.proof ?? null,
           state.action,
           signHasDebt,
-          Math.floor(Date.now() / 1000)
+          signNowSec
         );
         if (freshProofError) {
           const friendlyProofError = humanizePreSignError(tradeCtx(), freshProofError);
@@ -9279,23 +9478,26 @@ async function handleTonConnectSend(): Promise<void> {
           showToast(t('toast_error'));
           return;
         }
+        // Bind pending-send metadata to the draft that produced the submitted
+        // request, not a mid-confirmation input edit.
+        const pendingAction: TradeAction = snapshot.action;
+        const pendingAmountInput = snapshot.amountInput;
+        const pendingExitIsCol = snapshot.exitIsCol;
         try {
           await sendFn(request);
-          const pendingAction: TradeAction = state.action;
-          const pendingAmountInput = state.amountInput;
-          const details = sessionBuiltAmountDetails(built, market, state.exitIsCol);
+          const details = sessionBuiltAmountDetails(built, market, pendingExitIsCol);
           const assetAmount = resolveBuiltAssetAmount(
             built,
             market,
             pendingAmountInput,
-            state.exitIsCol
+            pendingExitIsCol
           );
           let amountLabel: string;
           if (assetAmount !== null && assetAmount > 0n) {
             amountLabel = `${formatUnitsCompact(assetAmount, details.decimals)} ${details.symbol}`;
           } else if (pendingAction === 'claim_refund') {
             const sideSymbol = displayTokenSymbol(
-              state.claimIsCol ? market.colSymbol : market.loanSymbol
+              snapshot.claimIsCol ? market.colSymbol : market.loanSymbol
             );
             amountLabel = tr(`Возврат ${sideSymbol}`, `Refund ${sideSymbol}`);
           } else {

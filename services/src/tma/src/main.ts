@@ -127,6 +127,7 @@ import {
   buildMigrationStep1ExitTx,
   buildMigrationStep2DepositTx,
   hasUpgradeAvailable,
+  isMigrationDeadlineExpired,
   MigrationDepositAsset,
   MigrationExitAsset,
   MigrationTxResult,
@@ -154,6 +155,7 @@ import {
   isDeterministicUserPositionPlaceholder,
   isDirectPoolAction,
   isJettonAction,
+  isPlaceholderAddress,
   isShareAction,
   isTonConnectChainMismatch,
   resolveMarketShareTotals,
@@ -617,6 +619,8 @@ interface AppState {
   migrationStep2Amount: string;
   migrationStep1: MigrationTxResult | null;
   migrationStep2: MigrationTxResult | null;
+  migrationStep1Sent: boolean;
+  migrationStep2Sent: boolean;
   migrationError: string | null;
   selectedMarketId: number;
   account: UserAccountRecord | null;
@@ -643,6 +647,15 @@ interface AppState {
   buildError: string | null;
   signError: string | null;
   lastSign: SignResultView | null;
+  lastTxSent: boolean;
+  pendingTradeTx: {
+    marketId: number;
+    action: TxAction;
+    amountInput: string;
+    amountLabel: string;
+    sentAtMs: number;
+    explorerUrl: string | null;
+  } | null;
   ksStatus: string;
   ksStatusKind: StatusKind;
   unlockedKeystore: AegisPqKeystoreV1 | null;
@@ -668,7 +681,8 @@ interface AppState {
   kytWidgetResult: KytActorScreening | null;
   openPanels: Set<string>;
   walletBalances: WalletTokenBalances | null;
-  vaultPassword: string;
+  confirmOverwriteKeystore: boolean;
+  confirmOverwriteImport: boolean;
   vaultLeftTab: VaultLeftTab;
   vaultRightTab: VaultRightTab;
   securityOracleTab: SecurityOracleTab;
@@ -792,6 +806,7 @@ if (leafTrackerBroken) {
 const walletAdapter = createWalletAdapter({ manifestUrl: './tonconnect-manifest.json' });
 // English-only UI: force the official TON Connect modal to English.
 walletAdapter.setTonConnectUiLanguage('en');
+let walletGeneration = 0;
 
 const initialNetworkMode = resolveDefaultNetworkMode();
 const initialNetworkBaseUrl =
@@ -822,6 +837,8 @@ const state: AppState = {
   migrationStep2Amount: '100',
   migrationStep1: null,
   migrationStep2: null,
+  migrationStep1Sent: false,
+  migrationStep2Sent: false,
   migrationError: null,
   selectedMarketId: 0,
   account: null,
@@ -848,6 +865,8 @@ const state: AppState = {
   buildError: null,
   signError: null,
   lastSign: null,
+  lastTxSent: false,
+  pendingTradeTx: null,
   ksStatus: initialKeystoreStatus,
   ksStatusKind: initialKeystoreStatusKind,
   unlockedKeystore: null,
@@ -873,7 +892,8 @@ const state: AppState = {
   kytWidgetResult: null,
   openPanels: new Set<string>(),
   walletBalances: null,
-  vaultPassword: '',
+  confirmOverwriteKeystore: false,
+  confirmOverwriteImport: false,
   vaultLeftTab: 'key',
   vaultRightTab: 'devices',
   securityOracleTab: 'feed',
@@ -964,6 +984,17 @@ async function createEncryptedKeystore(password: string): Promise<void> {
   } catch {
     existing = null;
   }
+  const storedExists = existing !== null || storedKeystoreExists();
+  if (storedExists && state.confirmOverwriteKeystore !== true) {
+    state.confirmOverwriteKeystore = true;
+    state.ksStatus =
+      'A stored PQ keystore already exists. Confirm overwrite to create a new one.';
+    state.ksStatusKind = 'info';
+    render();
+    return;
+  }
+  const overwriteConfirmed = state.confirmOverwriteKeystore === true;
+  state.confirmOverwriteKeystore = false;
   state.busy = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatus = 'Deriving XMSS root in real WASM (H=12)…';
   state.ksStatusKind = 'info';
@@ -975,7 +1006,7 @@ async function createEncryptedKeystore(password: string): Promise<void> {
       vault: keystoreVault,
       keystore: generated,
       expectedKeystore: existing,
-      allowReplace: existing !== null,
+      allowReplace: overwriteConfirmed,
       // Landing has no mandatory backup modal; its vault export flow marks
       // this flag true once the user actually exports the recovery JSON.
       backupConfirmed: false,
@@ -1086,7 +1117,6 @@ function adoptVaultKeystoreIfSessionMatches(
     unlockedKeystore: AegisPqKeystoreV1 | null;
     unlockedPassphrase: string;
     unlockedPassphraseKey: CryptoKey | null;
-    vaultPassword: string;
     ksStatus: string;
     ksStatusKind: StatusKind;
   },
@@ -1103,7 +1133,6 @@ function adoptVaultKeystoreIfSessionMatches(
     session.unlockedKeystore = null;
     session.unlockedPassphrase = '';
     session.unlockedPassphraseKey = null;
-    session.vaultPassword = '';
     session.ksStatus =
       'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
     session.ksStatusKind = 'error';
@@ -1154,7 +1183,6 @@ async function exportKeystore(password: string): Promise<void> {
       state.unlockedKeystore = null;
       state.unlockedPassphrase = '';
       state.unlockedPassphraseKey = null;
-      state.vaultPassword = '';
       state.ksStatus =
         'Keystore in browser storage was replaced in another tab; session locked — enter the new key password to unlock.';
       state.ksStatusKind = 'error';
@@ -1201,6 +1229,17 @@ async function importKeystore(password: string): Promise<void> {
   } catch {
     existing = null;
   }
+  const storedExists = existing !== null || storedKeystoreExists();
+  if (storedExists && state.confirmOverwriteImport !== true) {
+    state.confirmOverwriteImport = true;
+    state.ksStatus =
+      'A stored PQ keystore already exists. Confirm overwrite on import to continue.';
+    state.ksStatusKind = 'info';
+    render();
+    return;
+  }
+  const overwriteConfirmed = state.confirmOverwriteImport === true;
+  state.confirmOverwriteImport = false;
   state.busy = 'Importing and re-encrypting keystore…';
   render();
   try {
@@ -1222,7 +1261,7 @@ async function importKeystore(password: string): Promise<void> {
       vault: keystoreVault,
       keystore: fresh,
       expectedKeystore: existing,
-      allowReplace: existing !== null,
+      allowReplace: overwriteConfirmed,
       backupConfirmed: true,
     });
     let passphraseKey: CryptoKey;
@@ -1269,7 +1308,8 @@ function lockKeystore(): void {
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
   state.unlockedPassphraseKey = null;
-  state.vaultPassword = '';
+  state.confirmOverwriteKeystore = false;
+  state.confirmOverwriteImport = false;
   state.keystoreExportText = '';
   state.lastSign = null;
   state.signError = null;
@@ -1284,7 +1324,6 @@ function reconcileKeystoreFromVault(): AegisPqKeystoreV1 | null {
     state.unlockedKeystore = null;
     state.unlockedPassphraseKey = null;
     state.unlockedPassphrase = '';
-    state.vaultPassword = '';
     return null;
   }
   try {
@@ -1381,6 +1420,8 @@ function setClientFailure(err: unknown): void {
   state.loading = false;
   state.migrationStep1 = null;
   state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
   state.migrationError = null;
   state.dataError = errorMessage(
     err,
@@ -1392,18 +1433,25 @@ function setClientFailure(err: unknown): void {
 async function fetchAccount(): Promise<void> {
   const client = state.client;
   const watched = walletAdapter.address;
+  const watchedRaw = watched?.raw ?? null;
+  const generation = walletGeneration;
+  const isStale = (): boolean =>
+    state.client !== client ||
+    generation !== walletGeneration ||
+    (walletAdapter.address?.raw ?? null) !== watchedRaw;
   if (!watched) {
+    if (isStale()) return;
     state.account = null;
     state.accountError = null;
     return;
   }
   try {
     const account = await client.getPositions(watched.raw);
-    if (state.client !== client) return;
+    if (isStale()) return;
     state.account = account;
     state.accountError = null;
   } catch (err) {
-    if (state.client !== client) return;
+    if (isStale()) return;
     state.account = null;
     if (err instanceof IndexerApiError && err.status === 404) {
       state.accountError = ui(
@@ -1468,6 +1516,7 @@ async function refreshKytScreening(
 ): Promise<KytActorScreening | null> {
   const client = state.client;
   const demoMode = state.mode === 'demo';
+  const generation = walletGeneration;
   const actors = currentActorAddresses(extraAddresses);
   if (actors.length === 0) {
     state.kytScreening = null;
@@ -1478,7 +1527,7 @@ async function refreshKytScreening(
     return null;
   }
   const screening = await screenTransactionActors(client, actors, demoMode);
-  if (state.client !== client) return screening;
+  if (state.client !== client || generation !== walletGeneration) return screening;
   state.kytScreening = screening;
   state.kytError = screening.allowed ? null : screening.reason;
   return screening;
@@ -1496,15 +1545,21 @@ async function runKytScreenedAction<T>(
 ): Promise<KytActionGateOutcome<T>> {
   const client = state.client;
   const demoMode = state.mode === 'demo';
+  const generation = walletGeneration;
+  const watchedRaw = walletAdapter.address?.raw ?? null;
   const gated = await runKytGatedAction(
     async () => {
       const screening = await screenTransactionActors(client, actorAddresses, demoMode);
-      if (state.client !== client) {
+      if (
+        state.client !== client ||
+        generation !== walletGeneration ||
+        (walletAdapter.address?.raw ?? null) !== watchedRaw
+      ) {
         return {
           allowed: false,
           results: screening.results,
           blockedAddress: screening.blockedAddress,
-          reason: 'KYT screening superseded by indexer mode change (fail-closed)',
+          reason: 'KYT screening superseded by wallet or indexer change (fail-closed)',
         };
       }
       state.kytScreening = screening;
@@ -1556,6 +1611,8 @@ async function reloadData(): Promise<void> {
     }
     state.migrationStep1 = null;
     state.migrationStep2 = null;
+    state.migrationStep1Sent = false;
+    state.migrationStep2Sent = false;
     state.migrationError = null;
     state.healthState =
       client.mode === 'demo'
@@ -1721,9 +1778,13 @@ function selectMode(mode: UiMode): void {
   state.buildError = null;
   state.signError = null;
   state.built = null;
+  state.lastTxSent = false;
+  state.pendingTradeTx = null;
   state.registryConfigured = null;
   state.migrationStep1 = null;
   state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
   state.migrationError = null;
   state.poolAddressInput = '';
   state.userPositionAddressInput = '';
@@ -1827,6 +1888,13 @@ function applyCustomUrl(): void {
     state.built = null;
     state.buildError = null;
     state.signError = null;
+    state.lastTxSent = false;
+    state.pendingTradeTx = null;
+    state.migrationStep1 = null;
+    state.migrationStep2 = null;
+    state.migrationStep1Sent = false;
+    state.migrationStep2Sent = false;
+    state.migrationError = null;
     state.client = new AegisIndexerClient({ baseUrl: raw });
     state.walletNotice = null;
     state.dataError = null;
@@ -1926,9 +1994,17 @@ function handleDisconnectWallet(): void {
   state.built = null;
   state.buildError = null;
   state.signError = null;
+  state.lastSign = null;
+  state.lastTxSent = false;
+  state.pendingTradeTx = null;
   state.walletBalances = null;
   state.kytScreening = null;
   state.kytError = null;
+  state.migrationStep1 = null;
+  state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
+  state.migrationError = null;
   state.walletNotice = ui(
     'Кошелёк отключён. Вставьте Basechain-адрес для наблюдения.',
     'Wallet disconnected. Paste a Basechain address to watch.'
@@ -1936,6 +2012,39 @@ function handleDisconnectWallet(): void {
   state.walletError = null;
   showToast(t('toast_wallet_disconnected'));
   render();
+}
+
+function subscribeWalletChanges(): void {
+  let initialized = false;
+  let lastRaw: string | null = null;
+  let lastMode: string | null = null;
+  walletAdapter.onWalletChange((walletState) => {
+    const nextRaw =
+      walletState.connected && walletState.address ? walletState.address.raw : null;
+    const nextMode = walletState.connected ? walletState.mode : null;
+    if (initialized && nextRaw === lastRaw && nextMode === lastMode) return;
+    initialized = true;
+    lastRaw = nextRaw;
+    lastMode = nextMode;
+    walletGeneration += 1;
+    state.account = null;
+    state.accountError = null;
+    state.kytScreening = null;
+    state.kytError = null;
+    state.walletBalances = null;
+    state.built = null;
+    state.buildError = null;
+    state.signError = null;
+    state.lastSign = null;
+    state.lastTxSent = false;
+    state.pendingTradeTx = null;
+    state.migrationStep1 = null;
+    state.migrationStep2 = null;
+    state.migrationStep1Sent = false;
+    state.migrationStep2Sent = false;
+    state.migrationError = null;
+    render();
+  });
 }
 
 async function handleKytWidgetCheck(): Promise<void> {
@@ -2079,6 +2188,8 @@ function handleSelectMigrationMarket(marketId: number): void {
   state.migrationMarketId = marketId;
   state.migrationStep1 = null;
   state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
   state.migrationError = null;
   render();
 }
@@ -2151,6 +2262,92 @@ function migrationJettonMetadata(
   };
 }
 
+function migrationDeadlineRefusal(verified: { migrationDeadline: number }): string | null {
+  if (isMigrationDeadlineExpired(verified.migrationDeadline)) {
+    return ui(
+      'Срок миграции истёк — сборка, подпись и отправка остановлены.',
+      'Migration deadline has passed — build, sign and send are blocked.'
+    );
+  }
+  return null;
+}
+
+function livePlaceholderErrorMessage(): string {
+  return ui(
+    'Адрес контракта не настроен в реестре — пул или адрес назначения не сконфигурирован (placeholder). Сборка и отправка в Live Mode остановлены.',
+    'Contract address not configured in registry — pool or destination address is a placeholder; build and send are blocked in Live Mode.'
+  );
+}
+
+function livePlaceholderRefusal(
+  addresses: Array<string | null | undefined>
+): string | null {
+  if (state.mode === 'demo') return null;
+  for (const address of addresses) {
+    if (isPlaceholderAddress(address ?? '')) {
+      return livePlaceholderErrorMessage();
+    }
+  }
+  return null;
+}
+
+function builtLivePlaceholderRefusal(built: BuiltTransaction): string | null {
+  if (state.mode === 'demo') return null;
+  const addresses: Array<string | null | undefined> = [
+    built.owner.toRawString(),
+    built.recipient.toRawString(),
+    built.destinationAddress?.toRawString(),
+  ];
+  if (built.poolAddress) addresses.push(built.poolAddress.toRawString());
+  if (isJettonAction(built.action)) {
+    addresses.push(built.userJettonWalletAddress?.toRawString() ?? '');
+  }
+  if (built.action === 'wton_wrap') {
+    addresses.push(built.wtonMasterAddress?.toRawString() ?? '');
+  }
+  if (actionRequiresPqSignature(built.action)) {
+    addresses.push(built.userPositionAddress?.toRawString() ?? '');
+  }
+  return livePlaceholderRefusal(addresses);
+}
+
+function landingLivePlaceholderInputRefusal(
+  market: MarketTelemetry,
+  action: TxAction
+): string | null {
+  if (state.mode === 'demo') return null;
+  const poolRaw =
+    resolveSelectedPoolAddress(market.marketId) ?? state.poolAddressInput.trim();
+  const ownerRaw = walletAdapter.address?.raw ?? '';
+  const recipientRaw = state.recipientInput.trim() || ownerRaw;
+  const addresses: Array<string | null | undefined> = [poolRaw, recipientRaw];
+  if (actionRequiresPqSignature(action)) {
+    addresses.push(
+      state.userPositionAddressInput.trim() ||
+        resolveActivePositionRecord(market.marketId)?.positionAddress?.trim() ||
+        ''
+    );
+  }
+  if (action === 'wton_wrap') {
+    addresses.push(
+      state.wtonMasterInput.trim() || state.registry?.wtonMasterAddr?.trim() || ''
+    );
+  }
+  if (state.userJettonWalletAddressInput.trim()) {
+    addresses.push(state.userJettonWalletAddressInput.trim());
+  }
+  return livePlaceholderRefusal(addresses);
+}
+
+function isPendingTradeTxDuplicateFor(market: MarketTelemetry): boolean {
+  const pending = state.pendingTradeTx;
+  if (!pending) return false;
+  if (pending.marketId !== market.marketId) return false;
+  if (pending.action !== state.action) return false;
+  if (pending.amountInput !== state.amountInput) return false;
+  return Date.now() - pending.sentAtMs < 15_000;
+}
+
 async function handleBuildMigrationStep1(): Promise<void> {
   if (state.busy) return;
   if (legacyWalletChainMismatch()) {
@@ -2162,6 +2359,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
     return;
   }
   state.busy = ui('Подготовка миграции (шаг 1)…', 'Preparing migration Step 1…');
+  state.migrationStep1Sent = false;
   try {
     state.migrationError = null;
     state.migrationStep1 = null;
@@ -2173,9 +2371,10 @@ async function handleBuildMigrationStep1(): Promise<void> {
       );
       return;
     }
+    const liveMode = state.mode !== 'demo';
     let verified;
     try {
-      verified = verifyRegistryMarket(market);
+      verified = verifyRegistryMarket(market, { liveMode });
     } catch (err) {
       state.migrationError = errorMessage(
         err,
@@ -2188,6 +2387,11 @@ async function handleBuildMigrationStep1(): Promise<void> {
         'Исполнение для этого рынка пока недоступно',
         'Execution unavailable for this market yet'
       );
+      return;
+    }
+    const deadlineErr = migrationDeadlineRefusal(verified);
+    if (deadlineErr) {
+      state.migrationError = deadlineErr;
       return;
     }
     const asset = state.migrationStep1Asset;
@@ -2211,7 +2415,6 @@ async function handleBuildMigrationStep1(): Promise<void> {
     }
     const recipientRaw = state.recipientInput.trim() || owner;
     const actors = [owner, recipientRaw];
-    const liveMode = state.mode !== 'demo';
     const migrationDraftSnapshot = {
       marketId: market.marketId,
       asset,
@@ -2238,6 +2441,12 @@ async function handleBuildMigrationStep1(): Promise<void> {
           );
           return;
         }
+        const deadlineErrNow = migrationDeadlineRefusal(verified);
+        if (deadlineErrNow) {
+          state.migrationStep1 = null;
+          state.migrationError = deadlineErrNow;
+          return;
+        }
         if (walletAdapter.address && !state.account) await fetchAccount();
         if (!migrationDraftStillMatches()) {
           state.migrationStep1 = null;
@@ -2262,7 +2471,10 @@ async function handleBuildMigrationStep1(): Promise<void> {
             );
             return;
           }
-          if (isDeterministicUserPositionPlaceholder(v1UserPos, market.marketId)) {
+          if (
+            isDeterministicUserPositionPlaceholder(v1UserPos, market.marketId) ||
+            isPlaceholderAddress(v1UserPos)
+          ) {
             state.migrationError = ui(
               'Детерминированный placeholder UserPosition 0xb0… запрещён для миграции в Live Mode.',
               'Deterministic UserPosition placeholder 0xb0… is forbidden in Live Mode migration exits.'
@@ -2347,12 +2559,21 @@ async function handleBuildMigrationStep1(): Promise<void> {
               amount: parsed,
               owner,
               recipient: recipientRaw,
+              draftSnapshot: migrationDraftSnapshot,
               demoMode: !liveMode,
               liveMode,
               kytAllowed: true,
               ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
               ...jettonMeta,
             });
+            if (!migrationDraftStillMatches()) {
+              state.migrationStep1 = null;
+              state.migrationError = ui(
+                'Черновик миграции изменился во время сборки — действие отменено. Повторите сборку.',
+                'Migration draft changed during build — action aborted. Please rebuild.'
+              );
+              return;
+            }
             state.migrationError = null;
           } catch (err) {
             state.migrationStep1 = null;
@@ -2455,6 +2676,21 @@ async function handleBuildMigrationStep1(): Promise<void> {
                 asset === 'col'
               )
             : 0n;
+        const preSignNowSec = Math.floor(Date.now() / 1000);
+        const preSignPriceDependent = action === 'withdraw_col' && hasDebt;
+        let preSignPriceGuard: ReturnType<typeof resolveGuardMarketPricesUsd> | null = null;
+        if (preSignPriceDependent) {
+          try {
+            preSignPriceGuard = resolveGuardMarketPricesUsd(
+              landingGuardContext(),
+              marketTelemetry ?? ({} as MarketTelemetry),
+              proof,
+              preSignNowSec
+            );
+          } catch {
+            preSignPriceGuard = null;
+          }
+        }
         const preErr = validateActionPreSign({
           marketId: market.marketId,
           action,
@@ -2467,7 +2703,14 @@ async function handleBuildMigrationStep1(): Promise<void> {
           validUntil,
           leafIdx,
           liveMode,
-          nowSec: Math.floor(Date.now() / 1000),
+          nowSec: preSignNowSec,
+          exitIsCol: asset === 'col',
+          pricesFresh: preSignPriceDependent
+            ? Boolean(preSignPriceGuard?.prices)
+            : true,
+          priceGuardError: preSignPriceDependent
+            ? preSignPriceGuard?.error ?? 'Price guard unavailable'
+            : null,
           market: marketTelemetry ?? {
             paused: false,
             haltedInsolvent: false,
@@ -2493,6 +2736,7 @@ async function handleBuildMigrationStep1(): Promise<void> {
             amount: shares,
             owner,
             recipient: recipientRaw,
+            draftSnapshot: migrationDraftSnapshot,
             demoMode: !liveMode,
             liveMode,
             kytAllowed: true,
@@ -2557,6 +2801,20 @@ async function handleBuildMigrationStep1(): Promise<void> {
           }
           state.unlockedKeystore = result.keystore;
           syncLeafTrackerFromKeystore(result.keystore);
+          if (!migrationDraftStillMatches()) {
+            state.migrationStep1 = null;
+            state.migrationError = ui(
+              'Черновик миграции изменился во время подписи — результат отброшен. Повторите сборку.',
+              'Migration draft changed during signing — result discarded. Please rebuild.'
+            );
+            return;
+          }
+          const deadlineAfterSign = migrationDeadlineRefusal(verified);
+          if (deadlineAfterSign) {
+            state.migrationStep1 = null;
+            state.migrationError = deadlineAfterSign;
+            return;
+          }
           state.migrationStep1 = buildMigrationStep1ExitTx({
             ...baseParams,
             preview: false,
@@ -2612,6 +2870,7 @@ async function handleBuildMigrationStep2(): Promise<void> {
     return;
   }
   state.busy = ui('Подготовка миграции (шаг 2)…', 'Preparing migration Step 2…');
+  state.migrationStep2Sent = false;
   try {
     state.migrationError = null;
     state.migrationStep2 = null;
@@ -2623,11 +2882,27 @@ async function handleBuildMigrationStep2(): Promise<void> {
       );
       return;
     }
-    if (market.marketId > 2) {
+    const liveMode = state.mode !== 'demo';
+    let verified;
+    try {
+      verified = verifyRegistryMarket(market, { liveMode });
+    } catch (err) {
+      state.migrationError = errorMessage(
+        err,
+        ui('Некорректный рынок миграции', 'Invalid migration market')
+      );
+      return;
+    }
+    if (verified.marketId > 2) {
       state.migrationError = ui(
         'Исполнение для этого рынка пока недоступно',
         'Execution unavailable for this market yet'
       );
+      return;
+    }
+    const deadlineErr = migrationDeadlineRefusal(verified);
+    if (deadlineErr) {
+      state.migrationError = deadlineErr;
       return;
     }
     const asset = state.migrationStep2Asset;
@@ -2651,24 +2926,64 @@ async function handleBuildMigrationStep2(): Promise<void> {
     }
     const recipientRaw = state.recipientInput.trim() || owner;
     const actors = [owner, recipientRaw];
+    const migrationDraftSnapshot = {
+      marketId: market.marketId,
+      asset,
+      amount: state.migrationStep2Amount,
+      recipient: state.recipientInput,
+      owner,
+    };
+    const migrationDraftStillMatches = (): boolean =>
+      (walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null)) ===
+        migrationDraftSnapshot.owner &&
+      state.migrationStep2Asset === migrationDraftSnapshot.asset &&
+      state.migrationStep2Amount === migrationDraftSnapshot.amount &&
+      state.recipientInput === migrationDraftSnapshot.recipient &&
+      currentUpgradeMarketRaw()?.marketId === migrationDraftSnapshot.marketId;
     const gate = await runKytScreenedAction(
       actors,
       ui('миграция V1→V2', 'V1→V2 migration'),
-      () => {
+      async () => {
+        if (!migrationDraftStillMatches()) {
+          state.migrationStep2 = null;
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — действие отменено. Повторите сборку.',
+            'Migration draft changed during verification — action aborted. Please rebuild.'
+          );
+          return;
+        }
+        const deadlineErrNow = migrationDeadlineRefusal(verified);
+        if (deadlineErrNow) {
+          state.migrationStep2 = null;
+          state.migrationError = deadlineErrNow;
+          return;
+        }
         try {
           const jettonMeta = migrationJettonMetadata(market.marketId, asset === 'col');
           const explicitJetton = state.userJettonWalletAddressInput.trim();
-          state.migrationStep2 = buildMigrationStep2DepositTx({
+          const builtStep2 = buildMigrationStep2DepositTx({
             registryMarket: market,
             asset,
             opId: nextOpId(),
             amount: parsed,
             owner,
             recipient: recipientRaw,
+            draftSnapshot: migrationDraftSnapshot,
+            demoMode: !liveMode,
+            liveMode,
             kytAllowed: true,
             ...(explicitJetton ? { userJettonWalletAddress: explicitJetton } : {}),
             ...jettonMeta,
           });
+          if (!migrationDraftStillMatches()) {
+            state.migrationStep2 = null;
+            state.migrationError = ui(
+              'Черновик миграции изменился во время сборки — действие отменено. Повторите сборку.',
+              'Migration draft changed during build — action aborted. Please rebuild.'
+            );
+            return;
+          }
+          state.migrationStep2 = builtStep2;
           state.migrationError = null;
         } catch (err) {
           state.migrationStep2 = null;
@@ -2719,6 +3034,68 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
       );
       return;
     }
+    if (result.tx.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+      state.migrationError = ui(
+        'Черновик миграции собран для другого кошелька — пересоберите его перед отправкой.',
+        'This migration draft was built for a different wallet — rebuild it before sending.'
+      );
+      return;
+    }
+    const deadlineErr = migrationDeadlineRefusal(result.verified);
+    if (deadlineErr) {
+      state.migrationError = deadlineErr;
+      return;
+    }
+    const draftSnapshot = result.draftSnapshot;
+    const migrationDraftStillMatches = (): boolean => {
+      if (
+        !draftSnapshot ||
+        draftSnapshot.marketId !== result.verified.marketId ||
+        draftSnapshot.owner.toLowerCase() !== owner.toLowerCase()
+      ) {
+        return false;
+      }
+      const currentOwner =
+        walletAdapter.address?.raw ?? (state.mode === 'demo' ? DEMO_ADDRESS.raw : null);
+      if (
+        !currentOwner ||
+        currentOwner.toLowerCase() !== draftSnapshot.owner.toLowerCase()
+      ) {
+        return false;
+      }
+      if (currentUpgradeMarketRaw()?.marketId !== draftSnapshot.marketId) return false;
+      if (state.recipientInput !== draftSnapshot.recipient) {
+        const effectiveRecipient = state.recipientInput.trim() || currentOwner;
+        const snapshotRecipient = draftSnapshot.recipient.trim() || draftSnapshot.owner;
+        try {
+          if (
+            canonicalizeTonAddress(effectiveRecipient).raw.toLowerCase() !==
+            canonicalizeTonAddress(snapshotRecipient).raw.toLowerCase()
+          ) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      if (step === 'step1') {
+        return (
+          state.migrationStep1Asset === draftSnapshot.asset &&
+          state.migrationStep1Amount === draftSnapshot.amount
+        );
+      }
+      return (
+        state.migrationStep2Asset === draftSnapshot.asset &&
+        state.migrationStep2Amount === draftSnapshot.amount
+      );
+    };
+    if (!migrationDraftStillMatches()) {
+      state.migrationError = ui(
+        'Черновик миграции изменился после сборки — пересоберите шаг перед отправкой.',
+        'Migration draft changed after build — rebuild this step before sending.'
+      );
+      return;
+    }
     const connectedChain = walletAdapter.connectedChain;
     if (
       isTonConnectChainMismatch({
@@ -2732,9 +3109,39 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
       );
       return;
     }
-    const recipient = state.recipientInput.trim() || owner;
+    const liveMode = state.mode !== 'demo';
+    if (liveMode) {
+      const placeholderErr =
+        isPlaceholderAddress(result.targetPoolAddr) ||
+        isPlaceholderAddress(result.destinationAddr) ||
+        isPlaceholderAddress(result.verified.v1PoolAddr) ||
+        isPlaceholderAddress(result.verified.v2PoolAddr) ||
+        isPlaceholderAddress(result.tx.owner.toRawString()) ||
+        isPlaceholderAddress(result.tx.recipient.toRawString()) ||
+        (result.tx.destinationAddress
+          ? isPlaceholderAddress(result.tx.destinationAddress.toRawString())
+          : false) ||
+        (result.tx.poolAddress
+          ? isPlaceholderAddress(result.tx.poolAddress.toRawString())
+          : false) ||
+        (result.tx.userPositionAddress
+          ? isPlaceholderAddress(result.tx.userPositionAddress.toRawString())
+          : false) ||
+        (result.tx.userJettonWalletAddress
+          ? isPlaceholderAddress(result.tx.userJettonWalletAddress.toRawString())
+          : false) ||
+        (result.tx.wtonMasterAddress
+          ? isPlaceholderAddress(result.tx.wtonMasterAddress.toRawString())
+          : false);
+      if (placeholderErr) {
+        state.migrationError = livePlaceholderErrorMessage();
+        return;
+      }
+    }
+    const actorOwner = result.tx.owner.toRawString();
+    const actorRecipient = result.tx.recipient.toRawString();
     const gate = await runKytScreenedAction(
-      [owner, recipient],
+      [actorOwner, actorRecipient],
       ui('отправка миграции через TON Connect', 'migration TON Connect Send'),
       async () => {
         const currentResult = step === 'step1' ? state.migrationStep1 : state.migrationStep2;
@@ -2746,11 +3153,28 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
           return;
         }
         const built = result.tx;
-        if (built.owner.toRawString().toLowerCase() !== owner.toLowerCase()) {
+        const liveOwnerNow = walletAdapter.address?.raw ?? null;
+        if (
+          !liveOwnerNow ||
+          walletAdapter.mode !== 'tonconnect' ||
+          built.owner.toRawString().toLowerCase() !== liveOwnerNow.toLowerCase()
+        ) {
           state.migrationError = ui(
-            'Черновик миграции собран для другого кошелька — пересоберите его перед отправкой.',
-            'This migration draft was built for a different wallet — rebuild it before sending.'
+            'Кошелёк изменился во время подготовки — пересоберите шаг миграции и повторите отправку.',
+            'Wallet changed during preparation — rebuild the migration step and send again.'
           );
+          return;
+        }
+        if (!migrationDraftStillMatches()) {
+          state.migrationError = ui(
+            'Черновик миграции изменился во время проверки — отправка отменена. Пересоберите шаг миграции.',
+            'Migration draft changed during verification — send cancelled. Rebuild the migration step.'
+          );
+          return;
+        }
+        const deadlineErrNow = migrationDeadlineRefusal(result.verified);
+        if (deadlineErrNow) {
+          state.migrationError = deadlineErrNow;
           return;
         }
         if (built.requiresPqSignature && !built.signed) {
@@ -2780,11 +3204,35 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
           );
           return;
         }
+        if (liveMode) {
+          const placeholderErrNow = livePlaceholderRefusal([
+            dest.address.toRawString(),
+            built.destinationAddress?.toRawString(),
+            built.poolAddress?.toRawString(),
+            built.userPositionAddress?.toRawString(),
+            built.userJettonWalletAddress?.toRawString(),
+            built.wtonMasterAddress?.toRawString(),
+          ]);
+          if (placeholderErrNow) {
+            state.migrationError = placeholderErrNow;
+            return;
+          }
+        }
         const liveOwner = walletAdapter.address?.raw ?? null;
         if (liveOwner !== owner || walletAdapter.mode !== 'tonconnect') {
           state.migrationError = ui(
             'Кошелёк изменился во время подготовки — пересоберите шаг миграции и повторите отправку.',
             'Wallet changed during preparation — rebuild the migration step and send again.'
+          );
+          return;
+        }
+        if (
+          !migrationDraftStillMatches() ||
+          migrationDeadlineRefusal(result.verified) !== null
+        ) {
+          state.migrationError = ui(
+            'Черновик миграции или срок изменились непосредственно перед отправкой — действие отменено.',
+            'Migration draft or deadline changed immediately before send — action cancelled.'
           );
           return;
         }
@@ -2798,6 +3246,8 @@ async function handleMigrationTonConnectSend(step: 'step1' | 'step2'): Promise<v
               network: String(networkId),
             })
           );
+          if (step === 'step1') state.migrationStep1Sent = true;
+          else state.migrationStep2Sent = true;
           state.walletNotice = ui(
             `Миграция (${step === 'step1' ? 'шаг 1, выход' : 'шаг 2, депозит'}) отправлена через TON Connect (сеть ${networkId}).`,
             `Migration ${step === 'step1' ? 'Step 1 exit' : 'Step 2 deposit'} submitted via TON Connect (network ${networkId}).`
@@ -2845,6 +3295,8 @@ function buildMigrationSectionElement(): HTMLElement {
     step2Amount: state.migrationStep2Amount,
     step1Result: state.migrationStep1,
     step2Result: state.migrationStep2,
+    step1Sent: state.migrationStep1Sent === true,
+    step2Sent: state.migrationStep2Sent === true,
     tonConnectReady: walletAdapter.mode === 'tonconnect',
     error: state.migrationError,
     kytScreening: state.kytScreening,
@@ -2855,21 +3307,29 @@ function buildMigrationSectionElement(): HTMLElement {
       onStep1AssetChange: (asset) => {
         state.migrationStep1Asset = asset;
         state.migrationStep1 = null;
+        state.migrationStep1Sent = false;
         state.migrationError = null;
         render();
       },
       onStep1AmountInput: (value) => {
         state.migrationStep1Amount = sanitizeAmountInput(value);
+        state.migrationStep1 = null;
+        state.migrationStep1Sent = false;
+        state.migrationError = null;
       },
       onBuildStep1: handleBuildMigrationStep1,
       onStep2AssetChange: (asset) => {
         state.migrationStep2Asset = asset;
         state.migrationStep2 = null;
+        state.migrationStep2Sent = false;
         state.migrationError = null;
         render();
       },
       onStep2AmountInput: (value) => {
         state.migrationStep2Amount = sanitizeAmountInput(value);
+        state.migrationStep2 = null;
+        state.migrationStep2Sent = false;
+        state.migrationError = null;
       },
       onBuildStep2: handleBuildMigrationStep2,
       onTonConnectSendStep1: () => {
@@ -3214,17 +3674,14 @@ async function makeBuildParams(opts: {
     userPositionAddress: userPositionRaw || undefined,
     oracleDualProof: proof?.dualProofCell ?? null,
     requiresOracleProof: proof !== null,
-    hasDebt,
     validUntil: actionRequiresPqSignature(action) ? opts.validUntil : undefined,
     leafIdx: actionRequiresPqSignature(action) ? opts.leafIdx : undefined,
     liveMode: state.mode !== 'demo',
     nowSec,
-    ...(priceDependent
-      ? {
-          pricesFresh: Boolean(priceGuardResult?.prices),
-          priceGuardError: priceGuardResult?.error ?? null,
-        }
-      : {}),
+    hasDebt,
+    exitIsCol: state.exitIsCol,
+    pricesFresh: priceDependent ? Boolean(priceGuardResult?.prices) : true,
+    priceGuardError: priceDependent ? priceGuardResult?.error ?? null : null,
     market,
   });
   if (preSignError) return { error: preSignError };
@@ -3596,6 +4053,8 @@ function invalidateDraft(): void {
   state.built = null;
   state.buildError = null;
   state.signError = null;
+  state.lastTxSent = false;
+  state.pendingTradeTx = null;
   refreshOutputPanel();
 }
 
@@ -3682,6 +4141,8 @@ function isLandingDefaultTestWalletAddress(address: string | null | undefined): 
 
 async function refreshLandingWalletBalances(forceRefresh = false): Promise<void> {
   const watched = walletAdapter.address;
+  const client = state.client;
+  const generation = walletGeneration;
   if (!watched) {
     state.walletBalances = null;
     return;
@@ -3695,13 +4156,17 @@ async function refreshLandingWalletBalances(forceRefresh = false): Promise<void>
     const masters = resolveWalletJettonMasters(state.marketsResp?.markets);
     const balances = await fetchWalletTokenBalances(watched.raw, {
       network,
-      indexerBaseUrl: state.client?.baseUrl ?? null,
+      indexerBaseUrl: client?.baseUrl ?? null,
       usdtMaster: masters.usdtMaster,
       tstonMaster: masters.tstonMaster,
       ...(masters.stonMaster ? { stonMaster: masters.stonMaster } : {}),
       ...(forceRefresh ? { forceRefresh: true } : {}),
     });
-    if (walletAdapter.address?.raw === watched.raw) {
+    if (
+      state.client === client &&
+      generation === walletGeneration &&
+      walletAdapter.address?.raw === watched.raw
+    ) {
       state.walletBalances = balances;
     }
   } catch {
@@ -3711,14 +4176,30 @@ async function refreshLandingWalletBalances(forceRefresh = false): Promise<void>
 
 async function handleBuild(): Promise<void> {
   if (state.busy) return;
+  const buildMarketCheck = currentMarket();
+  if (buildMarketCheck && isPendingTradeTxDuplicateFor(buildMarketCheck)) {
+    return;
+  }
+  const lastSentBeforeBuild = state.lastTxSent;
   const snapshot = captureLandingDraftSnapshot();
   state.busy = ui('Сборка payload…', 'Building payload…');
   try {
     state.signError = null;
     state.buildError = null;
+    state.lastTxSent = false;
     const market = currentMarket();
     if (!market) {
       state.buildError = ui('Рынок не выбран.', 'No market selected.');
+      return;
+    }
+    if (
+      state.mode !== 'demo' &&
+      isPlaceholderAddress(
+        resolveSelectedPoolAddress(market.marketId) ?? state.poolAddressInput.trim()
+      )
+    ) {
+      state.built = null;
+      state.buildError = livePlaceholderErrorMessage();
       return;
     }
     const owner = snapshot.ownerRaw;
@@ -3747,6 +4228,12 @@ async function handleBuild(): Promise<void> {
           );
           return;
         }
+        const placeholderErr = landingLivePlaceholderInputRefusal(market, state.action);
+        if (placeholderErr) {
+          state.built = null;
+          state.buildError = placeholderErr;
+          return;
+        }
         const guard = evaluateUnsafeActionGuard(landingGuardContext(), market);
         if (guard) {
           state.built = null;
@@ -3759,7 +4246,10 @@ async function handleBuild(): Promise<void> {
           state.buildError = balanceCheck.message;
           return;
         }
-        const opId = state.built && !state.built.signed ? state.built.opId : nextOpId();
+        const opId =
+          state.built && !state.built.signed && !lastSentBeforeBuild
+            ? state.built.opId
+            : nextOpId();
         const validUntil = Math.floor(Date.now() / 1000) + 600;
         const prepared = await makeBuildParams({
           market,
@@ -3776,7 +4266,14 @@ async function handleBuild(): Promise<void> {
           return;
         }
         try {
-          state.built = buildTransaction(prepared.params);
+          const builtCandidate = buildTransaction(prepared.params);
+          const builtPlaceholderErr = builtLivePlaceholderRefusal(builtCandidate);
+          if (builtPlaceholderErr) {
+            state.built = null;
+            state.buildError = builtPlaceholderErr;
+            return;
+          }
+          state.built = builtCandidate;
           state.buildError = null;
           state.openPanels.add('output');
         } catch (err) {
@@ -3806,6 +4303,10 @@ async function handleBuild(): Promise<void> {
 
 async function handleSignAndBuild(): Promise<void> {
   if (state.busy) return;
+  const pendingMarketForSign = currentMarket();
+  if (pendingMarketForSign && isPendingTradeTxDuplicateFor(pendingMarketForSign)) {
+    return;
+  }
   if (state.built?.signed === true) {
     state.signError = ui(
       'Эта транзакция уже подписана. Сбросьте черновик или измените параметры перед новой подписью.',
@@ -3827,6 +4328,7 @@ async function handleSignAndBuild(): Promise<void> {
   try {
     state.signError = null;
     state.buildError = null;
+    state.lastTxSent = false;
     const keystore = state.unlockedKeystore;
     const passphrase: PqPassphraseInput | null =
       state.unlockedPassphraseKey ?? (state.unlockedPassphrase || null);
@@ -3872,6 +4374,24 @@ async function handleSignAndBuild(): Promise<void> {
           'Wallet is connected to a different TON network — switch networks in your wallet or settings'
         );
         state.signError = state.buildError;
+        return;
+      }
+      if (
+        state.mode !== 'demo' &&
+        isPlaceholderAddress(
+          resolveSelectedPoolAddress(market.marketId) ?? state.poolAddressInput.trim()
+        )
+      ) {
+        state.built = null;
+        state.buildError = livePlaceholderErrorMessage();
+        state.signError = livePlaceholderErrorMessage();
+        return;
+      }
+      const placeholderErr = landingLivePlaceholderInputRefusal(market, state.action);
+      if (placeholderErr) {
+        state.built = null;
+        state.buildError = placeholderErr;
+        state.signError = placeholderErr;
         return;
       }
       if (state.mode !== 'demo' && walletAdapter.address) {
@@ -3983,6 +4503,27 @@ async function handleSignAndBuild(): Promise<void> {
       }
       // Final pre-sign validation gate: guarantees proof/cap/pause/placeholder
       // refusals happen BEFORE signWithAegisPqKeystoreFromVault consumes a leaf.
+      const signHasDebt = positionHasDebt(
+        resolveActivePositionRecord(market.marketId),
+        marketLoanDecimals(market.marketId)
+      );
+      const signNowSec = Math.floor(Date.now() / 1000);
+      const signPriceDependent =
+        state.action === 'borrow' ||
+        (state.action === 'withdraw_col' && signHasDebt);
+      let signPriceGuard: ReturnType<typeof resolveGuardMarketPricesUsd> | null = null;
+      if (signPriceDependent) {
+        try {
+          signPriceGuard = resolveGuardMarketPricesUsd(
+            landingGuardContext(),
+            market,
+            prepared.proof ?? null,
+            signNowSec
+          );
+        } catch {
+          signPriceGuard = null;
+        }
+      }
       const preSignRefusal = validateActionPreSign({
         marketId: market.marketId,
         action: state.action,
@@ -3991,10 +4532,16 @@ async function handleSignAndBuild(): Promise<void> {
         userPositionAddress: prepared.params.userPositionAddress,
         oracleDualProof: prepared.proof?.dualProofCell ?? null,
         requiresOracleProof: prepared.proof !== null,
+        hasDebt: signHasDebt,
         validUntil,
         leafIdx,
         liveMode: state.mode !== 'demo',
-        nowSec: Math.floor(Date.now() / 1000),
+        nowSec: signNowSec,
+        exitIsCol: state.exitIsCol,
+        pricesFresh: signPriceDependent ? Boolean(signPriceGuard?.prices) : true,
+        priceGuardError: signPriceDependent
+          ? signPriceGuard?.error ?? 'Price guard unavailable'
+          : null,
         market,
       });
       if (preSignRefusal) {
@@ -4006,6 +4553,13 @@ async function handleSignAndBuild(): Promise<void> {
       if (!actionRequiresPqSignature(state.action)) {
         try {
           const built = buildTransaction({ ...prepared.params, preview: false });
+          const builtPlaceholderErr = builtLivePlaceholderRefusal(built);
+          if (builtPlaceholderErr) {
+            state.built = null;
+            state.buildError = builtPlaceholderErr;
+            state.signError = builtPlaceholderErr;
+            return;
+          }
           state.built = built;
           state.buildError = null;
           state.openPanels.add('output');
@@ -4037,6 +4591,13 @@ async function handleSignAndBuild(): Promise<void> {
         state.built = null;
         return;
       }
+      const previewPlaceholderErr = builtLivePlaceholderRefusal(preview);
+      if (previewPlaceholderErr) {
+        state.built = null;
+        state.buildError = previewPlaceholderErr;
+        state.signError = previewPlaceholderErr;
+        return;
+      }
       if (!preview.requiresPqSignature || !preview.pqMessage) {
         state.buildError = ui(
           'PQ-действие не сформировало PQ-сообщение.',
@@ -4044,17 +4605,13 @@ async function handleSignAndBuild(): Promise<void> {
         );
         return;
       }
-      const signHasDebt = positionHasDebt(
-        resolveActivePositionRecord(market.marketId),
-        marketLoanDecimals(market.marketId)
-      );
       const freshProofError = validateOracleProofFreshness(
         { state, tr: (_ru: string, en: string) => ui(_ru, en) } as unknown as TradeViewContext,
         market,
         prepared.proof ?? null,
         state.action,
         signHasDebt,
-        Math.floor(Date.now() / 1000)
+        signNowSec
       );
       if (freshProofError) {
         state.built = null;
@@ -4227,6 +4784,13 @@ async function handleClaimRefund(isCol: boolean): Promise<void> {
 }
 
 function resolveTonConnectDestination(built: BuiltTransaction): { address: Address | null; error: string | null } {
+  if (
+    state.mode !== 'demo' &&
+    built.destinationAddress &&
+    isPlaceholderAddress(built.destinationAddress.toRawString())
+  ) {
+    return { address: null, error: livePlaceholderErrorMessage() };
+  }
   if (isJettonAction(built.action)) {
     if (!built.userJettonWalletAddress) {
       return {
@@ -4236,6 +4800,19 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
           'userJettonWalletAddress is missing — configure market jetton metadata (master/walletCode/layout) or provide an explicit userJettonWalletAddress before TON Connect Send; jetton transfers must never be sent to the Pool contract.'
         ),
       };
+    }
+    if (
+      state.mode !== 'demo' &&
+      isPlaceholderAddress(built.userJettonWalletAddress.toRawString())
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
+    }
+    if (
+      state.mode !== 'demo' &&
+      built.poolAddress &&
+      isPlaceholderAddress(built.poolAddress.toRawString())
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
     }
     return { address: built.userJettonWalletAddress, error: null };
   }
@@ -4249,6 +4826,12 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
         ),
       };
     }
+    if (
+      state.mode !== 'demo' &&
+      isPlaceholderAddress(built.poolAddress.toRawString())
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
+    }
     return { address: built.poolAddress, error: null };
   }
   if (built.action === 'wton_wrap') {
@@ -4260,6 +4843,27 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
           'wTON master address is missing for wton_wrap.'
         ),
       };
+    }
+    if (
+      state.mode !== 'demo' &&
+      isPlaceholderAddress(built.wtonMasterAddress.toRawString())
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
+    }
+    if (
+      built.oneClickWtonSubOp !== null &&
+      (!built.poolAddress ||
+        (state.mode !== 'demo' &&
+          isPlaceholderAddress(built.poolAddress.toRawString())))
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
+    }
+    if (
+      state.mode !== 'demo' &&
+      built.destinationAddress &&
+      isPlaceholderAddress(built.destinationAddress.toRawString())
+    ) {
+      return { address: null, error: livePlaceholderErrorMessage() };
     }
     return { address: built.wtonMasterAddress, error: null };
   }
@@ -4274,7 +4878,8 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
   }
   if (
     state.mode !== 'demo' &&
-    isDeterministicUserPositionPlaceholder(built.userPositionAddress, built.marketId)
+    (isDeterministicUserPositionPlaceholder(built.userPositionAddress, built.marketId) ||
+      isPlaceholderAddress(built.userPositionAddress.toRawString()))
   ) {
     return {
       address: null,
@@ -4289,11 +4894,16 @@ function resolveTonConnectDestination(built: BuiltTransaction): { address: Addre
 
 async function handleTonConnectSend(): Promise<void> {
   if (state.busy) return;
+  const pendingMarketForSend = currentMarket();
+  if (pendingMarketForSend && isPendingTradeTxDuplicateFor(pendingMarketForSend)) {
+    return;
+  }
   const draftSnapshot = captureLandingDraftSnapshot();
   state.busy = ui('Отправка через TON Connect…', 'Sending via TON Connect…');
   try {
     state.signError = null;
     state.buildError = null;
+    state.lastTxSent = false;
     const sendFn = walletAdapter.sendTransaction?.bind(walletAdapter);
     if (walletAdapter.mode !== 'tonconnect' || !sendFn) {
       state.signError = ui(
@@ -4418,6 +5028,24 @@ async function handleTonConnectSend(): Promise<void> {
           );
           return;
         }
+        const builtPlaceholderErr = builtLivePlaceholderRefusal(built);
+        if (builtPlaceholderErr) {
+          state.signError = builtPlaceholderErr;
+          return;
+        }
+        if (
+          state.mode !== 'demo' &&
+          ((built.poolAddress &&
+            isPlaceholderAddress(built.poolAddress.toRawString())) ||
+            (built.destinationAddress &&
+              isPlaceholderAddress(built.destinationAddress.toRawString())) ||
+            (built.action === 'wton_wrap' &&
+              (!built.wtonMasterAddress ||
+                isPlaceholderAddress(built.wtonMasterAddress.toRawString()))))
+        ) {
+          state.signError = livePlaceholderErrorMessage();
+          return;
+        }
         const dest = resolveTonConnectDestination(built);
         if (!dest.address) {
           state.signError =
@@ -4456,6 +5084,19 @@ async function handleTonConnectSend(): Promise<void> {
           );
           return;
         }
+        if (state.mode !== 'demo') {
+          const destPlaceholderErr = livePlaceholderRefusal([
+            dest.address.toRawString(),
+            built.poolAddress?.toRawString(),
+            built.userPositionAddress?.toRawString(),
+            built.userJettonWalletAddress?.toRawString(),
+            built.wtonMasterAddress?.toRawString(),
+          ]);
+          if (destPlaceholderErr) {
+            state.signError = destPlaceholderErr;
+            return;
+          }
+        }
         const networkId = built.pqMessage?.networkId ?? currentNetworkId();
         const request = toTonConnectRequest({
           destination: dest.address.toRawString(),
@@ -4463,8 +5104,29 @@ async function handleTonConnectSend(): Promise<void> {
           payloadBase64: built.bocBase64,
           network: String(networkId),
         });
+        // Bind pending/last-sent metadata to the draft that produced the
+        // submitted request, not a mid-confirmation input edit.
+        const sentAmountInput = draftSnapshot.amountInput;
+        const sentExitIsCol = draftSnapshot.exitIsCol;
         try {
           await sendFn(request);
+          const sentAction = built.action;
+          const sentAmountLabel = `${sentAmountInput} ${actionSymbolFor(
+            market,
+            sentAction,
+            built.isCol ?? sentExitIsCol
+          )}`;
+          state.pendingTradeTx = {
+            marketId: market.marketId,
+            action: sentAction,
+            amountInput: sentAmountInput,
+            amountLabel: sentAmountLabel,
+            sentAtMs: Date.now(),
+            explorerUrl: null,
+          };
+          state.lastTxSent = true;
+          state.built = null;
+          state.buildError = null;
           state.walletNotice = ui(
             `TON Connect Send отправлен (${built.actionLabel}, рынок #${built.marketId}, сеть ${networkId}).`,
             `TON Connect Send submitted (${built.actionLabel}, market #${built.marketId}, network ${networkId}).`
@@ -7843,6 +8505,11 @@ function buildTerminalBuilderCard(): HTMLElement {
   );
   recipientInput.addEventListener('input', () => {
     state.recipientInput = recipientInput.value;
+    state.migrationStep1 = null;
+    state.migrationStep2 = null;
+    state.migrationStep1Sent = false;
+    state.migrationStep2Sent = false;
+    state.migrationError = null;
     invalidateDraft();
   });
   const defaultPool =
@@ -8319,21 +8986,27 @@ function buildVaultPasswordInput(): HTMLInputElement {
   input.autocomplete = 'off';
   input.placeholder = t('fig02_password_ph');
   input.setAttribute('aria-label', t('fig02_password'));
-  input.value = state.vaultPassword;
-  input.addEventListener('input', () => {
-    state.vaultPassword = input.value;
-  });
+  // Never retain keystore passwords in JS state; read directly from the input
+  // and clear it before awaiting the async action.
+  input.value = '';
   return input;
 }
 
 function readVaultPasswordAndRun(action: (pw: string) => Promise<void> | void): () => void {
   return () => {
     const input = document.getElementById('keystore-password');
-    const pw = input instanceof HTMLInputElement ? input.value : state.vaultPassword;
-    state.vaultPassword = '';
-    if (input instanceof HTMLInputElement) input.value = '';
+    if (!(input instanceof HTMLInputElement)) return;
+    const pw = input.value;
+    input.value = '';
     void Promise.resolve(action(pw));
   };
+}
+
+function keystoreOverwriteWarningText(): string {
+  return ui(
+    'В локальном хранилище уже есть PQ-keystore. Перезапись сбросит выделение WOTS-листьев и может заблокировать активные позиции — сначала убедитесь, что резервная копия сохранена.',
+    'A stored PQ keystore already exists. Overwriting resets WOTS leaf allocation and may lock out active positions — make sure you have backed it up first.'
+  );
 }
 
 function buildKeystoreCoreCard(): HTMLElement {
@@ -8400,12 +9073,50 @@ function buildKeystoreCoreCard(): HTMLElement {
       btnUnlock.addEventListener('click', readVaultPasswordAndRun((pw) => unlockKeystore(pw)));
       actions.append(btnUnlock);
       body.append(actions);
-      const recreate = button(t('vault_recreate'), 'text-toggle', 'btn-vault-goto-backup');
-      recreate.addEventListener('click', () => {
+      if (state.confirmOverwriteKeystore === true) {
+        const warning = el(
+          'div',
+          'status-line error keystore-overwrite-warning',
+          keystoreOverwriteWarningText()
+        );
+        warning.id = 'keystore-overwrite-warning';
+        const confirmBtn = button(
+          ui('Подтвердить перезапись', 'Confirm overwrite'),
+          'btn-glass sm danger',
+          'btn-keystore-create-confirm'
+        );
+        confirmBtn.disabled = state.busy !== null;
+        confirmBtn.addEventListener(
+          'click',
+          readVaultPasswordAndRun((pw) => createEncryptedKeystore(pw))
+        );
+        const cancelBtn = button(ui('Отмена', 'Cancel'), 'btn ghost sm', 'btn-keystore-create-cancel');
+        cancelBtn.disabled = state.busy !== null;
+        cancelBtn.addEventListener('click', () => {
+          state.confirmOverwriteKeystore = false;
+          render();
+        });
+        actions.append(warning, confirmBtn, cancelBtn);
+      } else {
+        const recreate = button(t('vault_recreate'), 'text-toggle', 'btn-keystore-create');
+        recreate.disabled = state.busy !== null;
+        recreate.addEventListener('click', () => {
+          state.confirmOverwriteKeystore = true;
+          state.ksStatus = ui(
+            'Подтвердите перезапись существующего PQ-keystore.',
+            'Confirm overwriting the existing PQ keystore.'
+          );
+          state.ksStatusKind = 'info';
+          render();
+        });
+        body.append(recreate);
+      }
+      const backupTabBtn = button(t('vault_recreate'), 'text-toggle', 'btn-vault-goto-backup');
+      backupTabBtn.addEventListener('click', () => {
         state.vaultLeftTab = 'backup';
         render();
       });
-      body.append(recreate);
+      body.append(backupTabBtn);
     } else {
       body.append(el('div', 'hint', t('vault_key_none')));
       body.append(buildVaultPasswordInput());
@@ -8438,10 +9149,48 @@ function buildKeystoreCoreCard(): HTMLElement {
     exportArea.value = state.keystoreExportText;
     exportArea.placeholder = t('fig02_export_ph');
     const importRow = el('div', 'row wrap');
-    const btnImport = button(t('fig02_import'), 'btn-glass sm', 'btn-keystore-import');
-    btnImport.disabled = state.busy !== null;
-    btnImport.addEventListener('click', readVaultPasswordAndRun((pw) => importKeystore(pw)));
-    importRow.append(btnImport);
+    if (hasStored && state.confirmOverwriteImport === true) {
+      const warning = el(
+        'div',
+        'status-line error keystore-overwrite-warning',
+        keystoreOverwriteWarningText()
+      );
+      warning.id = 'keystore-overwrite-import-warning';
+      const confirmBtn = button(
+        ui('Подтвердить перезапись', 'Confirm overwrite'),
+        'btn-glass sm danger',
+        'btn-keystore-import-confirm'
+      );
+      confirmBtn.disabled = state.busy !== null;
+      confirmBtn.addEventListener(
+        'click',
+        readVaultPasswordAndRun((pw) => importKeystore(pw))
+      );
+      const cancelBtn = button(ui('Отмена', 'Cancel'), 'btn ghost sm', 'btn-keystore-import-cancel');
+      cancelBtn.disabled = state.busy !== null;
+      cancelBtn.addEventListener('click', () => {
+        state.confirmOverwriteImport = false;
+        render();
+      });
+      importRow.append(warning, confirmBtn, cancelBtn);
+    } else {
+      const btnImport = button(t('fig02_import'), 'btn-glass sm', 'btn-keystore-import');
+      btnImport.disabled = state.busy !== null;
+      btnImport.addEventListener('click', () => {
+        if (hasStored) {
+          state.confirmOverwriteImport = true;
+          state.ksStatus = ui(
+            'Подтвердите перезапись существующего PQ-keystore импортом.',
+            'Confirm overwriting the existing PQ keystore with the imported backup.'
+          );
+          state.ksStatusKind = 'info';
+          render();
+          return;
+        }
+        readVaultPasswordAndRun((pw) => importKeystore(pw))();
+      });
+      importRow.append(btnImport);
+    }
     const importArea = el('textarea', 'textarea');
     importArea.id = 'keystore-import-json';
     importArea.rows = 3;
@@ -8452,10 +9201,46 @@ function buildKeystoreCoreCard(): HTMLElement {
     });
     body.append(exportRow, exportArea, importRow, importArea);
     if (hasStored) {
-      const recreate = button(t('vault_recreate'), 'btn ghost sm', 'btn-keystore-recreate');
-      recreate.disabled = state.busy !== null;
-      recreate.addEventListener('click', readVaultPasswordAndRun((pw) => createEncryptedKeystore(pw)));
-      body.append(recreate);
+      if (state.confirmOverwriteKeystore === true) {
+        const warning = el(
+          'div',
+          'status-line error keystore-overwrite-warning',
+          keystoreOverwriteWarningText()
+        );
+        warning.id = 'keystore-overwrite-warning';
+        const actionsRow = el('div', 'row wrap');
+        const confirmBtn = button(
+          ui('Подтвердить перезапись', 'Confirm overwrite'),
+          'btn-glass sm danger',
+          'btn-keystore-create-confirm'
+        );
+        confirmBtn.disabled = state.busy !== null;
+        confirmBtn.addEventListener(
+          'click',
+          readVaultPasswordAndRun((pw) => createEncryptedKeystore(pw))
+        );
+        const cancelBtn = button(ui('Отмена', 'Cancel'), 'btn ghost sm', 'btn-keystore-create-cancel');
+        cancelBtn.disabled = state.busy !== null;
+        cancelBtn.addEventListener('click', () => {
+          state.confirmOverwriteKeystore = false;
+          render();
+        });
+        actionsRow.append(confirmBtn, cancelBtn);
+        body.append(warning, actionsRow);
+      } else {
+        const recreate = button(t('vault_recreate'), 'btn ghost sm', 'btn-keystore-recreate');
+        recreate.disabled = state.busy !== null;
+        recreate.addEventListener('click', () => {
+          state.confirmOverwriteKeystore = true;
+          state.ksStatus = ui(
+            'Подтвердите перезапись существующего PQ-keystore.',
+            'Confirm overwriting the existing PQ keystore.'
+          );
+          state.ksStatusKind = 'info';
+          render();
+        });
+        body.append(recreate);
+      }
     }
     card.append(body);
   }
@@ -9415,11 +10200,14 @@ function closeNavMenus(restoreFocus = false): void {
 // App bootstrap
 // ---------------------------------------------------------------------------
 
-initAsciiShader({
+const shaderHandle = initAsciiShader({
   canvasId: 'asciiBg',
   mapImgId: 'refractMapImg',
   dispMapId: 'refractDispMap',
 });
+
+let dataRefreshTimer: number | null = null;
+let livePricesTimer: number | null = null;
 
 const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
   win: window,
@@ -9434,11 +10222,21 @@ const keystoreAutoLock: KeystoreAutoLockController = createKeystoreAutoLock({
   },
 });
 window.addEventListener('pagehide', () => {
+  if (dataRefreshTimer !== null) {
+    clearInterval(dataRefreshTimer);
+    dataRefreshTimer = null;
+  }
+  if (livePricesTimer !== null) {
+    clearInterval(livePricesTimer);
+    livePricesTimer = null;
+  }
   keystoreAutoLock.destroy();
+  shaderHandle.destroy();
+  const passwordInput = document.getElementById('keystore-password');
+  if (passwordInput instanceof HTMLInputElement) passwordInput.value = '';
   state.unlockedKeystore = null;
   state.unlockedPassphrase = '';
   state.unlockedPassphraseKey = null;
-  state.vaultPassword = '';
   state.keystoreExportText = '';
   state.lastSign = null;
   state.signError = null;
@@ -9483,13 +10281,14 @@ window.addEventListener(
   { passive: true }
 );
 
+subscribeWalletChanges();
 render();
 void reloadData();
 void refreshLivePrices();
-window.setInterval(() => {
+dataRefreshTimer = window.setInterval(() => {
   void refreshData();
 }, LIVE_POLL_INTERVAL_MS);
-window.setInterval(() => {
+livePricesTimer = window.setInterval(() => {
   void refreshLivePrices();
 }, 30_000);
 document.addEventListener('visibilitychange', () => {

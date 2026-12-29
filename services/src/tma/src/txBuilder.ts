@@ -98,6 +98,10 @@ export interface TxMarketConfig {
   reserveFactorWad: bigint;
   uStarWad: bigint;
   dustLoanUnits: bigint;
+  /** On-chain liquidation oracle age bound (seconds) for this market. */
+  tMaxLiq: number;
+  /** On-chain liquidation relative-sigma spread bound (WAD). */
+  deltaMaxLiqWad: bigint;
 }
 
 export const TX_MARKETS: readonly TxMarketConfig[] = [
@@ -120,6 +124,8 @@ export const TX_MARKETS: readonly TxMarketConfig[] = [
     reserveFactorWad: 100_000_000_000_000_000n,
     uStarWad: 850_000_000_000_000_000n,
     dustLoanUnits: 50_000_000n,
+    tMaxLiq: 120,
+    deltaMaxLiqWad: 20_000_000_000_000_000n,
   },
   {
     marketId: 1,
@@ -140,6 +146,8 @@ export const TX_MARKETS: readonly TxMarketConfig[] = [
     reserveFactorWad: 100_000_000_000_000_000n,
     uStarWad: 880_000_000_000_000_000n,
     dustLoanUnits: 50_000_000n,
+    tMaxLiq: 120,
+    deltaMaxLiqWad: 15_000_000_000_000_000n,
   },
   {
     marketId: 2,
@@ -160,6 +168,8 @@ export const TX_MARKETS: readonly TxMarketConfig[] = [
     reserveFactorWad: 50_000_000_000_000_000n,
     uStarWad: 920_000_000_000_000_000n,
     dustLoanUnits: 10_000_000_000n,
+    tMaxLiq: 120,
+    deltaMaxLiqWad: 10_000_000_000_000_000n,
   },
 ] as const;
 
@@ -945,15 +955,45 @@ export function buildPosRotateRootPayloadHash(
   );
 }
 
+export interface PosRotateRootMetadata {
+  opId?: bigint;
+  newXmssRootHex?: string;
+  newPkSeedHex?: string;
+  newHeight?: number;
+  newTep911BackupHashHex?: string | null;
+  leafIdx?: number;
+  validUntil?: number;
+  expectedOpId?: bigint;
+  expectedNewXmssRootHex?: string;
+  expectedNewPkSeedHex?: string;
+  expectedNewHeight?: number;
+  expectedNewTep911BackupHashHex?: string | null;
+  expectedLeafIdx?: number;
+  expectedValidUntil?: number;
+}
+
 export interface BuildPosRotateRootTxParams extends BuildPosRotateRootPayloadHashParams {
   userPositionAddress: AddressInput;
   currentXmssRootHex?: string | null;
+  currentPkSeedHex?: string | null;
   leafIdx: number;
   validUntil: number;
   nowSec?: number;
   currentHeight?: number;
   sigCell: Cell;
   attachedTonNano?: bigint;
+  /** Optional metadata that must exactly match the built payload fields. */
+  metadata?: PosRotateRootMetadata | null;
+  /** Optional signature metadata that must exactly match leafIdx/validUntil. */
+  signatureMetadata?: {
+    leafIdx?: number;
+    validUntil?: number;
+  } | null;
+  /** Optional signature object whose leafIdx/validUntil metadata must match. */
+  signature?: {
+    leafIdx?: number;
+    validUntil?: number;
+  } | null;
 }
 
 export interface BuiltPosRotateRootTx {
@@ -1013,6 +1053,20 @@ export function buildPosRotateRootTx(
       throw new RangeError('newXmssRootHex must differ from currentXmssRootHex');
     }
   }
+  const rawCurrentPkSeed = params.currentPkSeedHex;
+  if (
+    rawCurrentPkSeed !== undefined &&
+    rawCurrentPkSeed !== null &&
+    typeof rawCurrentPkSeed !== 'string'
+  ) {
+    throw new TypeError('currentPkSeedHex must be a hex string when provided');
+  }
+  if (typeof rawCurrentPkSeed === 'string' && rawCurrentPkSeed.trim().length > 0) {
+    const currentPkSeed = parseStrictHex256(rawCurrentPkSeed, 'currentPkSeedHex');
+    if (newPkSeed.bigint === currentPkSeed.bigint) {
+      throw new RangeError('newPkSeedHex must differ from currentPkSeedHex');
+    }
+  }
   if (
     typeof params.leafIdx !== 'number' ||
     !Number.isInteger(params.leafIdx) ||
@@ -1059,6 +1113,103 @@ export function buildPosRotateRootTx(
   }
   if (!(params.sigCell instanceof Cell)) {
     throw new TypeError('sigCell must be a @ton/core Cell');
+  }
+  if (params.sigCell.bits.length === 0 && params.sigCell.refs.length === 0) {
+    throw new RangeError('sigCell must not be an empty Cell');
+  }
+  if (params.metadata !== undefined && params.metadata !== null) {
+    const meta = params.metadata;
+    if (typeof meta !== 'object') {
+      throw new TypeError('metadata must be an object when provided');
+    }
+    const metaOpId = meta.opId ?? meta.expectedOpId;
+    if (metaOpId !== undefined && metaOpId !== params.opId) {
+      throw new RangeError('metadata.opId does not match opId');
+    }
+    const metaRootHex = meta.newXmssRootHex ?? meta.expectedNewXmssRootHex;
+    if (metaRootHex !== undefined) {
+      const metaRoot = parseStrictHex256(metaRootHex, 'metadata.newXmssRootHex');
+      if (metaRoot.bigint !== newXmssRoot.bigint) {
+        throw new RangeError('metadata.newXmssRootHex does not match newXmssRootHex');
+      }
+    }
+    const metaSeedHex = meta.newPkSeedHex ?? meta.expectedNewPkSeedHex;
+    if (metaSeedHex !== undefined) {
+      const metaSeed = parseStrictHex256(metaSeedHex, 'metadata.newPkSeedHex');
+      if (metaSeed.bigint !== newPkSeed.bigint) {
+        throw new RangeError('metadata.newPkSeedHex does not match newPkSeedHex');
+      }
+    }
+    const metaHeight = meta.newHeight ?? meta.expectedNewHeight;
+    if (metaHeight !== undefined && metaHeight !== params.newHeight) {
+      throw new RangeError('metadata.newHeight does not match newHeight');
+    }
+    if (
+      meta.newTep911BackupHashHex !== undefined ||
+      meta.expectedNewTep911BackupHashHex !== undefined
+    ) {
+      const metaBackupHex =
+        meta.newTep911BackupHashHex !== undefined
+          ? meta.newTep911BackupHashHex
+          : meta.expectedNewTep911BackupHashHex;
+      let metaBackup = 0n;
+      if (metaBackupHex !== null && typeof metaBackupHex !== 'string') {
+        throw new TypeError('metadata.newTep911BackupHashHex must be a hex string or null');
+      }
+      if (typeof metaBackupHex === 'string' && metaBackupHex.trim().length > 0) {
+        metaBackup = parseStrictHex256(
+          metaBackupHex,
+          'metadata.newTep911BackupHashHex'
+        ).bigint;
+      }
+      let expectedBackup = 0n;
+      const rawExpected = params.newTep911BackupHashHex;
+      if (typeof rawExpected === 'string' && rawExpected.trim().length > 0) {
+        expectedBackup = parseStrictHex256(
+          rawExpected,
+          'newTep911BackupHashHex'
+        ).bigint;
+      }
+      if (metaBackup !== expectedBackup) {
+        throw new RangeError(
+          'metadata.newTep911BackupHashHex does not match newTep911BackupHashHex'
+        );
+      }
+    }
+    const metaLeafIdx = meta.leafIdx ?? meta.expectedLeafIdx;
+    if (metaLeafIdx !== undefined && metaLeafIdx !== params.leafIdx) {
+      throw new RangeError('metadata.leafIdx does not match leafIdx');
+    }
+    const metaValidUntil = meta.validUntil ?? meta.expectedValidUntil;
+    if (metaValidUntil !== undefined && metaValidUntil !== params.validUntil) {
+      throw new RangeError('metadata.validUntil does not match validUntil');
+    }
+  }
+  const signatureMetadata =
+    params.signatureMetadata === undefined || params.signatureMetadata === null
+      ? params.signature
+      : params.signatureMetadata;
+  if (signatureMetadata !== undefined && signatureMetadata !== null) {
+    const meta = signatureMetadata;
+    if (typeof meta !== 'object') {
+      throw new TypeError('signatureMetadata must be an object when provided');
+    }
+    if (
+      meta.leafIdx !== undefined &&
+      (typeof meta.leafIdx !== 'number' ||
+        !Number.isInteger(meta.leafIdx) ||
+        meta.leafIdx !== params.leafIdx)
+    ) {
+      throw new RangeError('signatureMetadata.leafIdx must match leafIdx');
+    }
+    if (
+      meta.validUntil !== undefined &&
+      (typeof meta.validUntil !== 'number' ||
+        !Number.isInteger(meta.validUntil) ||
+        meta.validUntil !== params.validUntil)
+    ) {
+      throw new RangeError('signatureMetadata.validUntil must match validUntil');
+    }
   }
   const attachedTonNano = params.attachedTonNano ?? TX_GAS.USER_OP_ATTACHED_TON;
   if (typeof attachedTonNano !== 'bigint' || attachedTonNano < MIN_OP_GAS_USER) {
@@ -1807,6 +1958,24 @@ export function buildTransaction(params: BuildTransactionParams): BuiltTransacti
       throw new RangeError(
         `signature authPath length ${params.signature.authPath.length} does not match height ${height}`
       );
+    }
+    if (!isPreview && params.signature) {
+      if (
+        params.signature.leafIdx !== undefined &&
+        params.signature.leafIdx !== leafIdx
+      ) {
+        throw new RangeError(
+          `signature.leafIdx ${String(params.signature.leafIdx)} does not match leafIdx ${leafIdx}`
+        );
+      }
+      if (
+        params.signature.validUntil !== undefined &&
+        params.signature.validUntil !== validUntil
+      ) {
+        throw new RangeError(
+          `signature.validUntil ${String(params.signature.validUntil)} does not match validUntil ${validUntil}`
+        );
+      }
     }
     sigCounter = signature.counter;
     const sigCell = packWotsSignatureCell(signature);

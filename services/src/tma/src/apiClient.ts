@@ -20,6 +20,7 @@
 import './bufferShim';
 import { beginCell, Cell } from '@ton/core';
 import { canonicalizeTonAddress } from './walletAdapter';
+import { TX_MARKETS } from './txBuilder';
 import {
   computeIrmRates,
   resolveMarketIrmParams,
@@ -305,6 +306,9 @@ export interface MarketTelemetry {
   maxSupplyCap?: string;
   maxColCap?: string;
   sunsetMode?: boolean;
+  /** Optional oracle-bound overrides exposed by newer indexers. */
+  tMaxLiq?: number;
+  deltaMaxLiqWad?: string | bigint;
   securityGuards?: SecurityGuardsTelemetry;
   networkId?: number;
   loanJettonMaster?: string;
@@ -1503,7 +1507,22 @@ export function parseUserPositionRecord(raw: unknown, context = 'position'): Use
   const isLiquidatable = optionalBooleanField(raw, 'isLiquidatable', context);
   if (isLiquidatable !== undefined) parsed.isLiquidatable = isLiquidatable;
   if (raw.positionAddress !== undefined && raw.positionAddress !== null) {
-    parsed.positionAddress = requireStringField(raw, 'positionAddress', context, 0, 128);
+    const positionRaw = requireStringField(raw, 'positionAddress', context, 0, 128);
+    const trimmed = positionRaw.trim();
+    if (trimmed.length === 0) {
+      parsed.positionAddress = '';
+    } else {
+      try {
+        const canonical = canonicalizeTonAddress(trimmed);
+        if (canonical.workchain !== 0) {
+          schemaFail(context, 'positionAddress must be a Basechain (wc=0) address');
+        }
+        parsed.positionAddress = canonical.raw;
+      } catch (err) {
+        if (err instanceof IndexerApiError) throw err;
+        schemaFail(context, 'positionAddress must be a Basechain (wc=0) address');
+      }
+    }
   }
   if (raw.poolAddress !== undefined && raw.poolAddress !== null) {
     const poolRaw = requireStringField(raw, 'poolAddress', context, 0, 128);
@@ -1846,6 +1865,92 @@ export function buildDemoOracleDualProof(marketId: number): OracleDualProof {
   };
 }
 
+export interface OracleProofCellSummary {
+  feedId: number;
+  priceWad: bigint;
+  sigmaWad: bigint;
+  sampleTs: number;
+  steps: number;
+}
+
+export interface OracleDualProofCellSummary {
+  col: OracleProofCellSummary;
+  loan: OracleProofCellSummary;
+}
+
+/**
+ * Validates the exact packed dual oracle proof cell structure built by
+ * `packDualOracleProofCell` / `packOracleProofCell`:
+ *   root: ref(colProofCell) ref(loanProofCell)
+ *   proof: feedId(16) price(128) sigma(128) sampleTs(32) steps(8) [ref path]
+ *   path chunks: count(8) [isRight(1) sibling(256)]*count [ref next]
+ */
+export function inspectOracleDualProofCell(cell: unknown): OracleDualProofCellSummary {
+  if (!(cell instanceof Cell)) {
+    throw new Error('Oracle dual proof cell is missing or not a Cell');
+  }
+  if (cell.bits.length !== 0 || cell.refs.length !== 2) {
+    throw new Error('Oracle dual proof cell must contain exactly two proof refs');
+  }
+  const readProof = (proofCell: Cell, label: 'col' | 'loan'): OracleProofCellSummary => {
+    if (proofCell.bits.length !== 312) {
+      throw new Error(`Oracle ${label} proof cell has invalid bit length ${proofCell.bits.length}`);
+    }
+    const slice = proofCell.beginParse();
+    const feedId = slice.loadUint(16);
+    const priceWad = slice.loadUintBig(128);
+    const sigmaWad = slice.loadUintBig(128);
+    const sampleTs = slice.loadUint(32);
+    const steps = slice.loadUint(8);
+    if (steps > 16) {
+      throw new Error(`Oracle ${label} proof has too many Merkle steps (${steps})`);
+    }
+    if (slice.remainingBits !== 0) {
+      throw new Error(`Oracle ${label} proof cell has trailing bits`);
+    }
+    const expectedRefs = steps > 0 ? 1 : 0;
+    if (slice.remainingRefs !== expectedRefs) {
+      throw new Error(
+        `Oracle ${label} proof cell reference count mismatch (expected ${expectedRefs})`
+      );
+    }
+    if (steps > 0) {
+      let remaining = steps;
+      let pathCell = slice.loadRef();
+      while (remaining > 0) {
+        const ps = pathCell.beginParse();
+        const chunkCount = ps.loadUint(8);
+        if (chunkCount < 1 || chunkCount > 3 || chunkCount > remaining) {
+          throw new Error(`Oracle ${label} proof path chunk has invalid step count`);
+        }
+        for (let i = 0; i < chunkCount; i++) {
+          ps.loadBit();
+          ps.loadBuffer(32);
+        }
+        remaining -= chunkCount;
+        if (ps.remainingBits !== 0) {
+          throw new Error(`Oracle ${label} proof path cell has trailing bits`);
+        }
+        const expectedNext = remaining > 0 ? 1 : 0;
+        if (ps.remainingRefs !== expectedNext) {
+          throw new Error(`Oracle ${label} proof path cell reference count mismatch`);
+        }
+        if (remaining > 0) {
+          pathCell = ps.loadRef();
+        }
+      }
+    }
+    if (priceWad <= 0n) {
+      throw new Error(`Oracle ${label} proof price must be positive`);
+    }
+    return { feedId, priceWad, sigmaWad, sampleTs, steps };
+  };
+  return {
+    col: readProof(cell.refs[0]!, 'col'),
+    loan: readProof(cell.refs[1]!, 'loan'),
+  };
+}
+
 export function parseOracleDualProofResponse(
   expectedMarketId: number,
   raw: unknown
@@ -1862,6 +1967,10 @@ export function parseOracleDualProofResponse(
   });
   if (marketId !== expectedMarketId) {
     schemaFail(label, `marketId ${marketId} != ${expectedMarketId}`);
+  }
+  const marketConfig = TX_MARKETS[marketId];
+  if (!marketConfig) {
+    schemaFail(label, `unsupported marketId ${marketId} (no TX_MARKETS entry)`);
   }
   const epochRaw = raw.epochId;
   const epochId =
@@ -1881,10 +1990,24 @@ export function parseOracleDualProofResponse(
     max: 65535,
     integer: true,
   });
+  if (
+    colFeedId !== marketConfig.colFeedId ||
+    loanFeedId !== marketConfig.loanFeedId
+  ) {
+    schemaFail(
+      label,
+      `feedIds ${colFeedId}/${loanFeedId} do not match market ${marketId} (${marketConfig.colFeedId}/${marketConfig.loanFeedId})`
+    );
+  }
   const colPriceWadRaw = parseGuardAmountValue(raw, 'colPriceWad', label);
   const loanPriceWadRaw = parseGuardAmountValue(raw, 'loanPriceWad', label);
   if (colPriceWadRaw === undefined || loanPriceWadRaw === undefined) {
     schemaFail(label, 'colPriceWad and loanPriceWad are required');
+  }
+  const colPriceWad = BigInt(colPriceWadRaw);
+  const loanPriceWad = BigInt(loanPriceWadRaw);
+  if (colPriceWad <= 0n || loanPriceWad <= 0n) {
+    schemaFail(label, 'colPriceWad and loanPriceWad must be positive');
   }
   const sampleTs = requireNumberField(raw, 'sampleTs', label, {
     min: 0,
@@ -1908,6 +2031,29 @@ export function parseOracleDualProofResponse(
   } catch (err) {
     if (err instanceof IndexerApiError) throw err;
     schemaFail(label, 'dualProofBocBase64 is not a valid BOC');
+  }
+  let summary: OracleDualProofCellSummary;
+  try {
+    summary = inspectOracleDualProofCell(dualProofCell);
+  } catch (err) {
+    schemaFail(
+      label,
+      `dualProofBocBase64 has invalid dual proof structure: ${
+        err instanceof Error ? err.message : 'malformed proof cell'
+      }`
+    );
+  }
+  if (
+    summary.col.feedId !== colFeedId ||
+    summary.loan.feedId !== loanFeedId ||
+    summary.col.priceWad !== colPriceWad ||
+    summary.loan.priceWad !== loanPriceWad ||
+    Math.max(summary.col.sampleTs, summary.loan.sampleTs) !== sampleTs
+  ) {
+    schemaFail(
+      label,
+      'dualProofBocBase64 contents do not match colFeedId/loanFeedId/colPriceWad/loanPriceWad/sampleTs'
+    );
   }
   return {
     marketId,

@@ -278,7 +278,14 @@ export class LiquidatorDaemon {
       if (!decision.allow) continue;
       try {
         await this.broadcaster(candidate, decision);
-        this.engine.recordBroadcast(candidate.marketId, candidate.owner, candidate.nowTs);
+        const isZombieCleanup =
+          candidate.isZombie === true || candidate.isZombieLiquidation === true;
+        this.engine.recordBroadcast(
+          candidate.marketId,
+          candidate.owner,
+          candidate.nowTs,
+          isZombieCleanup
+        );
         broadcastCount += 1n;
         broadcastKeys.push(
           `${candidate.marketId}:${canonicalizeOwner(candidate.owner)}`
