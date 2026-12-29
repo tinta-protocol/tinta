@@ -73,8 +73,11 @@ fn base_config(dir: &Path) -> OracleRelayerConfig {
         okx_usdt_inst_id: "USDT-USDC".to_string(),
         kraken_base_url: "https://api.kraken.com".to_string(),
         kraken_usdt_pair: "USDTUSD".to_string(),
+        kraken_ton_pair: "TONUSD".to_string(),
         coinbase_base_url: "https://api.exchange.coinbase.com".to_string(),
         coinbase_usdt_product_id: "USDT-USD".to_string(),
+        coinbase_ton_product_id: "TON-USD".to_string(),
+        defillama_base_url: "https://coins.llama.fi".to_string(),
         stonfi_base_url: "https://api.ston.fi".to_string(),
         stonfi_ton_asset: DEFAULT_TON_ASSET.to_string(),
         stonfi_usdt_asset: DEFAULT_USDT_ASSET.to_string(),
@@ -102,8 +105,16 @@ fn base_config(dir: &Path) -> OracleRelayerConfig {
         protocol_registry_address: None,
         oracle_signer_hook_path: None,
         oracle_signer_hook_timeout_ms: DEFAULT_SIGNER_HOOK_TIMEOUT_MS,
+        wallet_seed_file: None,
+        wallet_seed_env: None,
+        wallet_subwallet_id: aegis_core::WALLET_V4R2_DEFAULT_SUBWALLET_ID,
         forward_ton_amount: DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO,
+        dry_run: false,
         dry_run_sign: false,
+        confirm_timeout_ms: aegis_oracle_relayer::DEFAULT_ORACLE_CONFIRM_TIMEOUT_MS,
+        confirm_poll_ms: aegis_oracle_relayer::DEFAULT_ORACLE_CONFIRM_POLL_MS,
+        max_cycle_jump_bps: aegis_oracle_relayer::DEFAULT_MAX_CYCLE_JUMP_BPS,
+        leaf_warning_threshold: aegis_oracle_relayer::DEFAULT_LEAF_WARNING_THRESHOLD,
         quorum_signers: Vec::new(),
         cosigner_signatures_dir: None,
         cosigner_allowed_roots: Vec::new(),
@@ -183,6 +194,7 @@ struct RecordingBroadcaster {
     attempts: AtomicUsize,
     submissions: Mutex<Vec<EpochSubmission>>,
     fail: AtomicBool,
+    chain: Arc<Mutex<(u64, [u8; 32])>>,
 }
 
 impl Default for RecordingBroadcaster {
@@ -191,6 +203,7 @@ impl Default for RecordingBroadcaster {
             attempts: AtomicUsize::new(0),
             submissions: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
+            chain: Arc::new(Mutex::new((0u64, [0u8; 32]))),
         }
     }
 }
@@ -202,6 +215,7 @@ impl EpochBroadcaster for RecordingBroadcaster {
         if self.fail.load(Ordering::SeqCst) {
             return Err(CoreError::Http("simulated broadcast failure".to_string()));
         }
+        *self.chain.lock().unwrap() = (submission.epoch_id, submission.epoch_price_root);
         self.submissions.lock().unwrap().push(EpochSubmission {
             epoch_id: submission.epoch_id,
             epoch_ts: submission.epoch_ts,
@@ -212,6 +226,54 @@ impl EpochBroadcaster for RecordingBroadcaster {
             unsigned_bundle: submission.unsigned_bundle.clone(),
         });
         Ok(())
+    }
+}
+
+struct MockEpochTransport {
+    chain: Arc<Mutex<(u64, [u8; 32])>>,
+}
+
+#[async_trait]
+impl aegis_core::ton::rpc::TonRpcTransport for MockEpochTransport {
+    async fn run_get_method(
+        &self,
+        _address: &TonAddress,
+        method: &str,
+        _stack: Vec<aegis_core::ton::stack::StackValue>,
+    ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+        use aegis_core::ton::stack::{GetMethodResult, StackValue, TonInt};
+        match method {
+            "getEpochState" => {
+                let (epoch_id, root) = *self.chain.lock().unwrap();
+                Ok(GetMethodResult {
+                    exit_code: 0,
+                    stack: vec![
+                        StackValue::int_u64(epoch_id),
+                        StackValue::int(1_700_000_000),
+                        StackValue::Int(TonInt::from_u256(aegis_core::U256::from_be_bytes(root))),
+                        StackValue::int(1),
+                        StackValue::int(1),
+                    ],
+                    gas_used: None,
+                })
+            }
+            "getRegisteredPool" => Ok(GetMethodResult {
+                exit_code: 0,
+                stack: vec![StackValue::Null],
+                gas_used: None,
+            }),
+            other => Err(CoreError::Protocol(format!("unexpected getter {other}"))),
+        }
+    }
+
+    async fn send_boc(
+        &self,
+        _boc: &[u8],
+    ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+        Ok(aegis_core::ton::stack::SendBocResult {
+            accepted: true,
+            hash: Some("ok".to_string()),
+        })
     }
 }
 
@@ -372,6 +434,7 @@ async fn wots_gas_preflight_failure_never_burns_leaf_and_retry_is_monotonic() {
     let mut config = base_config(dir.path());
     config.keystore_path = Some(ks.clone());
     config.oracle_epoch_address = Some(TonAddress::new(0, [0x33u8; 32]));
+    config.dry_run = true;
     config.signer_id = 7;
     let required = oracle_forward_required_nano_with_pools(1, 3);
     config.forward_ton_amount = required - 1;
@@ -462,7 +525,14 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
     config.rpc_endpoint = Some("https://toncenter.example.com/api/v2/jsonRPC".to_string());
     config.min_quorum_signatures = 2;
     config.forward_ton_amount = oracle_forward_required_nano_with_pools(2, 3);
-    let broadcaster = Arc::new(RecordingBroadcaster::default());
+    let chain = Arc::new(Mutex::new((0u64, [0u8; 32])));
+    let broadcaster = Arc::new(RecordingBroadcaster {
+        chain: chain.clone(),
+        ..RecordingBroadcaster::default()
+    });
+    let transport = Arc::new(MockEpochTransport {
+        chain: chain.clone(),
+    });
 
     // One local signer cannot satisfy a 2-of-N live quorum: fail before signing.
     let mut d1 = OracleDaemon::new(
@@ -471,7 +541,8 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
         None,
         broadcaster.clone(),
     )
-    .with_signers(vec![s1.clone()]);
+    .with_signers(vec![s1.clone()])
+    .with_rpc_transport(transport.clone());
     let err = d1.run_cycle(Some(t)).await.unwrap_err();
     assert!(err.to_string().contains("quorum insufficient"), "{err}");
     assert_eq!(next_leaf(&ks1, 0), 0);
@@ -487,7 +558,8 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
         None,
         broadcaster.clone(),
     )
-    .with_signers(vec![s1.clone(), s2_dup_id]);
+    .with_signers(vec![s1.clone(), s2_dup_id])
+    .with_rpc_transport(transport.clone());
     let err = d_dup_id.run_cycle(Some(t)).await.unwrap_err();
     assert!(err.to_string().contains("duplicate oracle signer_id"), "{err}");
     assert_eq!(next_leaf(&ks1, 0), 0);
@@ -501,7 +573,8 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
         None,
         broadcaster.clone(),
     )
-    .with_signers(vec![s1.clone(), s1_same_slot]);
+    .with_signers(vec![s1.clone(), s1_same_slot])
+    .with_rpc_transport(transport.clone());
     let err = d_dup_slot.run_cycle(Some(t)).await.unwrap_err();
     assert!(
         err.to_string()
@@ -518,7 +591,8 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
         None,
         broadcaster.clone(),
     )
-    .with_signers(vec![s1.clone(), s1_other_slot]);
+    .with_signers(vec![s1.clone(), s1_other_slot])
+    .with_rpc_transport(transport.clone());
     let err = d_dup_root.run_cycle(Some(t)).await.unwrap_err();
     assert!(
         err.to_string()
@@ -535,7 +609,8 @@ async fn wots_quorum_and_signer_preflight_failures_never_burn_leaves() {
         None,
         broadcaster.clone(),
     )
-    .with_signers(vec![s1, s2]);
+    .with_signers(vec![s1, s2])
+    .with_rpc_transport(transport);
     let cp = d_ok.run_cycle(Some(t)).await.unwrap();
     assert_eq!(cp.last_epoch_id, 1);
     assert_eq!(next_leaf(&ks1, 0), 1);
@@ -559,6 +634,7 @@ async fn wots_broadcast_failure_burns_leaf_once_and_retry_never_reuses_it() {
 
     let mut config = base_config(dir.path());
     config.oracle_epoch_address = Some(TonAddress::new(0, [0x33u8; 32]));
+    config.dry_run = true;
     config.forward_ton_amount = oracle_forward_required_nano_with_pools(2, 3);
     let broadcaster = Arc::new(RecordingBroadcaster::default());
     broadcaster.fail.store(true, Ordering::SeqCst);
@@ -858,12 +934,13 @@ async fn oracle_source_failing_transport_and_byzantine_quote_failover() {
     assert_eq!(ton.used_sources, 3);
     assert_eq!(ton.median_price_wad, 2_500_000_000_000_000_000);
     assert_eq!(broadcaster.attempts.load(Ordering::SeqCst), 0);
-    let requests = http.requests.lock().unwrap();
-    assert!(requests.iter().any(|u| u.contains("hermes.pyth.network")));
-    assert!(requests.iter().any(|u| u.contains("api.binance.com")));
-    assert!(requests.iter().any(|u| u.contains("www.okx.com")));
-    assert!(requests.iter().any(|u| u.contains("api.ston.fi")));
-    drop(requests);
+    {
+        let requests = http.requests.lock().unwrap();
+        assert!(requests.iter().any(|u| u.contains("hermes.pyth.network")));
+        assert!(requests.iter().any(|u| u.contains("api.binance.com")));
+        assert!(requests.iter().any(|u| u.contains("www.okx.com")));
+        assert!(requests.iter().any(|u| u.contains("api.ston.fi")));
+    }
 
     // Byzantine zero-price quote is rejected explicitly, and a failing adapter
     // on another feed is ignored while 3 healthy sources remain.
@@ -903,7 +980,7 @@ async fn oracle_source_failing_transport_and_byzantine_quote_failover() {
     assert_eq!(ton2.median_price_wad, 2 * WAD);
 }
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
+static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct EnvGuard {
     previous: Vec<(String, Option<std::ffi::OsString>)>,
@@ -1020,7 +1097,7 @@ async fn signer_hook_child_env_excludes_daemon_secrets() {
     );
     let hook = write_hook(dir.path(), "dump-env.sh", &script);
 
-    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = ENV_MUTEX.lock().await;
     let _env = EnvGuard::set(&[
         ("RPC_API_KEY", "oracle-rpc-secret-xyz"),
         ("KYT_API_KEY", "oracle-kyt-secret-xyz"),
