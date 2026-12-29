@@ -210,7 +210,9 @@ function buildBackupPanel(
   // Side-by-side primary actions: download .json or copy the recovery code.
   const actionsRow = el('div', 'recovery-actions-row');
   const downloadBtn = button(
-    tr('Скачать .json', 'Download .json'),
+    savedFile
+      ? tr('Файл .json сохранён ✓', '.json saved ✓')
+      : tr('Скачать .json', 'Download .json'),
     `btn pq-btn-primary recovery-method-btn${savedFile ? ' saved' : ''}`,
     'recoveryDownloadBtn'
   );
@@ -218,7 +220,9 @@ function buildBackupPanel(
   downloadBtn.addEventListener('click', () => props.onDownloadFile());
 
   const copyBtn = button(
-    tr('Копировать строку', 'Copy backup string'),
+    savedCode
+      ? tr('Строка скопирована ✓', 'Backup copied ✓')
+      : tr('Копировать строку', 'Copy backup string'),
     `btn pq-btn-secondary recovery-method-btn${savedCode ? ' saved' : ''}`,
     'recoveryCopyBtn'
   );
@@ -260,7 +264,15 @@ function buildBackupPanel(
       )
     );
     const codeValue = el('code', 'recovery-code-value mono', encodedCode);
-    codeBox.append(codeHint, codeValue);
+    const codeMeta = el(
+      'p',
+      'recovery-code-meta',
+      tr(
+        `${encodedCode.length} символов · прокрутите вниз или нажмите «Копировать строку»`,
+        `${encodedCode.length.toLocaleString('en-US')} characters · scroll to view all or use Copy above`
+      )
+    );
+    codeBox.append(codeHint, codeValue, codeMeta);
     panel.append(codeBox);
   }
 

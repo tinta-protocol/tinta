@@ -1806,7 +1806,7 @@ export async function actionUnlockKeystore(
         state.unlockedPassphraseKey = null;
         state.ksStatus = 'Invalid password or corrupted keystore.';
         state.ksStatusKind = 'error';
-        ctx.showToast(ctx.t('toast_error'));
+        if (!state.pqModalOpen) ctx.showToast(ctx.t('toast_error'));
         return;
       }
       let active = ks;
@@ -1852,7 +1852,7 @@ export async function actionUnlockKeystore(
     state.unlockedPassphraseKey = null;
     state.ksStatus = 'Invalid password or corrupted keystore.';
     state.ksStatusKind = 'error';
-    ctx.showToast(ctx.t('toast_error'));
+    if (!state.pqModalOpen) ctx.showToast(ctx.t('toast_error'));
   } finally {
     state.busy = null;
     ctx.rerender();

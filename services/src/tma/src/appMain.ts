@@ -146,6 +146,23 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let toastClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+function hideToast(): void {
+  if (typeof document === 'undefined') return;
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (toastClearTimer !== null) {
+    clearTimeout(toastClearTimer);
+    toastClearTimer = null;
+  }
+  const toastEl = document.getElementById('toastPill');
+  if (!toastEl) return;
+  toastEl.classList.remove('show');
+  toastEl.textContent = '';
+}
 
 function showToast(message: string): void {
   if (typeof document === 'undefined') return;
@@ -158,11 +175,25 @@ function showToast(message: string): void {
     document.body.appendChild(pill);
   }
   const toastEl = pill;
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (toastClearTimer !== null) {
+    clearTimeout(toastClearTimer);
+    toastClearTimer = null;
+  }
   toastEl.textContent = message;
   toastEl.classList.add('show');
-  if (toastTimer !== null) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
+    toastTimer = null;
     toastEl.classList.remove('show');
+    toastClearTimer = setTimeout(() => {
+      toastClearTimer = null;
+      if (!toastEl.classList.contains('show')) {
+        toastEl.textContent = '';
+      }
+    }, 300);
   }, 2600);
 }
 
@@ -968,6 +999,7 @@ function recoveryRootHex(keystoreJson: string | null): string | null {
 }
 
 function openRecoveryModal(mode: RecoveryModalMode): void {
+  if (typeof hideToast === 'function') hideToast();
   state.recoveryModalMode = mode;
   state.recoverySavedMethod = 'none';
   state.recoveryConfirmed = false;
@@ -1829,6 +1861,7 @@ function pqKeyStateKind(): 'setup' | 'locked' | 'active' {
 }
 
 function openPqKeyModal(): void {
+  if (typeof hideToast === 'function') hideToast();
   if (hasLiveStoredKeystore()) state.hasStoredKeystore = true;
   state.pqModalOpen = true;
   state.pqModalError = null;
@@ -2121,6 +2154,7 @@ function buildPqKeyModalNode(): HTMLElement {
     hasStoredKeystore: liveHasStored,
     markets,
     selectedSlot: state.selectedSlot,
+    isDemoMode: state.mode === 'demo',
     hasActiveOnchainPositions: requiresReplaceKeyProtection(),
     busy,
     busyLabel: pqModalBusyLabel(state.busy),
@@ -2970,8 +3004,8 @@ function buildWalletPopover(): HTMLElement {
   const hasKeystore = state.hasStoredKeystore || hasLiveStoredKeystore();
   const recoveryBtn = button(
     hasKeystore
-      ? tr('Резервная копия ключа', 'Key recovery kit')
-      : tr('Восстановить ключ', 'Restore signing key'),
+      ? tr('Копия Quantum Key', 'Back up Quantum Key')
+      : tr('Восстановить Quantum Key', 'Restore Quantum Key'),
     'btn sm wallet-recovery-btn wallet-action-btn',
     'walletRecoveryBtn'
   );
@@ -3000,7 +3034,8 @@ function buildWalletPopover(): HTMLElement {
   pqLink.setAttribute('aria-label', `Quantum Key — ${pqStateLabel}`);
   pqLink.addEventListener('click', () => {
     state.walletMenuOpen = false;
-    openSettings('pq');
+    // Always open the consumer Quantum Key modal directly (not openSettings('pq')).
+    openPqKeyModal();
   });
   pop.append(pqLink);
   return pop;
@@ -4632,6 +4667,10 @@ window.addEventListener('pagehide', () => {
   if (toastTimer !== null) {
     clearTimeout(toastTimer);
     toastTimer = null;
+  }
+  if (toastClearTimer !== null) {
+    clearTimeout(toastClearTimer);
+    toastClearTimer = null;
   }
   keystoreAutoLock.destroy();
   clearUnlockedKeystoreMemory();

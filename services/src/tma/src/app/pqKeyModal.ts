@@ -43,6 +43,8 @@ export interface PqKeyModalProps {
   markets: PqKeyMarketActivation[];
   /** Currently selected device signing slot (0..3). */
   selectedSlot?: number;
+  /** True when the app runs in local demo mode. */
+  isDemoMode?: boolean;
   /** True when this key protects initialized on-chain positions. */
   hasActiveOnchainPositions?: boolean;
   /** In-flight operation (create / unlock / activation). */
@@ -146,14 +148,27 @@ function buildSummaryCard(
     meters.slotCount > 1 &&
     typeof props.onSelectSlot === 'function'
   ) {
-    const slotSection = el('div', 'pq-slot-section');
-    const slotHead = el('div', 'pq-slot-head');
-    slotHead.append(
-      el('span', 'pq-summary-label', tr('Слот устройства', 'Device slot')),
+    const slotDetails = el('details', 'pq-slot-details');
+    slotDetails.open = meters.slotRemaining <= 0;
+    const slotSummary = el('summary', 'pq-slot-summary');
+    slotSummary.append(
+      el('span', 'pq-summary-label', tr('Несколько устройств', 'Multiple devices')),
       el(
         'span',
         'pq-slot-active-note mono',
         `D${meters.slotIndex + 1} · ${formatSignatureCount(meters.slotRemaining)} ${tr('ост.', 'left')}`
+      ),
+      el('span', 'pq-slot-chevron', '▾')
+    );
+    const slotSection = el('div', 'pq-slot-section');
+    slotSection.append(
+      el(
+        'p',
+        'pq-slot-hint',
+        tr(
+          'Выберите отдельный слот на каждом устройстве (телефон, ПК), чтобы подписи с одного бэкапа не пересекались.',
+          'Pick a different slot on each phone or computer so devices sharing one backup never overlap.'
+        )
       )
     );
     const slotGrid = el('div', 'pq-slot-grid');
@@ -195,8 +210,9 @@ function buildSummaryCard(
       });
       slotGrid.append(pill);
     }
-    slotSection.append(slotHead, slotGrid);
-    card.append(slotSection);
+    slotSection.append(slotGrid);
+    slotDetails.append(slotSummary, slotSection);
+    card.append(slotDetails);
   }
 
   const mismatchedMarkets = props.markets.filter((item) => item.mismatchedRoot === true);
@@ -234,10 +250,15 @@ function buildSummaryCard(
       el(
         'p',
         'pq-market-empty',
-        tr(
-          'Внесите поставку или залог на рынок, чтобы активировать его здесь.',
-          'Supply or add collateral on a market to activate it here.'
-        )
+        props.isDemoMode === true
+          ? tr(
+              'Демо-режим — Quantum Key подписывает тестовые займы и выводы локально.',
+              'Demo mode — Quantum Key signs test borrows and withdrawals locally.'
+            )
+          : tr(
+              'Внесите поставку или залог на рынок, чтобы активировать его здесь.',
+              'Supply or add collateral on a market to activate it here.'
+            )
       )
     );
   } else {
@@ -339,6 +360,7 @@ function buildPasswordInput(
     placeholder: string;
     autocomplete: string;
     busy: boolean;
+    ariaLabel: string;
     onSubmit: () => void;
   }
 ): HTMLInputElement {
@@ -348,7 +370,7 @@ function buildPasswordInput(
   input.setAttribute('autocomplete', opts.autocomplete);
   input.placeholder = opts.placeholder;
   input.disabled = opts.busy;
-  input.setAttribute('aria-label', tr('Пароль', 'Password'));
+  input.setAttribute('aria-label', opts.ariaLabel);
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -356,6 +378,30 @@ function buildPasswordInput(
     }
   });
   return input;
+}
+
+function wrapPasswordInput(
+  tr: Translate,
+  input: HTMLInputElement,
+  busy: boolean
+): HTMLDivElement {
+  const wrap = el('div', 'pq-password-wrap');
+  const toggle = button(tr('Показать', 'Show'), 'pq-password-toggle');
+  toggle.setAttribute('aria-label', tr('Показать пароль', 'Show password'));
+  toggle.setAttribute('aria-pressed', 'false');
+  toggle.disabled = busy;
+  toggle.addEventListener('click', () => {
+    const reveal = input.type === 'password';
+    input.type = reveal ? 'text' : 'password';
+    toggle.textContent = reveal ? tr('Скрыть', 'Hide') : tr('Показать', 'Show');
+    toggle.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+    toggle.setAttribute(
+      'aria-label',
+      reveal ? tr('Скрыть пароль', 'Hide password') : tr('Показать пароль', 'Show password')
+    );
+  });
+  wrap.append(input, toggle);
+  return wrap;
 }
 
 function buildConfirmBar(
@@ -499,6 +545,7 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     placeholder: tr('Минимум 8 символов', 'Min. 8 characters'),
     autocomplete: 'new-password',
     busy: props.busy,
+    ariaLabel: tr('Новый пароль (минимум 8 символов)', 'New password (min. 8 characters)'),
     onSubmit: () => submit(),
   });
   const confirmInput = buildPasswordInput(tr, {
@@ -506,11 +553,25 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     placeholder: tr('Повторите пароль', 'Confirm password'),
     autocomplete: 'new-password',
     busy: props.busy,
+    ariaLabel: tr('Повторите пароль', 'Confirm password'),
     onSubmit: () => submit(),
   });
   submit = (): void => {
     if (props.busy) return;
+    if (input.value.length === 0) {
+      mismatch.textContent = tr('Введите пароль.', 'Enter a password.');
+      mismatch.hidden = false;
+      if (typeof input.focus === 'function') input.focus();
+      return;
+    }
+    if (input.value.length < 8) {
+      mismatch.textContent = tr('Минимум 8 символов.', 'Use at least 8 characters.');
+      mismatch.hidden = false;
+      if (typeof input.focus === 'function') input.focus();
+      return;
+    }
     if (input.value !== confirmInput.value) {
+      mismatch.textContent = tr('Пароли не совпадают', 'Passwords do not match');
       mismatch.hidden = false;
       if (typeof confirmInput.focus === 'function') confirmInput.focus();
       return;
@@ -524,6 +585,14 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   confirmInput.addEventListener('input', () => {
     mismatch.hidden = true;
   });
+  const passwordNote = el(
+    'p',
+    'pq-password-note',
+    tr(
+      'Запомните пароль — сбросить его нельзя. Без него ключ не расшифровать.',
+      'Remember this password — it cannot be reset. Without it your key cannot be unlocked.'
+    )
+  );
   const cta = button(
     tr('Создать ключ', 'Create key'),
     'btn pq-primary-cta',
@@ -531,7 +600,13 @@ function buildSetupBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   );
   cta.disabled = props.busy;
   cta.addEventListener('click', submit);
-  body.append(input, confirmInput, mismatch, cta);
+  body.append(
+    wrapPasswordInput(tr, input, props.busy),
+    wrapPasswordInput(tr, confirmInput, props.busy),
+    passwordNote,
+    mismatch,
+    cta
+  );
 
   const status = buildStatusArea(props, tr);
   if (status) body.append(status);
@@ -562,6 +637,7 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
     placeholder: tr('Введите пароль', 'Enter password'),
     autocomplete: 'current-password',
     busy: props.busy,
+    ariaLabel: tr('Пароль', 'Password'),
     onSubmit: submit,
   });
   const cta = button(
@@ -571,7 +647,7 @@ function buildLockedBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   );
   cta.disabled = props.busy;
   cta.addEventListener('click', submit);
-  body.append(input, cta);
+  body.append(wrapPasswordInput(tr, input, props.busy), cta);
 
   const status = buildStatusArea(props, tr);
   if (status) body.append(status);
@@ -612,14 +688,14 @@ function buildActiveBody(props: PqKeyModalProps, tr: Translate): HTMLElement {
   const actions = el('div', 'pq-key-actions');
   const saveBackupBtn = button(
     tr('Сохранить копию', 'Save backup'),
-    'btn pq-btn-secondary pq-action-btn',
+    'btn pq-btn-primary pq-action-btn',
     'pqKeySaveBackupBtn'
   );
   saveBackupBtn.disabled = props.busy;
   saveBackupBtn.addEventListener('click', () => props.onSaveBackup());
   const lockBtn = button(
     tr('Заблокировать', 'Lock'),
-    'btn pq-btn-primary pq-action-btn',
+    'btn pq-btn-secondary pq-action-btn',
     'pqKeyLockBtn'
   );
   lockBtn.disabled = props.busy;
