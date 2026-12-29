@@ -24,9 +24,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    build_msg_hash, parse_hash32, read_utf8_file_strict_limited, sign_with_message_fields,
-    verify_signature_json, CliError, MessageFields, SignatureJson, MAX_CEREMONY_SIGNERS,
-    MAX_HEIGHT, MAX_JSON_INPUT_BYTES, MIN_HEIGHT,
+    build_msg_hash, checked_alias_field, parse_hash32, parse_strict_json_value,
+    read_utf8_file_strict_limited, sign_with_message_fields, verify_signature_json, CliError,
+    MessageFields, SignatureJson, MAX_CEREMONY_SIGNERS, MAX_HEIGHT, MAX_JSON_INPUT_BYTES,
+    MIN_HEIGHT,
 };
 
 pub const OP_GOV_INSTANT_PAUSE: u32 = 0xae50_0001;
@@ -42,6 +43,8 @@ pub const ORACLE_COSIGNER_SCHEMA: &str = "aegis-pq-oracle-epoch-cosignature-v1";
 
 pub const DEFAULT_NETWORK_ID: i32 = -239;
 pub const DEFAULT_VALID_UNTIL_SEC: u32 = 600;
+/// Sane upper bound for relative `--valid-until-sec` durations (30 days).
+pub const MAX_VALID_UNTIL_SEC: u32 = 30 * 24 * 60 * 60;
 
 // ============================================================================
 // Strict Basechain address parsing
@@ -198,11 +201,8 @@ pub fn parse_inline_pools(
 
 fn load_json_value_strict(path: &Path, label: &str) -> Result<Value, CliError> {
     let text = read_utf8_file_strict_limited(path, MAX_JSON_INPUT_BYTES, label)?;
-    serde_json::from_str(&text).map_err(|e| {
-        CliError::invalid(format!(
-            "{label} {} is not valid JSON: {e}",
-            path.display()
-        ))
+    parse_strict_json_value(&text, label).map_err(|e| {
+        CliError::invalid(format!("{label} {}: {e}", path.display()))
     })
 }
 
@@ -314,11 +314,12 @@ fn require_object<'a>(v: &'a Value, label: &str) -> Result<&'a serde_json::Map<S
         .ok_or_else(|| CliError::invalid(format!("{label} JSON must be an object")))
 }
 
-fn field<'a>(
+fn field_checked<'a>(
     obj: &'a serde_json::Map<String, Value>,
     names: &[&str],
-) -> Option<&'a Value> {
-    names.iter().find_map(|n| obj.get(*n))
+    label: &str,
+) -> Result<Option<&'a Value>, CliError> {
+    checked_alias_field(obj, names, label)
 }
 
 fn parse_identity_addr_string(v: &Value, label: &str, allow_zero: bool) -> Result<BasechainAddress, CliError> {
@@ -447,7 +448,7 @@ pub fn load_and_verify_incident(
     }
 
     let op_id = parse_u64_value(
-        obj.get("opId")
+        field_checked(obj, &["opId", "op_id"], "incident")?
             .ok_or_else(|| CliError::invalid("incident is missing field 'opId'"))?,
         "incident.opId",
     )?;
@@ -456,14 +457,14 @@ pub fn load_and_verify_incident(
     }
 
     let target_addr = parse_identity_addr_string(
-        obj.get("targetPool")
+        field_checked(obj, &["targetPool", "target_pool"], "incident")?
             .ok_or_else(|| CliError::invalid("incident is missing field 'targetPool'"))?,
         "incident.targetPool",
         false,
     )?;
 
     let payload_hash_declared = parse_hex32_value(
-        obj.get("payloadHashHex")
+        field_checked(obj, &["payloadHashHex", "payload_hash_hex"], "incident")?
             .ok_or_else(|| CliError::invalid("incident is missing field 'payloadHashHex'"))?,
         "incident.payloadHashHex",
     )?;
@@ -477,7 +478,11 @@ pub fn load_and_verify_incident(
         )));
     }
 
-    if let Some(v) = obj.get("payloadPreimageHex") {
+    if let Some(v) = field_checked(
+        obj,
+        &["payloadPreimageHex", "payload_preimage_hex"],
+        "incident",
+    )? {
         let declared_pre = v.as_str().ok_or_else(|| {
             CliError::invalid("incident.payloadPreimageHex must be a hex string")
         })?;
@@ -497,7 +502,7 @@ pub fn load_and_verify_incident(
         }
     }
 
-    let network_id = if let Some(v) = field(obj, &["networkId", "network_id"]) {
+    let network_id = if let Some(v) = field_checked(obj, &["networkId", "network_id"], "incident")? {
         let parsed = parse_i32_value(v, "incident.networkId")?;
         if parsed != expected_network_id {
             return Err(CliError::invalid(format!(
@@ -509,7 +514,11 @@ pub fn load_and_verify_incident(
         expected_network_id
     };
 
-    if let Some(v) = field(obj, &["guardianTimelock", "guardian_timelock"]) {
+    if let Some(v) = field_checked(
+        obj,
+        &["guardianTimelock", "guardian_timelock"],
+        "incident",
+    )? {
         if !v.is_null() {
             let addr = parse_identity_addr_string(v, "incident.guardianTimelock", false)?;
             if addr.hash != *expected_guardian {
@@ -609,6 +618,11 @@ pub fn now_unix_secs() -> Result<u64, CliError> {
 pub fn compute_valid_until(valid_until_sec: u32) -> Result<u32, CliError> {
     if valid_until_sec == 0 {
         return Err(CliError::invalid("--valid-until-sec must be >= 1"));
+    }
+    if valid_until_sec > MAX_VALID_UNTIL_SEC {
+        return Err(CliError::invalid(format!(
+            "--valid-until-sec must be <= {MAX_VALID_UNTIL_SEC} seconds, got {valid_until_sec}"
+        )));
     }
     let now = now_unix_secs()?;
     let target = now
@@ -735,8 +749,10 @@ fn parse_pause_cosignature_value(value: &Value) -> Result<PauseCosignature, CliE
         .and_then(|v| v.as_str())
         .ok_or_else(|| CliError::invalid("cosignature is missing string field 'schema'"))?
         .to_string();
-    if schema.trim().is_empty() {
-        return Err(CliError::invalid("cosignature schema must not be empty"));
+    if schema != PAUSE_COSIGNER_SCHEMA {
+        return Err(CliError::invalid(format!(
+            "unsupported cosignature schema {schema:?}; expected {PAUSE_COSIGNER_SCHEMA:?}"
+        )));
     }
     let op = obj
         .get("op")
@@ -744,49 +760,59 @@ fn parse_pause_cosignature_value(value: &Value) -> Result<PauseCosignature, CliE
         .ok_or_else(|| CliError::invalid("cosignature is missing string field 'op'"))?
         .to_string();
     let op_id = parse_u64_value(
-        obj.get("opId")
+        field_checked(obj, &["opId", "op_id"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'opId'"))?,
         "cosignature.opId",
     )?;
     let target_pool = parse_identity_addr_string(
-        obj.get("targetPool")
+        field_checked(obj, &["targetPool", "target_pool"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'targetPool'"))?,
         "cosignature.targetPool",
         false,
     )?
     .to_raw();
     let guardian_addr = parse_identity_addr_string(
-        obj.get("guardianAddr")
+        field_checked(obj, &["guardianAddr", "guardian_addr"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'guardianAddr'"))?,
         "cosignature.guardianAddr",
         false,
     )?
     .to_raw();
     let network_id = parse_i32_value(
-        obj.get("networkId")
+        field_checked(obj, &["networkId", "network_id"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'networkId'"))?,
         "cosignature.networkId",
     )?;
     let valid_until = parse_u32_value(
-        obj.get("validUntil")
+        field_checked(obj, &["validUntil", "valid_until"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'validUntil'"))?,
         "cosignature.validUntil",
     )?;
     let payload_hash = parse_hex32_value(
-        obj.get("payloadHashHex")
-            .ok_or_else(|| CliError::invalid("cosignature is missing field 'payloadHashHex'"))?,
+        field_checked(
+            obj,
+            &["payloadHashHex", "payload_hash_hex"],
+            "cosignature",
+        )?
+        .ok_or_else(|| CliError::invalid("cosignature is missing field 'payloadHashHex'"))?,
         "cosignature.payloadHashHex",
     )?;
     let signer_root = parse_hex32_value(
-        obj.get("signerRootHex")
-            .ok_or_else(|| CliError::invalid("cosignature is missing field 'signerRootHex'"))?,
+        field_checked(
+            obj,
+            &["signerRootHex", "signer_root_hex"],
+            "cosignature",
+        )?
+        .ok_or_else(|| CliError::invalid("cosignature is missing field 'signerRootHex'"))?,
         "cosignature.signerRootHex",
     )?;
     let signer_pk_seed = parse_hex32_value(
-        obj.get("signerPkSeedHex")
-            .ok_or_else(|| {
-                CliError::invalid("cosignature is missing field 'signerPkSeedHex'")
-            })?,
+        field_checked(
+            obj,
+            &["signerPkSeedHex", "signer_pk_seed_hex"],
+            "cosignature",
+        )?
+        .ok_or_else(|| CliError::invalid("cosignature is missing field 'signerPkSeedHex'"))?,
         "cosignature.signerPkSeedHex",
     )?;
     let height = parse_u8_value(
@@ -800,12 +826,12 @@ fn parse_pause_cosignature_value(value: &Value) -> Result<PauseCosignature, CliE
         )));
     }
     let leaf_idx = parse_u32_value(
-        obj.get("leafIdx")
+        field_checked(obj, &["leafIdx", "leaf_idx"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'leafIdx'"))?,
         "cosignature.leafIdx",
     )?;
     let msg_hash = parse_hex32_value(
-        obj.get("msgHashHex")
+        field_checked(obj, &["msgHashHex", "msg_hash_hex"], "cosignature")?
             .ok_or_else(|| CliError::invalid("cosignature is missing field 'msgHashHex'"))?,
         "cosignature.msgHashHex",
     )?;
@@ -867,6 +893,7 @@ pub fn combine_pause_cosignatures(
     let mut seen_roots: HashSet<String> = HashSet::new();
     let mut seen_pk_seeds: HashSet<String> = HashSet::new();
     let mut seen_signers: HashSet<(String, String)> = HashSet::new();
+    let now = now_unix_secs()?;
 
     for path in sig_paths {
         let value = load_json_value_strict(path, "cosigner signature file")?;
@@ -876,6 +903,19 @@ pub fn combine_pause_cosignatures(
                 path.display()
             ))
         })?;
+        if cosig.valid_until == 0 {
+            return Err(CliError::invalid(format!(
+                "cosigner signature {}: validUntil must be > 0",
+                path.display()
+            )));
+        }
+        if u64::from(cosig.valid_until) <= now {
+            return Err(CliError::invalid(format!(
+                "cosigner signature {}: validUntil {} is expired (current Unix time {now})",
+                path.display(),
+                cosig.valid_until
+            )));
+        }
         if cosig.op != "OP_GOV_INSTANT_PAUSE" {
             return Err(CliError::invalid(format!(
                 "cosigner signature {}: op {:?} is not OP_GOV_INSTANT_PAUSE",
@@ -1200,26 +1240,27 @@ fn has_epoch_bundle_fields(obj: &serde_json::Map<String, Value>) -> bool {
 fn parse_bundle_fields_from_value(value: &Value) -> Result<OracleBundleFields, CliError> {
     let obj = require_object(value, "oracle bundle")?;
     let mut out = OracleBundleFields::default();
-    if let Some(v) = field(obj, &["epochId", "epoch_id"]) {
+    if let Some(v) = field_checked(obj, &["epochId", "epoch_id"], "bundle")? {
         out.epoch_id = Some(parse_u64_value(v, "bundle.epochId")?);
     }
-    if let Some(v) = field(obj, &["epochTs", "epoch_ts"]) {
+    if let Some(v) = field_checked(obj, &["epochTs", "epoch_ts"], "bundle")? {
         out.epoch_ts = Some(parse_u32_value(v, "bundle.epochTs")?);
     }
-    if let Some(v) = field(obj, &["rootHex", "root_hex"]) {
+    if let Some(v) = field_checked(obj, &["rootHex", "root_hex"], "bundle")? {
         out.root = Some(parse_hex32_value(v, "bundle.rootHex")?);
     }
-    if let Some(v) = field(
+    if let Some(v) = field_checked(
         obj,
         &[
             "payloadHashHex",
             "payload_hash_hex",
             "epoch_payload_hash_hex",
         ],
-    ) {
+        "bundle",
+    )? {
         out.payload_hash = Some(parse_hex32_value(v, "bundle.payloadHashHex")?);
     }
-    if let Some(v) = field(obj, &["inlinePools", "inline_pools"]) {
+    if let Some(v) = field_checked(obj, &["inlinePools", "inline_pools"], "bundle")? {
         out.inline_pools = Some(parse_inline_pools_value(v, "bundle.inlinePools")?);
     }
     Ok(out)
@@ -1309,18 +1350,20 @@ pub fn load_oracle_bundle_fields(path: &Path) -> Result<OracleBundleFields, CliE
         }
     }
 
-    for key in [
-        "lastUnsignedBundle",
-        "last_unsigned_bundle",
-        "unsignedBundle",
-        "unsigned_bundle",
-        "bundle",
-        "lastSignedBundle",
-        "last_signed_bundle",
-        "signedBundle",
-        "signed_bundle",
-    ] {
-        if let Some(v) = obj.get(key) {
+    let bundle_alias_groups: &[(&str, &str)] = &[
+        ("lastUnsignedBundle", "last_unsigned_bundle"),
+        ("unsignedBundle", "unsigned_bundle"),
+        ("lastSignedBundle", "last_signed_bundle"),
+        ("signedBundle", "signed_bundle"),
+        ("bundle", "bundle"),
+    ];
+    for (key, snake) in bundle_alias_groups {
+        let aliases: Vec<&str> = if key == snake {
+            vec![*key]
+        } else {
+            vec![*key, *snake]
+        };
+        if let Some(v) = field_checked(obj, &aliases, "oracle bundle")? {
             if let Some(inner) = v.as_object() {
                 if has_epoch_bundle_fields(inner) {
                     let fields = parse_bundle_fields_from_value(v)
@@ -1334,19 +1377,20 @@ pub fn load_oracle_bundle_fields(path: &Path) -> Result<OracleBundleFields, CliE
 
     // Relayer checkpoint top-level summary fields.
     let mut summary = OracleBundleFields::default();
-    if let Some(v) = field(obj, &["lastEpochId", "last_epoch_id"]) {
+    if let Some(v) = field_checked(obj, &["lastEpochId", "last_epoch_id"], "bundle")? {
         summary.epoch_id = Some(parse_u64_value(v, "bundle.lastEpochId")?);
     }
-    if let Some(v) = field(obj, &["lastEpochTs", "last_epoch_ts"]) {
+    if let Some(v) = field_checked(obj, &["lastEpochTs", "last_epoch_ts"], "bundle")? {
         summary.epoch_ts = Some(parse_u32_value(v, "bundle.lastEpochTs")?);
     }
-    if let Some(v) = field(obj, &["lastRootHex", "last_root_hex"]) {
+    if let Some(v) = field_checked(obj, &["lastRootHex", "last_root_hex"], "bundle")? {
         summary.root = Some(parse_hex32_value(v, "bundle.lastRootHex")?);
     }
-    if let Some(v) = field(
+    if let Some(v) = field_checked(
         obj,
         &["lastPayloadHashHex", "last_payload_hash_hex"],
-    ) {
+        "bundle",
+    )? {
         summary.payload_hash = Some(parse_hex32_value(v, "bundle.lastPayloadHashHex")?);
     }
     if !summary.is_empty() {

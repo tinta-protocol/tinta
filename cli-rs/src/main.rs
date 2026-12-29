@@ -8,18 +8,18 @@ use std::process::ExitCode;
 
 use aegis_cli::cosign::{
     self, BasechainAddress, OracleEpochCosignature, DEFAULT_NETWORK_ID,
-    DEFAULT_VALID_UNTIL_SEC, OP_ORACLE_UPDATE_EPOCH,
+    DEFAULT_VALID_UNTIL_SEC, MAX_VALID_UNTIL_SEC, OP_ORACLE_UPDATE_EPOCH,
 };
 use aegis_cli::{
     build_attestation, build_oracle_tree, combine_attestations, inspect_keystore, keygen,
     load_feeds_file, load_keystore_public, load_oracle_tree_file, load_passphrase_file,
-    normalize_role, parse_hash32, read_stdin_text_limited, read_utf8_file_limited,
-    rotate_check, save_keystore, sign_and_commit, sign_with_message_fields,
-    validate_valid_until_future, verify_oracle_tree, verify_signature_json, write_bytes_atomic,
-    zeroize_bytes, CliError, FeedInput, MessageFields,
-    SecretVec, SignatureJson, DEFAULT_HEIGHT, DEFAULT_ROTATION_THRESHOLD_PERCENT,
-    KEYSTORE_FORMAT, KEYSTORE_VERSION, MAX_HEIGHT, MAX_JSON_INPUT_BYTES, MAX_PASSPHRASE_BYTES,
-    MIN_HEIGHT, SCHEME, SLOT_COUNT,
+    normalize_role, parse_hash32, parse_strict_json_value, preflight_output_path,
+    read_stdin_text_limited, read_utf8_file_limited, rotate_check, save_keystore, sign_and_commit,
+    sign_with_message_fields, validate_passphrase, validate_valid_until_future, verify_oracle_tree,
+    verify_signature_json, verify_signature_json_with_fields, write_bytes_atomic, zeroize_bytes,
+    CliError, FeedInput, MessageFields, SecretVec, SignatureJson, DEFAULT_HEIGHT,
+    DEFAULT_ROTATION_THRESHOLD_PERCENT, KEYSTORE_FORMAT, KEYSTORE_VERSION, MAX_HEIGHT,
+    MAX_JSON_INPUT_BYTES, MAX_PASSPHRASE_BYTES, MIN_HEIGHT, SCHEME, SLOT_COUNT,
 };
 use serde::Serialize;
 
@@ -160,8 +160,40 @@ impl Parsed {
                 return Err(CliError::invalid(format!("unknown option --{key}")));
             }
         }
+        self.reject_conflicting_values()
+    }
+
+    fn reject_conflicting_values(&self) -> Result<(), CliError> {
+        const MULTI_VALUE_FLAGS: &[&str] = &["attestations", "attestation", "sigs"];
+        for (key, values) in &self.values {
+            if values.len() < 2 || MULTI_VALUE_FLAGS.contains(&key.as_str()) {
+                continue;
+            }
+            let first = &values[0];
+            if values.iter().any(|v| v != first) {
+                return Err(CliError::invalid(format!(
+                    "conflicting repeated values for --{key}"
+                )));
+            }
+        }
         Ok(())
     }
+}
+
+fn reject_conflicting_aliases(
+    p: &Parsed,
+    alias_pairs: &[(&str, &str)],
+) -> Result<(), CliError> {
+    for (first, second) in alias_pairs {
+        if let (Some(a), Some(b)) = (p.get(first), p.get(second)) {
+            if a != b {
+                return Err(CliError::invalid(format!(
+                    "--{first} and --{second} were both supplied with different values"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn allowed_with_pass(base: &[&'static str]) -> Vec<&'static str> {
@@ -216,10 +248,10 @@ fn parse_passphrase_opts(p: &Parsed) -> Result<PassphraseOpts, CliError> {
         None => false,
         Some("true") | Some("1") => true,
         Some("false") | Some("0") => false,
-        Some(other) => {
-            return Err(CliError::invalid(format!(
-                "--passphrase-stdin must be boolean, got {other:?}"
-            )))
+        Some(_) => {
+            return Err(CliError::invalid(
+                "--passphrase-stdin must be boolean (true/false/1/0)",
+            ))
         }
     };
     let selected = file.is_some() as u8 + env.is_some() as u8 + stdin as u8;
@@ -241,17 +273,13 @@ fn trim_trailing_newline(bytes: &mut Vec<u8>) {
 }
 
 fn finish_passphrase(mut bytes: Vec<u8>) -> Result<SecretVec, CliError> {
-    if bytes.is_empty() {
-        zeroize_bytes(&mut bytes);
-        return Err(CliError::invalid("passphrase must not be empty"));
+    match validate_passphrase(&bytes) {
+        Ok(()) => Ok(SecretVec::new(bytes)),
+        Err(e) => {
+            zeroize_bytes(&mut bytes);
+            Err(e)
+        }
     }
-    if bytes.len() > MAX_PASSPHRASE_BYTES {
-        zeroize_bytes(&mut bytes);
-        return Err(CliError::invalid(format!(
-            "passphrase exceeds max size {MAX_PASSPHRASE_BYTES} bytes"
-        )));
-    }
-    Ok(SecretVec::new(bytes))
 }
 
 fn read_passphrase(p: &Parsed) -> Result<SecretVec, CliError> {
@@ -314,10 +342,36 @@ fn read_passphrase_from_stdin() -> Result<Vec<u8>, CliError> {
 // Output helpers
 // ============================================================================
 
+fn write_stdout_line(line: &str) -> Result<(), CliError> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    writeln!(handle, "{line}")
+        .map_err(|e| CliError::Io(io::Error::new(e.kind(), format!("failed to write stdout: {e}"))))?;
+    handle
+        .flush()
+        .map_err(|e| CliError::Io(io::Error::new(e.kind(), format!("failed to flush stdout: {e}"))))?;
+    Ok(())
+}
+
 fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     let s = serde_json::to_string_pretty(value)?;
-    println!("{s}");
-    io::stdout().flush().ok();
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    writeln!(handle, "{s}")
+        .map_err(|e| CliError::Io(io::Error::new(e.kind(), format!("failed to write stdout: {e}"))))?;
+    handle
+        .flush()
+        .map_err(|e| CliError::Io(io::Error::new(e.kind(), format!("failed to flush stdout: {e}"))))?;
+    Ok(())
+}
+
+fn preflight_optional_out(
+    p: &Parsed,
+    inputs: &[&Path],
+) -> Result<(), CliError> {
+    if let Some(out) = p.get("out") {
+        preflight_output_path(Path::new(out), inputs)?;
+    }
     Ok(())
 }
 
@@ -362,8 +416,8 @@ fn cmd_keygen(args: &[String]) -> Result<(), CliError> {
     p.reject_unknown(&allowed_with_pass(&["out", "height"]))?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let out = p.require("out")?.to_string();
@@ -376,10 +430,16 @@ fn cmd_keygen(args: &[String]) -> Result<(), CliError> {
             "--height must be in {MIN_HEIGHT}..={MAX_HEIGHT}, got {height}"
         )));
     }
+    let out_path = PathBuf::from(&out);
+    let mut input_paths: Vec<&Path> = Vec::new();
+    if let Some(pass_file) = p.get("passphrase-file") {
+        input_paths.push(Path::new(pass_file));
+    }
+    preflight_output_path(&out_path, &input_paths)?;
     let passphrase = read_passphrase(&p)?;
     let generated = keygen(height, passphrase.as_bytes())?;
     drop(passphrase);
-    save_keystore(Path::new(&out), &generated.keystore)?;
+    save_keystore(&out_path, &generated.keystore)?;
     let public = &generated.keystore.public;
     let capacity = public.slot_capacity;
     let slots = public
@@ -443,12 +503,17 @@ fn cmd_ceremony_init_signer(args: &[String]) -> Result<(), CliError> {
     ])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let signer_id = p.require("signer-id")?;
     let role = normalize_role(p.require("role")?)?;
+    let mut input_paths: Vec<&Path> = Vec::new();
+    if let Some(ks_path) = p.get("keystore") {
+        input_paths.push(Path::new(ks_path));
+    }
+    preflight_optional_out(&p, &input_paths)?;
     let (root, pk_seed, height) = if let Some(ks_path) = p.get("keystore") {
         // Public-only export: never decrypts master_seed, never needs a passphrase.
         let public = load_keystore_public(Path::new(ks_path))?;
@@ -511,6 +576,7 @@ fn cmd_ceremony_combine(args: &[String]) -> Result<(), CliError> {
             paths.push(PathBuf::from(t));
         }
     }
+    reject_conflicting_aliases(&p, &[("threshold", "k")])?;
     let threshold_raw = match (p.get("threshold"), p.get("k")) {
         (Some(a), Some(b)) if a != b => {
             return Err(CliError::invalid(
@@ -522,6 +588,8 @@ fn cmd_ceremony_combine(args: &[String]) -> Result<(), CliError> {
         _ => return Err(CliError::invalid("missing required --threshold")),
     };
     let threshold = parse_u32(threshold_raw, "--threshold")?;
+    let input_refs: Vec<&Path> = paths.iter().map(|path| path.as_path()).collect();
+    preflight_optional_out(&p, &input_refs)?;
     let manifest = combine_attestations(&paths, threshold, p.get("role"))?;
     maybe_write_out(p.get("out"), &manifest)?;
     print_json(&manifest)
@@ -571,10 +639,11 @@ fn cmd_sign(args: &[String]) -> Result<(), CliError> {
         "payload-hash",
         "out",
     ]))?;
+    reject_conflicting_aliases(&p, &[("contract-addr", "contract")])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let keystore_path = PathBuf::from(p.require("keystore")?);
@@ -635,6 +704,11 @@ fn cmd_sign(args: &[String]) -> Result<(), CliError> {
         validate_valid_until_future(fields.valid_until)?;
         SignMode::Fields(fields)
     };
+    let mut input_paths: Vec<&Path> = vec![keystore_path.as_path()];
+    if let Some(pass_file) = p.get("passphrase-file") {
+        input_paths.push(Path::new(pass_file));
+    }
+    preflight_optional_out(&p, &input_paths)?;
     let passphrase = read_passphrase(&p)?;
     let output = match &mode {
         SignMode::Prehashed {
@@ -667,7 +741,8 @@ fn read_signature_json(path: &str) -> Result<SignatureJson, CliError> {
     } else {
         read_utf8_file_limited(Path::new(path), MAX_JSON_INPUT_BYTES)?
     };
-    Ok(serde_json::from_str(&text)?)
+    let value = parse_strict_json_value(&text, "signature")?;
+    Ok(serde_json::from_value(value)?)
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), CliError> {
@@ -686,10 +761,11 @@ fn cmd_verify(args: &[String]) -> Result<(), CliError> {
         "valid-until",
         "payload-hash",
     ])?;
+    reject_conflicting_aliases(&p, &[("contract-addr", "contract")])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let sig_path = p.require("signature")?;
@@ -747,7 +823,12 @@ fn cmd_verify(args: &[String]) -> Result<(), CliError> {
         CliError::invalid("public parameters required: --keystore or --root/--pk-seed/--height")
     })?;
 
-    let msg_hash_override = if let Some(mh) = p.get("msg-hash") {
+    enum VerifyMode {
+        Embedded,
+        Prehashed([u8; 32]),
+        Fields(MessageFields),
+    }
+    let mode = if let Some(mh) = p.get("msg-hash") {
         if p.has("contract-addr")
             || p.has("contract")
             || p.has("payload-hash")
@@ -759,7 +840,7 @@ fn cmd_verify(args: &[String]) -> Result<(), CliError> {
                 "--msg-hash cannot be combined with message field options",
             ));
         }
-        Some(parse_hash32(mh, "--msg-hash")?)
+        VerifyMode::Prehashed(parse_hash32(mh, "--msg-hash")?)
     } else if p.has("contract-addr")
         || p.has("contract")
         || p.has("payload-hash")
@@ -767,26 +848,20 @@ fn cmd_verify(args: &[String]) -> Result<(), CliError> {
         || p.has("workchain")
         || p.has("network-id")
     {
-        let fields = collect_msg_fields(&p)?;
-        Some(aegis_cli::build_msg_hash(
-            fields.workchain,
-            &fields.contract_addr,
-            fields.network_id,
-            sig_json.leaf_idx,
-            fields.valid_until,
-            &fields.payload_hash,
-        ))
+        VerifyMode::Fields(collect_msg_fields(&p)?)
     } else {
-        None
+        VerifyMode::Embedded
     };
 
-    let outcome = verify_signature_json(
-        &sig_json,
-        &root,
-        &pk_seed,
-        height,
-        msg_hash_override.as_ref(),
-    )?;
+    let outcome = match &mode {
+        VerifyMode::Embedded => verify_signature_json(&sig_json, &root, &pk_seed, height, None)?,
+        VerifyMode::Prehashed(hash) => {
+            verify_signature_json(&sig_json, &root, &pk_seed, height, Some(hash))?
+        }
+        VerifyMode::Fields(fields) => {
+            verify_signature_json_with_fields(&sig_json, &root, &pk_seed, height, fields)?
+        }
+    };
     print_json(&outcome)?;
     if outcome.valid {
         Ok(())
@@ -805,8 +880,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), CliError> {
     p.reject_unknown(&["keystore"])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let path = PathBuf::from(p.require("keystore")?);
@@ -819,8 +894,8 @@ fn cmd_rotate_check(args: &[String]) -> Result<(), CliError> {
     p.reject_unknown(&["keystore", "threshold"])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let path = PathBuf::from(p.require("keystore")?);
@@ -862,12 +937,14 @@ fn cmd_oracle_build(args: &[String]) -> Result<(), CliError> {
     p.reject_unknown(&["input", "epoch-id", "epoch-ts", "out"])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let input = p.require("input")?;
-    let feeds: Vec<FeedInput> = load_feeds_file(Path::new(input))?;
+    let input_path = Path::new(input);
+    preflight_optional_out(&p, &[input_path])?;
+    let feeds: Vec<FeedInput> = load_feeds_file(input_path)?;
     let epoch_id = match p.get("epoch-id") {
         Some(v) => parse_u64(v, "--epoch-id")?,
         None => 0,
@@ -886,10 +963,11 @@ fn cmd_oracle_verify(args: &[String]) -> Result<(), CliError> {
     p.reject_unknown(&["proofs", "tree", "input", "feed-id", "root"])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
+    reject_conflicting_aliases(&p, &[("proofs", "tree")])?;
     let tree_path = p
         .get("proofs")
         .or_else(|| p.get("tree"))
@@ -952,6 +1030,11 @@ fn parse_valid_until_sec(p: &Parsed) -> Result<u32, CliError> {
     if raw == 0 {
         return Err(CliError::invalid("--valid-until-sec must be >= 1"));
     }
+    if raw > MAX_VALID_UNTIL_SEC {
+        return Err(CliError::invalid(format!(
+            "--valid-until-sec must be <= {MAX_VALID_UNTIL_SEC} seconds, got {raw}"
+        )));
+    }
     Ok(raw)
 }
 
@@ -968,8 +1051,8 @@ fn cmd_sign_incident(args: &[String]) -> Result<(), CliError> {
     ]))?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let incident_path = PathBuf::from(p.require("incident")?);
@@ -982,6 +1065,11 @@ fn cmd_sign_incident(args: &[String]) -> Result<(), CliError> {
     let network_id = parse_default_network_id(&p)?;
     let slot = parse_default_slot(&p)?;
     let valid_until_sec = parse_valid_until_sec(&p)?;
+    let mut input_paths: Vec<&Path> = vec![incident_path.as_path(), keystore_path.as_path()];
+    if let Some(pass_file) = p.get("passphrase-file") {
+        input_paths.push(Path::new(pass_file));
+    }
+    preflight_optional_out(&p, &input_paths)?;
 
     // All verification and hash recomputation MUST happen before passphrase
     // loading / keystore leaf reservation (no leaf burn on any refusal).
@@ -1027,8 +1115,8 @@ fn cmd_combine_pause_sigs(args: &[String]) -> Result<(), CliError> {
     ])?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let incident_path = PathBuf::from(p.require("incident")?);
@@ -1053,6 +1141,9 @@ fn cmd_combine_pause_sigs(args: &[String]) -> Result<(), CliError> {
         false,
     )?;
     let network_id = parse_default_network_id(&p)?;
+    let mut input_paths: Vec<&Path> = vec![incident_path.as_path()];
+    input_paths.extend(sig_paths.iter().map(|path| path.as_path()));
+    preflight_optional_out(&p, &input_paths)?;
 
     let quorum = cosign::combine_pause_cosignatures(
         &incident_path,
@@ -1083,8 +1174,8 @@ fn cmd_sign_oracle_epoch(args: &[String]) -> Result<(), CliError> {
     ]))?;
     if !p.positionals.is_empty() {
         return Err(CliError::invalid(format!(
-            "unexpected positional arguments: {:?}",
-            p.positionals
+            "unexpected positional arguments ({} provided)",
+            p.positionals.len()
         )));
     }
     let keystore_path = PathBuf::from(p.require("keystore")?);
@@ -1092,6 +1183,14 @@ fn cmd_sign_oracle_epoch(args: &[String]) -> Result<(), CliError> {
     let network_id = parse_default_network_id(&p)?;
     let slot = parse_default_slot(&p)?;
     let valid_until_sec = parse_valid_until_sec(&p)?;
+    let mut input_paths: Vec<&Path> = vec![keystore_path.as_path()];
+    if let Some(bundle_path) = p.get("bundle") {
+        input_paths.push(Path::new(bundle_path));
+    }
+    if let Some(pass_file) = p.get("passphrase-file") {
+        input_paths.push(Path::new(pass_file));
+    }
+    preflight_optional_out(&p, &input_paths)?;
 
     let inline_pools = match p.get("inline-pools") {
         Some(raw) => cosign::parse_inline_pools(raw, true)?,
@@ -1216,12 +1315,10 @@ fn run() -> Result<(), CliError> {
         || args[0] == "help"
         || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
     {
-        println!("{USAGE}");
-        return Ok(());
+        return write_stdout_line(USAGE);
     }
     if args[0] == "--version" || args[0] == "-V" {
-        println!("aegis-cli {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return write_stdout_line(&format!("aegis-cli {}", env!("CARGO_PKG_VERSION")));
     }
     match args[0].as_str() {
         "keygen" => cmd_keygen(&args[1..]),
@@ -1244,7 +1341,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let stderr = io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(handle, "error: {e}");
             ExitCode::from(1)
         }
     }

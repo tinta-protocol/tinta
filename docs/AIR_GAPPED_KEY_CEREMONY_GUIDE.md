@@ -154,7 +154,7 @@ aegis-cli ceremony combine \
   --attestations /media/guardian-att-0.json,/media/guardian-att-1.json,/media/guardian-att-2.json \
   --threshold 2 \
   --role guardian \
-  --out /media/guardian-manifest.json
+  --out /media/guardian-manifest-a.json
 ```
 
 **Guardian 3-of-5 example:**
@@ -163,7 +163,7 @@ aegis-cli ceremony combine \
   --attestations /media/guardian-att-0.json,/media/guardian-att-1.json,/media/guardian-att-2.json,/media/guardian-att-3.json,/media/guardian-att-4.json \
   --threshold 3 \
   --role guardian \
-  --out /media/guardian-manifest.json
+  --out /media/guardian-manifest-3of5.json
 ```
 
 **Oracle 3-of-5 example:**
@@ -172,12 +172,17 @@ aegis-cli ceremony combine \
   --attestations /media/oracle-att-0.json,/media/oracle-att-1.json,/media/oracle-att-2.json,/media/oracle-att-3.json,/media/oracle-att-4.json \
   --threshold 3 \
   --role oracle \
-  --out /media/oracle-manifest.json
+  --out /media/oracle-manifest-3of5.json
 ```
 
 - Validation performed by `combine`: at least 1 and at most 5 attestations; each attestation format/version/role/height verified; fingerprints recomputed; duplicate `signer_id`, `root_hex`, or `pk_seed_hex` rejected; mixed roles or heights rejected; optional `--role` must match every attestation; `1 <= threshold <= n`; **weak 1-of-n quorums are rejected (`threshold >= 2` whenever `n >= 2`)** in `cli-rs`, the `GuardianTimelock`/`OracleEpoch` wrapper builders, and `deployTestnet.ts` (covered by `cli-rs/tests/ceremony_cli.rs` and `RegistryAndSecurityGuards.spec.ts`).
 - Output manifest JSON (`aegis-pq-deployment-manifest`, version `1`, scheme `WOTS+C-256-Fast`) fields: `format`, `version`, `scheme`, `role`, `threshold`, `total_signers`, `height`, `signers` sorted lexicographically by `signer_id` with fields `{signer_id, role, height, root_hex, pk_seed_hex, fingerprint_sha256}`, and `checksum_sha256`.
-- Determinism: `checksum_sha256 = hex(SHA256(compact_json(manifest without checksum_sha256)))` with signers sorted by `signer_id`; identical inputs in any order produce identical manifest bytes. Run combine twice with reversed input order/positional args to confirm identical output/hash; verify manifest JSON checksum independently or with `deployTestnet.ts` validation in dry-run.
+- Determinism: `checksum_sha256 = hex(SHA256(compact_json(manifest without checksum_sha256)))` with signers sorted by `signer_id`; identical inputs in any order produce identical manifest bytes. Run combine twice with reversed input order/positional args into two distinct fresh output files to confirm identical output/hash. `--out` refuses to overwrite existing files by design, so every rerun/quorum must use a new filename: for example, run 1 writes `/media/guardian-manifest-a.json` (as in the 2-of-3 example above) and the reversed-attestation rerun writes `/media/guardian-manifest-b.json`, then compare them:
+  ```bash
+  diff -u /media/guardian-manifest-a.json /media/guardian-manifest-b.json
+  sha256sum /media/guardian-manifest-a.json /media/guardian-manifest-b.json
+  ```
+  Verify manifest JSON checksum independently or with `deployTestnet.ts` validation in dry-run, then archive the verified manifest as `guardian-manifest.json`/`oracle-manifest.json`.
 - Publish/archive public manifests (`oracle-manifest.json`, `guardian-manifest.json`) + attestations + checksums to the release record and offline backup. **Never put keystores/seeds/passphrases in the release repo, docs, tickets, or chat.**
 
 ### Step 4.4 — Wire manifests into deployment and smoke scripts
@@ -261,8 +266,8 @@ Automatic path: `aegis-oracle-relayer` signs each epoch using `ORACLE_KEYSTORE_P
 
 ```bash
 # Build & verify the Oracle Merkle tree / epoch payload hash offline from feeds.json
-aegis-cli oracle-merkle build --input /media/feeds.json --epoch-id <u64> --epoch-ts <u32> --out /media/oracle-tree.json
-aegis-cli oracle-merkle verify --proofs /media/oracle-tree.json --input /media/feeds.json --root <ROOT_HEX>
+aegis-cli oracle-merkle build --input /media/feeds.json --epoch-id <u64> --epoch-ts <u32> --out /media/oracle-tree-epoch-<N>.json
+aegis-cli oracle-merkle verify --proofs /media/oracle-tree-epoch-<N>.json --input /media/feeds.json --root <ROOT_HEX>
 
 # Sign the epoch payload hash on an air-gapped signer device
 aegis-cli sign \
@@ -281,6 +286,8 @@ aegis-cli verify --signature /media/oracle-<i>-epoch-<epochId>.sig.json \
   --contract-addr <ORACLE_EPOCH_ADDRESS_HASH> --network-id <ORACLE_NETWORK_ID> \
   --valid-until <UNIX_TS> --payload-hash <EPOCH_PAYLOAD_HASH_HEX>
 ```
+
+- Use a per-epoch Oracle tree filename (`<N>` is the epoch id). `--out` refuses to overwrite existing files by design, so re-running the build for an epoch or building another epoch must use a fresh filename and `verify` must point at the matching path.
 
 - **Inline pool caveat:** when the relayer pushes to inline/registered pools with `hasInlinePools=true`, the signed payload hash includes the 32-byte `inlinePoolCell.hash()` (address-list cell, max 32 Basechain addresses) appended after `epochPriceRoot`; `aegis-cli oracle-merkle build` produces only the 3-field `epoch_payload_hash_hex` (without inline pools). Do not sign/compare a tree-only hash if inline pools are included — compute the exact inline hash matching the relayer/contract (`compute_oracle_epoch_payload_hash_with_inline_pools` / `computeOracleEpochPayloadHashWithInlinePools`). Verify against expected OC list and contract epoch transition (`epochId` strictly increases, `epochTs >= prev`, `<= now + 5`).
 - Oracle admin operations (rotation/pool registration) originate from GuardianTimelock (oracle `guardianAddr`): queue via GuardianTimelock targeting `OracleEpochVerifier` with inner payload `OP_ORACLE_ROTATE_SIGNER (0xae400002)`; see §6.

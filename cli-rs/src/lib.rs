@@ -15,6 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -48,6 +49,10 @@ pub const MAX_CEREMONY_SIGNERS: usize = 5;
 pub const MAX_JSON_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Strict passphrase file cap (4 KiB).
 pub const MAX_PASSPHRASE_BYTES: usize = 4096;
+/// Maximum number of leaves accepted from an untrusted Oracle Merkle tree JSON.
+pub const MAX_ORACLE_TREE_LEAVES: usize = 1 << 20;
+/// Bounded default wait for the advisory keystore lock.
+pub const KEYSTORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub mod cosign;
 
@@ -186,6 +191,25 @@ impl Drop for SecretVec {
     }
 }
 
+/// Validates a passphrase consistently across all CLI and library entry points.
+/// Rejects empty, whitespace-only, and oversized passphrases.
+pub fn validate_passphrase(passphrase: &[u8]) -> Result<(), CliError> {
+    if passphrase.is_empty() {
+        return Err(CliError::invalid("passphrase must not be empty"));
+    }
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(CliError::invalid(format!(
+            "passphrase exceeds max size {MAX_PASSPHRASE_BYTES} bytes"
+        )));
+    }
+    if passphrase.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(CliError::invalid(
+            "passphrase must not be empty or whitespace-only",
+        ));
+    }
+    Ok(())
+}
+
 struct WipeBlock([u8; 32]);
 
 impl Drop for WipeBlock {
@@ -258,6 +282,155 @@ fn parse_bitmap(s: &str) -> Result<u64, CliError> {
 
 fn format_bitmap(v: u64) -> String {
     format!("0x{v:016x}")
+}
+
+// ============================================================================
+// Strict JSON parsing (duplicate-key rejection + alias consistency)
+// ============================================================================
+
+struct StrictJsonValue(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let n = serde_json::Number::from_f64(v)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(StrictJsonValue(serde_json::Value::Number(n)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde::Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<StrictJsonValue>()? {
+                    out.push(v.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Array(out)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {key:?}"
+                        )));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    out.insert(key, value.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictValueVisitor)
+    }
+}
+
+/// Parses untrusted JSON while rejecting duplicate keys in any object.
+pub fn parse_strict_json_value(text: &str, label: &str) -> Result<serde_json::Value, CliError> {
+    let parsed: StrictJsonValue = serde_json::from_str(text)
+        .map_err(|e| CliError::invalid(format!("{label} is not valid JSON: {e}")))?;
+    Ok(parsed.0)
+}
+
+/// Returns the first present alias field, rejecting two aliases that both exist
+/// with differing values (e.g. `epochId` vs `epoch_id`, `feeds` vs `leaves`).
+pub fn checked_alias_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    aliases: &[&str],
+    label: &str,
+) -> Result<Option<&'a serde_json::Value>, CliError> {
+    let mut found: Option<(&str, &'a serde_json::Value)> = None;
+    for alias in aliases {
+        if let Some(value) = obj.get(*alias) {
+            if let Some((previous_name, previous_value)) = found {
+                if previous_value != value {
+                    return Err(CliError::invalid(format!(
+                        "{label}: conflicting alias keys {previous_name:?} and {alias:?}"
+                    )));
+                }
+            } else {
+                found = Some((*alias, value));
+            }
+        }
+    }
+    Ok(found.map(|(_, value)| value))
 }
 
 // ============================================================================
@@ -451,7 +624,17 @@ fn validate_keystore_header(ks: &Keystore) -> Result<(Hash32, Hash32), CliError>
             ks.cipher
         )));
     }
-    validate_public(&ks.public)
+    let (root, pk_seed) = validate_public(&ks.public)?;
+    let aad = keystore_aad(&ks.public)?;
+    let mut aad_hash = Sha256::new();
+    aad_hash.update(&aad);
+    let expected_aad_hash = hex::encode(aad_hash.finalize());
+    if ks.crypto.aad_sha256_hex.to_ascii_lowercase() != expected_aad_hash {
+        return Err(CliError::keystore(
+            "public metadata AAD hash mismatch (keystore was modified)",
+        ));
+    }
+    Ok((root, pk_seed))
 }
 
 // ============================================================================
@@ -533,6 +716,7 @@ fn encrypt_master_seed(
     let salt = random_bytes::<SALT_LEN>()?;
     let iv = random_bytes::<IV_LEN>()?;
     let aad = keystore_aad(public)?;
+    validate_passphrase(passphrase)?;
     let key = derive_aes_key(passphrase, &salt, KDF_ITERATIONS)?;
     let cipher = Aes256Gcm::new_from_slice(&key.0)
         .map_err(|_| CliError::crypto("AES-256-GCM key initialization failed"))?;
@@ -562,6 +746,7 @@ fn build_keystore(
     public: PublicMetadata,
     passphrase: &[u8],
 ) -> Result<Keystore, CliError> {
+    validate_passphrase(passphrase)?;
     validate_public(&public)?;
     let crypto = encrypt_master_seed(master_seed, &public, passphrase)?;
     Ok(Keystore {
@@ -581,6 +766,7 @@ pub fn decrypt_master_seed(
     ks: &Keystore,
     passphrase: &[u8],
 ) -> Result<SecretSeed, CliError> {
+    validate_passphrase(passphrase)?;
     validate_keystore_header(ks)?;
     let salt = parse_fixed_hex::<SALT_LEN>(&ks.crypto.salt_hex, "crypto.salt_hex")
         .map_err(|_| CliError::keystore("crypto.salt_hex must be 16 bytes of hex"))?;
@@ -662,6 +848,13 @@ fn same_file_and_not_symlink(path: &Path, file: &File, label: &str) -> Result<()
             "{label} path changed while opening (symlink/TOCTOU refused)"
         )));
     }
+    if path_meta.nlink() > 1 || file_meta.nlink() > 1 {
+        return Err(CliError::keystore(format!(
+            "refusing hardlink {label} path {} (nlink={}); hardlink aliases can bypass locking",
+            path.display(),
+            file_meta.nlink().max(path_meta.nlink())
+        )));
+    }
     Ok(())
 }
 
@@ -693,10 +886,242 @@ fn reject_symlink_target(path: &Path, label: &str) -> Result<(), CliError> {
             "{label} path is not a regular file: {}",
             path.display()
         ))),
-        Ok(_) => Ok(()),
+        Ok(md) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.nlink() > 1 {
+                    return Err(CliError::keystore(format!(
+                        "refusing hardlink {label} path {} (nlink={})",
+                        path.display(),
+                        md.nlink()
+                    )));
+                }
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(CliError::Io(e)),
     }
+}
+
+fn canonical_output_candidate(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let name = path.file_name()?;
+    Some(canon_parent.join(name))
+}
+
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+fn has_reserved_lock_suffix(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".lock") {
+        return true;
+    }
+    // Unicode case-folding (for example APFS folds U+212A KELVIN SIGN to
+    // ASCII 'k') plus stripping default-ignorable/format characters such as
+    // zero-width space and BOM before checking the reserved suffix.
+    let folded: String = name
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !is_default_ignorable(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    folded.ends_with(".lock")
+}
+
+fn path_has_reserved_lock_suffix(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| has_reserved_lock_suffix(name))
+}
+
+/// Preflight for every CLI `--out` target BEFORE any passphrase read or
+/// stateful leaf reservation:
+/// - refuses symlink, non-regular, and hardlinked existing targets;
+/// - requires the parent directory to already exist and be writable;
+/// - refuses to overwrite any existing file;
+/// - refuses a path that aliases any input file or its derived `<input>.lock`
+///   keystore-lock sidecar by canonical path or `(dev, ino)`;
+/// - refuses output paths using the reserved `.lock` suffix (raw-byte ASCII
+///   case-insensitive plus Unicode case-folded with default-ignorable
+///   characters stripped, matching APFS `U+212A` Kelvin-sign folding and
+///   other case/normalization-insensitive filesystems).
+pub fn preflight_output_path(out: &Path, input_paths: &[&Path]) -> Result<(), CliError> {
+    if out.as_os_str().is_empty() {
+        return Err(CliError::invalid("output path must not be empty"));
+    }
+    if out.file_name().is_none() {
+        return Err(CliError::invalid(format!(
+            "invalid output path {}",
+            out.display()
+        )));
+    }
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::metadata(parent).map_err(|e| {
+        CliError::invalid(format!(
+            "output directory {} does not exist or is not accessible: {e}",
+            parent.display()
+        ))
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(CliError::invalid(format!(
+            "output parent {} is not a directory",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = parent_meta.permissions().mode();
+        if mode & 0o222 == 0 || mode & 0o111 == 0 {
+            return Err(CliError::invalid(format!(
+                "output directory {} is not writable (mode {:o})",
+                parent.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if parent_meta.permissions().readonly() {
+            return Err(CliError::invalid(format!(
+                "output directory {} is not writable",
+                parent.display()
+            )));
+        }
+    }
+    let out_meta = match fs::symlink_metadata(out) {
+        Ok(md) => Some(md),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(CliError::Io(e)),
+    };
+    if let Some(md) = &out_meta {
+        if md.file_type().is_symlink() {
+            return Err(CliError::keystore(format!(
+                "refusing symlink output path {}",
+                out.display()
+            )));
+        }
+        if !md.file_type().is_file() {
+            return Err(CliError::keystore(format!(
+                "output path is not a regular file: {}",
+                out.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.nlink() > 1 {
+                return Err(CliError::keystore(format!(
+                    "refusing hardlink output path {} (nlink={})",
+                    out.display(),
+                    md.nlink()
+                )));
+            }
+        }
+    }
+    let out_canonical = canonical_output_candidate(out);
+    #[cfg(unix)]
+    let out_identity = out_meta.as_ref().map(|md| {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    });
+    for input in input_paths {
+        // Protect both the input itself and its derived `<keystore>.lock`
+        // sidecar. The sidecar usually does not exist yet when preflight runs,
+        // so compare via the parent directory canonical candidate rather than
+        // relying only on `fs::canonicalize(input)`.
+        let input_lock = append_suffix(input, ".lock");
+        for (protected, label) in [(*input, "input"), (input_lock.as_path(), "keystore lock")] {
+            if protected == out {
+                return Err(CliError::invalid(format!(
+                    "refusing --out {}: same path as {label} {}",
+                    out.display(),
+                    protected.display()
+                )));
+            }
+            let protected_canonical = canonical_output_candidate(protected);
+            if let (Some(out_canon), Some(protected_canon)) =
+                (&out_canonical, &protected_canonical)
+            {
+                if out_canon == protected_canon {
+                    return Err(CliError::invalid(format!(
+                        "refusing --out {}: same canonical path as {label} {}",
+                        out.display(),
+                        protected.display()
+                    )));
+                }
+            }
+            #[cfg(unix)]
+            {
+                if let (Some((out_dev, out_ino)), Ok(protected_md)) =
+                    (out_identity, fs::metadata(protected))
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if protected_md.dev() == out_dev && protected_md.ino() == out_ino {
+                        return Err(CliError::invalid(format!(
+                            "refusing --out {}: same file identity (dev, ino) as {label} {}",
+                            out.display(),
+                            protected.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    // The `.lock` suffix is reserved for `KeystoreLock` sidecars; also covers
+    // `keygen`, whose keystore is the output path itself (no input keystore).
+    // Match ASCII case-insensitively and also after Unicode case-folding with
+    // default-ignorable/format characters stripped, because default APFS/HFS+
+    // and Windows volumes treat `ks.json.LOCK`, `ks.json.loc\u{212A}` (Kelvin
+    // sign folding to `k`), and zero-width-obfuscated variants as aliases of
+    // `ks.json.lock`. Check both the literal final component and the
+    // canonicalized candidate so trailing `/`, `/.`, `.` and `..` components
+    // collapse before the check.
+    if path_has_reserved_lock_suffix(out)
+        || out_canonical
+            .as_deref()
+            .is_some_and(path_has_reserved_lock_suffix)
+    {
+        return Err(CliError::invalid(format!(
+            "refusing --out {}: output path must not use the reserved .lock keystore-lock suffix",
+            out.display()
+        )));
+    }
+    if out_meta.is_some() {
+        return Err(CliError::invalid(format!(
+            "refusing to overwrite existing output file {}",
+            out.display()
+        )));
+    }
+    Ok(())
 }
 
 fn read_bounded_bytes(
@@ -704,6 +1129,7 @@ fn read_bounded_bytes(
     max_bytes: usize,
     label: &str,
     reject_symlink: bool,
+    require_private_mode: bool,
 ) -> Result<Vec<u8>, CliError> {
     #[cfg(unix)]
     let file = {
@@ -752,6 +1178,28 @@ fn read_bounded_bytes(
             path.display()
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(CliError::invalid(format!(
+                "refusing hardlink {label} path {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            )));
+        }
+        if require_private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(CliError::invalid(format!(
+                    "{label} {} has insecure permissions {:o}; expected 0600 (no group/other access)",
+                    path.display(),
+                    mode
+                )));
+            }
+        }
+    }
     if reject_symlink {
         same_file_and_not_symlink(path, &file, label)?;
     }
@@ -761,7 +1209,10 @@ fn read_bounded_bytes(
         )));
     }
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if let Err(e) = file.take(max_bytes as u64 + 1).read_to_end(&mut bytes) {
+        zeroize_bytes(&mut bytes);
+        return Err(CliError::Io(e));
+    }
     if bytes.len() > max_bytes {
         zeroize_bytes(&mut bytes);
         return Err(CliError::invalid(format!(
@@ -772,7 +1223,7 @@ fn read_bounded_bytes(
 }
 
 pub fn read_utf8_file_limited(path: &Path, max_bytes: usize) -> Result<String, CliError> {
-    let bytes = read_bounded_bytes(path, max_bytes, "input file", false)?;
+    let bytes = read_bounded_bytes(path, max_bytes, "input file", false, false)?;
     String::from_utf8(bytes)
         .map_err(|_| CliError::invalid(format!("{} is not valid UTF-8", path.display())))
 }
@@ -784,7 +1235,7 @@ pub fn read_utf8_file_strict_limited(
     max_bytes: usize,
     label: &str,
 ) -> Result<String, CliError> {
-    let bytes = read_bounded_bytes(path, max_bytes, label, true)?;
+    let bytes = read_bounded_bytes(path, max_bytes, label, true, false)?;
     String::from_utf8(bytes)
         .map_err(|_| CliError::invalid(format!("{label} {} is not valid UTF-8", path.display())))
 }
@@ -805,22 +1256,28 @@ pub fn read_stdin_text_limited(max_bytes: usize) -> Result<String, CliError> {
 }
 
 pub fn load_passphrase_file(path: &Path) -> Result<SecretVec, CliError> {
-    let mut bytes = read_bounded_bytes(path, MAX_PASSPHRASE_BYTES, "passphrase file", true)?;
+    let mut bytes =
+        read_bounded_bytes(path, MAX_PASSPHRASE_BYTES, "passphrase file", true, true)?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
     }
+    if let Err(e) = validate_passphrase(&bytes) {
+        zeroize_bytes(&mut bytes);
+        return Err(e);
+    }
     Ok(SecretVec::new(bytes))
 }
 
 pub fn load_keystore(path: &Path) -> Result<Keystore, CliError> {
-    let bytes = read_bounded_bytes(path, MAX_JSON_INPUT_BYTES, "keystore", true)?;
+    let bytes = read_bounded_bytes(path, MAX_JSON_INPUT_BYTES, "keystore", true, false)?;
     let text = String::from_utf8(bytes).map_err(|_| {
         CliError::keystore(format!("keystore {} is not valid UTF-8", path.display()))
     })?;
-    let ks: Keystore = serde_json::from_str(&text)?;
+    let value = parse_strict_json_value(&text, "keystore")?;
+    let ks: Keystore = serde_json::from_value(value)?;
     validate_keystore_header(&ks)?;
     Ok(ks)
 }
@@ -865,6 +1322,10 @@ pub struct KeystoreLock {
 
 impl KeystoreLock {
     pub fn acquire(path: &Path) -> Result<Self, CliError> {
+        Self::acquire_with_timeout(path, KEYSTORE_LOCK_TIMEOUT)
+    }
+
+    pub fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<Self, CliError> {
         let lock_path = append_suffix(path, ".lock");
         if let Some(parent) = lock_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -877,16 +1338,59 @@ impl KeystoreLock {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        let file = match opts.open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CliError::keystore(format!(
+                    "refusing symlink keystore lock path {}",
+                    lock_path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(CliError::Io(io::Error::new(
+                    e.kind(),
+                    format!("failed to open keystore lock {}: {e}", lock_path.display()),
+                )));
+            }
+        };
+        #[cfg(not(unix))]
+        let file = opts.open(&lock_path).map_err(|e| {
+            CliError::Io(io::Error::new(
+                e.kind(),
+                format!("failed to open keystore lock {}: {e}", lock_path.display()),
+            ))
+        })?;
         same_file_and_not_symlink(&lock_path, &file, "keystore lock")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.lock_exclusive()
-            .map_err(|e| CliError::Lock(format!("failed to lock {}: {e}", lock_path.display())))?;
+        let started = Instant::now();
+        loop {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if started.elapsed() >= timeout {
+                        return Err(CliError::Lock(format!(
+                            "timed out after {:?} waiting for keystore lock {}",
+                            timeout,
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(CliError::Lock(format!(
+                        "failed to lock {}: {e}",
+                        lock_path.display()
+                    )))
+                }
+            }
+        }
         Ok(Self { file })
     }
 }
@@ -918,15 +1422,14 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Atomic write using unique `create_new` temp files (never follows a
-/// pre-planted symlink), enforcing mode `mode` (0600) on temp and final files.
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
+fn write_bytes_atomic_to_tmp(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    tmp_path: &Path,
+) -> Result<(), CliError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        fs::create_dir_all(dir)?;
-    }
     reject_symlink_target(path, "output")?;
-    let tmp_path = unique_tmp_path(path);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -934,8 +1437,10 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Cl
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    let mut created = false;
     let result = (|| -> Result<(), CliError> {
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = opts.open(tmp_path)?;
+        created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -948,15 +1453,21 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Cl
         file.sync_all()?;
         drop(file);
         reject_symlink_target(path, "output")?;
-        fs::rename(&tmp_path, path)?;
+        fs::rename(tmp_path, path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let final_meta = fs::symlink_metadata(path)?;
             if final_meta.file_type().is_symlink() || !final_meta.file_type().is_file() {
                 return Err(CliError::keystore(
                     "output path became a symlink/non-file after rename",
                 ));
+            }
+            if final_meta.nlink() > 1 {
+                return Err(CliError::keystore(format!(
+                    "output path became hardlinked after rename (nlink={})",
+                    final_meta.nlink()
+                )));
             }
             if final_meta.permissions().mode() & 0o777 != mode & 0o777 {
                 return Err(CliError::keystore(format!(
@@ -973,10 +1484,21 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Cl
         }
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if result.is_err() && created {
+        let _ = fs::remove_file(tmp_path);
     }
     result
+}
+
+/// Atomic write using unique `create_new` temp files (never follows a
+/// pre-planted symlink), enforcing mode `mode` (0600) on temp and final files.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp_path = unique_tmp_path(path);
+    write_bytes_atomic_to_tmp(path, bytes, mode, &tmp_path)
 }
 
 /// Atomic write of a keystore to `path`: `<path>.tmp` + `sync_all()` + `rename`,
@@ -1009,9 +1531,7 @@ pub struct GeneratedKey {
 /// version-1 keystore.
 pub fn keygen(height: u8, passphrase: &[u8]) -> Result<GeneratedKey, CliError> {
     validate_height(height)?;
-    if passphrase.is_empty() {
-        return Err(CliError::invalid("passphrase must not be empty"));
-    }
+    validate_passphrase(passphrase)?;
     let master = Wipe32(random_bytes::<SEED_LEN>()?);
     let pk_seed = random_bytes::<SEED_LEN>()?;
     let tree = XmssTree::new(master.0, pk_seed, height)?;
@@ -1278,7 +1798,8 @@ pub fn reserve_leaf(
         s.next_leaf = tracker.slots[i].next_leaf as u32;
         s.bitmap = format_bitmap(tracker.slots[i].bitmap);
     }
-    let new_ks = build_keystore(&master_seed.to_hash32(), updated_public.clone(), passphrase)?;
+    let seed_copy = Wipe32(master_seed.to_hash32());
+    let new_ks = build_keystore(&seed_copy.0, updated_public.clone(), passphrase)?;
     // Durable state commit happens here, BEFORE any signature is produced/emitted.
     write_keystore_atomic(keystore_path, &new_ks)?;
     drop(_lock);
@@ -1352,7 +1873,8 @@ fn sign_reserved(
 ) -> Result<SignedOutput, CliError> {
     let (root, pk_seed) = validate_public(&reservation.updated_public)?;
     let height = reservation.updated_public.height;
-    let tree = XmssTree::new(reservation.master_seed.to_hash32(), pk_seed, height)?;
+    let seed_copy = Wipe32(reservation.master_seed.to_hash32());
+    let tree = XmssTree::new(seed_copy.0, pk_seed, height)?;
     if tree.root() != root {
         return Err(CliError::keystore(
             "keystore public root does not match the tree derived from master_seed",
@@ -1488,11 +2010,7 @@ pub fn verify_signature_json(
 ) -> Result<VerifyOutcome, CliError> {
     let root_hex = hex::encode(root);
     let pk_seed_hex = hex::encode(pk_seed);
-    let msg_hash_bytes = if let Some(over) = msg_hash_override {
-        *over
-    } else {
-        parse_hash32(&sig_json.msg_hash, "signature.msg_hash")?
-    };
+    let embedded_msg_hash = parse_hash32(&sig_json.msg_hash, "signature.msg_hash")?;
     let outcome_invalid = |reason: String, msg_hash: &Hash32| VerifyOutcome {
         valid: false,
         reason: Some(reason),
@@ -1502,6 +2020,19 @@ pub fn verify_signature_json(
         root_hex: root_hex.clone(),
         pk_seed_hex: pk_seed_hex.clone(),
         height,
+    };
+    if let Some(over) = msg_hash_override {
+        if embedded_msg_hash != *over {
+            return Ok(outcome_invalid(
+                "signature embedded msg_hash does not match supplied message hash".to_string(),
+                over,
+            ));
+        }
+    }
+    let msg_hash_bytes = if let Some(over) = msg_hash_override {
+        *over
+    } else {
+        embedded_msg_hash
     };
     if sig_json.format != default_signature_format() {
         return Ok(outcome_invalid(
@@ -1608,6 +2139,48 @@ pub fn verify_signature_json(
         pk_seed_hex,
         height,
     })
+}
+
+/// Verifies a signature against explicit message fields, enforcing that the
+/// signature JSON's embedded `valid_until` and `msg_hash` match the supplied
+/// fields before performing WOTS+C verification.
+pub fn verify_signature_json_with_fields(
+    sig_json: &SignatureJson,
+    root: &Hash32,
+    pk_seed: &Hash32,
+    height: u8,
+    fields: &MessageFields,
+) -> Result<VerifyOutcome, CliError> {
+    let computed_msg_hash = build_msg_hash(
+        fields.workchain,
+        &fields.contract_addr,
+        fields.network_id,
+        sig_json.leaf_idx,
+        fields.valid_until,
+        &fields.payload_hash,
+    );
+    if sig_json.valid_until != fields.valid_until {
+        return Ok(VerifyOutcome {
+            valid: false,
+            reason: Some(format!(
+                "signature embedded valid_until {} does not match supplied valid-until {}",
+                sig_json.valid_until, fields.valid_until
+            )),
+            leaf_idx: sig_json.leaf_idx,
+            counter: sig_json.counter,
+            msg_hash: hex::encode(computed_msg_hash),
+            root_hex: hex::encode(root),
+            pk_seed_hex: hex::encode(pk_seed),
+            height,
+        });
+    }
+    verify_signature_json(
+        sig_json,
+        root,
+        pk_seed,
+        height,
+        Some(&computed_msg_hash),
+    )
 }
 
 // ============================================================================
@@ -1751,7 +2324,8 @@ pub fn validate_attestation(att: &Attestation) -> Result<Attestation, CliError> 
 
 pub fn load_attestation(path: &Path) -> Result<Attestation, CliError> {
     let text = read_utf8_file_limited(path, MAX_JSON_INPUT_BYTES)?;
-    let att: Attestation = serde_json::from_str(&text)?;
+    let value = parse_strict_json_value(&text, "attestation")?;
+    let att: Attestation = serde_json::from_value(value)?;
     validate_attestation(&att)
 }
 
@@ -2005,18 +2579,18 @@ pub struct OracleTreeOutput {
 /// Accepts either a top-level JSON array of feed objects or an object with
 /// `"feeds"` / `"leaves"` array. u128 fields accept decimal strings or numbers.
 pub fn parse_feeds_json(text: &str) -> Result<Vec<FeedInput>, CliError> {
-    let value: serde_json::Value = serde_json::from_str(text)?;
+    let value = parse_strict_json_value(text, "feed JSON")?;
     let arr = if let Some(a) = value.as_array() {
         a.clone()
     } else if let Some(obj) = value.as_object() {
-        if let Some(a) = obj.get("feeds").and_then(|v| v.as_array()) {
-            a.clone()
-        } else if let Some(a) = obj.get("leaves").and_then(|v| v.as_array()) {
-            a.clone()
-        } else {
-            return Err(CliError::invalid(
-                "feed JSON must be an array or an object with a 'feeds' or 'leaves' array",
-            ));
+        let aliased = checked_alias_field(obj, &["feeds", "leaves"], "feed JSON")?;
+        match aliased.and_then(|v| v.as_array()) {
+            Some(a) => a.clone(),
+            None => {
+                return Err(CliError::invalid(
+                    "feed JSON must be an array or an object with a 'feeds' or 'leaves' array",
+                ));
+            }
         }
     } else {
         return Err(CliError::invalid(
@@ -2025,6 +2599,17 @@ pub fn parse_feeds_json(text: &str) -> Result<Vec<FeedInput>, CliError> {
     };
     let mut feeds = Vec::with_capacity(arr.len());
     for (i, item) in arr.into_iter().enumerate() {
+        if let Some(obj) = item.as_object() {
+            let label = format!("feed[{i}]");
+            for (camel, snake) in [
+                ("feedId", "feed_id"),
+                ("priceWad", "price_wad"),
+                ("sigmaWad", "sigma_wad"),
+                ("sampleTs", "sample_ts"),
+            ] {
+                let _ = checked_alias_field(obj, &[camel, snake], &label)?;
+            }
+        }
         let feed: FeedInput = serde_json::from_value(item)
             .map_err(|e| CliError::invalid(format!("invalid feed[{i}]: {e}")))?;
         feeds.push(feed);
@@ -2048,7 +2633,10 @@ pub fn build_oracle_tree(
     let leaves: Vec<OraclePriceLeaf> = feeds.iter().map(FeedInput::to_oracle_leaf).collect();
     let tree = OracleMerkleTree::new(&leaves)?;
     let root = tree.root();
-    let padded = feeds.len().next_power_of_two();
+    let padded = feeds
+        .len()
+        .checked_next_power_of_two()
+        .ok_or_else(|| CliError::invalid("too many feed leaves for Oracle Merkle tree"))?;
     let epoch_payload = hash_oracle_epoch_payload(epoch_id, epoch_ts, &root);
     let mut proofs = Vec::with_capacity(feeds.len());
     for feed in feeds {
@@ -2085,7 +2673,8 @@ pub fn build_oracle_tree(
 
 pub fn load_oracle_tree_file(path: &Path) -> Result<OracleTreeOutput, CliError> {
     let text = read_utf8_file_limited(path, MAX_JSON_INPUT_BYTES)?;
-    let tree: OracleTreeOutput = serde_json::from_str(&text)?;
+    let value = parse_strict_json_value(&text, "oracle tree")?;
+    let tree: OracleTreeOutput = serde_json::from_value(value)?;
     if tree.format != ORACLE_TREE_FORMAT {
         return Err(CliError::invalid(format!(
             "unsupported Oracle Merkle output format {:?}",
@@ -2170,9 +2759,12 @@ pub fn verify_oracle_tree(
             computed_payload_hex,
         ));
     }
-    if tree.padded_leaf_count != tree.leaf_count.next_power_of_two() {
+    if tree.leaf_count > MAX_ORACLE_TREE_LEAVES {
         return Ok(invalid(
-            "padded_leaf_count is inconsistent with leaf_count".to_string(),
+            format!(
+                "leaf_count {} exceeds maximum supported {MAX_ORACLE_TREE_LEAVES}",
+                tree.leaf_count
+            ),
             root_hex,
             computed_payload_hex,
         ));
@@ -2188,6 +2780,24 @@ pub fn verify_oracle_tree(
             computed_payload_hex,
         ));
     }
+    let expected_padded = match tree.leaf_count.checked_next_power_of_two() {
+        Some(padded) => padded,
+        None => {
+            return Ok(invalid(
+                "leaf_count overflows padded leaf count calculation".to_string(),
+                root_hex,
+                computed_payload_hex,
+            ));
+        }
+    };
+    if tree.padded_leaf_count != expected_padded {
+        return Ok(invalid(
+            "padded_leaf_count is inconsistent with leaf_count".to_string(),
+            root_hex,
+            computed_payload_hex,
+        ));
+    }
+    let expected_depth = expected_padded.trailing_zeros() as usize;
     let mut seen_feeds = HashSet::new();
     for p in &tree.proofs {
         if !seen_feeds.insert(p.feed_id) {
@@ -2273,6 +2883,18 @@ pub fn verify_oracle_tree(
     };
     let mut verified_feed_ids = Vec::with_capacity(selected.len());
     for p in selected {
+        if p.steps.len() != expected_depth {
+            return Ok(invalid(
+                format!(
+                    "proof for feed {} has {} steps, expected depth {}",
+                    p.feed_id,
+                    p.steps.len(),
+                    expected_depth
+                ),
+                root_hex,
+                computed_payload_hex,
+            ));
+        }
         let steps: Result<Vec<OracleMerkleStep>, CliError> = p
             .steps
             .iter()
@@ -2348,7 +2970,13 @@ pub fn read_input_bytes(path: &str) -> Result<Vec<u8>, CliError> {
         }
         Ok(buf)
     } else {
-        read_bounded_bytes(Path::new(path), MAX_JSON_INPUT_BYTES, "input file", false)
+        read_bounded_bytes(
+            Path::new(path),
+            MAX_JSON_INPUT_BYTES,
+            "input file",
+            false,
+            false,
+        )
     }
 }
 
@@ -2356,6 +2984,12 @@ pub fn read_input_bytes(path: &str) -> Result<Vec<u8>, CliError> {
 mod security_hardening_tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    fn make_private(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     #[test]
     fn symlink_keystore_lock_and_output_paths_are_refused() {
@@ -2409,10 +3043,14 @@ mod security_hardening_tests {
         assert!(read_input_bytes(big.to_str().unwrap()).is_err());
         let big_pass = dir.path().join("big.pass");
         fs::write(&big_pass, vec![b'x'; MAX_PASSPHRASE_BYTES + 1]).unwrap();
+        #[cfg(unix)]
+        make_private(&big_pass);
         let err = load_passphrase_file(&big_pass).err().unwrap();
         assert!(err.to_string().contains("exceeds max size"), "{err}");
         let ok_pass = dir.path().join("ok.pass");
         fs::write(&ok_pass, b"pw\r\n").unwrap();
+        #[cfg(unix)]
+        make_private(&ok_pass);
         assert_eq!(load_passphrase_file(&ok_pass).unwrap().as_bytes(), b"pw");
     }
 
@@ -2511,5 +3149,259 @@ mod security_hardening_tests {
         let err =
             read_utf8_file_strict_limited(&link, MAX_JSON_INPUT_BYTES, "keystore").unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_keystore_passphrase_lock_and_output_targets_are_refused() {
+        let dir = tempdir().unwrap();
+        let ks = create_keystore_from_seeds(&[0x11u8; 32], &[0x22u8; 32], 2, b"pass").unwrap();
+
+        // Keystore hardlink alias refused.
+        let ks_real = dir.path().join("ks.json");
+        write_keystore_atomic(&ks_real, &ks).unwrap();
+        let ks_alias = dir.path().join("ks-alias.json");
+        fs::hard_link(&ks_real, &ks_alias).unwrap();
+        let err = load_keystore(&ks_alias).err().unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+        let err = load_keystore(&ks_real).err().unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+
+        // Passphrase hardlink alias refused.
+        let p_real = dir.path().join("pass.txt");
+        fs::write(&p_real, b"secret-pass").unwrap();
+        make_private(&p_real);
+        let p_alias = dir.path().join("pass-alias.txt");
+        fs::hard_link(&p_real, &p_alias).unwrap();
+        let err = load_passphrase_file(&p_alias).err().unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+
+        // Lock hardlink refused.
+        let lock_source = dir.path().join("lock-source");
+        fs::write(&lock_source, b"").unwrap();
+        let lock_path = dir.path().join("ks2.json.lock");
+        fs::hard_link(&lock_source, &lock_path).unwrap();
+        let err = KeystoreLock::acquire(&dir.path().join("ks2.json"))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+
+        // Output target hardlink refused and victim preserved.
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let out_alias = dir.path().join("out-alias.json");
+        fs::hard_link(&victim, &out_alias).unwrap();
+        let err = write_bytes_atomic(&out_alias, b"overwrite", 0o600)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        let err = preflight_output_path(&out_alias, &[]).err().unwrap();
+        assert!(err.to_string().contains("hardlink"), "{err}");
+    }
+
+    #[test]
+    fn passphrase_permissions_whitespace_and_entry_points_are_consistent() {
+        let dir = tempdir().unwrap();
+        let pass_path = dir.path().join("pass.txt");
+        fs::write(&pass_path, b"secret-pass\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pass_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_passphrase_file(&pass_path).err().unwrap();
+            let msg = err.to_string();
+            assert!(msg.contains("permissions") || msg.contains("0600"), "{msg}");
+            make_private(&pass_path);
+        }
+        assert_eq!(
+            load_passphrase_file(&pass_path).unwrap().as_bytes(),
+            b"secret-pass"
+        );
+
+        let ws_path = dir.path().join("ws.txt");
+        fs::write(&ws_path, b" \t\r\n").unwrap();
+        #[cfg(unix)]
+        make_private(&ws_path);
+        let err = load_passphrase_file(&ws_path).err().unwrap();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+
+        let err = keygen(2, b" \t\n").err().unwrap();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+        let err = create_keystore_from_seeds(&[0x11u8; 32], &[0x22u8; 32], 2, b"   ")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+        let ks = create_keystore_from_seeds(&[0x11u8; 32], &[0x22u8; 32], 2, b"pass").unwrap();
+        let err = decrypt_master_seed(&ks, b"\t \n").err().unwrap();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+    }
+
+    #[test]
+    fn oracle_tree_huge_leaf_count_and_wrong_proof_depth_are_rejected_without_panic() {
+        let feeds = vec![
+            FeedInput {
+                feed_id: 0,
+                price_wad: 1,
+                sigma_wad: 2,
+                sample_ts: 3,
+            },
+            FeedInput {
+                feed_id: 1,
+                price_wad: 4,
+                sigma_wad: 5,
+                sample_ts: 6,
+            },
+            FeedInput {
+                feed_id: 2,
+                price_wad: 7,
+                sigma_wad: 8,
+                sample_ts: 9,
+            },
+        ];
+        let tree = build_oracle_tree(&feeds, 42, 100).unwrap();
+        let ok = verify_oracle_tree(&tree, None, None, None).unwrap();
+        assert!(ok.valid);
+
+        let mut huge = tree.clone();
+        huge.leaf_count = usize::MAX;
+        huge.padded_leaf_count = usize::MAX;
+        let outcome = verify_oracle_tree(&huge, None, None, None).unwrap();
+        assert!(!outcome.valid);
+        assert!(outcome
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("leaf_count"));
+
+        let mut wrong_depth = tree.clone();
+        wrong_depth.proofs[0].steps.pop();
+        let outcome = verify_oracle_tree(&wrong_depth, None, None, None).unwrap();
+        assert!(!outcome.valid);
+        assert!(outcome
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("expected depth"));
+    }
+
+    #[test]
+    fn keystore_header_rejects_public_metadata_aad_tampering_for_public_commands() {
+        let dir = tempdir().unwrap();
+        let ks = create_keystore_from_seeds(&[0x11u8; 32], &[0x22u8; 32], 3, b"pass").unwrap();
+        let mut tampered = ks.clone();
+        tampered.public.slots[0].next_leaf = 1;
+        let err = validate_keystore_header(&tampered).err().unwrap();
+        assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+
+        let path = dir.path().join("tampered.json");
+        let mut text = serde_json::to_string_pretty(&tampered).unwrap();
+        text.push('\n');
+        fs::write(&path, text).unwrap();
+        let err = load_keystore(&path).err().unwrap();
+        assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+        let err = load_keystore_public(&path).err().unwrap();
+        assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+        let err = inspect_keystore(&path).err().unwrap();
+        assert!(err.to_string().contains("AAD hash mismatch"), "{err}");
+    }
+
+    #[test]
+    fn lock_contention_times_out_with_lock_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ks.json");
+        let _held = KeystoreLock::acquire(&path).unwrap();
+        let started = Instant::now();
+        let err = KeystoreLock::acquire_with_timeout(&path, Duration::from_millis(120))
+            .err()
+            .unwrap();
+        assert!(matches!(err, CliError::Lock(_)), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "lock timeout must be bounded"
+        );
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn write_bytes_atomic_already_exists_never_deletes_preexisting_tmp_file() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.json");
+        let tmp_path = dir.path().join(".out.json.preexisting.tmp");
+        fs::write(&tmp_path, b"keep-me").unwrap();
+        let err = write_bytes_atomic_to_tmp(&target, b"new-data", 0o600, &tmp_path)
+            .err()
+            .unwrap();
+        assert!(matches!(err, CliError::Io(_)), "unexpected error: {err}");
+        assert_eq!(fs::read(&tmp_path).unwrap(), b"keep-me");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn reserved_lock_suffix_matches_ascii_unicode_folding_and_ignorables() {
+        for name in [
+            ".lock",
+            ".LOCK",
+            ".loc\u{212A}",
+            ".lo\u{200B}ck",
+            ".loc\u{FEFF}\u{212A}",
+            "ks.json.LOC\u{212A}",
+        ] {
+            assert!(
+                has_reserved_lock_suffix(std::ffi::OsStr::new(name)),
+                "{name:?} must be rejected as a reserved .lock suffix"
+            );
+        }
+        for name in [".json", ".locked", ".loc", "ks.json"] {
+            assert!(
+                !has_reserved_lock_suffix(std::ffi::OsStr::new(name)),
+                "{name:?} must not be treated as a reserved .lock suffix"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_output_rejects_input_alias_symlink_existing_and_missing_parent() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("input.json");
+        fs::write(&input, b"{}").unwrap();
+        let err = preflight_output_path(&input, &[input.as_path()])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("same"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&input, &link).unwrap();
+            let err = preflight_output_path(&link, &[]).err().unwrap();
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+
+        let existing = dir.path().join("existing.json");
+        fs::write(&existing, b"old").unwrap();
+        let err = preflight_output_path(&existing, &[]).err().unwrap();
+        assert!(err.to_string().contains("overwrite"), "{err}");
+
+        let missing_parent = dir.path().join("missing").join("out.json");
+        let err = preflight_output_path(&missing_parent, &[]).err().unwrap();
+        assert!(
+            err.to_string().contains("does not exist") || err.to_string().contains("directory"),
+            "{err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.path().join("ro-dir");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = preflight_output_path(&ro_dir.join("out.json"), &[]).err().unwrap();
+            assert!(
+                err.to_string().contains("not writable"),
+                "unexpected error: {err}"
+            );
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
