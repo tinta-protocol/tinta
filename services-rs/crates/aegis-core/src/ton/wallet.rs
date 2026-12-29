@@ -889,11 +889,15 @@ fn internal_message_matches(
     Ok(())
 }
 
-/// Strictly validates a signed Wallet v4r2 external-in BOC structurally:
-/// exactly one `ext_in_msg_info` root, optional wallet init, 512-bit signature
-/// prefix in the wallet body, and a direct child ref that parses as an
-/// `int_msg_info` to `expected_dest` with value >= `min_ton_nano` and body
-/// hash == `expected_body_hash`.
+/// Strictly validates a signed Wallet v4r2/v3r2 external-in BOC structurally:
+/// exactly one `ext_in_msg_info` root, optional wallet init, a single-send
+/// wallet body with exactly one direct child ref, and an exact wallet body bit
+/// layout: 512-bit signature + 32-bit subwallet_id + 32-bit valid_until +
+/// 32-bit seqno + 8-bit send_mode (616 bits, Wallet v3r2) or the same plus an
+/// 8-bit extended-action `op` that must be `0` for sendMsg (624 bits, Wallet
+/// v4r2). Truncated or trailing bits are rejected. The sole direct child ref
+/// must parse as an `int_msg_info` to `expected_dest` with value
+/// >= `min_ton_nano` and body hash == `expected_body_hash`.
 pub fn validate_signed_wallet_external_boc(
     boc: &[u8],
     expected_wallet: Option<&TonAddress>,
@@ -951,27 +955,56 @@ pub fn validate_signed_wallet_external_boc(
             "unexpected trailing bits/refs in signed wallet external message".to_string(),
         ));
     }
-    if wallet_body.bit_len() < 512 {
-        return Err(CoreError::Protocol(
-            "signed wallet body is missing 512-bit signature prefix".to_string(),
-        ));
-    }
-    for child in wallet_body.refs() {
-        if internal_message_matches(
-            child,
-            expected_dest,
-            min_ton_nano,
-            expected_body_hash,
-        )
-        .is_ok()
-        {
-            return Ok(());
+    let [only_child] = wallet_body.refs() else {
+        return Err(CoreError::Protocol(format!(
+            "signed wallet body must contain exactly 1 direct internal message ref, got {}",
+            wallet_body.refs().len()
+        )));
+    };
+    let mut body_cursor = WalletCellCursor::new(&wallet_body);
+    match wallet_body.bit_len() {
+        // Wallet v4r2 single-send: sig(512) + subwallet_id(32) + valid_until(32)
+        // + seqno(32) + op(8) + send_mode(8); only op=0 (sendMsg) is allowed.
+        624 => {
+            body_cursor.skip_bits(512)?;
+            body_cursor.skip_bits(32 + 32 + 32)?;
+            let op = body_cursor.read_u64(8)?;
+            if op != 0 {
+                return Err(CoreError::Protocol(format!(
+                    "signed wallet v4r2 body has unsupported extended action op {op}; only sendMsg op=0 is allowed"
+                )));
+            }
+            let _send_mode = body_cursor.read_u64(8)?;
+        }
+        // Wallet v3r2 single-send: sig(512) + subwallet_id(32) + valid_until(32)
+        // + seqno(32) + send_mode(8).
+        616 => {
+            body_cursor.skip_bits(512)?;
+            body_cursor.skip_bits(32 + 32 + 32)?;
+            let _send_mode = body_cursor.read_u64(8)?;
+        }
+        bit_len => {
+            return Err(CoreError::Protocol(format!(
+                "signed wallet body has unsupported bit length {bit_len}; expected 624 (v4r2) or 616 (v3r2)"
+            )));
         }
     }
-    Err(CoreError::Protocol(
-        "signed wallet body has no direct internal message matching destination/value/body hash"
-            .to_string(),
-    ))
+    if body_cursor.remaining_bits() != 0 {
+        return Err(CoreError::Protocol(
+            "unexpected trailing bits in signed wallet body".to_string(),
+        ));
+    }
+    internal_message_matches(
+        only_child,
+        expected_dest,
+        min_ton_nano,
+        expected_body_hash,
+    )
+    .map_err(|err| {
+        CoreError::Protocol(format!(
+            "signed wallet body direct internal message failed validation: {err}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1153,18 +1186,129 @@ mod tests {
     }
 
     fn manual_wallet_body_with_direct_refs(refs: Vec<Cell>) -> Cell {
+        manual_v4r2_wallet_body_with_op(refs, 0)
+    }
+
+    fn manual_v4r2_wallet_body_with_op(refs: Vec<Cell>, op: u8) -> Cell {
         let mut wb = CellBuilder::new();
         wb.store_bytes(&[0u8; 64]).unwrap(); // 512-bit signature placeholder
         wb.store_uint_u64(u64::from(WALLET_V4R2_DEFAULT_SUBWALLET_ID), 32)
             .unwrap();
         wb.store_uint_u64(1_700_000_060, 32).unwrap();
         wb.store_uint_u64(1, 32).unwrap();
-        wb.store_uint_u64(0, 8).unwrap();
+        wb.store_uint_u64(u64::from(op), 8).unwrap();
         wb.store_uint_u64(3, 8).unwrap();
         for r in refs {
             wb.store_ref(r).unwrap();
         }
         wb.build().unwrap()
+    }
+
+    fn manual_v3r2_wallet_body_with_direct_refs(refs: Vec<Cell>) -> Cell {
+        let mut wb = CellBuilder::new();
+        wb.store_bytes(&[0u8; 64]).unwrap(); // 512-bit signature placeholder
+        wb.store_uint_u64(u64::from(WALLET_V4R2_DEFAULT_SUBWALLET_ID), 32)
+            .unwrap();
+        wb.store_uint_u64(1_700_000_060, 32).unwrap();
+        wb.store_uint_u64(1, 32).unwrap();
+        wb.store_uint_u64(3, 8).unwrap(); // send_mode only (no op byte)
+        for r in refs {
+            wb.store_ref(r).unwrap();
+        }
+        wb.build().unwrap()
+    }
+
+    fn manual_truncated_wallet_body_with_direct_refs(refs: Vec<Cell>) -> Cell {
+        let mut wb = CellBuilder::new();
+        wb.store_bytes(&[0u8; 64]).unwrap(); // truncated at 512-bit signature
+        for r in refs {
+            wb.store_ref(r).unwrap();
+        }
+        wb.build().unwrap()
+    }
+
+    #[test]
+    fn validator_rejects_multi_ref_decoy_op_and_truncated_wallet_bodies() {
+        let dest = test_dest();
+        let body = test_body();
+        let body_hash = body.hash();
+        let valid_internal = build_internal_transfer_cell(&dest, 1_000_000_000, body).unwrap();
+        let decoy_dest = TonAddress::new(0, [0x99; 32]);
+        let decoy_internal =
+            build_internal_transfer_cell(&decoy_dest, 1_000_000_000, test_body_other()).unwrap();
+        let wallet = TonAddress::new(0, [0x44; 32]);
+
+        // Zero direct refs is rejected.
+        let wb_zero = manual_wallet_body_with_direct_refs(Vec::new());
+        let boc_zero = wrap_external_with_wallet_body(&wallet, wb_zero, None);
+        assert!(validate_signed_wallet_external_boc(
+            &boc_zero,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .is_err());
+
+        // Sibling direct refs are rejected even when one is the legitimate child.
+        for refs in [
+            vec![decoy_internal.clone(), valid_internal.clone()],
+            vec![valid_internal.clone(), decoy_internal],
+        ] {
+            let wb = manual_wallet_body_with_direct_refs(refs);
+            let boc = wrap_external_with_wallet_body(&wallet, wb, None);
+            let err = validate_signed_wallet_external_boc(
+                &boc,
+                Some(&wallet),
+                &dest,
+                1,
+                &body_hash,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("exactly 1 direct internal message"),
+                "{err}"
+            );
+        }
+
+        // v4r2 extended-action op != 0 (e.g. plugin op) is rejected.
+        let wb_op = manual_v4r2_wallet_body_with_op(vec![valid_internal.clone()], 1);
+        let boc_op = wrap_external_with_wallet_body(&wallet, wb_op, None);
+        let err = validate_signed_wallet_external_boc(
+            &boc_op,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("op 1"), "{err}");
+
+        // Exact v3r2 616-bit single-send layout with one direct ref is accepted.
+        let wb_v3 = manual_v3r2_wallet_body_with_direct_refs(vec![valid_internal.clone()]);
+        assert_eq!(wb_v3.bit_len(), 616);
+        let boc_v3 = wrap_external_with_wallet_body(&wallet, wb_v3, None);
+        validate_signed_wallet_external_boc(
+            &boc_v3,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap();
+
+        // Truncated 512-bit body (no seqno/op/send_mode) is rejected.
+        let wb_trunc = manual_truncated_wallet_body_with_direct_refs(vec![valid_internal]);
+        assert_eq!(wb_trunc.bit_len(), 512);
+        let boc_trunc = wrap_external_with_wallet_body(&wallet, wb_trunc, None);
+        assert!(validate_signed_wallet_external_boc(
+            &boc_trunc,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .is_err());
     }
 
     #[test]
