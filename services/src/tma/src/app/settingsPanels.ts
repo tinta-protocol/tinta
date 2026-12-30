@@ -4149,10 +4149,27 @@ function shouldSkipLivePollFor(ctx: SettingsPanelsContext): boolean {
   return false;
 }
 
+function refreshDataPayloadSnapshot(state: SettingsPanelState): string {
+  return JSON.stringify({
+    health: state.health,
+    markets: state.marketsResp,
+    account: state.account,
+    epochId: state.health?.epochId ?? state.marketsResp?.epochId ?? null,
+    epochTs: state.health?.epochTs ?? state.marketsResp?.epochTs ?? null,
+    loading: state.loading === true,
+    healthError: state.healthError ?? null,
+    dataError: state.dataError ?? null,
+    accountError: state.accountError ?? null,
+    accountNotice: state.accountNotice ?? null,
+  });
+}
+
 export async function actionRefreshData(ctx: SettingsPanelsContext): Promise<void> {
   if (shouldSkipLivePollFor(ctx)) return;
   const { state } = ctx;
   const client = state.client;
+  const beforeSnapshot = refreshDataPayloadSnapshot(state);
+  const beforeSelectedMarketId = state.selectedMarketId;
   try {
     const [health, markets] = await Promise.all([client.getHealth(), client.getMarkets()]);
     if (state.client !== client) return;
@@ -4169,6 +4186,12 @@ export async function actionRefreshData(ctx: SettingsPanelsContext): Promise<voi
       state.selectedMarketId = markets.markets[0]?.marketId ?? 0;
     }
     if (ctx.walletAddressRaw()) await actionFetchAccount(ctx);
+    if (state.client !== client) return;
+    const afterSnapshot = refreshDataPayloadSnapshot(state);
+    const selectionChanged =
+      beforeSelectedMarketId !== undefined &&
+      state.selectedMarketId !== beforeSelectedMarketId;
+    if (afterSnapshot === beforeSnapshot && !selectionChanged) return;
     ctx.rerender();
   } catch (err) {
     if (state.client !== client) return;

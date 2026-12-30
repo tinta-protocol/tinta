@@ -1235,6 +1235,12 @@ export interface PqRenewalWorkflowDeps {
     workingOldKs: AegisPqKeystoreV1;
   }) => Promise<PqRenewalSignResult>;
   sendBatch: (messages: PqRenewalBatchMessage[]) => Promise<void>;
+  /**
+   * Optional on-chain confirmation gate invoked after the rotation batch is
+   * broadcast and before the fresh keystore replaces the old one in the vault.
+   * Omitted defaults to `'confirmed'` for callers/tests without a chain poll.
+   */
+  confirmRotations?: () => Promise<'confirmed' | 'timeout' | 'mismatch'>;
   saveNewKeystore: (
     freshKs: AegisPqKeystoreV1,
     expectedOldKs: AegisPqKeystoreV1
@@ -1264,6 +1270,15 @@ export type PqRenewalWorkflowResult =
       phase: 'send';
       cancelled: true;
       workingOldKs: AegisPqKeystoreV1;
+      error: unknown;
+    }
+  | {
+      ok: false;
+      phase: 'confirm';
+      freshKs: AegisPqKeystoreV1;
+      freshJson: string;
+      workingOldKs: AegisPqKeystoreV1;
+      confirmation: 'timeout' | 'mismatch';
       error: unknown;
     }
   | {
@@ -1331,6 +1346,38 @@ export async function executePqKeyRenewalWorkflow(
     await deps.sendBatch(messages);
   } catch (error) {
     return { ok: false, phase: 'send', cancelled: true, workingOldKs, error };
+  }
+
+  let confirmation: 'confirmed' | 'timeout' | 'mismatch' = 'confirmed';
+  if (deps.confirmRotations) {
+    try {
+      confirmation = await deps.confirmRotations();
+    } catch (error) {
+      return {
+        ok: false,
+        phase: 'confirm',
+        freshKs,
+        freshJson,
+        workingOldKs,
+        confirmation: 'timeout',
+        error,
+      };
+    }
+  }
+  if (confirmation !== 'confirmed') {
+    return {
+      ok: false,
+      phase: 'confirm',
+      freshKs,
+      freshJson,
+      workingOldKs,
+      confirmation,
+      error: new Error(
+        confirmation === 'mismatch'
+          ? 'On-chain PQ root confirmation mismatched after rotation broadcast; fresh key was not saved to the vault'
+          : 'Timed out waiting for on-chain PQ root confirmation after rotation broadcast; fresh key was not saved to the vault'
+      ),
+    };
   }
 
   try {
@@ -2630,12 +2677,18 @@ function acceptSlotOffset(
   if (nextLeaf >= capacity) {
     if (Number.isInteger(offset) && offset >= 0 && offset < nextLeaf) {
       const back = nextLeaf - 1 - offset;
-      const used = back < 64 && ((bitmap >> BigInt(back)) & 1n) === 1n;
-      if (back >= 64 || used) {
-        throw new LeafReuseError(
-          `Device slot ${slot} leaf offset ${offset} was already consumed`
-        );
+      if (back < 64) {
+        const mask = 1n << BigInt(back);
+        if ((bitmap & mask) === 0n) {
+          // Parity with contracts/contracts/common/wotsc256.tolk: an explicit
+          // skipped leaf inside the 64-leaf replay window is still consumable
+          // at the capacity boundary; only sequential allocation is exhausted.
+          return { nextLeaf, bitmap: bitmap | mask };
+        }
       }
+      throw new LeafReuseError(
+        `Device slot ${slot} leaf offset ${offset} was already consumed`
+      );
     }
     throw new LeafExhaustedError(
       `Device slot ${slot} exhausted all ${capacity} leaves`

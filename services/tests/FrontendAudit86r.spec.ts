@@ -2504,7 +2504,11 @@ describe('UX fixes: Testnet badges, centered Quantum Key modal flow & receipt po
       expect(minDepth).toBe(0);
       expect(depth).toBe(0);
       const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
-      if (zIndexes.length > 0) expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
+      if (zIndexes.length > 0) expect(Math.max(...zIndexes)).toBeLessThanOrEqual(300);
+      if (cssRel === 'src/app.css') {
+        const toastZ = /\.toast-pill\s*\{[^}]*z-index:\s*(\d+)/.exec(css);
+        expect(Number(toastZ?.[1])).toBe(300);
+      }
     }
   });
 

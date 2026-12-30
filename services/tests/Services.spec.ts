@@ -16544,7 +16544,11 @@ describe('Wave 8 consumer UX, wallet pending state & production network switcher
         }
         expect(depth).toBe(0);
         const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
-        expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
+        expect(Math.max(...zIndexes)).toBeLessThanOrEqual(300);
+        if (cssPath === 'src/app.css') {
+          const toastZ = /\.toast-pill\s*\{[^}]*z-index:\s*(\d+)/.exec(css);
+          expect(Number(toastZ?.[1])).toBe(300);
+        }
       }
       const stylesCss = fs.readFileSync(path.join(tmaRoot, 'src/styles.css'), 'utf8');
       expect(stylesCss).toMatch(

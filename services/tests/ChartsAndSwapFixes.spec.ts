@@ -2697,7 +2697,7 @@ describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
     return '';
   }
 
-  it('app.css: braces balanced and every z-index stays at or below 200', () => {
+  it('app.css: braces balanced, every z-index stays at or below 300, and toast sits above modals', () => {
     let depth = 0;
     for (const ch of css) {
       if (ch === '{') depth += 1;
@@ -2707,7 +2707,8 @@ describe('ChartsAndSwapFixes: mobile chart layout and swap readout', () => {
     expect(depth).toBe(0);
     const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
     expect(zIndexes.length).toBeGreaterThan(0);
-    expect(Math.max(...zIndexes)).toBeLessThanOrEqual(200);
+    expect(Math.max(...zIndexes)).toBeLessThanOrEqual(300);
+    expect(css).toMatch(/\.toast-pill\s*\{[^}]*z-index:\s*300;/s);
   });
 
   it('app.css: trade chart card stacks above the lower position card, and mobile timeframe menu is bounded', () => {

@@ -14,7 +14,10 @@ import {
   signWithAegisPqKeystoreFromVault, validateAegisPqKeystore,
   type PqRenewalPlanReason, type PqRenewalPositionCandidate,
 } from './pqKeystore';
-import { precheckRestoredKeystoreAgainstOnchain } from './app/pqOnchainGate';
+import {
+  precheckRestoredKeystoreAgainstOnchain,
+  reconcileKeystoreForOnchainPosition,
+} from './app/pqOnchainGate';
 import { createKeystoreAutoLock, type KeystoreAutoLockController } from './app/keystoreAutoLock';
 import { loadAegisWasm } from './wasm/aegisWasm';
 import {
@@ -2310,6 +2313,9 @@ function pqRenewPlanErrorMessage(reason: PqRenewalPlanReason): string {
   }
 }
 
+const PQ_RENEWAL_CONFIRM_POLL_ATTEMPTS = 20;
+const PQ_RENEWAL_CONFIRM_POLL_INTERVAL_MS = 3_000;
+
 async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<boolean> {
   if (state.busy !== null) return false;
   const vault = keystoreVault;
@@ -2374,6 +2380,10 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
     positions,
     remainingSignatures: meters.remaining,
   });
+  const liveRotationTargets =
+    plan.ok && plan.kind === 'live-rotate'
+      ? plan.targets.map((target) => target.positionAddress)
+      : [];
   if (!plan.ok) {
     if (plan.reason === 'backup-required') {
       state.pendingPqActionResume = Boolean(opts?.resumeAction);
@@ -2409,6 +2419,7 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
     const oldPkSeedHex = oldKs.public.pk_seed_hex;
     const oldHeight = oldKs.public.height;
     const tep911BackupHash = account?.tep911BackupHash ?? null;
+    let freshRootHexForConfirm: string | null = null;
     const result = await executePqKeyRenewalWorkflow({
       plan,
       oldKs,
@@ -2419,7 +2430,39 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
           loadWasm: loadWasmCached,
         }),
       signRotation: async ({ target, freshKs, workingOldKs }) => {
-        const slotRes = resolveAvailableSigningSlot(workingOldKs, slot);
+        freshRootHexForConfirm = normalizeNonZeroRootHex(freshKs.public.root_hex);
+        const reconciled = await reconcileKeystoreForOnchainPosition({
+          vault,
+          expectedKeystore: workingOldKs,
+          passphrase: passphraseInput,
+          mode: state.mode,
+          network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
+          positionAddress: target.positionAddress,
+          indexerBaseUrl: state.client?.baseUrl ?? null,
+        });
+        if (!reconciled.onchain.initialized) {
+          throw new Error(
+            tr(
+              'Позиция ещё не инициализирована в сети — обновление ключа отменено.',
+              'Position is not PQ-initialized on-chain — key rotation aborted.'
+            )
+          );
+        }
+        const liveRootHex = normalizeNonZeroRootHex(reconciled.onchain.xmssRootHex);
+        if (!liveRootHex || liveRootHex !== localRoot) {
+          throw new Error(
+            tr(
+              'Корневой ключ позиции в сети не совпадает с текущим ключом — обновление отменено.',
+              'On-chain position key root does not match the current key — rotation aborted.'
+            )
+          );
+        }
+        const activeOldKs = reconciled.keystore;
+        if (reconciled.updated) {
+          state.unlockedKeystore = activeOldKs;
+          syncLeafTrackerFromKeystore(activeOldKs);
+        }
+        const slotRes = resolveAvailableSigningSlot(activeOldKs, slot);
         if (!slotRes) {
           throw new Error(
             tr(
@@ -2445,7 +2488,7 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
         const positionHash = new Uint8Array(Address.parse(target.positionAddress).hash);
         const signRes = await signWithAegisPqKeystoreFromVault({
           vault,
-          expectedKeystore: workingOldKs,
+          expectedKeystore: activeOldKs,
           passphrase: passphraseInput,
           slot: slotRes.slot,
           validUntil,
@@ -2483,6 +2526,43 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
             payload: rotateTx.payloadBocBase64,
           },
         };
+      },
+      confirmRotations: async (): Promise<'confirmed' | 'timeout' | 'mismatch'> => {
+        if (plan.kind !== 'live-rotate' || liveRotationTargets.length === 0) {
+          return 'confirmed';
+        }
+        const expectedRoot = normalizeNonZeroRootHex(freshRootHexForConfirm);
+        if (!expectedRoot) return 'timeout';
+        const oldRootNormalized = normalizeNonZeroRootHex(oldRootHex);
+        const network = currentNetworkId() === -3 ? 'testnet' : 'mainnet';
+        let sawMismatch = false;
+        for (let attempt = 0; attempt < PQ_RENEWAL_CONFIRM_POLL_ATTEMPTS; attempt += 1) {
+          let allConfirmed = true;
+          for (const address of liveRotationTargets) {
+            const onchain = await fetchOnchainPqState({
+              network,
+              positionAddress: address,
+              indexerBaseUrl: state.client?.baseUrl ?? null,
+              timeoutMs: PQ_RENEWAL_CONFIRM_POLL_INTERVAL_MS,
+            });
+            const liveRoot = onchain?.initialized
+              ? normalizeNonZeroRootHex(onchain.xmssRootHex)
+              : null;
+            if (liveRoot === expectedRoot) continue;
+            allConfirmed = false;
+            if (liveRoot && oldRootNormalized && liveRoot !== oldRootNormalized) {
+              sawMismatch = true;
+            }
+          }
+          if (allConfirmed) return 'confirmed';
+          if (sawMismatch) return 'mismatch';
+          if (attempt + 1 < PQ_RENEWAL_CONFIRM_POLL_ATTEMPTS) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, PQ_RENEWAL_CONFIRM_POLL_INTERVAL_MS);
+            });
+          }
+        }
+        return 'timeout';
       },
       onCommittedKeystore: (committed) => {
         state.unlockedKeystore = committed;
@@ -2542,6 +2622,29 @@ async function handlePqRenewKey(opts?: { resumeAction?: boolean }): Promise<bool
           'Key rotation was sent to your wallet, but saving to browser storage failed. Save this backup immediately and restore it to keep access to your positions.'
         ),
       });
+      void fetchAccount();
+      return false;
+    }
+    if (result.phase === 'confirm') {
+      // Keep the old key active in the vault: rotation was broadcast but not
+      // confirmed on-chain, so surface the fresh key as a recovery backup
+      // instead of replacing the key that still opens the positions.
+      state.unlockedKeystore = result.workingOldKs;
+      state.hasStoredKeystore = true;
+      syncLeafTrackerFromKeystore(result.workingOldKs);
+      state.pqModalOpen = false;
+      state.pendingPqActionResume = false;
+      const confirmWarning =
+        result.confirmation === 'mismatch'
+          ? tr(
+              'Сеть сообщила другой корневой ключ для одной из позиций, поэтому новый ключ не заменил текущий. Текущий ключ остаётся активным в хранилище — сохраните резервную копию нового ключа, чтобы не потерять доступ к позициям.',
+              'The network reported a different key root for one of your positions, so the new key did not replace the current one. Your current key remains active in storage — save this backup of the new key so access to your positions is never lost.'
+            )
+          : tr(
+              'Сеть ещё не подтвердила новый ключ для всех позиций, поэтому текущий ключ остаётся активным в хранилище. Сохраните резервную копию нового ключа, чтобы не потерять доступ к позициям.',
+              'The network has not confirmed the new key on every position yet, so your current key remains active in storage. Save this backup of the new key so access to your positions is never lost.'
+            );
+      openMandatoryRecoveryBackup(result.freshJson, { error: confirmWarning });
       void fetchAccount();
       return false;
     }
@@ -2823,6 +2926,7 @@ let deferredModalRefreshPending = false;
 let deferredBackgroundRenderPending = false;
 let backgroundRefreshDepth = 0;
 let backgroundRenderActive = false;
+let refreshDataInFlight = false;
 
 function hasBlockingKeystoreModal(): boolean {
   return state.pqModalOpen || state.recoveryModalOpen;
@@ -2851,11 +2955,13 @@ function flushDeferredBackgroundRender(): void {
   ) {
     return;
   }
-  deferredBackgroundRenderPending = false;
   if (hasBlockingKeystoreModal()) {
+    deferredBackgroundRenderPending = false;
     deferredModalRefreshPending = true;
     return;
   }
+  if (state.settingsOpen) return;
+  deferredBackgroundRenderPending = false;
   render();
 }
 
@@ -2864,6 +2970,10 @@ async function refreshData(): Promise<void> {
     deferredModalRefreshPending = true;
     return;
   }
+  // Demo fixtures never change on a background timer; skip live polling.
+  if (state.mode === 'demo') return;
+  if (refreshDataInFlight) return;
+  refreshDataInFlight = true;
   backgroundRefreshDepth += 1;
   try {
     const gen = walletRequestGen;
@@ -2883,6 +2993,7 @@ async function refreshData(): Promise<void> {
     if (balancesChanged) renderFromBackgroundRefresh();
   } finally {
     backgroundRefreshDepth -= 1;
+    refreshDataInFlight = false;
     if (backgroundRefreshDepth === 0) flushDeferredBackgroundRender();
   }
 }
@@ -3650,7 +3761,15 @@ function closeSettings(): void {
   if (!state.settingsOpen) return;
   state.settingsOpen = false;
   pendingFocusId = canUseDevMode() ? 'bottomSettingsBtn' : 'navWalletCta';
-  render();
+  if (
+    deferredBackgroundRenderPending &&
+    backgroundRefreshDepth === 0 &&
+    !hasBlockingKeystoreModal()
+  ) {
+    flushDeferredBackgroundRender();
+  } else {
+    render();
+  }
 }
 
 function closeWalletMenu(restoreFocus = true): void {
@@ -3688,7 +3807,41 @@ function trapSettingsFocus(event: KeyboardEvent): void {
 }
 
 const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function isModalFocusableNode(node: HTMLElement): boolean {
+  if (node.tabIndex < 0) return false;
+  if (node.hasAttribute('hidden') || node.hidden === true) return false;
+  if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+  const closedDetails = node.closest('details:not([open])');
+  if (closedDetails) {
+    const isClosedDetailsSummary =
+      node.tagName === 'SUMMARY' && node.parentElement === closedDetails;
+    if (!isClosedDetailsSummary) return false;
+  }
+  if (typeof getComputedStyle === 'function') {
+    try {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    } catch {
+      // Ignore computed-style restrictions in non-visual environments.
+    }
+  }
+  if (typeof node.getClientRects === 'function') {
+    try {
+      if (node.getClientRects().length === 0) return false;
+    } catch {
+      // Ignore layout restrictions in non-visual environments.
+    }
+  }
+  return true;
+}
+
+function modalFocusables(card: HTMLElement): HTMLElement[] {
+  return Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (node) => isModalFocusableNode(node)
+  );
+}
 
 function getRecoveryModalCard(): HTMLElement | null {
   return document.querySelector<HTMLElement>(
@@ -3697,9 +3850,7 @@ function getRecoveryModalCard(): HTMLElement | null {
 }
 
 function recoveryFocusables(card: HTMLElement): HTMLElement[] {
-  return Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (node) => node.tabIndex >= 0 && !node.hasAttribute('hidden')
-  );
+  return modalFocusables(card);
 }
 
 function focusFirstRecoveryControl(): void {
@@ -3746,9 +3897,7 @@ function getPqKeyModalCard(): HTMLElement | null {
 }
 
 function pqKeyModalFocusables(card: HTMLElement): HTMLElement[] {
-  return Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (node) => node.tabIndex >= 0 && !node.hasAttribute('hidden')
-  );
+  return modalFocusables(card);
 }
 
 function focusFirstPqKeyModalControl(): void {
@@ -4822,15 +4971,22 @@ function focusById(targetId: string, snapshot: FocusSnapshot | null): void {
 function render(): void {
   if (
     backgroundRenderActive &&
-    (state.pqModalOpen || state.recoveryModalOpen)
+    (state.pqModalOpen || state.recoveryModalOpen || state.settingsOpen)
   ) {
-    // Background polling must never destroy/recreate an open PQ key or
-    // recovery modal while the user is typing a password/backup code.
-    // User-triggered modal open/state renders still render immediately.
+    // Background polling must never destroy/recreate an open PQ key,
+    // recovery modal or Settings drawer while the user is typing or scrolling.
+    // User-triggered modal/settings renders still render immediately.
     deferredBackgroundRenderPending = true;
-    deferredModalRefreshPending = true;
+    if (state.pqModalOpen || state.recoveryModalOpen) {
+      deferredModalRefreshPending = true;
+    }
     return;
   }
+  const previousSettingsDrawer = document.getElementById('settingsDrawer');
+  const previousSettingsScrollTop =
+    previousSettingsDrawer && typeof previousSettingsDrawer.scrollTop === 'number'
+      ? previousSettingsDrawer.scrollTop
+      : null;
   document.documentElement.lang = 'en';
   document.title = 'Tinta App — Lending & Swaps on TON';
   normalizeChartMetricForMode();
@@ -4951,6 +5107,21 @@ function render(): void {
     const recoveryModal = buildRecoveryModalNode();
     recoveryModal.id = 'recoveryModalBackdrop';
     document.body.appendChild(recoveryModal);
+  }
+  if (state.pqModalOpen || state.recoveryModalOpen) {
+    root.setAttribute('inert', '');
+    root.setAttribute('aria-hidden', 'true');
+    (root as HTMLElement & { inert?: boolean }).inert = true;
+  } else {
+    root.removeAttribute('inert');
+    root.removeAttribute('aria-hidden');
+    (root as HTMLElement & { inert?: boolean }).inert = false;
+  }
+  if (previousSettingsScrollTop !== null) {
+    const restoredSettingsDrawer = document.getElementById('settingsDrawer');
+    if (restoredSettingsDrawer) {
+      restoredSettingsDrawer.scrollTop = previousSettingsScrollTop;
+    }
   }
   mountDynamicWidgets();
 
@@ -5144,6 +5315,7 @@ void reloadData();
 void refreshLivePrices();
 void restoreWalletSessionOnStartup();
 const dataRefreshTimer = window.setInterval(() => {
+  if (state.mode === 'demo') return;
   void refreshData();
 }, 12_000);
 const livePricesTimer = window.setInterval(() => {
@@ -5168,7 +5340,7 @@ window.addEventListener('pagehide', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
-    void refreshData();
+    if (state.mode !== 'demo') void refreshData();
     void refreshLivePrices();
     if (state.route === 'trade' && document.getElementById('poolExchangeCanvas')) {
       redrawExchangeChart(tradeCtx());
