@@ -52,6 +52,8 @@ pub const MARKET_ACTIVITY_CACHE_MAX_ENTRIES: usize = 32;
 pub const MARKET_ACTIVITY_CACHE_TTL: Duration = Duration::from_secs(15);
 pub const MARKET_ACTIVITY_FETCH_LIMIT: usize = 128;
 pub const MARKET_ACTIVITY_DEFAULT_LIMIT: usize = 12;
+/// Maximum rendered `limit` variants retained per cached market activity entry.
+pub const MAX_RENDERED_ACTIVITY_VARIANTS: usize = 8;
 
 /// Canonical TON Mainnet jetton masters matching TMA `livePrices.ts`.
 pub const MAINNET_USDT_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
@@ -369,6 +371,7 @@ where
             let mut locked = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let mut bypassing = false;
+            let mut remove_expired = false;
             if let Some(entry) = locked.entries.get(&key) {
                 if now < entry.expires_at {
                     let should_bypass = bypass_if_older_than.is_some_and(|min_age| {
@@ -379,10 +382,12 @@ where
                         return Ok(Arc::clone(&entry.value));
                     }
                     bypassing = true;
+                } else {
+                    remove_expired = true;
                 }
-                // Expired entries stay until overwritten by a newer flight
-                // generation or evicted at the entry cap so they can still
-                // reject writes from older in-flight flights.
+            }
+            if remove_expired {
+                locked.entries.remove(&key);
             }
             // A9: all concurrent fresh bypasses for the same key coalesce on
             // a stable fresh namespace distinct from the normal base-key
@@ -724,12 +729,44 @@ struct ActivityEntry {
     lt: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RenderedActivityVariants {
+    values: HashMap<usize, Arc<Value>>,
+    order: VecDeque<usize>,
+}
+
+impl RenderedActivityVariants {
+    fn get(&self, limit: usize) -> Option<Arc<Value>> {
+        self.values.get(&limit).map(Arc::clone)
+    }
+
+    fn insert(&mut self, limit: usize, value: Arc<Value>) -> Arc<Value> {
+        if let Some(existing) = self.values.get(&limit) {
+            return Arc::clone(existing);
+        }
+        while self.values.len() >= MAX_RENDERED_ACTIVITY_VARIANTS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.values.remove(&oldest);
+        }
+        self.order.push_back(limit);
+        self.values.insert(limit, Arc::clone(&value));
+        value
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedMarketActivity {
     pool_address: String,
     entries: Vec<ActivityEntry>,
     raw_event_count: usize,
-    rendered: Arc<StdMutex<HashMap<usize, Arc<Value>>>>,
+    rendered: Arc<StdMutex<RenderedActivityVariants>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1313,7 +1350,7 @@ impl TonReadGateway {
                     pool_address: meta.pool_address.to_raw_string(),
                     entries,
                     raw_event_count,
-                    rendered: Arc::new(StdMutex::new(HashMap::new())),
+                    rendered: Arc::new(StdMutex::new(RenderedActivityVariants::default())),
                 })
             })
             .await?;
@@ -1323,8 +1360,8 @@ impl TonReadGateway {
                 .rendered
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(value) = rendered.get(&effective_limit) {
-                return Ok(Arc::clone(value));
+            if let Some(value) = rendered.get(effective_limit) {
+                return Ok(value);
             }
         }
         let entries_len = cached.entries.len().min(effective_limit);
@@ -1341,10 +1378,7 @@ impl TonReadGateway {
             .rendered
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = rendered
-            .entry(effective_limit)
-            .or_insert_with(|| Arc::clone(&value));
-        Ok(Arc::clone(entry))
+        Ok(rendered.insert(effective_limit, value))
     }
 }
 
@@ -3063,6 +3097,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn market_activity_rendered_variants_are_bounded_and_exact_across_limit_sweep() {
+        let pool = TonAddress::new(0, [0x10; 32]);
+        let human = TonAddress::new(0, [0x44; 32]);
+        let borrow_boc = CellBuilder::new()
+            .store_uint_u64(u64::from(OP_BRW_REQ), 32)
+            .unwrap()
+            .store_uint_u64(2, 64)
+            .unwrap()
+            .store_bytes(&human.hash)
+            .unwrap()
+            .build()
+            .unwrap()
+            .to_boc();
+
+        let txs: Vec<TonTransaction> = (0..MARKET_ACTIVITY_FETCH_LIMIT as u64)
+            .map(|i| TonTransaction {
+                account: pool,
+                lt: 1_000 + i,
+                hash: format!("{:064x}", i + 1),
+                now: 1_700_000_000 + i as u32,
+                in_msg: Some(TonMessage {
+                    source: Some(human),
+                    destination: Some(pool),
+                    body_boc: borrow_boc.clone(),
+                    created_lt: 999 + i,
+                }),
+                out_msgs: Vec::new(),
+                success: true,
+                aborted: false,
+            })
+            .collect();
+
+        let transport = Arc::new(MockTransport::new());
+        *transport.txs.lock().unwrap() = Ok(txs);
+        let state = state_with_registry_pool(pool);
+        let pool_raw = pool.to_raw_string();
+        let gw = TonReadGateway::new(transport.clone(), TonNetwork::Testnet, state);
+
+        let full = gw
+            .get_market_activity(0, MARKET_ACTIVITY_FETCH_LIMIT)
+            .await
+            .unwrap();
+        let expected_entries = full["entries"].as_array().unwrap().clone();
+        assert_eq!(expected_entries.len(), MARKET_ACTIVITY_FETCH_LIMIT);
+        assert_eq!(full["rawEventCount"], MARKET_ACTIVITY_FETCH_LIMIT);
+
+        for limit in 1..=MARKET_ACTIVITY_FETCH_LIMIT {
+            let res = gw.get_market_activity(0, limit).await.unwrap();
+            assert_eq!(res["marketId"], 0);
+            assert_eq!(res["poolAddress"], pool_raw.as_str());
+            assert_eq!(res["network"], "testnet");
+            assert_eq!(res["source"], "indexer");
+            assert_eq!(res["rawEventCount"], MARKET_ACTIVITY_FETCH_LIMIT);
+            assert_eq!(res["pagesFetched"], 1);
+            let entries = res["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), limit, "limit={limit}");
+            assert_eq!(entries, &expected_entries[..limit], "limit={limit}");
+
+            let cached = {
+                let inner = gw
+                    .market_activity_cache
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries
+                    .get(&0)
+                    .map(|entry| Arc::clone(&entry.value))
+                    .unwrap()
+            };
+            let rendered = cached
+                .rendered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                rendered.len() <= MAX_RENDERED_ACTIVITY_VARIANTS,
+                "limit={limit} rendered variants={}",
+                rendered.len()
+            );
+            assert_eq!(rendered.order.len(), rendered.values.len());
+            assert!(rendered
+                .order
+                .iter()
+                .all(|variant| rendered.values.contains_key(variant)));
+        }
+
+        let final_rendered = {
+            let inner = gw
+                .market_activity_cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cached = inner
+                .entries
+                .get(&0)
+                .map(|entry| Arc::clone(&entry.value))
+                .unwrap();
+            let rendered = cached
+                .rendered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (rendered.values.len(), rendered.order.len())
+        };
+        assert_eq!(
+            final_rendered,
+            (
+                MAX_RENDERED_ACTIVITY_VARIANTS,
+                MAX_RENDERED_ACTIVITY_VARIANTS
+            )
+        );
+
+        let hot = gw.get_market_activity(0, 12).await.unwrap();
+        assert_eq!(hot["entries"].as_array().unwrap(), &expected_entries[..12]);
+        assert_eq!(transport.tx_calls.load(Ordering::SeqCst), 1);
+        let snap = gw.metrics_snapshot();
+        assert_eq!(snap.market_activity.cache_misses, 1);
+        assert_eq!(
+            snap.market_activity.cache_hits,
+            MARKET_ACTIVITY_FETCH_LIMIT as u64 + 1
+        );
+    }
+
+    #[tokio::test]
     async fn market_activity_rejects_spoofed_notifications_and_failed_or_aborted_txs() {
         let pool = TonAddress::new(0, [0x10; 32]);
         let human = TonAddress::new(0, [0x44; 32]);
@@ -3888,6 +4045,102 @@ mod tests {
             assert!(locked.entries.contains_key("c"));
             assert!(locked.entries.contains_key("d"));
         }
+    }
+
+    #[tokio::test]
+    async fn coalesced_cache_actively_removes_expired_entry_on_lookup_and_refreshes() {
+        use tokio::sync::oneshot;
+
+        let metrics = Arc::new(CacheMetrics::default());
+        let cache = Arc::new(CoalescedCache::<u64>::new(
+            8,
+            MAX_GATEWAY_INFLIGHT_PER_CACHE,
+            Duration::from_secs(60),
+            None,
+            Arc::clone(&metrics),
+        ));
+        let first = cache
+            .get_or_fetch(
+                "k".to_string(),
+                None,
+                Duration::from_secs(5),
+                move || async move { Ok(1u64) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(*first, 1);
+        assert_eq!(cache.entry_count(), 1);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.cache_hits, 0);
+        assert_eq!(snap.cache_misses, 1);
+        assert_eq!(snap.coalesced_waits, 0);
+        assert_eq!(snap.upstream_errors, 0);
+        while cache.inflight_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Expire the cached entry, then start a refresh whose fetch blocks so
+        // we can observe active removal before the new value is written.
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .entries
+                .get_mut("k")
+                .unwrap()
+                .expires_at = Instant::now() - Duration::from_millis(1);
+        }
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let c = Arc::clone(&cache);
+        let refresh = tokio::spawn(async move {
+            c.get_or_fetch(
+                "k".to_string(),
+                None,
+                Duration::from_secs(5),
+                move || async move {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    Ok(2u64)
+                },
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "expired entry must be removed on lookup before refresh completes"
+        );
+        let during_refresh = metrics.snapshot();
+        assert_eq!(during_refresh.cache_hits, 0);
+        assert_eq!(during_refresh.cache_misses, 2);
+        assert_eq!(during_refresh.coalesced_waits, 0);
+        assert_eq!(during_refresh.upstream_errors, 0);
+        release_tx.send(()).unwrap();
+        assert_eq!(*refresh.await.unwrap().unwrap(), 2);
+        assert_eq!(cache.entry_count(), 1);
+        let refreshed_snap = metrics.snapshot();
+        assert_eq!(refreshed_snap.cache_hits, 0);
+        assert_eq!(refreshed_snap.cache_misses, 2);
+        assert_eq!(refreshed_snap.coalesced_waits, 0);
+        assert_eq!(refreshed_snap.upstream_errors, 0);
+
+        let hit = cache
+            .get_or_fetch(
+                "k".to_string(),
+                None,
+                Duration::from_secs(5),
+                move || async move { Ok(999u64) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(*hit, 2);
+        assert_eq!(cache.entry_count(), 1);
+        let hit_snap = metrics.snapshot();
+        assert_eq!(hit_snap.cache_hits, 1);
+        assert_eq!(hit_snap.cache_misses, 2);
+        assert_eq!(hit_snap.coalesced_waits, 0);
+        assert_eq!(hit_snap.upstream_errors, 0);
     }
 
     #[tokio::test]
