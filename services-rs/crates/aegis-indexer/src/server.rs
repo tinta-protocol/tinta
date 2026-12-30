@@ -663,6 +663,8 @@ fn is_ops_path(path: &str) -> bool {
     matches!(path, "/health" | "/livez" | "/metrics")
 }
 
+type MetricFamilySpec = (&'static str, &'static str, fn(&CacheMetricsSnapshot) -> u64);
+
 fn insert_allow_header(resp: &mut Response) {
     resp.headers_mut().insert(
         header::ALLOW,
@@ -670,9 +672,9 @@ fn insert_allow_header(resp: &mut Response) {
     );
 }
 
-/// Exact byte length of `Uri`'s `Display` output (scheme + "://" + authority
-/// + path + "?" + query) without allocating a `String`. `http::Uri` has no
-/// fragment component; any fragment bytes would be part of path/query.
+/// Exact byte length of `Uri`'s `Display` output (scheme, authority, path,
+/// query) without allocating a `String`. `http::Uri` has no fragment
+/// component; any fragment bytes would be part of path/query.
 fn uri_display_byte_len(uri: &Uri) -> usize {
     let mut len = 0usize;
     if let Some(scheme) = uri.scheme_str() {
@@ -1020,7 +1022,7 @@ async fn metrics_handler(State(app): State<Arc<IndexerServerState>>) -> Response
             ("jetton_wallet_addr", snap.jetton_wallet_addr),
             ("market_activity", snap.market_activity),
         ];
-        let metric_families: [(&str, &str, fn(&CacheMetricsSnapshot) -> u64); 4] = [
+        let metric_families: [MetricFamilySpec; 4] = [
             ("cache_hits", "Total TON gateway cache hits", |m| m.cache_hits),
             (
                 "cache_misses",
@@ -1125,6 +1127,13 @@ struct MarketPositionsQuery {
     liquidatable_only: bool,
 }
 
+fn parse_decimal_usize(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
 /// Strict query parser for `/api/v1/markets/:id/positions` (API-L-04):
 /// unknown keys, duplicate keys and malformed UTF-8 are rejected.
 fn parse_market_positions_query(raw_query: &str) -> Result<MarketPositionsQuery, &'static str> {
@@ -1160,14 +1169,14 @@ fn parse_market_positions_query(raw_query: &str) -> Result<MarketPositionsQuery,
     for (key, value) in pairs {
         match key.as_str() {
             "limit" => {
-                query.limit = match value.trim().parse::<usize>() {
-                    Ok(v) if (1..=200).contains(&v) => v,
+                query.limit = match parse_decimal_usize(&value) {
+                    Some(v) if (1..=200).contains(&v) => v,
                     _ => return Err("invalid_limit"),
                 };
             }
             "offset" => {
-                query.offset = match value.trim().parse::<usize>() {
-                    Ok(v) if v <= 1_000_000 => v,
+                query.offset = match parse_decimal_usize(&value) {
+                    Some(v) if v <= 1_000_000 => v,
                     _ => return Err("invalid_offset"),
                 };
             }
@@ -3527,6 +3536,13 @@ mod tests {
             ("/api/v1/markets/0/positions?limit=201", StatusCode::BAD_REQUEST),
             ("/api/v1/markets/0/positions?limit=0", StatusCode::BAD_REQUEST),
             ("/api/v1/markets/0/positions?limit=abc", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?limit=+5", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?limit=%205", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?limit=5%20", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?limit=", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?offset=+5", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?offset=%205", StatusCode::BAD_REQUEST),
+            ("/api/v1/markets/0/positions?offset=5%20", StatusCode::BAD_REQUEST),
             ("/api/v1/markets/0/positions?offset=-1", StatusCode::BAD_REQUEST),
             ("/api/v1/markets/0/positions?offset=999999999", StatusCode::BAD_REQUEST),
             (
@@ -6136,12 +6152,14 @@ mod tests {
         use aegis_core::ton::rpc::TonRpcSource;
         use std::net::Ipv4Addr;
 
-        let mut pool_cfg = LiteClientPoolConfig::default();
-        pool_cfg.mc_info_quorum = 1;
-        pool_cfg.max_failover_attempts = 1;
-        pool_cfg.connect_timeout_ms = 100;
-        pool_cfg.handshake_timeout_ms = 100;
-        pool_cfg.query_timeout_ms = 100;
+        let pool_cfg = LiteClientPoolConfig {
+            mc_info_quorum: 1,
+            max_failover_attempts: 1,
+            connect_timeout_ms: 100,
+            handshake_timeout_ms: 100,
+            query_timeout_ms: 100,
+            ..Default::default()
+        };
         let pubkey_vec = {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD

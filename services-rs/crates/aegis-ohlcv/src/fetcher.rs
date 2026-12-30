@@ -124,6 +124,9 @@ pub struct TonApiPage {
     pub transactions: Vec<RawTonTransaction>,
     pub requested_before_lt: Option<u64>,
     pub limit: usize,
+    /// Number of transactions returned by the provider before any strict
+    /// boundary filtering (`lt < before_lt`) was applied.
+    pub raw_count: usize,
 }
 
 impl TonApiPage {
@@ -445,10 +448,12 @@ impl<T: HttpTransport> TonApiClient<T> {
                         "failed to parse TonAPI transactions response: {e}"
                     )))
                 })?;
+            let raw_count = parsed.transactions.len();
             Ok(TonApiPage {
                 transactions: parsed.transactions,
                 requested_before_lt: before_lt,
                 limit,
+                raw_count,
             })
         } else {
             Err(classify_http_failure(
@@ -496,6 +501,7 @@ impl<T: HttpTransport> TonApiClient<T> {
         }
         let mut transactions = parse_toncenter_v3_transactions(&response.body)
             .map_err(ProviderFailure::non_retryable)?;
+        let raw_count = transactions.len();
         // Enforce strict `< before_lt` semantics matching TonAPI even though
         // Toncenter's `end_lt` query parameter is inclusive.
         if let Some(before) = before_lt.filter(|before| *before > 0) {
@@ -505,6 +511,7 @@ impl<T: HttpTransport> TonApiClient<T> {
             transactions,
             requested_before_lt: before_lt,
             limit,
+            raw_count,
         })
     }
 
@@ -562,6 +569,7 @@ impl<T: HttpTransport> TonApiClient<T> {
                 transactions: Vec::new(),
                 requested_before_lt: before_lt,
                 limit,
+                raw_count: 0,
             });
         }
         if !self.failover_enabled() {
@@ -662,11 +670,14 @@ impl<T: HttpTransport> TonApiClient<T> {
             *pages_attempted += 1;
             let page = self.fetch_page(&market.pool_address, cursor, limit).await?;
             outcome.pages_fetched += 1;
-            let count = page.transactions.len();
-            if count == 0 {
+            if page.raw_count == 0 {
                 outcome.exhausted = true;
+                if outcome.next_before_lt == Some(0) {
+                    outcome.next_before_lt = None;
+                }
                 break;
             }
+            let count = page.transactions.len();
             outcome.transactions_seen += count;
             for tx in &page.transactions {
                 record_decoding(
@@ -678,14 +689,28 @@ impl<T: HttpTransport> TonApiClient<T> {
                     &mut outcome.reject_reasons,
                 );
             }
+            if count == 0 {
+                // Every raw row was removed by strict boundary filtering.
+                // Never invent a `Some(0)` cursor for an empty filtered page.
+                outcome.exhausted = true;
+                if outcome.next_before_lt == Some(0) {
+                    outcome.next_before_lt = None;
+                }
+                break;
+            }
             let min_lt = page.oldest_lt().unwrap_or(0);
             let next_cursor = match cursor {
                 Some(prev) if min_lt >= prev => min_lt.saturating_sub(1),
                 _ => min_lt,
             };
+            if next_cursor == 0 {
+                outcome.exhausted = true;
+                outcome.next_before_lt = None;
+                break;
+            }
             cursor = Some(next_cursor);
             outcome.next_before_lt = cursor;
-            if count < limit {
+            if page.raw_count < limit {
                 outcome.exhausted = true;
                 break;
             }
@@ -730,14 +755,14 @@ impl<T: HttpTransport> TonApiClient<T> {
         for _ in 0..pages_to_fetch {
             let page = self.fetch_page(&market.pool_address, before, limit).await?;
             outcome.pages_fetched += 1;
-            let count = page.transactions.len();
-            if count == 0 {
+            if page.raw_count == 0 {
                 outcome.exhausted = true;
                 if last_seen_lt.is_some() {
                     outcome.reached_previous_cursor = true;
                 }
                 break;
             }
+            let count = page.transactions.len();
             outcome.transactions_seen += count;
             if let Some(newest) = page.newest_lt() {
                 highest_seen = Some(highest_seen.map_or(newest, |cur| cur.max(newest)));
@@ -764,7 +789,10 @@ impl<T: HttpTransport> TonApiClient<T> {
                 outcome.reached_previous_cursor = true;
                 break;
             }
-            if count < limit {
+            if count == 0 {
+                // All raw rows were filtered out at the strict boundary; a
+                // short raw page is exhausted, otherwise stop without
+                // fabricating a `before_lt = 0` cursor.
                 outcome.exhausted = true;
                 if last_seen_lt.is_some() {
                     outcome.reached_previous_cursor = true;
@@ -776,7 +804,21 @@ impl<T: HttpTransport> TonApiClient<T> {
                 Some(prev) if min_lt >= prev => min_lt.saturating_sub(1),
                 _ => min_lt,
             };
+            if next_before == 0 {
+                outcome.exhausted = true;
+                if last_seen_lt.is_some() {
+                    outcome.reached_previous_cursor = true;
+                }
+                break;
+            }
             before = Some(next_before);
+            if page.raw_count < limit {
+                outcome.exhausted = true;
+                if last_seen_lt.is_some() {
+                    outcome.reached_previous_cursor = true;
+                }
+                break;
+            }
         }
         // Only advance the persisted cursor when the walk reached the
         // previous cursor, exhausted history, or had no prior cursor. If the
@@ -1597,6 +1639,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.transactions.len(), 1);
+        assert_eq!(page.raw_count, 2);
         assert_eq!(page.transactions[0].lt, 499);
         assert_eq!(page.oldest_lt(), Some(499));
         let reqs = client.transport().requests();
@@ -1619,6 +1662,104 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("application/json")
         );
+    }
+
+    #[tokio::test]
+    async fn toncenter_boundary_filtered_full_page_does_not_mark_exhausted() {
+        let market = pool_by_market_id(0).unwrap();
+        let boundary = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            500,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let older = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            499,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let mut cfg = test_config();
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        cfg.page_limit = 2;
+        let transport =
+            MockTransport::new(vec![ok_json(json!({"transactions": [boundary, older]}))]);
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let out = client.backfill_pool(&market, Some(500), 1).await.unwrap();
+        assert_eq!(out.pages_fetched, 1);
+        assert_eq!(out.transactions_seen, 1);
+        assert!(!out.exhausted);
+        assert_eq!(out.next_before_lt, Some(499));
+    }
+
+    #[tokio::test]
+    async fn toncenter_all_filtered_page_never_emits_zero_cursor() {
+        let market = pool_by_market_id(0).unwrap();
+        let boundary = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            500,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let newer = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            501,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let mut cfg = test_config();
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        cfg.page_limit = 2;
+        let transport =
+            MockTransport::new(vec![ok_json(json!({"transactions": [boundary, newer]}))]);
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let out = client.backfill_pool(&market, Some(500), 1).await.unwrap();
+        assert_eq!(out.pages_fetched, 1);
+        assert!(out.exhausted);
+        assert_ne!(out.next_before_lt, Some(0));
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_boundary_filtered_full_page_does_not_mark_exhausted() {
+        let market = pool_by_market_id(0).unwrap();
+        let tx600 = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            600,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let tx500 = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            500,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let tx499 = toncenter_fixture_tx(
+            common::V2_BUY_GRAM_TX_HASH,
+            499,
+            1_700_000_000,
+            common::V2_BUY_GRAM_IN_RAW,
+            &[common::V2_BUY_GRAM_PAY_TO_RAW],
+        );
+        let mut cfg = test_config();
+        cfg.toncenter_base_url = Some("https://toncenter.example".to_string());
+        cfg.page_limit = 2;
+        let transport = MockTransport::new(vec![
+            ok_json(json!({"transactions": [tx600, tx500]})),
+            ok_json(json!({"transactions": [tx500, tx499]})),
+        ]);
+        let mut client = TonApiClient::with_config(transport, cfg);
+        let out = client.sync_incremental_pool(&market, None, 2).await.unwrap();
+        assert_eq!(out.pages_fetched, 2);
+        assert_eq!(out.transactions_seen, 3);
+        assert!(!out.exhausted);
+        assert_eq!(out.last_seen_lt, Some(600));
     }
 
     #[tokio::test]

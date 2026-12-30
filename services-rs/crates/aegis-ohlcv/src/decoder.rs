@@ -766,7 +766,7 @@ fn root_data_opcode_match(data: &[u8], d2: u8, expected_op: u32) -> Option<bool>
         for i in (0..data.len()).rev() {
             let byte = data[i];
             if byte != 0 {
-                let lowbit = byte & byte.wrapping_neg();
+                let lowbit = byte.isolate_lowest_one();
                 let bit_pos = if (lowbit & 1) == 0 {
                     lowbit.trailing_zeros() as usize + 1
                 } else {
@@ -819,7 +819,7 @@ fn inspect_boc_root_opcode(bytes: &[u8], expected_op: u32) -> Option<bool> {
                 return None;
             }
         }
-        let data_bytesize = (d2 as usize + 1) / 2;
+        let data_bytesize = (d2 as usize).div_ceil(2);
         let data_end = cursor.checked_add(data_bytesize)?;
         if data_end > body_end {
             return None;
@@ -887,7 +887,7 @@ fn inspect_boc_root_opcode(bytes: &[u8], expected_op: u32) -> Option<bool> {
                 return None;
             }
         }
-        let data_bytesize = (d2 as usize + 1) / 2;
+        let data_bytesize = (d2 as usize).div_ceil(2);
         let data_end = cursor.checked_add(data_bytesize)?;
         if data_end > body_end {
             return None;

@@ -72,7 +72,7 @@ fn sha256_32(data: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             *word = u32::from_be_bytes([
@@ -282,8 +282,8 @@ async fn live_qa_probe_all_18_mainnet_liteservers() {
         match results[idx].as_ref().expect("probe result collected") {
             Ok(probe) => {
                 println!(
-                    "{:>3} | {:<23} | {:<6} | {:>8.1} | {:>12} | {:>10} | {}",
-                    idx, addr_str, "OK", probe.ping_ms, probe.time_delta_s, probe.mc.last.seqno, "-"
+                    "{:>3} | {:<23} | {:<6} | {:>8.1} | {:>12} | {:>10} | -",
+                    idx, addr_str, "OK", probe.ping_ms, probe.time_delta_s, probe.mc.last.seqno
                 );
                 reachable.push((idx, endpoint, probe));
             }

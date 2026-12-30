@@ -325,6 +325,18 @@ impl<L: LiteClientTrait> AdnlPoolFetcher<L> {
         pages_attempted: &mut usize,
     ) -> CoreResult<AdnlBackfillOutcome> {
         let addr = TonAddress::parse_basechain(&market.pool_address)?;
+        if before_lt == Some(0) {
+            if legacy_skip_lt.is_some() {
+                return Err(CoreError::invalid(
+                    "backfill_legacy_skip_lt cannot be paired with backfill_before_lt 0",
+                ));
+            }
+            if before_hash.is_some() {
+                return Err(CoreError::invalid(
+                    "backfill_before_hash cannot be paired with backfill_before_lt 0",
+                ));
+            }
+        }
         if legacy_skip_lt == Some(0) {
             return Err(CoreError::invalid(
                 "backfill_legacy_skip_lt must be non-zero",
@@ -1373,19 +1385,41 @@ mod tests {
             .to_string()
             .contains("backfill_before_hash requires backfill_before_lt"));
 
-        // before_lt == 0 is already exhausted and never calls the liteserver.
-        let zero_lt = fetcher
+        // `before_lt == 0` is terminal only without an ADNL/legacy cursor;
+        // inconsistent pairings are rejected before the early return.
+        let err = fetcher
             .backfill_pool(&market, Some(0), Some(valid_hash.as_str()), 5)
             .await
-            .unwrap();
-        assert!(zero_lt.exhausted);
-        assert_eq!(zero_lt.pages_fetched, 0);
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("backfill_before_lt 0"),
+            "{err}"
+        );
+        let mut attempted = 0usize;
+        let err = fetcher
+            .backfill_pool_with_state(
+                &market,
+                Some(0),
+                Some(valid_hash.as_str()),
+                Some(10),
+                5,
+                &mut attempted,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("backfill_before_lt 0"),
+            "{err}"
+        );
         let legacy_zero = fetcher
             .backfill_pool(&market, Some(0), None, 5)
             .await
             .unwrap();
         assert!(legacy_zero.exhausted);
         assert_eq!(legacy_zero.pages_fetched, 0);
+        assert_eq!(legacy_zero.next_before_lt, None);
+        assert_eq!(legacy_zero.next_before_hash, None);
+        assert_eq!(legacy_zero.next_legacy_skip_lt, None);
         assert!(fetcher.client().tx_calls().is_empty());
 
         // Absent account from tip reports exhausted without tx calls.
@@ -1400,6 +1434,32 @@ mod tests {
         assert!(absent.exhausted);
         assert_eq!(absent.next_before_lt, None);
         assert_eq!(absent.next_before_hash, None);
+        assert!(fetcher.client().tx_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn backfill_rejects_before_lt_zero_with_legacy_skip_cursor() {
+        let market = pool_by_market_id(0).unwrap();
+        let (mock, _) = chain_mock(&[100, 200]);
+        let fetcher = AdnlPoolFetcher::with_page_limit(mock, 2).unwrap();
+        let mut attempted = 0usize;
+        let err = fetcher
+            .backfill_pool_with_state(
+                &market,
+                Some(0),
+                None,
+                Some(10),
+                5,
+                &mut attempted,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("backfill_legacy_skip_lt cannot be paired with backfill_before_lt 0"),
+            "{err}"
+        );
+        assert_eq!(attempted, 0);
         assert!(fetcher.client().tx_calls().is_empty());
     }
 

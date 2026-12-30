@@ -237,7 +237,7 @@ fn aes_tables() -> &'static AesTables {
     static TABLES: OnceLock<AesTables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut sbox = [0u8; 256];
-        for x in 0..256usize {
+        for (x, slot) in sbox.iter_mut().enumerate() {
             let inv = gf_inv(x as u8);
             let s = inv
                 ^ inv.rotate_left(1)
@@ -245,7 +245,7 @@ fn aes_tables() -> &'static AesTables {
                 ^ inv.rotate_left(3)
                 ^ inv.rotate_left(4)
                 ^ 0x63;
-            sbox[x] = s;
+            *slot = s;
         }
         let mut te0 = [0u32; 256];
         for x in 0..256usize {
@@ -459,7 +459,7 @@ impl Tb {
 
     fn store_bit(&mut self, bit: bool) {
         assert!(self.bit_len < 1023, "cell exceeds 1023 bits in fixture builder");
-        if self.bit_len % 8 == 0 {
+        if self.bit_len.is_multiple_of(8) {
             self.data.push(0);
         }
         if bit {
@@ -490,7 +490,7 @@ impl Tb {
         let bytes_needed = if amount == 0 {
             0
         } else {
-            ((128 - amount.leading_zeros() as usize) + 7) / 8
+            (128 - amount.leading_zeros() as usize).div_ceil(8)
         };
         assert!(bytes_needed <= 15);
         self.store_uint(bytes_needed as u128, 4);
@@ -503,7 +503,7 @@ impl Tb {
         let bytes_needed = if value == 0 {
             0
         } else {
-            ((128 - value.leading_zeros() as usize) + 7) / 8
+            (128 - value.leading_zeros() as usize).div_ceil(8)
         };
         self.store_uint(bytes_needed as u128, len_bits);
         if bytes_needed > 0 {
@@ -527,7 +527,7 @@ impl Tb {
 
     fn finish(mut self) -> (Vec<u8>, usize) {
         let bit_len = self.bit_len;
-        if bit_len % 8 != 0 {
+        if !bit_len.is_multiple_of(8) {
             let idx = bit_len / 8;
             if idx >= self.data.len() {
                 self.data.push(0);
@@ -625,7 +625,7 @@ fn encode_boc(nodes: &[RawNode], roots: &[usize], has_crc: bool, has_idx: bool) 
         out.push(node.d2());
         if node.has_hashes {
             let skip = (node.level_mask.count_ones() as usize + 1) * 34;
-            out.extend(std::iter::repeat(0u8).take(skip));
+            out.extend(std::iter::repeat_n(0u8, skip));
         }
         out.extend_from_slice(&node.data);
         for &r in &node.refs {
@@ -962,6 +962,7 @@ fn add_account_cell(
     g.add_ordinary(tb, &[extra_dict, code, data])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_leaf(
     g: &mut Graph,
     key: &[u8; 32],
@@ -991,6 +992,7 @@ fn build_leaf(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_fork(
     g: &mut Graph,
     label_kind: u8,
@@ -1867,7 +1869,7 @@ fn build_out_message_for_plan(
     payout_key: Option<usize>,
 ) -> usize {
     let body_by_ref = (key % 2 == 1) || (Some(key) == payout_key);
-    let extra_currency = key % 3 == 0;
+    let extra_currency = key.is_multiple_of(3);
     let (body_bits, body_refs) = if Some(key) == payout_key {
         match plan {
             TxPlan::V2Swap {
@@ -1940,6 +1942,7 @@ fn build_out_message_for_plan(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tx_cell_for_plan(
     g: &mut Graph,
     plan: &TxPlan,
@@ -2225,9 +2228,9 @@ fn build_tx_batch_fixture() -> TxBatchFixture {
     ];
     let account_hash = [0x77u8; 32];
     let mut g = Graph::new();
-    let mut root_indices = vec![0usize; 16];
+    let mut root_indices = [0usize; 16];
     let mut hashes = vec![[0u8; 32]; 16];
-    let mut lts = vec![0u64; 16];
+    let mut lts = [0u64; 16];
     let mut next_hash = [0xaau8; 32];
     let mut next_lt = 1_900_000u64;
     for i in (0..16usize).rev() {
@@ -2410,7 +2413,7 @@ fn build_stage_a_fixture() -> StageAFixture {
         workchain: 0,
         id: [0x77; 32],
     };
-    let tx16k_req = encode_get_transactions(16, &account_id, 12_550_669_400_0061, [0x44; 32]);
+    let tx16k_req = encode_get_transactions(16, &account_id, 125_506_694_000_061, [0x44; 32]);
     let tx16k_resp = make_tx_list_response(16_292, 0xa1, 16_384);
 
     let mc_id = BlockIdExt {
@@ -3057,6 +3060,7 @@ fn run_non_regression_sanity() -> (f64, f64) {
     (cell_us, agg_us)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_guardrails(
     server: &MockAdnlServer,
     stage_a: &StageAFixture,

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aegis_core::address::canonicalize_basechain;
@@ -874,7 +874,9 @@ pub struct RpcTelemetryFetcher {
     feed_provider: Option<Arc<dyn OracleFeedProvider>>,
     /// Per-pool ledger snapshots keyed by canonical Basechain pool raw address
     /// (maintains separate V2 active and V1 sunset pool ratios — AUD2-M1).
-    pool_cache: Mutex<std::collections::HashMap<String, (PoolStateSnapshot, aegis_core::ton::stack::PoolOracleState)>>,
+    pool_cache: Mutex<std::collections::HashMap<String, PoolStateSnapshot>>,
+    /// Rotating start index for fair position polling beyond the per-poll cap.
+    position_cursor: AtomicUsize,
     discovery: tokio::sync::Mutex<PositionDiscovery>,
     discovery_config: DiscoveryConfig,
     discovery_initialized: AtomicBool,
@@ -946,6 +948,7 @@ impl RpcTelemetryFetcher {
             extra_gas_accounts: Vec::new(),
             feed_provider: None,
             pool_cache: Mutex::new(std::collections::HashMap::new()),
+            position_cursor: AtomicUsize::new(0),
             discovery: tokio::sync::Mutex::new(discovery),
             discovery_config: DiscoveryConfig::default(),
             discovery_initialized: AtomicBool::new(false),
@@ -973,6 +976,7 @@ impl RpcTelemetryFetcher {
             extra_gas_accounts: Vec::new(),
             feed_provider: None,
             pool_cache: Mutex::new(std::collections::HashMap::new()),
+            position_cursor: AtomicUsize::new(0),
             discovery: tokio::sync::Mutex::new(discovery),
             discovery_config,
             discovery_initialized: AtomicBool::new(false),
@@ -1072,10 +1076,7 @@ impl RpcTelemetryFetcher {
         self
     }
 
-    fn cached_pool(
-        &self,
-        pool_key: &str,
-    ) -> Option<(PoolStateSnapshot, aegis_core::ton::stack::PoolOracleState)> {
+    fn cached_pool(&self, pool_key: &str) -> Option<PoolStateSnapshot> {
         self.pool_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1083,16 +1084,11 @@ impl RpcTelemetryFetcher {
             .cloned()
     }
 
-    fn store_cached_pool(
-        &self,
-        pool_key: &str,
-        pool: PoolStateSnapshot,
-        oracle: aegis_core::ton::stack::PoolOracleState,
-    ) {
+    fn store_cached_pool(&self, pool_key: &str, pool: PoolStateSnapshot) {
         self.pool_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(pool_key.to_string(), (pool, oracle));
+            .insert(pool_key.to_string(), pool);
     }
 
     async fn resolve_pools(
@@ -1182,11 +1178,10 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 let oracle = rpc.get_oracle_state().await?;
                 let escrow = rpc.get_escrow_counts().await?;
                 let cb = rpc.get_circuit_breaker_state().await?;
-                let balance = rpc.get_address_balance().await?;
-                Ok::<_, CoreError>((pool, oracle, escrow, cb, balance))
+                Ok::<_, CoreError>((pool, oracle, escrow, cb))
             }
             .await;
-            let (pool, oracle, escrow, cb, balance) = match fetched {
+            let (pool, oracle, escrow, cb) = match fetched {
                 Ok(v) => v,
                 Err(err) if *market_id >= 3 => {
                     log_warn(
@@ -1198,6 +1193,18 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                     continue;
                 }
                 Err(err) => return Err(err),
+            };
+            let balance = match rpc.get_address_balance().await {
+                Ok(balance) => balance,
+                Err(err) => {
+                    log_warn(
+                        "aegis-indexer",
+                        &format!(
+                            "getAddressBalance failed for pool-{market_id}: {err} (gas telemetry skipped)"
+                        ),
+                    );
+                    None
+                }
             };
             let pool_snapshot = PoolStateSnapshot {
                 market_id: pool.market_id,
@@ -1212,11 +1219,7 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 halted_insolvent: pool.halted_insolvent,
                 paused: pool.paused,
             };
-            self.store_cached_pool(
-                &active[idx].1.to_raw_string(),
-                pool_snapshot,
-                oracle.clone(),
-            );
+            self.store_cached_pool(&active[idx].1.to_raw_string(), pool_snapshot);
             if let Some(balance) = balance {
                 gas.push(GasAlertSnapshot {
                     account: format!("pool-{market_id}"),
@@ -1345,12 +1348,19 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
             }
         }
         for (name, addr) in &self.extra_gas_accounts {
-            if let Some(balance) = self.transport.get_address_balance(addr).await? {
-                gas.push(GasAlertSnapshot {
+            match self.transport.get_address_balance(addr).await {
+                Ok(Some(balance)) => gas.push(GasAlertSnapshot {
                     account: name.clone(),
                     gas_reserve_nano: balance,
                     min_gas_reserve_nano: self.min_gas_reserve_nano,
-                });
+                }),
+                Ok(None) => {}
+                Err(err) => log_warn(
+                    "aegis-indexer",
+                    &format!(
+                        "getAddressBalance failed for {name}: {err} (gas telemetry skipped)"
+                    ),
+                ),
             }
         }
         Ok(TelemetryBatch {
@@ -1383,7 +1393,16 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 .cmp(&b.market_id)
                 .then_with(|| a.position_address.cmp(&b.position_address))
         });
-        ordered.truncate(MAX_POSITIONS_PER_POSITION_POLL);
+        let total_positions = ordered.len();
+        let window = MAX_POSITIONS_PER_POSITION_POLL.min(total_positions);
+        if total_positions > window {
+            let start = self
+                .position_cursor
+                .fetch_add(window, Ordering::Relaxed)
+                % total_positions;
+            ordered.rotate_left(start);
+        }
+        ordered.truncate(window);
         let feeds: Vec<FeedSnapshot> = match &self.feed_provider {
             Some(provider) => provider.feed_snapshots(now_ts).await?,
             None => Vec::new(),
@@ -1616,11 +1635,21 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                 continue;
             }
             let pool_key = expected_pool.to_raw_string();
-            let (pool_snapshot, _oracle_state) = match self.cached_pool(&pool_key) {
+            let pool_snapshot = match self.cached_pool(&pool_key) {
                 Some(v) => v,
                 None => {
-                    let ps = rpc.get_pool_state().await?;
-                    let os = rpc.get_oracle_state().await?;
+                    let ps = match rpc.get_pool_state().await {
+                        Ok(ps) => ps,
+                        Err(err) => {
+                            log_warn(
+                                "aegis-indexer",
+                                &format!(
+                                    "getPoolState failed for pool {pool_key} during position poll: {err} (skipping positions for this pool)"
+                                ),
+                            );
+                            continue;
+                        }
+                    };
                     if ps.market_id != market_id {
                         continue;
                     }
@@ -1637,8 +1666,8 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
                         halted_insolvent: ps.halted_insolvent,
                         paused: ps.paused,
                     };
-                    self.store_cached_pool(&pool_key, snap.clone(), os.clone());
-                    (snap, os)
+                    self.store_cached_pool(&pool_key, snap.clone());
+                    snap
                 }
             };
             if pool_snapshot.market_id != market_id {
@@ -2953,17 +2982,8 @@ impl IndexerDaemon {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             derive_indexer_alerts(&state, now_ts, self.config.epoch_max_age_sec, &gas)?
         };
-        if let Some(dispatcher) = &self.dispatcher {
-            if !alerts.is_empty() {
-                let result = dispatcher.dispatch_many(&alerts, Some(now_ts)).await?;
-                if result.failed > 0 {
-                    aegis_core::daemon::log_warn(
-                        "aegis-indexer",
-                        &format!("{} alert(s) failed to send", result.failed),
-                    );
-                }
-            }
-        }
+        // Persist accepted state mutations before any external alert dispatch
+        // so a slow/failing notification path can never lose durable state.
         if dirty {
             // A6: snapshot under lock, then move the blocking fsync/rename
             // checkpoint write off the Tokio worker thread.
@@ -2972,6 +2992,24 @@ impl IndexerDaemon {
                 state.clone()
             };
             save_indexer_checkpoint_off_thread(self.store.clone(), snapshot).await?;
+        }
+        if let Some(dispatcher) = &self.dispatcher {
+            if !alerts.is_empty() {
+                match dispatcher.dispatch_many(&alerts, Some(now_ts)).await {
+                    Ok(result) => {
+                        if result.failed > 0 {
+                            aegis_core::daemon::log_warn(
+                                "aegis-indexer",
+                                &format!("{} alert(s) failed to send", result.failed),
+                            );
+                        }
+                    }
+                    Err(err) => aegis_core::daemon::log_warn(
+                        "aegis-indexer",
+                        &format!("alert dispatch failed: {err}"),
+                    ),
+                }
+            }
         }
         self.ticks_completed.fetch_add(1, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
@@ -3065,6 +3103,7 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
     let poll_interval_ms = config.poll_interval_ms;
     let max_errors = config.max_consecutive_errors;
     let healthcheck = config.healthcheck_path.clone();
+    let final_daemon = daemon.clone();
     let loop_result = run_daemon_loop(
         "aegis-indexer",
         poll_interval_ms,
@@ -3091,9 +3130,23 @@ pub async fn run_indexer_daemon(config: IndexerConfig, deps: IndexerDaemonDeps) 
     if let Some(pool) = ton_lite_pool_for_shutdown {
         pool.close_all();
     }
+    finalize_indexer_shutdown(&final_daemon, loop_result).await
+}
+
+async fn finalize_indexer_shutdown(
+    daemon: &IndexerDaemon,
+    loop_result: CoreResult<()>,
+) -> CoreResult<()> {
+    if let Err(err) = daemon.save_checkpoint().await {
+        log_warn(
+            "aegis-indexer",
+            &format!("final checkpoint flush on shutdown failed: {err}"),
+        );
+    }
     loop_result
 }
 
+#[allow(clippy::type_complexity)]
 pub fn build_daemon_from_env(
     config: &IndexerConfig,
     env: &EnvMap,
@@ -3200,6 +3253,7 @@ pub async fn run_from_env(env: &EnvMap) -> CoreResult<()> {
 mod tests {
     use super::*;
     use aegis_core::alerts::{AlertEvent, AlertSender};
+    use aegis_core::daemon::run_daemon_loop_with_shutdown;
     use aegis_core::ton::rpc::rpc_fallback_api_key;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -3725,15 +3779,16 @@ mod tests {
         let store = CheckpointStore::<IndexerState>::new(&config.checkpoint_path);
         let saved = store.load().unwrap().unwrap();
         assert_eq!(saved.epoch_id, "2000");
-        assert_eq!(saved.markets[0].paused, true);
+        assert!(saved.markets[0].paused);
         // Alerts: quarantine:0, paused:0, gas:pool-0, oracle-stale? epoch age 5 <=120 => no stale.
-        let sent = sender.sent.lock().unwrap();
-        let keys: Vec<&str> = sent.iter().map(|a| a.key.as_str()).collect();
-        assert!(keys.contains(&"quarantine:0"));
-        assert!(keys.contains(&"paused:0"));
-        assert!(keys.contains(&"gas:pool-0"));
-        let count_after_first = sent.len();
-        drop(sent);
+        let count_after_first = {
+            let sent = sender.sent.lock().unwrap();
+            let keys: Vec<&str> = sent.iter().map(|a| a.key.as_str()).collect();
+            assert!(keys.contains(&"quarantine:0"));
+            assert!(keys.contains(&"paused:0"));
+            assert!(keys.contains(&"gas:pool-0"));
+            sent.len()
+        };
         // Second tick within cooldown: alerts suppressed.
         daemon.run_tick(now + 10).await.unwrap();
         assert_eq!(sender.sent.lock().unwrap().len(), count_after_first);
@@ -3997,6 +4052,8 @@ mod tests {
         ]
     }
 
+    type RecordedTxCall = (String, Option<u64>, Option<String>);
+
     struct LiveMockTransport {
         pools: HashMap<String, u16>,
         pool_stacks: HashMap<String, Vec<StackValue>>,
@@ -4007,11 +4064,14 @@ mod tests {
         fail_pq_once: Mutex<std::collections::HashSet<String>>,
         fail_refunds_once: Mutex<std::collections::HashSet<String>>,
         fail_caps_once: Mutex<std::collections::HashSet<String>>,
+        fail_pool_state_once: Mutex<std::collections::HashSet<String>>,
+        fail_balance_once: Mutex<std::collections::HashSet<String>>,
+        oracle_state_calls: AtomicUsize,
         transactions: HashMap<String, Vec<TonTransaction>>,
         caps: HashMap<u16, (u128, u128, bool)>,
         balances: HashMap<String, u128>,
         default_balance: u128,
-        tx_calls: Mutex<Vec<(String, Option<u64>, Option<String>)>>,
+        tx_calls: Mutex<Vec<RecordedTxCall>>,
     }
 
     impl LiveMockTransport {
@@ -4030,6 +4090,9 @@ mod tests {
                 fail_pq_once: Mutex::new(std::collections::HashSet::new()),
                 fail_refunds_once: Mutex::new(std::collections::HashSet::new()),
                 fail_caps_once: Mutex::new(std::collections::HashSet::new()),
+                fail_pool_state_once: Mutex::new(std::collections::HashSet::new()),
+                fail_balance_once: Mutex::new(std::collections::HashSet::new()),
+                oracle_state_calls: AtomicUsize::new(0),
                 transactions: HashMap::new(),
                 caps: HashMap::new(),
                 balances: HashMap::new(),
@@ -4050,6 +4113,11 @@ mod tests {
             let key = address.to_raw_string();
             match method {
                 "getPoolState" => {
+                    if self.fail_pool_state_once.lock().unwrap().remove(&key) {
+                        return Err(CoreError::RpcTransport(format!(
+                            "transient getPoolState RPC failure for {key}"
+                        )));
+                    }
                     if let Some(stack) = self.pool_stacks.get(&key) {
                         return Ok(GetMethodResult {
                             exit_code: 0,
@@ -4067,15 +4135,18 @@ mod tests {
                         gas_used: None,
                     })
                 }
-                "getOracleState" => Ok(GetMethodResult {
-                    exit_code: 0,
-                    stack: vec![
-                        StackValue::int_u64(1042),
-                        StackValue::int(1_700_000_000u128),
-                        StackValue::int(0),
-                    ],
-                    gas_used: None,
-                }),
+                "getOracleState" => {
+                    self.oracle_state_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(GetMethodResult {
+                        exit_code: 0,
+                        stack: vec![
+                            StackValue::int_u64(1042),
+                            StackValue::int(1_700_000_000u128),
+                            StackValue::int(0),
+                        ],
+                        gas_used: None,
+                    })
+                }
                 "getEscrowCounts" => Ok(GetMethodResult {
                     exit_code: 0,
                     stack: vec![
@@ -4184,11 +4255,14 @@ mod tests {
         }
 
         async fn get_address_balance(&self, address: &TonAddress) -> CoreResult<Option<u128>> {
+            let key = address.to_raw_string();
+            if self.fail_balance_once.lock().unwrap().remove(&key) {
+                return Err(CoreError::RpcTransport(format!(
+                    "transient getAddressBalance RPC failure for {key}"
+                )));
+            }
             Ok(Some(
-                *self
-                    .balances
-                    .get(&address.to_raw_string())
-                    .unwrap_or(&self.default_balance),
+                *self.balances.get(&key).unwrap_or(&self.default_balance),
             ))
         }
 
@@ -4338,7 +4412,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.discovery.positions.len(), 1);
-        assert_eq!(saved.accounts[&owner_raw].positions[0].is_liquidatable, true);
+        assert!(saved.accounts[&owner_raw].positions[0].is_liquidatable);
         // HTTP API serves live position with all required fields.
         let router = build_router(daemon.server_state());
         let resp = router
@@ -6906,5 +6980,410 @@ mod tests {
         assert!(cfg.jetton_metadata.usdt_master.is_none());
         assert!(cfg.jetton_metadata.tston_master.is_none());
         assert!(cfg.jetton_metadata.wton_master.is_some());
+    }
+
+    #[tokio::test]
+    async fn h1_fetch_positions_skips_failed_pool_without_oracle_rpc() {
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let owner_hash = [0x31u8; 32];
+        let owner_raw = TonAddress::new(0, owner_hash).to_raw_string();
+        let pos0 = TonAddress::new(0, [0x21u8; 32]);
+        let pos1 = TonAddress::new(0, [0x22u8; 32]);
+        let mut transport = LiveMockTransport::new(pools);
+        transport.positions.insert(
+            pos0.to_raw_string(),
+            idx_position_stack(&pools[0], owner_hash, 0, 1_000, 0, 0, 0),
+        );
+        transport.positions.insert(
+            pos1.to_raw_string(),
+            idx_position_stack(&pools[1], owner_hash, 0, 2_000, 0, 0, 0),
+        );
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport.clone(), pools)
+            .unwrap()
+            .with_feed_provider(Arc::new(StaticFeedProvider::new(idx_feeds(now))));
+        let positions = vec![
+            DiscoveredPosition {
+                market_id: 0,
+                position_address: pos0.to_raw_string(),
+                pool_address: pools[0].to_raw_string(),
+                owner: Some(owner_raw.clone()),
+                last_seen_lt: 1,
+                first_seen_ts: 1,
+                last_seen_ts: 1,
+            },
+            DiscoveredPosition {
+                market_id: 1,
+                position_address: pos1.to_raw_string(),
+                pool_address: pools[1].to_raw_string(),
+                owner: Some(owner_raw),
+                last_seen_lt: 2,
+                first_seen_ts: 2,
+                last_seen_ts: 2,
+            },
+        ];
+        transport
+            .fail_pool_state_once
+            .lock()
+            .unwrap()
+            .insert(pools[0].to_raw_string());
+        let out = fetcher.fetch_positions(now, &positions).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].position_address, pos1.to_raw_string());
+        assert_eq!(out[0].pool_address, pools[1].to_raw_string());
+        assert_eq!(transport.oracle_state_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn h2_transient_balance_rpc_error_is_best_effort() {
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let oracle = TonAddress::new(0, [0x71u8; 32]);
+        let transport = LiveMockTransport::new(pools);
+        transport
+            .fail_balance_once
+            .lock()
+            .unwrap()
+            .insert(pools[0].to_raw_string());
+        transport
+            .fail_balance_once
+            .lock()
+            .unwrap()
+            .insert(oracle.to_raw_string());
+        let transport = Arc::new(transport);
+        let fetcher = RpcTelemetryFetcher::new(transport, pools)
+            .unwrap()
+            .with_min_gas_reserve_nano(500_000_000)
+            .with_extra_gas_accounts(vec![("oracle".to_string(), oracle)])
+            .unwrap();
+        let batch = fetcher.fetch(now).await.unwrap();
+        let ids: Vec<u16> = batch.updates.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![0, 1, 2]);
+        let accounts: Vec<&str> = batch.gas.iter().map(|g| g.account.as_str()).collect();
+        assert_eq!(accounts, vec!["pool-1", "pool-2"]);
+    }
+
+    #[tokio::test]
+    async fn h3_checkpoint_persists_before_failing_alert_dispatch() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let sender = Arc::new(FileObservingSender {
+            checkpoint_path: config.checkpoint_path.clone(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let daemon = IndexerDaemon::new(
+            config.clone(),
+            Some(Arc::new(MockFetcher {
+                calls: AtomicUsize::new(0),
+            })),
+            Some(dispatcher),
+        )
+        .unwrap();
+        let now = 1_700_000_000u64;
+        daemon.run_tick(now).await.unwrap();
+        assert_eq!(daemon.ticks_completed.load(Ordering::SeqCst), 1);
+        {
+            let seen = sender.seen.lock().unwrap();
+            assert!(!seen.is_empty());
+            for raw in seen.iter() {
+                let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+                assert_eq!(value["epochId"], "2000");
+            }
+        }
+        // A second tick with the same failing alert endpoint still succeeds.
+        daemon.run_tick(now + 10).await.unwrap();
+        assert_eq!(daemon.ticks_completed.load(Ordering::SeqCst), 2);
+        let saved = CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.epoch_id, "2000");
+    }
+
+    #[tokio::test]
+    async fn shutdown_finalization_writes_final_checkpoint_to_disk() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let daemon = Arc::new(
+            IndexerDaemon::new(
+                config.clone(),
+                Some(Arc::new(MockFetcher {
+                    calls: AtomicUsize::new(0),
+                })),
+                None,
+            )
+            .unwrap(),
+        );
+        let now = 1_700_000_000u64;
+        let tick_daemon = daemon.clone();
+        let loop_result = run_daemon_loop_with_shutdown(
+            "aegis-indexer",
+            5,
+            1,
+            None,
+            move || {
+                let daemon = tick_daemon.clone();
+                async move {
+                    daemon.run_tick(now).await?;
+                    // Mutate after the periodic checkpoint write so only the
+                    // shutdown finalizer can persist this epoch.
+                    {
+                        let mut state =
+                            daemon.state.write().unwrap_or_else(|e| e.into_inner());
+                        state.epoch_id = "42000".to_string();
+                    }
+                    Ok(())
+                }
+            },
+            async {},
+        )
+        .await;
+        assert!(loop_result.is_ok());
+        let periodic = CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(periodic.epoch_id, "2000");
+
+        let result = finalize_indexer_shutdown(&daemon, loop_result).await;
+        assert!(result.is_ok());
+        let final_saved = CheckpointStore::<IndexerState>::new(&config.checkpoint_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_saved.epoch_id, "42000");
+    }
+
+    #[tokio::test]
+    async fn final_checkpoint_error_does_not_override_ok_loop_result() {
+        let dir = tempdir().unwrap();
+        let config = base_config(dir.path());
+        let daemon = IndexerDaemon::new(config.clone(), None, None).unwrap();
+        // Occupy the checkpoint path with a directory so save_checkpoint fails.
+        std::fs::create_dir(&config.checkpoint_path).unwrap();
+        let loop_result = run_daemon_loop_with_shutdown(
+            "aegis-indexer",
+            5,
+            1,
+            None,
+            || async { Ok(()) },
+            async {},
+        )
+        .await;
+        assert!(loop_result.is_ok());
+        let result = finalize_indexer_shutdown(&daemon, loop_result).await;
+        assert!(
+            result.is_ok(),
+            "final checkpoint failure must not override Ok loop result: {result:?}"
+        );
+        assert!(config.checkpoint_path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn failing_alert_dispatch_does_not_trip_daemon_loop_max_errors() {
+        let dir = tempdir().unwrap();
+        let mut config = base_config(dir.path());
+        config.max_consecutive_errors = 1;
+        let max_errors = config.max_consecutive_errors;
+        let sender = Arc::new(FileObservingSender {
+            checkpoint_path: config.checkpoint_path.clone(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let dispatcher = Arc::new(AlertDispatcher::new(sender.clone(), 300).unwrap());
+        let daemon = Arc::new(
+            IndexerDaemon::new(
+                config,
+                Some(Arc::new(MockFetcher {
+                    calls: AtomicUsize::new(0),
+                })),
+                Some(dispatcher),
+            )
+            .unwrap(),
+        );
+        let now = 1_700_000_000u64;
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let tick_notify = notify.clone();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let tick_counter = ticks.clone();
+        let loop_daemon = daemon.clone();
+        let loop_result = run_daemon_loop_with_shutdown(
+            "aegis-indexer",
+            1,
+            max_errors,
+            None,
+            move || {
+                let daemon = loop_daemon.clone();
+                let notify = tick_notify.clone();
+                let ticks = tick_counter.clone();
+                async move {
+                    let result = daemon.run_tick(now).await;
+                    let tick = ticks.fetch_add(1, Ordering::SeqCst) + 1;
+                    if tick >= 2 {
+                        notify.notify_one();
+                    }
+                    result
+                }
+            },
+            async move {
+                notify.notified().await;
+            },
+        )
+        .await;
+        assert!(
+            loop_result.is_ok(),
+            "failing alert dispatch must not fail the tick: {loop_result:?}"
+        );
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        assert_eq!(daemon.ticks_completed.load(Ordering::SeqCst), 2);
+        let attempts = sender.seen.lock().unwrap().len();
+        assert!(
+            attempts >= 2,
+            "failing alert sender must have been invoked on both ticks, got {attempts}"
+        );
+    }
+
+    struct FileObservingSender {
+        checkpoint_path: PathBuf,
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AlertSender for FileObservingSender {
+        async fn send(&self, _alert: &AlertEvent) -> CoreResult<()> {
+            let content = std::fs::read_to_string(&self.checkpoint_path).unwrap_or_default();
+            self.seen.lock().unwrap().push(content);
+            Err(CoreError::Http("simulated alert endpoint failure".to_string()))
+        }
+    }
+
+    struct BulkPositionTransport {
+        pool: TonAddress,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for BulkPositionTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            method: &str,
+            _stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            let stack = match method {
+                "getPoolState" => idx_pool_stack(0),
+                "getPositionState" => {
+                    idx_position_stack(&self.pool, [0x44u8; 32], 0, 1_000, 0, 0, 0)
+                }
+                "getPqState" => idx_pq_stack([0xaa; 32], [0xbb; 32], 12, [1, 0, 0, 0]),
+                "getRefundBalances" => vec![StackValue::int(0), StackValue::int(0)],
+                other => {
+                    return Err(CoreError::Protocol(format!(
+                        "unexpected getter {other}"
+                    )))
+                }
+            };
+            Ok(GetMethodResult {
+                exit_code: 0,
+                stack,
+                gas_used: None,
+            })
+        }
+
+        async fn send_boc(&self, _boc: &[u8]) -> CoreResult<SendBocResult> {
+            Ok(SendBocResult {
+                accepted: true,
+                hash: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn m6_position_poll_window_rotates_beyond_cap() {
+        let now = 1_700_000_000u64;
+        let pools = [
+            TonAddress::new(0, [0x11u8; 32]),
+            TonAddress::new(0, [0x12u8; 32]),
+            TonAddress::new(0, [0x13u8; 32]),
+        ];
+        let transport: Arc<dyn TonRpcTransport> = Arc::new(BulkPositionTransport {
+            pool: pools[0],
+        });
+        let fetcher = RpcTelemetryFetcher::new(transport, pools).unwrap();
+        let owner = TonAddress::new(0, [0x44u8; 32]).to_raw_string();
+        let total = MAX_POSITIONS_PER_POSITION_POLL + 5;
+        let positions: Vec<DiscoveredPosition> = (0..total)
+            .map(|i| DiscoveredPosition {
+                market_id: 0,
+                position_address: format!("0:{:064x}", i as u64 + 1),
+                pool_address: String::new(),
+                owner: Some(owner.clone()),
+                last_seen_lt: i as u64 + 1,
+                first_seen_ts: now,
+                last_seen_ts: now,
+            })
+            .collect();
+        let last_addr = format!("0:{:064x}", total as u64);
+        let first = fetcher.fetch_positions(now, &positions).await.unwrap();
+        assert_eq!(first.len(), MAX_POSITIONS_PER_POSITION_POLL);
+        assert!(!first.iter().any(|p| p.position_address == last_addr));
+        let second = fetcher.fetch_positions(now, &positions).await.unwrap();
+        assert_eq!(second.len(), MAX_POSITIONS_PER_POSITION_POLL);
+        assert!(second.iter().any(|p| p.position_address == last_addr));
+        let mut union = BTreeSet::new();
+        for p in first.iter().chain(second.iter()) {
+            union.insert(p.position_address.clone());
+        }
+        assert_eq!(union.len(), total);
+
+        // Shrinking the list while still above the cap must keep rotating
+        // safely and cover every position without panics or duplicates.
+        let shrunk_large = &positions[..2002];
+        let shrunk_ids: BTreeSet<&str> = shrunk_large
+            .iter()
+            .map(|p| p.position_address.as_str())
+            .collect();
+        let third = fetcher.fetch_positions(now, shrunk_large).await.unwrap();
+        assert_eq!(third.len(), MAX_POSITIONS_PER_POSITION_POLL);
+        let mut third_seen = BTreeSet::new();
+        for p in &third {
+            assert!(shrunk_ids.contains(p.position_address.as_str()));
+            assert!(
+                third_seen.insert(p.position_address.as_str()),
+                "duplicate position {} in rotated poll",
+                p.position_address
+            );
+        }
+        let fourth = fetcher.fetch_positions(now, shrunk_large).await.unwrap();
+        assert_eq!(fourth.len(), MAX_POSITIONS_PER_POSITION_POLL);
+        let mut shrunk_union = BTreeSet::new();
+        for p in third.iter().chain(fourth.iter()) {
+            shrunk_union.insert(p.position_address.as_str());
+        }
+        assert_eq!(shrunk_union.len(), shrunk_large.len());
+
+        // A shrunk list below the cap bypasses rotation and returns every
+        // position; an empty list short-circuits cleanly.
+        let below_cap = &positions[..1500];
+        let below = fetcher.fetch_positions(now, below_cap).await.unwrap();
+        assert_eq!(below.len(), 1500);
+        let below_seen: BTreeSet<&str> = below
+            .iter()
+            .map(|p| p.position_address.as_str())
+            .collect();
+        assert_eq!(below_seen.len(), 1500);
+        assert!(below_cap
+            .iter()
+            .all(|d| below_seen.contains(d.position_address.as_str())));
+        let empty = fetcher.fetch_positions(now, &[]).await.unwrap();
+        assert!(empty.is_empty());
     }
 }

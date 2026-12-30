@@ -628,20 +628,11 @@ impl JettonList {
 
 }
 
+#[derive(Default)]
 struct JettonAllowlist {
     usdt: JettonList,
     tston: JettonList,
     ston: JettonList,
-}
-
-impl Default for JettonAllowlist {
-    fn default() -> Self {
-        Self {
-            usdt: JettonList::default(),
-            tston: JettonList::default(),
-            ston: JettonList::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1894,11 +1885,11 @@ fn decode_direct_op_body(
                 }
             }
         }
-        OP_WD_COL_REQ | OP_WD_SUP_REQ | OP_BRW_REQ | OP_EMERGENCY_EXIT_REQ => {
-            if cell.bit_len() >= 352 {
-                if let Ok(u) = cell.read_uint_bits(96, 256) {
-                    actor = Some(TonAddress::new(0, u.to_be_bytes()));
-                }
+        OP_WD_COL_REQ | OP_WD_SUP_REQ | OP_BRW_REQ | OP_EMERGENCY_EXIT_REQ
+            if cell.bit_len() >= 352 =>
+        {
+            if let Ok(u) = cell.read_uint_bits(96, 256) {
+                actor = Some(TonAddress::new(0, u.to_be_bytes()));
             }
         }
         _ => {}

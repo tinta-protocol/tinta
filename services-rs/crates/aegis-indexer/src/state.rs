@@ -441,10 +441,11 @@ pub struct IndexerState {
     /// = 1 year) for 7d/30d/90d/1y queries. Missing in legacy checkpoints.
     #[serde(default)]
     pub market_history_hourly: BTreeMap<u16, VecDeque<MarketHistoryPoint>>,
-    /// In-memory only: timestamp of the last *appended* high-res point per
-    /// market, anchoring the 2s dedup window so fast polls still append.
-    /// `serde(skip)` keeps the on-disk JSON checkpoint schema unchanged.
-    #[serde(skip)]
+    /// Timestamp of the last *appended* high-res point per market, anchoring
+    /// the 2s dedup window so fast polls still append. Persisted as an optional
+    /// checkpoint field for continuity across restarts; legacy checkpoints
+    /// without it fall back to each ring's last timestamp.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     history_last_append_sec: BTreeMap<u16, u64>,
 }
 
@@ -597,9 +598,11 @@ impl IndexerState {
         let mut changed = false;
         for (market_id, point) in snapshots {
             // High-resolution ring: in-place update within 2s of the last
-            // appended point, otherwise append. The anchor is stored in an
-            // in-memory skipped map so on-disk checkpoints stay unchanged and
-            // in-place timestamp sliding cannot stall appends on fast polls.
+            // appended point, otherwise append. The anchor is persisted in
+            // `history_last_append_sec` (legacy checkpoints without it fall
+            // back to the ring's last timestamp) so in-place timestamp sliding
+            // cannot stall appends on fast polls and continuity survives
+            // restarts.
             let existing_anchor = self.history_last_append_sec.get(&market_id).copied();
             let history = self.market_history.entry(market_id).or_default();
             let mut anchor = existing_anchor.unwrap_or_else(|| {
@@ -1581,14 +1584,50 @@ mod tests {
             .iter()
             .zip(high.iter().skip(1))
             .all(|(a, b)| a.timestamp_sec < b.timestamp_sec));
-        // In-memory anchor is serde(skip): on-disk JSON schema is unchanged.
+        // Slide the latest point past the append anchor without appending so
+        // persisted anchor and legacy fallback (ring tail) can diverge.
+        assert!(state.record_market_history_snapshot(base + 10, Some(&prices)));
+        assert_eq!(state.market_history[&0].len(), 4);
+        assert_eq!(
+            state.market_history[&0].back().unwrap().timestamp_sec,
+            base + 10
+        );
+        assert_eq!(state.history_last_append_sec.get(&0), Some(&(base + 9)));
+
+        // Anchor persists as an optional checkpoint field and round-trips.
         let json = serde_json::to_value(&state).unwrap();
-        assert!(!json
-            .as_object()
-            .unwrap()
-            .contains_key("historyLastAppendSec"));
-        let roundtrip: IndexerState = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            json.get("historyLastAppendSec")
+                .and_then(|v| v.get("0"))
+                .and_then(|v| v.as_u64()),
+            Some(base + 9)
+        );
+        let mut roundtrip: IndexerState = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip.history_last_append_sec.get(&0), Some(&(base + 9)));
+        // 3s after the persisted anchor appends a new high-res point.
+        assert!(roundtrip.record_market_history_snapshot(base + 12, Some(&prices)));
+        assert_eq!(roundtrip.market_history[&0].len(), 5);
         validate_indexer_state(&roundtrip).unwrap();
+
+        // Legacy checkpoints without `historyLastAppendSec` deserialize with
+        // an empty anchor map and fall back to the ring's last timestamp.
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("historyLastAppendSec");
+        let mut parsed: IndexerState = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.history_last_append_sec.is_empty());
+        let last_ts = parsed.market_history[&0].back().unwrap().timestamp_sec;
+        assert_eq!(last_ts, base + 10);
+        // 2s after the fallback ring tail updates in place instead of appending.
+        assert!(parsed.record_market_history_snapshot(base + 12, Some(&prices)));
+        assert_eq!(parsed.market_history[&0].len(), 4);
+        assert_eq!(
+            parsed.market_history[&0].back().unwrap().timestamp_sec,
+            base + 12
+        );
+        validate_indexer_state(&parsed).unwrap();
     }
 
     #[test]

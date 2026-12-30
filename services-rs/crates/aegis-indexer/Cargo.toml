@@ -32,3 +32,10 @@ url.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 tempfile.workspace = true
+
+# The frozen golden-digest integration benchmark test target predates newer
+# clippy lints and must remain byte-for-byte untouched.
+[lints.clippy]
+field_reassign_with_default = "allow"
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"

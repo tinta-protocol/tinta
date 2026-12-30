@@ -1520,14 +1520,13 @@ impl OhlcvAggregator {
             Timeframe::H1 => {
                 let max_len = self.max_hourly_candles;
                 let map = &mut self.hourly_horizon;
-                if map.contains_key(&bucket_start) {
-                    false
-                } else if map.len() >= max_len
-                    && map
-                        .keys()
-                        .next()
-                        .copied()
-                        .is_some_and(|oldest| bucket_start < oldest)
+                if map.contains_key(&bucket_start)
+                    || (map.len() >= max_len
+                        && map
+                            .keys()
+                            .next()
+                            .copied()
+                            .is_some_and(|oldest| bucket_start < oldest))
                 {
                     false
                 } else {
@@ -1538,14 +1537,13 @@ impl OhlcvAggregator {
             Timeframe::D1 => {
                 let max_len = self.max_daily_candles;
                 let map = &mut self.daily_horizon;
-                if map.contains_key(&bucket_start) {
-                    false
-                } else if map.len() >= max_len
-                    && map
-                        .keys()
-                        .next()
-                        .copied()
-                        .is_some_and(|oldest| bucket_start < oldest)
+                if map.contains_key(&bucket_start)
+                    || (map.len() >= max_len
+                        && map
+                            .keys()
+                            .next()
+                            .copied()
+                            .is_some_and(|oldest| bucket_start < oldest))
                 {
                     false
                 } else {
@@ -2011,6 +2009,7 @@ mod tests {
         pool_by_market_id(0).unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn swap(
         market: &OhlcvPoolConfig,
         utime: u64,
@@ -2149,7 +2148,7 @@ mod tests {
         let base_min = 1_798_214_400; // divisible by 60, not 300? 1798214400/300=5994048 exact; use offset 60s to test 5m boundary
         let start = base_min + 60; // 1798214460: 5m bucket starts 1798214400? 1798214460/300 = 5994048.2 -> bucket 1798214400
         let rows = [
-            (start + 0, 1u64, "s0", 1.0, 1_000_000_000, 1_000_000, false),
+            (start, 1u64, "s0", 1.0, 1_000_000_000, 1_000_000, false),
             (start + 60, 2, "s1", 3.0, 1_000_000_000, 3_000_000, true),
             (start + 120, 3, "s2", 2.0, 1_000_000_000, 2_000_000, true),
             (start + 240, 4, "s3", 5.0, 1_000_000_000, 5_000_000, false),

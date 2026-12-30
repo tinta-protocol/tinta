@@ -33,7 +33,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use aegis_core::address::TonAddress;
-use aegis_core::daemon::{log_info, log_warn};
+use aegis_core::daemon::{log_error, log_info, log_warn};
 use aegis_core::error::{CoreError, CoreResult};
 use aegis_core::http::{HttpRequest, HttpTransport, UreqHttpTransport};
 use aegis_core::oracle::sources::system_now_sec;
@@ -948,6 +948,14 @@ impl OhlcvSeedContext {
         self.daily_is_sparse(market_id) || self.hourly_is_sparse(market_id)
     }
 
+    fn history_tier_is_sparse(&self, market_id: u16, tf: Timeframe) -> bool {
+        match tf {
+            Timeframe::D1 => self.daily_is_sparse(market_id),
+            Timeframe::H1 => self.hourly_is_sparse(market_id),
+            _ => true,
+        }
+    }
+
     fn daily_horizon_count(&self, market_id: u16) -> usize {
         let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
         markets
@@ -1063,11 +1071,12 @@ impl OhlcvSeedContext {
             Ok(body) => match parse_binance_klines(&body) {
                 Ok(candles) if !candles.is_empty() => {
                     inserted += self.apply_seeded_candles(market_id, tf, candles, now_sec);
-                    if tf == Timeframe::H1 && self.hourly_is_sparse(market_id) {
+                    if self.history_tier_is_sparse(market_id, tf) {
                         log_warn(
                             "aegis-indexer",
                             &format!(
-                                "ohlcv Binance hourly seed remains sparse for market {market_id}; trying OKX fallback"
+                                "ohlcv Binance seed remains sparse for market {market_id} {}; trying OKX fallback",
+                                tf.as_str()
                             ),
                         );
                     } else {
@@ -1114,11 +1123,12 @@ impl OhlcvSeedContext {
             Ok(body) => match parse_okx_candles(&body) {
                 Ok(candles) if !candles.is_empty() => {
                     inserted += self.apply_seeded_candles(market_id, tf, candles, now_sec);
-                    if tf == Timeframe::H1 && self.hourly_is_sparse(market_id) {
+                    if self.history_tier_is_sparse(market_id, tf) {
                         log_warn(
                             "aegis-indexer",
                             &format!(
-                                "ohlcv OKX hourly seed remains sparse for market {market_id}; trying DeFiLlama fallback"
+                                "ohlcv OKX seed remains sparse for market {market_id} {}; trying DeFiLlama fallback",
+                                tf.as_str()
                             ),
                         );
                     } else {
@@ -1185,6 +1195,7 @@ impl OhlcvSeedContext {
         gram_cache: &mut HashMap<Timeframe, Option<Vec<HistoricalPricePoint>>>,
     ) -> usize {
         let market_id = u16::from(market_u8);
+        let mut inserted = 0usize;
         if !*tonapi_rate_limited {
             let currency = if matches!(market_u8, 2 | 4) {
                 "ton"
@@ -1204,7 +1215,17 @@ impl OhlcvSeedContext {
                 Ok(body) => match parse_tonapi_rates_chart(&body) {
                     Ok(points) => {
                         let candles = derive_ohlcv_candles(&points, tf);
-                        return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                        inserted += self.apply_seeded_candles(market_id, tf, candles, now_sec);
+                        if !self.history_tier_is_sparse(market_id, tf) {
+                            return inserted;
+                        }
+                        log_warn(
+                            "aegis-indexer",
+                            &format!(
+                                "ohlcv TonAPI chart seed remains sparse for market {market_id} {}; trying DeFiLlama fallback",
+                                tf.as_str()
+                            ),
+                        );
                     }
                     Err(err) => log_warn(
                         "aegis-indexer",
@@ -1241,19 +1262,19 @@ impl OhlcvSeedContext {
                         tf.as_str()
                     ),
                 );
-                return 0;
+                return inserted;
             }
         };
         if matches!(market_u8, 1 | 3) {
             let candles = derive_ohlcv_candles(&base_points, tf);
-            return self.apply_seeded_candles(market_id, tf, candles, now_sec);
+            return inserted + self.apply_seeded_candles(market_id, tf, candles, now_sec);
         }
         let Some(gram_points) = fetch_gram_series_cached(transport, gram_cache, tf, now_sec).await
         else {
-            return 0;
+            return inserted;
         };
         let candles = derive_cross_rate_candles(&base_points, &gram_points, tf);
-        self.apply_seeded_candles(market_id, tf, candles, now_sec)
+        inserted + self.apply_seeded_candles(market_id, tf, candles, now_sec)
     }
 
     /// Best-effort one-shot horizon seeder. Every pool is skipped unless its
@@ -1587,7 +1608,16 @@ impl OhlcvRuntime {
         };
         let body = match serde_json::to_vec(&response) {
             Ok(body) => body,
-            Err(_) => Vec::new(),
+            Err(err) => {
+                log_error(
+                    "aegis-indexer",
+                    &format!(
+                        "ohlcv candle response serialization failed for market {market_id} {}: {err}",
+                        tf.as_str()
+                    ),
+                );
+                return None;
+            }
         };
         response.etag = compute_etag_from_bytes(&body);
         response.body = body;
@@ -1705,9 +1735,11 @@ impl OhlcvRuntime {
             }
             None => GlobalConfig::default_mainnet(),
         };
-        let mut pool_config = LiteClientPoolConfig::default();
-        pool_config.max_active_connections = self.config.adnl_max_connections;
-        pool_config.query_timeout_ms = self.config.adnl_timeout_ms;
+        let pool_config = LiteClientPoolConfig {
+            max_active_connections: self.config.adnl_max_connections,
+            query_timeout_ms: self.config.adnl_timeout_ms,
+            ..Default::default()
+        };
         LiteClientPool::new(global_config, pool_config)
     }
 
@@ -1850,7 +1882,7 @@ impl OhlcvRuntime {
     }
 
     fn market_in_target(target_markets: Option<&[u16]>, market_id: u16) -> bool {
-        target_markets.map_or(true, |ids| ids.contains(&market_id))
+        target_markets.is_none_or(|ids| ids.contains(&market_id))
     }
 
     /// Runs one incremental + bounded-backfill pass across all five pools
@@ -2371,7 +2403,7 @@ impl OhlcvRuntime {
                     }
                 }
                 _ = sync_interval.tick() => {
-                    let retry_due = next_adnl_init_retry.map_or(true, |retry_at| {
+                    let retry_due = next_adnl_init_retry.is_none_or(|retry_at| {
                         tokio::time::Instant::now() >= retry_at
                     });
                     if matches!(
@@ -3038,59 +3070,48 @@ mod tests {
         let hour_bucket = Timeframe::H1.bucket_start(now - 2 * 3_600);
         let binance_row = |bucket: u64| {
             serde_json::json!([
-                [
-                    bucket * 1_000,
-                    "1.0",
-                    "1.2",
-                    "0.9",
-                    "1.1",
-                    "100.0",
-                    (bucket + 3_599) * 1_000,
-                    "110.0",
-                    10,
-                    "50.0",
-                    "55.0",
-                    "0"
-                ]
+                bucket * 1_000,
+                "1.0",
+                "1.2",
+                "0.9",
+                "1.1",
+                "100.0",
+                (bucket + 3_599) * 1_000,
+                "110.0",
+                10,
+                "50.0",
+                "55.0",
+                "0"
             ])
         };
-        let chart = |bucket: u64| {
-            serde_json::json!({
-                "points": [[bucket, 2.0], [bucket + 60, 2.5]]
-            })
+        let chart = |bucket: u64, step: u64, count: u64| {
+            let points: Vec<serde_json::Value> = (0..count)
+                .map(|i| {
+                    let ts = bucket - (count - 1 - i) * step;
+                    serde_json::json!([ts, 2.0 + i as f64 * 0.001])
+                })
+                .collect();
+            serde_json::json!({ "points": points })
         };
-        // Binance H1 returns the full OKX-equivalent 299-bucket window so the
-        // sparse threshold is met without falling back to OKX/DeFiLlama.
+        // Dense Binance D1/H1 responses meet both sparse thresholds so no
+        // fallback is triggered for Market 0.
+        let binance_d1_rows: Vec<serde_json::Value> = (0..365u64)
+            .map(|i| binance_row(day_bucket - (364 - i) * 86_400))
+            .collect();
         let binance_h1_rows: Vec<serde_json::Value> = (0..299u64)
-            .map(|i| {
-                let bucket = hour_bucket - (298 - i) * 3_600;
-                serde_json::json!([
-                    bucket * 1_000,
-                    "1.0",
-                    "1.2",
-                    "0.9",
-                    "1.1",
-                    "100.0",
-                    (bucket + 3_599) * 1_000,
-                    "110.0",
-                    10,
-                    "50.0",
-                    "55.0",
-                    "0"
-                ])
-            })
+            .map(|i| binance_row(hour_bucket - (298 - i) * 3_600))
             .collect();
         let mut responses = vec![
-            ok_json(binance_row(day_bucket)),
+            ok_json(serde_json::Value::Array(binance_d1_rows)),
             ok_json(serde_json::Value::Array(binance_h1_rows)),
         ];
         for _ in 0..4 {
-            responses.push(ok_json(chart(day_bucket)));
-            responses.push(ok_json(chart(hour_bucket)));
+            responses.push(ok_json(chart(day_bucket, 86_400, 30)));
+            responses.push(ok_json(chart(hour_bucket, 3_600, 299)));
         }
         let transport = MockTransport::new(responses);
         let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
-        assert_eq!(seeded, 1 + 299 + 8);
+        assert_eq!(seeded, 365 + 299 + 4 * (30 + 299));
         assert_eq!(runtime.dirty_mask() & 0b1_1111, 0b1_1111);
 
         let reqs = transport.requests();
@@ -3136,23 +3157,16 @@ mod tests {
         let reloaded = OhlcvRuntime::new(reload_cfg);
         for market_id in 0..5u16 {
             let d1 = reloaded
-                .query_candles(market_id, Timeframe::D1, 10)
+                .query_candles(market_id, Timeframe::D1, 500)
                 .unwrap();
-            assert_eq!(d1.points.len(), 1, "market {market_id} D1");
-            assert_eq!(d1.points[0].timestamp_sec, day_bucket);
+            let expected_d1 = if market_id == 0 { 365 } else { 30 };
+            assert_eq!(d1.points.len(), expected_d1, "market {market_id} D1");
+            assert_eq!(d1.points.last().unwrap().timestamp_sec, day_bucket);
             let h1 = reloaded
                 .query_candles(market_id, Timeframe::H1, 500)
                 .unwrap();
-            if market_id == 0 {
-                assert_eq!(h1.points.len(), 299, "market 0 H1");
-                assert_eq!(
-                    h1.points.last().unwrap().timestamp_sec,
-                    hour_bucket
-                );
-            } else {
-                assert_eq!(h1.points.len(), 1, "market {market_id} H1");
-                assert_eq!(h1.points[0].timestamp_sec, hour_bucket);
-            }
+            assert_eq!(h1.points.len(), 299, "market {market_id} H1");
+            assert_eq!(h1.points.last().unwrap().timestamp_sec, hour_bucket);
         }
         // Disabled seeding performs no requests.
         let transport2 = MockTransport::new(vec![]);
@@ -3169,18 +3183,140 @@ mod tests {
         let now = 1_800_000_000u64;
         fill_daily_horizon(&runtime, 0, now, SEED_FULL_YEAR_DAILY_THRESHOLD);
         fill_hourly_horizon(&runtime, 0, now, SEED_SPARSE_HOURLY_THRESHOLD);
-        // Market 0 already has a full year (no top-up); pools 1..4 still
-        // sparse: provide 8 empty chart responses.
+        // Market 0 already has a full year (no top-up); pools 1..4 remain
+        // sparse: empty TonAPI chart responses must still fall through to
+        // DeFiLlama (plus cached GRAM cross-rate fetches for markets 2/4).
         let mut responses = Vec::new();
-        for _ in 0..8 {
-            responses.push(ok_json(serde_json::json!({"points": []})));
+        for market_id in [1u8, 2, 3, 4] {
+            for _ in [Timeframe::D1, Timeframe::H1] {
+                responses.push(ok_json(serde_json::json!({"points": []})));
+                responses.push(ok_json(llama_chart(&[])));
+                if market_id == 2 {
+                    responses.push(ok_json(llama_chart(&[])));
+                }
+            }
         }
         let transport = MockTransport::new(responses);
         let _ = runtime.seed_long_horizon_if_sparse(&transport, now).await;
         let reqs = transport.requests();
-        assert_eq!(reqs.len(), 8);
+        assert_eq!(reqs.len(), 18);
         assert!(reqs.iter().all(|r| !r.url.contains("binance.com")), "{reqs:?}");
         assert_eq!(runtime.dirty_mask(), 0);
+    }
+
+    #[tokio::test]
+    async fn short_binance_and_okx_daily_seeds_fall_through_to_defillama() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_000u64;
+        let today = Timeframe::D1.bucket_start(now);
+        fill_hourly_horizon(&runtime, 0, now, SEED_SPARSE_HOURLY_THRESHOLD);
+        for idx in 1..5 {
+            fill_daily_horizon(&runtime, idx, now, SEED_SPARSE_DAILY_THRESHOLD);
+            fill_hourly_horizon(&runtime, idx, now, SEED_SPARSE_HOURLY_THRESHOLD);
+        }
+        let binance_bucket = today - 100 * 86_400;
+        let binance_row = serde_json::json!([[
+            binance_bucket * 1_000,
+            "1.0",
+            "1.2",
+            "0.9",
+            "1.1",
+            "100.0",
+            (binance_bucket + 3_599) * 1_000,
+            "110.0",
+            10,
+            "50.0",
+            "55.0",
+            "0"
+        ]]);
+        let okx_bucket = today - 99 * 86_400;
+        let okx_body = serde_json::json!({
+            "code": "0",
+            "msg": "",
+            "data": [[
+                okx_bucket * 1_000,
+                "1.0",
+                "1.2",
+                "0.9",
+                "1.1",
+                "100.0",
+                "110.0",
+                "0",
+                "1"
+            ]]
+        });
+        let llama_points: Vec<(u64, f64)> = (0..30u64)
+            .map(|i| {
+                let ts = today - (98 - i) * 86_400;
+                (ts, 3.0 + i as f64 * 0.01)
+            })
+            .collect();
+        let transport = MockTransport::new(vec![
+            ok_json(binance_row),
+            ok_json(okx_body),
+            ok_json(llama_chart(&llama_points)),
+        ]);
+        let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 32);
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].url.contains("api.binance.com"));
+        assert!(reqs[1].url.contains("okx.com"));
+        assert!(reqs[2].url.contains("coins.llama.fi"));
+        let d1 = runtime.query_candles(0, Timeframe::D1, 500).unwrap();
+        assert_eq!(d1.points.len(), 32);
+        assert_eq!(d1.points.first().unwrap().timestamp_sec, binance_bucket);
+        assert_eq!(d1.points.last().unwrap().timestamp_sec, today - 69 * 86_400);
+    }
+
+    #[tokio::test]
+    async fn empty_and_short_tonapi_seeds_fall_through_to_defillama() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.seed_history = true;
+        let runtime = OhlcvRuntime::new(cfg);
+        let now = 1_800_000_100u64;
+        let today = Timeframe::D1.bucket_start(now);
+        fill_daily_horizon(&runtime, 0, now, SEED_FULL_YEAR_DAILY_THRESHOLD);
+        fill_hourly_horizon(&runtime, 0, now, SEED_SPARSE_HOURLY_THRESHOLD);
+        for idx in [2usize, 4] {
+            fill_daily_horizon(&runtime, idx, now, SEED_SPARSE_DAILY_THRESHOLD);
+            fill_hourly_horizon(&runtime, idx, now, SEED_SPARSE_HOURLY_THRESHOLD);
+        }
+        for idx in [1usize, 3] {
+            fill_hourly_horizon(&runtime, idx, now, SEED_SPARSE_HOURLY_THRESHOLD);
+        }
+        let short_ts = today - 100 * 86_400;
+        let llama_empty_points: Vec<(u64, f64)> = (0..30u64)
+            .map(|i| (today - (98 - i) * 86_400, 4.0 + i as f64 * 0.01))
+            .collect();
+        let llama_short_fallback: Vec<(u64, f64)> = (0..30u64)
+            .map(|i| (today - (98 - i) * 86_400, 5.0 + i as f64 * 0.01))
+            .collect();
+        let transport = MockTransport::new(vec![
+            // Market 1 (direct USD): empty TonAPI -> DeFiLlama.
+            ok_json(serde_json::json!({"points": []})),
+            ok_json(llama_chart(&llama_empty_points)),
+            // Market 3 (direct USD): 1-point short TonAPI -> DeFiLlama.
+            ok_json(serde_json::json!({"points": [[short_ts, 2.0]]})),
+            ok_json(llama_chart(&llama_short_fallback)),
+        ]);
+        let seeded = runtime.seed_long_horizon_if_sparse(&transport, now).await;
+        assert_eq!(seeded, 30 + 1 + 30);
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].url.starts_with("https://tonapi.io/"));
+        assert!(reqs[1].url.starts_with("https://coins.llama.fi/"));
+        assert!(reqs[2].url.starts_with("https://tonapi.io/"));
+        assert!(reqs[3].url.starts_with("https://coins.llama.fi/"));
+        let d1_m1 = runtime.query_candles(1, Timeframe::D1, 500).unwrap();
+        assert_eq!(d1_m1.points.len(), 30);
+        let d1_m3 = runtime.query_candles(3, Timeframe::D1, 500).unwrap();
+        assert_eq!(d1_m3.points.len(), 31);
+        assert_eq!(d1_m3.points.first().unwrap().timestamp_sec, short_ts);
     }
 
     fn llama_chart(points: &[(u64, f64)]) -> serde_json::Value {
