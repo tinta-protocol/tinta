@@ -100,24 +100,6 @@ fn parse_registered_pool_scan_limit_env(env: &EnvMap) -> CoreResult<usize> {
     )? as usize)
 }
 
-fn registered_pool_scan_limit_from_process_env() -> usize {
-    let Ok(raw) = std::env::var("ORACLE_REGISTERED_POOL_SCAN_LIMIT") else {
-        return DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT;
-    }
-    match trimmed.parse::<usize>() {
-        Ok(limit)
-            if (MIN_ORACLE_REGISTERED_POOL_SCAN_LIMIT..=MAX_ORACLE_REGISTERED_POOL_SCAN_LIMIT)
-                .contains(&limit) =>
-        {
-            limit
-        }
-        _ => DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT,
-    }
-}
 /// Safe upper bound for `ORACLE_VALID_UNTIL_SEC` / per-signer `validUntilSec`.
 /// Rejects unbounded values at config load before they can overflow
 /// `now + validUntilSec` (uint32) at signing time (W1A F-08), and is also
@@ -243,6 +225,9 @@ pub struct OracleRelayerConfig {
     pub future_skew_sec: u64,
     pub source_timeout_ms: u64,
     pub min_sources: usize,
+    /// Bounded `getRegisteredPool` scan limit parsed from
+    /// `ORACLE_REGISTERED_POOL_SCAN_LIMIT` at config load (default 32).
+    pub registered_pool_scan_limit: usize,
     /// Optional extra feed ids (>= 3). They are aggregated best-effort and
     /// never block canonical feeds 0..2 when degraded.
     pub extra_feed_ids: Vec<u16>,
@@ -352,6 +337,11 @@ impl OracleRelayerConfig {
     /// and runtime detection can never disagree.
     pub fn is_live_broadcast_enabled(&self) -> bool {
         self.oracle_epoch_address.is_some() && !self.dry_run
+    }
+
+    /// Bounded `getRegisteredPool` scan limit carried directly on this config.
+    pub fn registered_pool_scan_limit(&self) -> usize {
+        self.registered_pool_scan_limit
     }
 }
 
@@ -883,7 +873,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
     let quorum_signers = parse_quorum_signers_env(env)?;
     let min_quorum_signatures =
         parse_u64_env(env, "ORACLE_MIN_QUORUM_SIGNATURES", 2, 1, 32)? as usize;
-    let _registered_pool_scan_limit = parse_registered_pool_scan_limit_env(env)?;
+    let registered_pool_scan_limit = parse_registered_pool_scan_limit_env(env)?;
     let cosigner_signatures_dir = match env
         .get("ORACLE_COSIGNER_SIGNATURES_DIR")
         .map(|s| s.trim().to_string())
@@ -1187,6 +1177,7 @@ pub fn load_oracle_relayer_config(env: &EnvMap) -> CoreResult<OracleRelayerConfi
         future_skew_sec,
         source_timeout_ms,
         min_sources,
+        registered_pool_scan_limit,
         extra_feed_ids,
         start_epoch_id,
         pyth_base_url: parse_url_env(
@@ -2807,7 +2798,7 @@ impl ToncenterEpochBroadcaster {
             confirm_timeout_ms: DEFAULT_ORACLE_CONFIRM_TIMEOUT_MS,
             confirm_poll_ms: DEFAULT_ORACLE_CONFIRM_POLL_MS,
             alert_dispatcher: None,
-            registered_pool_scan_limit: registered_pool_scan_limit_from_process_env(),
+            registered_pool_scan_limit: DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT,
             onchain_epoch_id: Mutex::new(None),
         })
     }
@@ -2825,6 +2816,10 @@ impl ToncenterEpochBroadcaster {
         }
         self.registered_pool_scan_limit = scan_limit;
         Ok(self)
+    }
+
+    pub fn registered_pool_scan_limit(&self) -> usize {
+        self.registered_pool_scan_limit
     }
 
     pub fn onchain_epoch_id(&self) -> Option<u64> {
@@ -2893,10 +2888,21 @@ impl EpochBroadcaster for ToncenterEpochBroadcaster {
                 "cannot broadcast an unsigned oracle epoch".to_string(),
             ));
         }
-        if submission.sigs.len() < self.min_quorum {
+        let mut seen_signer_ids = BTreeSet::new();
+        for sig in &submission.sigs {
+            if !seen_signer_ids.insert(sig.signer_id) {
+                return Err(CoreError::Protocol(format!(
+                    "oracle submission contains duplicate signer_id {} before broadcast (ERR_PQ_QUORUM_INSUFFICIENT=106)",
+                    sig.signer_id
+                )));
+            }
+        }
+        let unique_signer_count = seen_signer_ids.len();
+        if submission.sigs.len() < self.min_quorum || unique_signer_count < self.min_quorum {
             return Err(CoreError::Protocol(format!(
-                "oracle quorum insufficient before broadcast: {} signature(s) < min quorum {} (ERR_PQ_QUORUM_INSUFFICIENT=106)",
+                "oracle quorum insufficient before broadcast: {} signature(s) ({} unique signer(s)) < min quorum {} (ERR_PQ_QUORUM_INSUFFICIENT=106)",
                 submission.sigs.len(),
+                unique_signer_count,
                 self.min_quorum
             )));
         }
@@ -2923,10 +2929,11 @@ impl EpochBroadcaster for ToncenterEpochBroadcaster {
             )));
         }
         let required_quorum = self.min_quorum.max(usize::from(onchain.threshold));
-        if submission.sigs.len() < required_quorum {
+        if unique_signer_count < required_quorum || submission.sigs.len() < required_quorum {
             return Err(CoreError::Protocol(format!(
-                "oracle quorum insufficient before broadcast: {} signature(s) < required quorum {} (min_quorum={}, on-chain threshold={}; ERR_PQ_QUORUM_INSUFFICIENT=106)",
+                "oracle quorum insufficient before broadcast: {} signature(s) ({} unique signer(s)) < required quorum {} (min_quorum={}, on-chain threshold={}; ERR_PQ_QUORUM_INSUFFICIENT=106)",
                 submission.sigs.len(),
+                unique_signer_count,
                 required_quorum,
                 self.min_quorum,
                 onchain.threshold
@@ -3091,6 +3098,7 @@ impl OracleDaemon {
         broadcaster: Arc<dyn EpochBroadcaster>,
     ) -> Self {
         let store = CheckpointStore::new(config.checkpoint_path.clone());
+        let registered_pool_scan_limit = config.registered_pool_scan_limit();
         Self {
             config,
             adapters,
@@ -3102,7 +3110,7 @@ impl OracleDaemon {
             alert_dispatcher: None,
             onchain_epoch_id: None,
             registered_pool_addresses: None,
-            registered_pool_scan_limit: registered_pool_scan_limit_from_process_env(),
+            registered_pool_scan_limit,
             optional_market_ids: BTreeSet::new(),
             optional_feed_deadline: std::time::Duration::from_millis(
                 DEFAULT_OPTIONAL_FEED_DEADLINE_MS,
@@ -3292,6 +3300,10 @@ impl OracleDaemon {
 
     pub fn config(&self) -> &OracleRelayerConfig {
         &self.config
+    }
+
+    pub fn registered_pool_scan_limit(&self) -> usize {
+        self.registered_pool_scan_limit
     }
 
     async fn enforce_cycle_price_jump_breaker(
@@ -4641,14 +4653,11 @@ pub fn build_signer_from_env(
     Ok(Some(Arc::new(signer)))
 }
 
-fn build_broadcaster_with_transport(
+fn build_toncenter_broadcaster_with_transport(
     config: &OracleRelayerConfig,
     transport: Arc<dyn TonRpcTransport>,
     alert_dispatcher: Option<Arc<AlertDispatcher>>,
-) -> CoreResult<Arc<dyn EpochBroadcaster>> {
-    if !config.is_live_broadcast_enabled() {
-        return Ok(Arc::new(NoopBroadcaster));
-    }
+) -> CoreResult<ToncenterEpochBroadcaster> {
     let addr = config.oracle_epoch_address.ok_or_else(|| {
         CoreError::Config(
             "live oracle broadcast requires ORACLE_EPOCH_ADDRESS".to_string(),
@@ -4687,9 +4696,23 @@ fn build_broadcaster_with_transport(
         signer,
         config.forward_ton_amount,
     )?
+    .with_registered_pool_scan_limit(config.registered_pool_scan_limit())?
     .with_min_quorum(config.min_quorum_signatures)?
     .with_confirmation(config.confirm_timeout_ms, config.confirm_poll_ms)?
     .with_alert_dispatcher(alert_dispatcher);
+    Ok(broadcaster)
+}
+
+fn build_broadcaster_with_transport(
+    config: &OracleRelayerConfig,
+    transport: Arc<dyn TonRpcTransport>,
+    alert_dispatcher: Option<Arc<AlertDispatcher>>,
+) -> CoreResult<Arc<dyn EpochBroadcaster>> {
+    if !config.is_live_broadcast_enabled() {
+        return Ok(Arc::new(NoopBroadcaster));
+    }
+    let broadcaster =
+        build_toncenter_broadcaster_with_transport(config, transport, alert_dispatcher)?;
     Ok(Arc::new(broadcaster))
 }
 
@@ -5049,6 +5072,7 @@ mod tests {
             future_skew_sec: 5,
             source_timeout_ms: 5_000,
             min_sources: 3,
+            registered_pool_scan_limit: DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT,
             extra_feed_ids: Vec::new(),
             start_epoch_id: 1,
             pyth_base_url: "https://hermes.pyth.network".to_string(),
@@ -7433,6 +7457,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wave5b_broadcaster_backstop_rejects_duplicate_signers_before_sendboc() {
+        let oracle = TonAddress::new(0, [0x33; 32]);
+        let wallet = TonAddress::new(0, [0x77; 32]);
+        let transport = Arc::new(BroadcasterGuardTransport {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            threshold: 1,
+            fail_epoch_state: false,
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster = ToncenterEpochBroadcaster::new(
+            transport.clone(),
+            oracle,
+            Arc::new(EnvelopeSigner {
+                wallet,
+                wrong_body: false,
+                wrong_dest: None,
+            }),
+            DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO,
+        )
+        .unwrap()
+        .with_min_quorum(1)
+        .unwrap();
+
+        // Duplicate signer_id in a direct library submission is rejected before
+        // any RPC/sign/sendBoc call.
+        let mut duplicate = test_submission(1);
+        duplicate.sigs.push(dummy_sig_entry(2)); // same signer_id 7
+        let err = broadcaster.broadcast(&duplicate).await.unwrap_err();
+        assert!(err.to_string().contains("duplicate signer_id 7"), "{err}");
+        assert!(transport.sent.lock().unwrap().is_empty());
+
+        // Unique signer count must meet the live on-chain threshold.
+        let high_threshold = Arc::new(BroadcasterGuardTransport {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            threshold: 3,
+            fail_epoch_state: false,
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster = ToncenterEpochBroadcaster::new(
+            high_threshold.clone(),
+            oracle,
+            Arc::new(EnvelopeSigner {
+                wallet,
+                wrong_body: false,
+                wrong_dest: None,
+            }),
+            DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO,
+        )
+        .unwrap()
+        .with_min_quorum(1)
+        .unwrap();
+        let mut two_unique = test_submission(1);
+        let mut second = dummy_sig_entry(2);
+        second.signer_id = 8;
+        two_unique.sigs.push(second);
+        let err = broadcaster.broadcast(&two_unique).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("2 unique signer(s)) < required quorum 3"),
+            "{err}"
+        );
+        assert!(high_threshold.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn duplicate_or_overflow_signer_ids_rejected_before_any_leaf_burn() {
         let dir = tempdir().unwrap();
         let passphrase = b"oracle-m2-pass";
@@ -9440,6 +9531,139 @@ mod tests {
             );
             assert!(load_oracle_relayer_config(&env).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn wave5b_registered_pool_scan_limit_propagates_from_config() {
+        let dir = tempdir().unwrap();
+        let mut env = EnvMap::new();
+        env.insert("ORACLE_DRY_RUN".to_string(), "true".to_string());
+        env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            dir.path().join("scan-limit-daemon.json").to_string_lossy().to_string(),
+        );
+        env.insert(
+            "ORACLE_REGISTERED_POOL_SCAN_LIMIT".to_string(),
+            "7".to_string(),
+        );
+        let config = load_oracle_relayer_config(&env).unwrap();
+        assert_eq!(config.registered_pool_scan_limit(), 7);
+        let daemon = OracleDaemon::new(
+            config.clone(),
+            HashMap::new(),
+            None,
+            Arc::new(NoopBroadcaster),
+        );
+        assert_eq!(daemon.registered_pool_scan_limit(), 7);
+
+        let mut live_env = EnvMap::new();
+        live_env.insert(
+            "ORACLE_EPOCH_ADDRESS".to_string(),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c".to_string(),
+        );
+        live_env.insert("ORACLE_WALLET_SEED_ENV".to_string(), "11".repeat(32));
+        live_env.insert("MIN_SOURCES".to_string(), "2".to_string());
+        live_env.insert(
+            "CHECKPOINT_PATH".to_string(),
+            dir.path().join("scan-limit-live.json").to_string_lossy().to_string(),
+        );
+        live_env.insert(
+            "ORACLE_REGISTERED_POOL_SCAN_LIMIT".to_string(),
+            "9".to_string(),
+        );
+        let live_cfg = load_oracle_relayer_config(&live_env).unwrap();
+        let transport = Arc::new(BroadcasterGuardTransport {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            threshold: 1,
+            fail_epoch_state: false,
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster =
+            build_toncenter_broadcaster_with_transport(&live_cfg, transport, None).unwrap();
+        assert_eq!(broadcaster.registered_pool_scan_limit(), 9);
+    }
+
+    #[test]
+    fn wave8c_registered_pool_scan_limit_is_isolated_per_config_same_checkpoint_path() {
+        let dir = tempdir().unwrap();
+        let shared_checkpoint = dir.path().join("shared-scan-limit.json");
+
+        let mut env_a = EnvMap::new();
+        env_a.insert("ORACLE_DRY_RUN".to_string(), "true".to_string());
+        env_a.insert(
+            "CHECKPOINT_PATH".to_string(),
+            shared_checkpoint.to_string_lossy().to_string(),
+        );
+        env_a.insert(
+            "ORACLE_REGISTERED_POOL_SCAN_LIMIT".to_string(),
+            "5".to_string(),
+        );
+        let config_a = load_oracle_relayer_config(&env_a).unwrap();
+
+        let mut env_b = EnvMap::new();
+        env_b.insert("ORACLE_DRY_RUN".to_string(), "true".to_string());
+        env_b.insert(
+            "CHECKPOINT_PATH".to_string(),
+            shared_checkpoint.to_string_lossy().to_string(),
+        );
+        env_b.insert(
+            "ORACLE_REGISTERED_POOL_SCAN_LIMIT".to_string(),
+            "29".to_string(),
+        );
+        let config_b = load_oracle_relayer_config(&env_b).unwrap();
+
+        assert_eq!(config_a.checkpoint_path, config_b.checkpoint_path);
+        assert_eq!(config_a.registered_pool_scan_limit(), 5);
+        assert_eq!(config_b.registered_pool_scan_limit(), 29);
+
+        let daemon_a = OracleDaemon::new(
+            config_a.clone(),
+            HashMap::new(),
+            None,
+            Arc::new(NoopBroadcaster),
+        );
+        let daemon_b = OracleDaemon::new(
+            config_b.clone(),
+            HashMap::new(),
+            None,
+            Arc::new(NoopBroadcaster),
+        );
+        assert_eq!(daemon_a.registered_pool_scan_limit(), 5);
+        assert_eq!(daemon_b.registered_pool_scan_limit(), 29);
+
+        let mut live_a = config_a.clone();
+        live_a.oracle_epoch_address = Some(TonAddress::new(0, [0x33; 32]));
+        live_a.wallet_seed_env = Some("11".repeat(32));
+        live_a.min_quorum_signatures = 1;
+        let mut live_b = config_b.clone();
+        live_b.oracle_epoch_address = Some(TonAddress::new(0, [0x33; 32]));
+        live_b.wallet_seed_env = Some("11".repeat(32));
+        live_b.min_quorum_signatures = 1;
+        let transport_a = Arc::new(BroadcasterGuardTransport {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            threshold: 1,
+            fail_epoch_state: false,
+            sent: Mutex::new(Vec::new()),
+        });
+        let transport_b = Arc::new(BroadcasterGuardTransport {
+            epoch_id: 0,
+            epoch_ts: 1_700_000_000,
+            threshold: 1,
+            fail_epoch_state: false,
+            sent: Mutex::new(Vec::new()),
+        });
+        let broadcaster_a =
+            build_toncenter_broadcaster_with_transport(&live_a, transport_a, None).unwrap();
+        let broadcaster_b =
+            build_toncenter_broadcaster_with_transport(&live_b, transport_b, None).unwrap();
+        assert_eq!(broadcaster_a.registered_pool_scan_limit(), 5);
+        assert_eq!(broadcaster_b.registered_pool_scan_limit(), 29);
+        assert_eq!(config_a.registered_pool_scan_limit(), 5);
+        assert_eq!(config_b.registered_pool_scan_limit(), 29);
+        assert_eq!(daemon_a.registered_pool_scan_limit(), 5);
+        assert_eq!(daemon_b.registered_pool_scan_limit(), 29);
     }
 
     #[tokio::test]

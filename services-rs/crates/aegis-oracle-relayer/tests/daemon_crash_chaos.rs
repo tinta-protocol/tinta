@@ -35,7 +35,8 @@ use aegis_oracle_relayer::{
     oracle_forward_required_nano_with_pools, CommandOracleBocSigner, EpochBroadcaster,
     EpochSubmission, OracleBocSigner, OracleCheckpointV1, OracleDaemon, OracleEpochTxRequest,
     OracleRelayerConfig, OracleSigner, DEFAULT_ORACLE_FORWARD_TON_AMOUNT_NANO,
-    DEFAULT_TON_ASSET, DEFAULT_TSTON_ASSET, DEFAULT_USDT_ASSET,
+    DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT, DEFAULT_TON_ASSET, DEFAULT_TSTON_ASSET,
+    DEFAULT_USDT_ASSET,
 };
 use async_trait::async_trait;
 use tempfile::tempdir;
@@ -58,6 +59,7 @@ fn base_config(dir: &Path) -> OracleRelayerConfig {
         future_skew_sec: 5,
         source_timeout_ms: 500,
         min_sources: 3,
+        registered_pool_scan_limit: DEFAULT_ORACLE_REGISTERED_POOL_SCAN_LIMIT,
         extra_feed_ids: Vec::new(),
         start_epoch_id: 1,
         pyth_base_url: "https://hermes.pyth.network".to_string(),

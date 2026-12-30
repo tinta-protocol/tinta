@@ -670,6 +670,23 @@ fn parse_v1_swap_root<C: BodyCell>(cell: &C) -> Result<V1SwapBody, DecodeError> 
     let jetton_amount = reader.read_coins()?;
     let min_out = reader.read_coins()?;
     let has_ref_address = reader.read_bool()?;
+    // The `addrs` ref is optional only for the legacy synthetic shape with
+    // `has_ref_address = false`; when present validate its address payload,
+    // and when a ref address is declared the ref must exist and carry both the
+    // recipient and referral address entries.
+    match cell.ref_at(0) {
+        Some(addrs) => {
+            let mut addrs_reader = BitReader::new(addrs);
+            addrs_reader.skip_address()?;
+            if has_ref_address {
+                addrs_reader.skip_address()?;
+            }
+        }
+        None if has_ref_address => {
+            return Err(DecodeError::MalformedBody("missing v1 addrs ref"));
+        }
+        None => {}
+    }
     Ok(V1SwapBody {
         query_id,
         jetton_amount,
@@ -1305,11 +1322,14 @@ fn validate_v1_swap(
     }
     let mut success: Option<&V1PaymentRequest> = None;
     let mut non_success_exit: Option<u32> = None;
+    let mut saw_mismatched_query = false;
     for pay in payments {
         if pay.query_id != swap.query_id {
-            return Err(DecodeError::MalformedBody(
-                "v1 payment query_id mismatches swap",
-            ));
+            // Mixed referral/fee outputs may include unrelated payment
+            // requests; only outputs bound to this swap's query_id participate
+            // in success selection.
+            saw_mismatched_query = true;
+            continue;
         }
         if pay.exit_code == STONFI_SUCCESS_EXIT_CODE {
             if success.is_some() {
@@ -1323,9 +1343,15 @@ fn validate_v1_swap(
     let pay = match success {
         Some(pay) => pay,
         None => {
-            return Err(DecodeError::NonSuccessExitCode {
-                exit_code: non_success_exit.unwrap_or(0),
-            });
+            if let Some(exit_code) = non_success_exit {
+                return Err(DecodeError::NonSuccessExitCode { exit_code });
+            }
+            if saw_mismatched_query {
+                return Err(DecodeError::MalformedBody(
+                    "v1 payment query_id mismatches swap",
+                ));
+            }
+            return Err(DecodeError::MissingPaymentOut);
         }
     };
     if pay.amount0_out == 0 && pay.amount1_out == 0 {
@@ -1725,6 +1751,12 @@ mod tests {
         amount0_out: u128,
         amount1_out: u128,
     ) -> ParsedTlbTransaction {
+        let addrs = {
+            let mut b = CellBuilder::new();
+            // recipient + referral addr_none entries in the addrs ref cell.
+            b.store_uint_u64(0, 4).unwrap();
+            b.build().unwrap()
+        };
         let swap_root = {
             let mut b = CellBuilder::new();
             b.store_uint_u64(OP_STONFI_SWAP_V1 as u64, 32).unwrap();
@@ -1734,6 +1766,7 @@ mod tests {
             b.store_coins(jetton_amount).unwrap();
             b.store_coins(min_out).unwrap();
             b.store_bit(true).unwrap(); // has_ref_address
+            b.store_ref(addrs).unwrap();
             b.build().unwrap()
         };
         let payment = {
@@ -2365,5 +2398,99 @@ mod tests {
         padded.hash = format!("  {}  ", "AB".repeat(32));
         let decoded = finish_decoded_swap_raw(&market, &padded, math()).unwrap();
         assert_eq!(decoded.tx_hash, "ab".repeat(32));
+    }
+
+    #[test]
+    fn v1_swap_validates_addrs_ref_and_selects_matching_query_id_payment() {
+        let market4 = crate::pools::pool_by_market_id(4).unwrap();
+        let build_swap_body = |query_id: u64, has_ref_address: bool, add_addrs_ref: bool| {
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_SWAP_V1 as u64, 32).unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // to_address
+            b.store_uint_u64(0, 2).unwrap(); // sender_address
+            b.store_coins(60_000_000_000).unwrap(); // jetton_amount
+            b.store_coins(23_000_000_000).unwrap(); // min_out
+            b.store_bit(has_ref_address).unwrap();
+            if add_addrs_ref {
+                let mut addrs = CellBuilder::new();
+                addrs.store_uint_u64(0, 4).unwrap(); // two addr_none entries
+                b.store_ref(addrs.build().unwrap()).unwrap();
+            }
+            b.build().unwrap().to_boc()
+        };
+        let build_payment = |query_id: u64, amount1_out: u128| {
+            let value = {
+                let mut b = CellBuilder::new();
+                b.store_coins(0).unwrap();
+                b.store_uint_u64(0, 2).unwrap(); // token0_address
+                b.store_coins(amount1_out).unwrap();
+                b.store_uint_u64(0, 2).unwrap(); // token1_address
+                b.build().unwrap()
+            };
+            let mut b = CellBuilder::new();
+            b.store_uint_u64(OP_STONFI_PAYMENT_REQUEST_V1 as u64, 32)
+                .unwrap();
+            b.store_uint_u64(query_id, 64).unwrap();
+            b.store_uint_u64(0, 2).unwrap(); // owner
+            b.store_uint_u64(STONFI_SUCCESS_EXIT_CODE as u64, 32)
+                .unwrap();
+            b.store_bit(false).unwrap(); // is_right
+            b.store_ref(value).unwrap();
+            b.build().unwrap().to_boc()
+        };
+
+        // has_ref_address=true requires the addrs ref; detached synthetic shape
+        // with has_ref_address=false remains decodable (benchmark compatibility).
+        let missing_addrs = decoded_tlb_tx(
+            [0x51; 32],
+            501,
+            1_700_000_001,
+            build_swap_body(77, true, false),
+            vec![build_payment(77, 23_753_767_258)],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &missing_addrs),
+            Err(DecodeError::MalformedBody("missing v1 addrs ref"))
+        );
+        let legacy_shape = decoded_tlb_tx(
+            [0x52; 32],
+            502,
+            1_700_000_001,
+            build_swap_body(77, false, false),
+            vec![build_payment(77, 23_753_767_258)],
+        );
+        assert!(assert_decode_parity(&market4, &legacy_shape).is_ok());
+
+        // Mixed referral/payout outputs with different query_ids select the
+        // unique success request matching this swap's query_id.
+        let mixed = decoded_tlb_tx(
+            [0x53; 32],
+            503,
+            1_700_000_001,
+            build_swap_body(77, true, true),
+            vec![
+                build_payment(88, 999_999_999_999),
+                build_payment(77, 23_753_767_258),
+            ],
+        );
+        let swap = assert_decode_parity(&market4, &mixed).unwrap();
+        assert_eq!(swap.quote_units, 23_753_767_258);
+        assert!(!swap.is_buy);
+
+        // No matching query_id payment still fails closed.
+        let mismatched_only = decoded_tlb_tx(
+            [0x54; 32],
+            504,
+            1_700_000_001,
+            build_swap_body(77, true, true),
+            vec![build_payment(88, 999_999_999_999)],
+        );
+        assert_eq!(
+            assert_decode_parity(&market4, &mismatched_only),
+            Err(DecodeError::MalformedBody(
+                "v1 payment query_id mismatches swap"
+            ))
+        );
     }
 }

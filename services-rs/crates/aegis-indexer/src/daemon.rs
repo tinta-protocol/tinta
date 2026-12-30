@@ -36,8 +36,9 @@ use aegis_core::oracle::bundle::{load_feed_snapshots_from_file, load_feed_snapsh
 use aegis_core::ton::payloads::pack_dual_oracle_proof_cell;
 use aegis_core::OracleBundle;
 use aegis_core::ton::discovery::{
-    DiscoveredPosition, DiscoveryConfig, DiscoveryState, PoolSubscription, PositionDiscovery,
-    DEFAULT_DISCOVERY_PAGE_SIZE, DEFAULT_MAX_PAGES_PER_POLL, DEFAULT_MAX_TRACKED_POSITIONS,
+    DiscoveredPosition, DiscoveryConfig, DiscoveryPollResult, DiscoveryState, PoolSubscription,
+    PositionDiscovery, DEFAULT_DISCOVERY_PAGE_SIZE, DEFAULT_MAX_PAGES_PER_POLL,
+    DEFAULT_MAX_TRACKED_POSITIONS,
 };
 use aegis_core::u256::mul_div_floor_u128;
 use aegis_core::WAD;
@@ -860,6 +861,182 @@ pub trait TelemetryFetcher: Send + Sync {
 
 const MAX_GAS_WATCH_ACCOUNTS: usize = 16;
 const MAX_POSITIONS_PER_POSITION_POLL: usize = 2000;
+
+/// Transport placeholder installed while a `PositionDiscovery` poll is in
+/// flight on the daemon's injected discovery mutex. It is never used for
+/// network calls; only pool/state reads can observe it while the real poller
+/// is moved out of the lock. Every transport method fails closed instead of
+/// inheriting permissive default implementations.
+struct DiscoveryPlaceholderTransport;
+
+impl DiscoveryPlaceholderTransport {
+    fn unavailable(method: &str) -> CoreError {
+        CoreError::RpcTransport(format!(
+            "position discovery placeholder transport cannot service {method} while polling"
+        ))
+    }
+}
+
+#[async_trait]
+impl TonRpcTransport for DiscoveryPlaceholderTransport {
+    async fn run_get_method(
+        &self,
+        _address: &TonAddress,
+        _method: &str,
+        _stack: Vec<aegis_core::ton::stack::StackValue>,
+    ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+        Err(Self::unavailable("run_get_method"))
+    }
+
+    async fn send_boc(
+        &self,
+        _boc: &[u8],
+    ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+        Err(Self::unavailable("send_boc"))
+    }
+
+    async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
+        Err(Self::unavailable("get_address_balance"))
+    }
+
+    async fn get_account_active(&self, _address: &TonAddress) -> CoreResult<Option<bool>> {
+        Err(Self::unavailable("get_account_active"))
+    }
+
+    async fn get_transactions(
+        &self,
+        _address: &TonAddress,
+        _limit: usize,
+        _after_lt: Option<u64>,
+        _after_hash: Option<&str>,
+    ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+        Err(Self::unavailable("get_transactions"))
+    }
+
+    async fn get_transactions_before(
+        &self,
+        _address: &TonAddress,
+        _limit: usize,
+        _before_lt: u64,
+        _before_hash: &str,
+    ) -> CoreResult<Option<Vec<aegis_core::ton::rpc::TonTransaction>>> {
+        Err(Self::unavailable("get_transactions_before"))
+    }
+
+    async fn get_latest_transactions(
+        &self,
+        _address: &TonAddress,
+        _limit: usize,
+    ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+        Err(Self::unavailable("get_latest_transactions"))
+    }
+}
+
+/// Polls a transport-backed `PositionDiscovery` without holding the shared
+/// discovery mutex across network awaits: snapshot pools/config/state under a
+/// short lock, poll a temporary clone, then commit the result under another
+/// short lock (retrying if pools/state changed concurrently).
+async fn poll_position_discovery_with_transport(
+    discovery: &tokio::sync::Mutex<PositionDiscovery>,
+    transport: Arc<dyn TonRpcTransport>,
+    now_ts: u64,
+    restore: Option<DiscoveryState>,
+) -> CoreResult<(DiscoveryPollResult, DiscoveryState)> {
+    for attempt in 0..3 {
+        let (base_state, pools, config) = {
+            let mut disc = discovery.lock().await;
+            if attempt == 0 {
+                if let Some(state) = restore.clone() {
+                    disc.restore_state(state)?;
+                }
+            }
+            (
+                disc.export_state(),
+                disc.pools().to_vec(),
+                disc.config().clone(),
+            )
+        };
+        let mut local =
+            PositionDiscovery::new(transport.clone(), pools.clone(), config)?;
+        local.restore_state(base_state.clone())?;
+        let poll = local.poll_once(now_ts).await?;
+        let exported = local.export_state();
+        let mut disc = discovery.lock().await;
+        if disc.pools() == pools.as_slice() && disc.export_state() == base_state {
+            disc.restore_state(exported.clone())?;
+            return Ok((poll, exported));
+        }
+    }
+    Err(CoreError::invalid(
+        "position discovery state changed concurrently during poll; retry next tick",
+    ))
+}
+
+/// Performs one serialized swapped poll. The gate is acquired before the real
+/// poller is swapped out (outside the discovery mutex so state/pool readers
+/// stay unblocked), and the real poller is always restored before the gate is
+/// released.
+async fn run_swapped_position_discovery_poll(
+    discovery: Arc<tokio::sync::Mutex<PositionDiscovery>>,
+    poll_gate: Arc<tokio::sync::Mutex<()>>,
+    now_ts: u64,
+    restore: Option<DiscoveryState>,
+) -> CoreResult<(DiscoveryPollResult, DiscoveryState)> {
+    let _poll_guard = poll_gate.lock().await;
+    let mut disc = {
+        let mut guard = discovery.lock().await;
+        if let Some(state) = restore {
+            guard.restore_state(state)?;
+        }
+        let mut placeholder = PositionDiscovery::new(
+            Arc::new(DiscoveryPlaceholderTransport),
+            guard.pools().to_vec(),
+            guard.config().clone(),
+        )?;
+        placeholder.restore_state(guard.export_state())?;
+        std::mem::replace(&mut *guard, placeholder)
+    };
+    let poll_result = disc.poll_once(now_ts).await;
+    let mut guard = discovery.lock().await;
+    let current_pools = guard.pools().to_vec();
+    *guard = disc;
+    if guard.pools() != current_pools.as_slice() {
+        if let Err(err) = guard.set_pools(current_pools) {
+            log_warn(
+                "aegis-indexer",
+                &format!("preserving discovery pool refresh after poll failed: {err}"),
+            );
+        }
+    }
+    let poll = poll_result?;
+    let exported = guard.export_state();
+    Ok((poll, exported))
+}
+
+/// Polls an injected `PositionDiscovery` without holding its shared mutex
+/// across network awaits by swapping the object out behind a structurally
+/// equivalent placeholder and restoring the polled object before returning.
+/// The acquire + swap + poll + restore sequence runs in a spawned owner task
+/// so cancelling this caller future cannot strand the placeholder or lose the
+/// real poller.
+async fn poll_position_discovery_swapped(
+    discovery: &Arc<tokio::sync::Mutex<PositionDiscovery>>,
+    poll_gate: &Arc<tokio::sync::Mutex<()>>,
+    now_ts: u64,
+    restore: Option<DiscoveryState>,
+) -> CoreResult<(DiscoveryPollResult, DiscoveryState)> {
+    let discovery = discovery.clone();
+    let poll_gate = poll_gate.clone();
+    let task = tokio::spawn(async move {
+        run_swapped_position_discovery_poll(discovery, poll_gate, now_ts, restore).await
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(err) => Err(CoreError::RpcTransport(format!(
+            "position discovery poll task did not complete: {err}"
+        ))),
+    }
+}
 
 pub struct RpcTelemetryFetcher {
     transport: Arc<dyn TonRpcTransport>,
@@ -1749,12 +1926,18 @@ impl TelemetryFetcher for RpcTelemetryFetcher {
         if let Some(snapshot) = &snapshot {
             self.apply_registry_discovery_pools(snapshot).await?;
         }
-        let mut disc = self.discovery.lock().await;
-        if !self.discovery_initialized.swap(true, Ordering::SeqCst) {
-            disc.restore_state(state)?;
-        }
-        let _poll = disc.poll_once(now_ts).await?;
-        let exported = disc.export_state();
+        let restore = if !self.discovery_initialized.swap(true, Ordering::SeqCst) {
+            Some(state)
+        } else {
+            None
+        };
+        let (_poll, exported) = poll_position_discovery_with_transport(
+            &self.discovery,
+            self.transport.clone(),
+            now_ts,
+            restore,
+        )
+        .await?;
         let positions = exported.positions.clone();
         Ok((exported, positions))
     }
@@ -2485,6 +2668,7 @@ pub struct IndexerDaemon {
     dispatcher: Option<Arc<AlertDispatcher>>,
     fetcher: Option<Arc<dyn TelemetryFetcher>>,
     discovery: Option<Arc<tokio::sync::Mutex<PositionDiscovery>>>,
+    discovery_poll_gate: Arc<tokio::sync::Mutex<()>>,
     discovery_restored: AtomicBool,
     cors: Arc<CorsConfig>,
     rate_limiter: Arc<RateLimiter>,
@@ -2612,6 +2796,7 @@ impl IndexerDaemon {
             dispatcher,
             fetcher,
             discovery: None,
+            discovery_poll_gate: Arc::new(tokio::sync::Mutex::new(())),
             discovery_restored: AtomicBool::new(false),
             cors,
             rate_limiter,
@@ -2813,21 +2998,35 @@ impl IndexerDaemon {
         }
         let mut discovered_positions: Vec<DiscoveredPosition> = Vec::new();
         if let Some(discovery) = &self.discovery {
-            let mut disc = discovery.lock().await;
-            if !self.discovery_restored.swap(true, Ordering::SeqCst) {
-                let persisted = self.state.read().unwrap_or_else(|e| e.into_inner()).discovery.clone();
-                disc.restore_state(persisted)?;
-            }
-            let before = self.state.read().unwrap_or_else(|e| e.into_inner()).discovery.clone();
-            let poll = disc.poll_once(now_ts).await?;
-            let exported = disc.export_state();
+            let persisted = self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .discovery
+                .clone();
+            let before = persisted.clone();
+            let restore = if !self.discovery_restored.swap(true, Ordering::SeqCst) {
+                Some(persisted)
+            } else {
+                None
+            };
+            let (poll, exported) = poll_position_discovery_swapped(
+                discovery,
+                &self.discovery_poll_gate,
+                now_ts,
+                restore,
+            )
+            .await?;
             discovered_positions = exported.positions.clone();
             let changed = exported != before
                 || poll.new_positions > 0
                 || poll.updated_owners > 0
                 || poll.scanned_transactions > 0;
             if changed {
-                self.state.write().unwrap_or_else(|e| e.into_inner()).discovery = exported;
+                self.state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .discovery = exported;
                 dirty = true;
             }
         }
@@ -7385,5 +7584,407 @@ mod tests {
             .all(|d| below_seen.contains(d.position_address.as_str())));
         let empty = fetcher.fetch_positions(now, &[]).await.unwrap();
         assert!(empty.is_empty());
+    }
+
+    struct GatedDiscoveryTransport {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for GatedDiscoveryTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            Err(CoreError::Config("unused".to_string()))
+        }
+
+        async fn send_boc(
+            &self,
+            _boc: &[u8],
+        ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Err(CoreError::Config("unused".to_string()))
+        }
+
+        async fn get_latest_transactions(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_poll_drops_shared_lock_across_network_await() {
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(GatedDiscoveryTransport {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let fetcher = Arc::new(
+            RpcTelemetryFetcher::new_with_markets(transport.clone(), vec![(0, pool)]).unwrap(),
+        );
+        let poll_fetcher = fetcher.clone();
+        let poll = tokio::spawn(async move {
+            poll_fetcher
+                .poll_discovery(1_700_000_000, DiscoveryState::default())
+                .await
+        });
+        entered.notified().await;
+        assert!(
+            fetcher.discovery.try_lock().is_ok(),
+            "discovery mutex must be released while transport poll awaits"
+        );
+        release.notify_one();
+        let (_, positions) = poll.await.unwrap().unwrap();
+        assert!(positions.is_empty());
+
+        let dir = tempdir().unwrap();
+        let discovery = Arc::new(tokio::sync::Mutex::new(
+            PositionDiscovery::new(
+                transport,
+                vec![PoolSubscription {
+                    market_id: 0,
+                    pool_address: pool,
+                }],
+                DiscoveryConfig::default(),
+            )
+            .unwrap(),
+        ));
+        let daemon = Arc::new(
+            IndexerDaemon::new(base_config(dir.path()), None, None)
+                .unwrap()
+                .with_discovery(discovery.clone()),
+        );
+        let tick_daemon = daemon.clone();
+        let tick = tokio::spawn(async move { tick_daemon.run_tick(1_700_000_010).await });
+        entered.notified().await;
+        assert!(
+            discovery.try_lock().is_ok(),
+            "daemon discovery mutex must be released while transport poll awaits"
+        );
+        release.notify_one();
+        tick.await.unwrap().unwrap();
+    }
+
+    struct AbortableDiscoveryTransport {
+        calls: AtomicUsize,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AbortableDiscoveryTransport {
+        async fn next_transactions(
+            &self,
+            address: &TonAddress,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let lt = 100u64.saturating_mul(call as u64 + 1);
+            Ok(vec![aegis_core::ton::rpc::TonTransaction {
+                account: *address,
+                lt,
+                hash: format!("tx-{lt}"),
+                now: 1_700_000_000,
+                in_msg: None,
+                out_msgs: Vec::new(),
+                success: true,
+                aborted: false,
+            }])
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for AbortableDiscoveryTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn send_boc(
+            &self,
+            _boc: &[u8],
+        ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn get_latest_transactions(
+            &self,
+            address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.next_transactions(address).await
+        }
+
+        async fn get_transactions(
+            &self,
+            address: &TonAddress,
+            _limit: usize,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.next_transactions(address).await
+        }
+
+        async fn get_transactions_before(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _before_lt: u64,
+            _before_hash: &str,
+        ) -> CoreResult<Option<Vec<aegis_core::ton::rpc::TonTransaction>>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn swapped_discovery_poll_survives_caller_abort_and_restores_real_transport() {
+        let pool = TonAddress::new(0, [0x22u8; 32]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(AbortableDiscoveryTransport {
+            calls: AtomicUsize::new(0),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let discovery = Arc::new(tokio::sync::Mutex::new(
+            PositionDiscovery::new(
+                transport.clone(),
+                vec![PoolSubscription {
+                    market_id: 0,
+                    pool_address: pool,
+                }],
+                DiscoveryConfig::default(),
+            )
+            .unwrap(),
+        ));
+        let dir = tempdir().unwrap();
+        let daemon = Arc::new(
+            IndexerDaemon::new(base_config(dir.path()), None, None)
+                .unwrap()
+                .with_discovery(discovery),
+        );
+
+        let tick_daemon = daemon.clone();
+        let tick = tokio::spawn(async move { tick_daemon.run_tick(1_700_000_000).await });
+        entered.notified().await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+        tick.abort();
+        assert!(tick.await.unwrap_err().is_cancelled());
+
+        // The caller future is gone; the owned poll task must still complete
+        // and restore the real PositionDiscovery before releasing the gate.
+        release.notify_one();
+
+        daemon.run_tick(1_700_000_001).await.unwrap();
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            2,
+            "second poll must invoke the restored real transport, never the placeholder"
+        );
+        let snapshot = daemon.state_snapshot();
+        let cursor = snapshot
+            .discovery
+            .cursors
+            .get(&pool.to_raw_string())
+            .expect("second poll should advance the real discovery cursor");
+        assert_eq!(cursor.last_lt, 200);
+    }
+
+    struct SerializedDiscoveryTransport {
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        overlap: AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Vec<Arc<tokio::sync::Notify>>,
+    }
+
+    impl SerializedDiscoveryTransport {
+        async fn next_transactions(
+            &self,
+            address: &TonAddress,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.active.fetch_add(1, Ordering::SeqCst) != 0 {
+                self.overlap.store(true, Ordering::SeqCst);
+            }
+            self.entered.notify_one();
+            if let Some(release) = self.release.get(call) {
+                release.notified().await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let lt = 100u64.saturating_mul(call as u64 + 1);
+            Ok(vec![aegis_core::ton::rpc::TonTransaction {
+                account: *address,
+                lt,
+                hash: format!("tx-{lt}"),
+                now: 1_700_000_000,
+                in_msg: None,
+                out_msgs: Vec::new(),
+                success: true,
+                aborted: false,
+            }])
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for SerializedDiscoveryTransport {
+        async fn run_get_method(
+            &self,
+            _address: &TonAddress,
+            _method: &str,
+            _stack: Vec<aegis_core::ton::stack::StackValue>,
+        ) -> CoreResult<aegis_core::ton::stack::GetMethodResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn send_boc(
+            &self,
+            _boc: &[u8],
+        ) -> CoreResult<aegis_core::ton::stack::SendBocResult> {
+            Err(CoreError::RpcTransport("unused".to_string()))
+        }
+
+        async fn get_latest_transactions(
+            &self,
+            address: &TonAddress,
+            _limit: usize,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.next_transactions(address).await
+        }
+
+        async fn get_transactions(
+            &self,
+            address: &TonAddress,
+            _limit: usize,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+        ) -> CoreResult<Vec<aegis_core::ton::rpc::TonTransaction>> {
+            self.next_transactions(address).await
+        }
+
+        async fn get_transactions_before(
+            &self,
+            _address: &TonAddress,
+            _limit: usize,
+            _before_lt: u64,
+            _before_hash: &str,
+        ) -> CoreResult<Option<Vec<aegis_core::ton::rpc::TonTransaction>>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_swapped_discovery_polls_serialize_without_placeholder_use() {
+        let pool = TonAddress::new(0, [0x33u8; 32]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = vec![
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
+        let transport = Arc::new(SerializedDiscoveryTransport {
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            overlap: AtomicBool::new(false),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let discovery = Arc::new(tokio::sync::Mutex::new(
+            PositionDiscovery::new(
+                transport.clone(),
+                vec![PoolSubscription {
+                    market_id: 0,
+                    pool_address: pool,
+                }],
+                DiscoveryConfig::default(),
+            )
+            .unwrap(),
+        ));
+        let dir = tempdir().unwrap();
+        let daemon = Arc::new(
+            IndexerDaemon::new(base_config(dir.path()), None, None)
+                .unwrap()
+                .with_discovery(discovery),
+        );
+
+        let first_daemon = daemon.clone();
+        let first = tokio::spawn(async move { first_daemon.run_tick(1_700_000_000).await });
+        entered.notified().await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+        let second_daemon = daemon.clone();
+        let second = tokio::spawn(async move { second_daemon.run_tick(1_700_000_001).await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            1,
+            "second swapped poll must wait on the poll gate before touching discovery or transport"
+        );
+
+        release[0].notify_one();
+        entered.notified().await;
+        assert!(!transport.overlap.load(Ordering::SeqCst));
+
+        release[1].notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        assert!(!transport.overlap.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn discovery_placeholder_transport_fails_closed_on_every_method() {
+        let placeholder = DiscoveryPlaceholderTransport;
+        let address = TonAddress::new(0, [0u8; 32]);
+        assert!(matches!(
+            placeholder.get_address_balance(&address).await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder.get_account_active(&address).await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder.get_transactions(&address, 1, None, None).await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder
+                .get_transactions_before(&address, 1, 1, "hash")
+                .await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder.get_latest_transactions(&address, 1).await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder
+                .run_get_method(&address, "getX", Vec::new())
+                .await,
+            Err(CoreError::RpcTransport(_))
+        ));
+        assert!(matches!(
+            placeholder.send_boc(&[]).await,
+            Err(CoreError::RpcTransport(_))
+        ));
     }
 }

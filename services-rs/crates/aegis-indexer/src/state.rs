@@ -1252,6 +1252,45 @@ pub fn validate_indexer_state(state: &IndexerState) -> CoreResult<()> {
             MAX_HOURLY_HISTORY_POINTS_PER_MARKET,
         )?;
     }
+    if state.history_last_append_sec.len() > MAX_MARKET_COUNT
+        || state.history_last_append_sec.len() > state.markets.len()
+    {
+        return Err(CoreError::invalid(format!(
+            "indexer history append anchors exceed configured market bound ({} entries for {} markets)",
+            state.history_last_append_sec.len(),
+            state.markets.len()
+        )));
+    }
+    for (&market_id, &anchor_sec) in &state.history_last_append_sec {
+        if market_id as usize >= MAX_MARKET_COUNT || !seen_market_ids.contains(&market_id) {
+            return Err(CoreError::invalid(format!(
+                "indexer history append anchor has unsupported/unconfigured marketId {market_id}"
+            )));
+        }
+        if anchor_sec == 0 {
+            return Err(CoreError::invalid(format!(
+                "market {market_id} history append anchor must be non-zero"
+            )));
+        }
+        let Some(points) = state.market_history.get(&market_id) else {
+            return Err(CoreError::invalid(format!(
+                "market {market_id} history append anchor has no matching history ring"
+            )));
+        };
+        let Some(last) = points.back() else {
+            return Err(CoreError::invalid(format!(
+                "market {market_id} history append anchor has empty history ring"
+            )));
+        };
+        if anchor_sec > last.timestamp_sec
+            || last.timestamp_sec.saturating_sub(anchor_sec) > HISTORY_DEDUP_WINDOW_SEC
+        {
+            return Err(CoreError::invalid(format!(
+                "market {market_id} history append anchor {anchor_sec} is inconsistent with history ring tail {}",
+                last.timestamp_sec
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1890,5 +1929,66 @@ mod tests {
         let parsed: IndexerState = serde_json::from_value(legacy).unwrap();
         assert!(parsed.market_history_hourly.is_empty());
         validate_indexer_state(&parsed).unwrap();
+    }
+
+    #[test]
+    fn validate_indexer_state_enforces_history_append_anchor_bounds() {
+        let mut state = create_empty_live_indexer_state(1_700_000_000);
+        state.markets[0].s_total = "2450000000000".to_string();
+        state.markets[0].utilization_pct = 74.29;
+        let mut prices = BTreeMap::new();
+        prices.insert(0, 0.75);
+        prices.insert(1, 1.0);
+        prices.insert(2, 0.90);
+        let base = 1_700_000_000u64;
+        assert!(state.record_market_history_snapshot(base, Some(&prices)));
+        assert!(state.record_market_history_snapshot(base + 2, Some(&prices)));
+        assert_eq!(state.history_last_append_sec.get(&0), Some(&base));
+        assert_eq!(state.market_history[&0].back().unwrap().timestamp_sec, base + 2);
+        // A ring tail slid forward by the 2s dedup window is still valid.
+        validate_indexer_state(&state).unwrap();
+
+        let mut zero_anchor = state.clone();
+        zero_anchor.history_last_append_sec.insert(0, 0);
+        assert!(validate_indexer_state(&zero_anchor).is_err());
+
+        let mut future_anchor = state.clone();
+        future_anchor
+            .history_last_append_sec
+            .insert(0, base + 3);
+        assert!(validate_indexer_state(&future_anchor).is_err());
+
+        let mut stale_anchor = state.clone();
+        stale_anchor
+            .history_last_append_sec
+            .insert(0, base.saturating_sub(1));
+        assert!(validate_indexer_state(&stale_anchor).is_err());
+
+        let mut orphan_anchor = state.clone();
+        orphan_anchor.market_history.remove(&1);
+        orphan_anchor
+            .history_last_append_sec
+            .insert(1, base + 2);
+        assert!(validate_indexer_state(&orphan_anchor).is_err());
+
+        let mut unconfigured_key = state.clone();
+        unconfigured_key
+            .history_last_append_sec
+            .insert(3, base + 2);
+        assert!(validate_indexer_state(&unconfigured_key).is_err());
+
+        let mut too_many = state.clone();
+        for market_id in 4u16..=MAX_MARKET_COUNT as u16 {
+            too_many
+                .history_last_append_sec
+                .insert(market_id, base + 2);
+        }
+        assert!(validate_indexer_state(&too_many).is_err());
+
+        // Empty anchor map from legacy checkpoints remains valid even without rings.
+        let mut legacy = create_empty_live_indexer_state(1_700_000_000);
+        legacy.market_history.clear();
+        legacy.market_history_hourly.clear();
+        validate_indexer_state(&legacy).unwrap();
     }
 }
