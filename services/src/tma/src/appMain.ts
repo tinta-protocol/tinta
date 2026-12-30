@@ -3312,6 +3312,8 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
     } catch {
       clearSessionWalletAddress();
     }
+  } else if (savedWatch) {
+    clearSessionWalletAddress();
   }
   if (tonConnectError !== null) {
     state.walletError = errorMessage(

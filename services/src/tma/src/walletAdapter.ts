@@ -268,6 +268,27 @@ const TON_CONNECT_WALLET_DEFINITIONS: readonly TonConnectWalletDefinition[] = [
 ];
 
 const TON_CONNECT_TIMEOUT_MS = 180_000;
+const TON_CONNECT_UI_TIMEOUT_MS = 15_000;
+
+export async function withTimeout<T>(
+  promise: PromiseLike<T> | T,
+  timeoutMs: number,
+  timeoutError: () => Error
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeoutError()), timeoutMs);
+        const maybeUnref = timer as unknown as { unref?: () => void };
+        if (maybeUnref && typeof maybeUnref.unref === 'function') maybeUnref.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 function createTonConnectStorage(): IStorage {
   const memory = new Map<string, string>();
@@ -874,7 +895,15 @@ export class AegisWalletAdapter implements WalletAdapter {
       this.emit();
     }
     try {
-      await ui.openModal();
+      await withTimeout(
+        Promise.resolve(ui.openModal()),
+        TON_CONNECT_UI_TIMEOUT_MS,
+        () =>
+          new WalletAdapterError(
+            'Official TON Connect modal open timed out',
+            'unavailable'
+          )
+      );
     } catch (err) {
       if (err instanceof WalletAdapterError) throw err;
       throw this.wrapTonConnectError(err, 'Unable to open official TON Connect modal');
@@ -1370,11 +1399,22 @@ export class AegisWalletAdapter implements WalletAdapter {
     }
     const ui = this.tonConnectUi;
     if (ui) {
+      const restoreTimeoutError = new WalletAdapterError(
+        'TON Connect session restore timed out',
+        'unavailable'
+      );
+      let restoreTimedOut = false;
       try {
-        await ui.connectionRestored;
-      } catch {
+        await withTimeout(
+          Promise.resolve(ui.connectionRestored),
+          TON_CONNECT_UI_TIMEOUT_MS,
+          () => restoreTimeoutError
+        );
+      } catch (err) {
+        if (err === restoreTimeoutError) restoreTimedOut = true;
         // The UI connector may fail to restore; inspect its current account below.
       }
+      if (restoreTimedOut) return null;
       if (this.lastUiError) {
         const uiError = this.lastUiError;
         this.lastUiError = null;

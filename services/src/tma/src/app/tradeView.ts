@@ -2443,9 +2443,12 @@ export function validateOracleProofFreshness(
   try {
     summary = inspectOracleDualProofCell(proof.dualProofCell);
   } catch (err) {
+    const detail = errorMessage(err, 'invalid proof cell');
     return ctx.tr(
-      `Некорректная структура dualProofCell: ${errorMessage(err, 'invalid proof cell')}. Подпись отклонена до сжигания листа WOTS+C.`,
-      `Invalid oracle dualProofCell structure: ${errorMessage(err, 'invalid proof cell')}. Signing refused before burning a WOTS+C leaf.`
+      `Некорректная структура dualProofCell: ${
+        ctx.state.lang === 'ru' ? 'ошибка проверки структуры доказательства' : detail
+      }. Подпись отклонена до сжигания листа WOTS+C.`,
+      `Invalid oracle dualProofCell structure: ${detail}. Signing refused before burning a WOTS+C leaf.`
     );
   }
   if (

@@ -242,11 +242,15 @@ describe('Wave 4A Batch B — TMA a11y/render-loop/mobile CSS + Wave 0D #5/#6', 
     const recoveryBackdrop = extractBalancedBlock(appCss, '.recovery-modal-backdrop {');
     expect(recoveryBackdrop).toContain('overflow-y: auto;');
     expect(recoveryBackdrop).toContain('overscroll-behavior: contain;');
-    expect(recoveryBackdrop).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);');
+    expect(recoveryBackdrop).toContain(
+      'padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));'
+    );
     const pqBackdrop = extractBalancedBlock(appCss, '.pq-modal-backdrop {');
     expect(pqBackdrop).toContain('overflow-y: auto;');
     expect(pqBackdrop).toContain('overscroll-behavior: contain;');
-    expect(pqBackdrop).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);');
+    expect(pqBackdrop).toContain(
+      'padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));'
+    );
     const pqCard = extractBalancedBlock(appCss, '.pq-modal-card {');
     expect(pqCard).toContain('max-height: calc(100vh - 20px);');
     expect(pqCard).toContain('max-height: calc(100dvh - 20px);');

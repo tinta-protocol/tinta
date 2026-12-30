@@ -675,6 +675,7 @@ interface AppState {
   wasmStatus: string;
   wasmReady: boolean;
   lang: UiLang;
+  devModeUnlocked: boolean;
   route: UiRoute;
   irmUtilPct: number | null;
   heroMarketId: number;
@@ -715,6 +716,23 @@ function canUseDevMode(): boolean {
     typeof __VITE_ENABLE_DEV_MODE__ === 'string' &&
     __VITE_ENABLE_DEV_MODE__ === 'true'
   );
+}
+
+function initDevModeUnlocked(): boolean {
+  if (!canUseDevMode()) return false;
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.location.search.includes('dev=1')) return true;
+    const hash = window.location.hash;
+    const queryAt = hash.indexOf('?');
+    if (queryAt !== -1 && new URLSearchParams(hash.slice(queryAt + 1)).get('dev') === '1') {
+      return true;
+    }
+    if (window.localStorage.getItem('aegis_dev_mode') === '1') return true;
+  } catch {
+    // Storage / location can be unavailable in restricted frames.
+  }
+  return false;
 }
 
 function isRawIndexerErrorMessage(message: string): boolean {
@@ -899,6 +917,7 @@ const state: AppState = {
   wasmStatus: 'WASM not loaded yet',
   wasmReady: false,
   lang: 'en',
+  devModeUnlocked: initDevModeUnlocked(),
   route: initialRouteFromLocation(),
   irmUtilPct: null,
   heroMarketId: 0,
@@ -2085,15 +2104,36 @@ function handleDisconnectWallet(): void {
 function subscribeWalletChanges(): void {
   let initialized = false;
   let lastRaw: string | null = null;
+  let lastChain: string | null = null;
   let lastMode: string | null = null;
   walletAdapter.onWalletChange((walletState) => {
     const nextRaw =
       walletState.connected && walletState.address ? walletState.address.raw : null;
+    const nextChain = walletState.connected ? walletAdapter.connectedChain : null;
     const nextMode = walletState.connected ? walletState.mode : null;
-    if (initialized && nextRaw === lastRaw && nextMode === lastMode) return;
+    if (
+      initialized &&
+      nextRaw === lastRaw &&
+      nextChain === lastChain &&
+      nextMode === lastMode
+    ) {
+      return;
+    }
+    const prevRaw = lastRaw;
+    const prevChain = lastChain;
+    const prevMode = lastMode;
     initialized = true;
     lastRaw = nextRaw;
+    lastChain = nextChain;
     lastMode = nextMode;
+    if (
+      prevRaw !== null &&
+      prevRaw === nextRaw &&
+      (prevChain !== nextChain || prevMode !== nextMode)
+    ) {
+      render();
+      return;
+    }
     walletGeneration += 1;
     if (nextRaw) saveSessionWalletAddress(nextRaw);
     else clearSessionWalletAddress();
@@ -2144,7 +2184,13 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
       tonConnectError = err;
     }
     const savedWatch = loadSessionWalletAddress();
-    if (savedWatch && (state.mode === 'demo' || savedWatch !== DEMO_ADDRESS.raw)) {
+    if (
+      savedWatch &&
+      (state.mode === 'demo' ||
+        (canUseDevMode() &&
+          state.devModeUnlocked &&
+          !isLandingDefaultTestWalletAddress(savedWatch)))
+    ) {
       try {
         const canonical = walletAdapter.connectWatch(savedWatch);
         saveSessionWalletAddress(canonical.raw);
@@ -2159,6 +2205,8 @@ async function restoreWalletSessionOnStartup(): Promise<void> {
       } catch {
         clearSessionWalletAddress();
       }
+    } else if (savedWatch) {
+      clearSessionWalletAddress();
     }
     if (tonConnectError !== null) {
       state.walletError = errorMessage(

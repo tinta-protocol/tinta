@@ -148,6 +148,7 @@ img, svg, canvas { max-width: 100%; }
 
 .app-topbar {
   position: sticky; top: 0; z-index: 60; width: 100%; min-height: 56px;
+  padding-top: env(safe-area-inset-top, 0px);
   background: rgba(10, 11, 14, 0.46);
   backdrop-filter: blur(var(--glass-blur, 28px)) saturate(165%);
   -webkit-backdrop-filter: blur(var(--glass-blur, 28px)) saturate(165%);
@@ -2291,7 +2292,7 @@ input[type="range"].aegis-range::-moz-range-thumb {
   .markets-toolbar { width: 100%; }
   .irm-stage { height: 170px; }
   .glass-card, .panel-card, .glass-card.panel-card { padding: 16px 14px; }
-  .toast-pill { bottom: 44px; }
+  .toast-pill { bottom: calc(44px + env(safe-area-inset-bottom, 0px)); }
   .bottom-bar { gap: 8px; padding: 0 10px env(safe-area-inset-bottom, 0px); }
   .bottom-bar-group { gap: 9px; }
   .bottom-tvl, .bottom-epoch { display: none; }
@@ -2546,10 +2547,8 @@ input[type="range"].aegis-range::-moz-range-thumb {
   inset: 0;
   z-index: 200;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 16px;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   background: rgba(4, 6, 10, 0.78);
@@ -2562,8 +2561,10 @@ input[type="range"].aegis-range::-moz-range-thumb {
 .recovery-card {
   width: 100%;
   max-width: 460px;
+  margin: auto;
   max-height: calc(100vh - 20px);
   max-height: calc(100dvh - 20px);
+  max-height: calc(100dvh - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
@@ -2899,10 +2900,8 @@ input[type="range"].aegis-range::-moz-range-thumb {
   inset: 0;
   z-index: 190;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 16px;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   background: rgba(4, 6, 10, 0.78);
@@ -2918,8 +2917,10 @@ input[type="range"].aegis-range::-moz-range-thumb {
 .pq-modal-card {
   width: 100%;
   max-width: 430px;
+  margin: auto;
   max-height: calc(100vh - 20px);
   max-height: calc(100dvh - 20px);
+  max-height: calc(100dvh - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
@@ -3776,13 +3777,14 @@ summary::-webkit-details-marker { display: none; }
   .pos-init-prompt { padding: 14px; }
   .recovery-modal-backdrop {
     padding: 10px;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   }
   .recovery-modal, .recovery-modal-card, .recovery-card {
     padding: 18px 16px;
     border-radius: 16px;
     max-height: calc(100vh - 20px);
     max-height: calc(100dvh - 20px);
+    max-height: calc(100dvh - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
     gap: 12px;
   }
   .recovery-modal-title { font-size: 16px; }
@@ -3793,13 +3795,14 @@ summary::-webkit-details-marker { display: none; }
 
   .pq-modal-backdrop {
     padding: 10px;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   }
   .pq-modal-card {
     padding: 18px 16px;
     border-radius: 16px;
     max-height: calc(100vh - 20px);
     max-height: calc(100dvh - 20px);
+    max-height: calc(100dvh - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
     gap: 14px;
   }
   .pq-modal-head { align-items: center; }
@@ -3873,6 +3876,7 @@ summary::-webkit-details-marker { display: none; }
 
 @media (max-width: 640px) {
   .topbar-network-pill { padding: 4px 8px; font-size: 9.5px; letter-spacing: 0.05em; gap: 5px; }
+  .toast-pill { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
   .bottom-bar {
     min-height: calc(44px + env(safe-area-inset-bottom, 0px));
     height: calc(44px + env(safe-area-inset-bottom, 0px));
