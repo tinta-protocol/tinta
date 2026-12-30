@@ -5,7 +5,6 @@
 pub mod policy;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,7 +54,8 @@ use aegis_core::ton::rpc::{
 use aegis_core::ton::stack::{PoolIrmState, PoolRiskParams, PoolState, StackValue};
 use aegis_core::ton::wallet::{
     fetch_wallet_seqno, load_wallet_seed_file, parse_wallet_seed_text,
-    validate_signed_wallet_external_boc, WalletV4R2Signer, WALLET_V4R2_DEFAULT_SUBWALLET_ID,
+    validate_signed_wallet_external_boc_with_policy, WalletV4R2Signer,
+    WALLET_V4R2_DEFAULT_SUBWALLET_ID,
 };
 use aegis_core::{Cell, OracleProof, U256};
 use async_trait::async_trait;
@@ -1372,6 +1372,17 @@ pub trait BocSigner: Send + Sync {
             "configured signer hook does not support OP_POOL_CLAIM_REFUND".to_string(),
         ))
     }
+
+    /// Drops any locally cached monotonic wallet seqno hint so the next
+    /// signature re-synchronizes from the on-chain `seqno` getter. Default
+    /// no-op for stateless external hooks.
+    fn reset_seqno(&self) {}
+
+    /// Expected wallet subwallet id when the signer owns a built-in Wallet
+    /// v4r2 key; `None` for external hooks whose wallet policy is unknown.
+    fn expected_subwallet_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Production signer hook backed by an operator-supplied executable (e.g. a
@@ -1565,12 +1576,15 @@ impl BocSigner for CommandBocSigner {
 }
 
 /// Built-in pure-Rust Wallet v4r2 signer for liquidations and refund claims.
-/// Fetches the live wallet `seqno` before every signature and builds a signed
-/// external-in transfer BOC (send_mode=3, valid_until=now+60, state_init only
-/// on seqno == 0).
+/// Fetches the live wallet `seqno` before every signature, applies a monotonic
+/// local `next_seqno` floor across multi-send cycles (so consecutive sends
+/// before RPC reflects the previous broadcast stay strictly monotonic), and
+/// builds a signed external-in transfer BOC (send_mode=3, valid_until=now+60,
+/// state_init only on effective seqno == 0).
 pub struct WalletV4R2BocSigner {
     signer: WalletV4R2Signer,
     transport: Arc<dyn TonRpcTransport>,
+    next_seqno: Mutex<Option<u32>>,
 }
 
 impl std::fmt::Debug for WalletV4R2BocSigner {
@@ -1584,7 +1598,11 @@ impl std::fmt::Debug for WalletV4R2BocSigner {
 
 impl WalletV4R2BocSigner {
     pub fn new(signer: WalletV4R2Signer, transport: Arc<dyn TonRpcTransport>) -> Self {
-        Self { signer, transport }
+        Self {
+            signer,
+            transport,
+            next_seqno: Mutex::new(None),
+        }
     }
 
     pub fn from_config(
@@ -1622,35 +1640,79 @@ impl WalletV4R2BocSigner {
         let now = system_now_sec();
         now.saturating_add(60).min(u64::from(u32::MAX)) as u32
     }
-}
 
-#[async_trait]
-impl BocSigner for WalletV4R2BocSigner {
-    async fn sign_transfer(&self, request: &LiquidationTxRequest) -> CoreResult<Vec<u8>> {
-        let seqno = fetch_wallet_seqno(self.transport.as_ref(), &self.signer.address()).await?;
+    async fn next_effective_seqno(&self) -> CoreResult<u32> {
+        let rpc_seqno = fetch_wallet_seqno(self.transport.as_ref(), &self.signer.address()).await?;
+        let mut cached = self.next_seqno.lock().unwrap_or_else(|e| e.into_inner());
+        let effective = match *cached {
+            Some(n) if n > rpc_seqno => n,
+            _ => rpc_seqno,
+        };
+        let next = effective.checked_add(1).ok_or_else(|| {
+            CoreError::Protocol(format!(
+                "wallet seqno overflow: cannot sign with seqno {effective}"
+            ))
+        })?;
+        *cached = Some(next);
+        Ok(effective)
+    }
+
+    fn sign_transfer_with_seqno(
+        &self,
+        dest: &TonAddress,
+        amount_nano: u128,
+        body: Cell,
+        seqno: u32,
+    ) -> CoreResult<Vec<u8>> {
         self.signer.build_signed_v4r2_transfer_boc(
-            &request.jetton_wallet,
-            request.outer_ton_amount_nano,
-            request.body.clone(),
+            dest,
+            amount_nano,
+            body,
             seqno,
             Self::valid_until_now(),
             3,
             seqno == 0,
         )
     }
+}
+
+#[async_trait]
+impl BocSigner for WalletV4R2BocSigner {
+    async fn sign_transfer(&self, request: &LiquidationTxRequest) -> CoreResult<Vec<u8>> {
+        let seqno = self.next_effective_seqno().await?;
+        let built = self.sign_transfer_with_seqno(
+            &request.jetton_wallet,
+            request.outer_ton_amount_nano,
+            request.body.clone(),
+            seqno,
+        );
+        if built.is_err() {
+            self.reset_seqno();
+        }
+        built
+    }
 
     async fn sign_claim_refund(&self, request: &RefundClaimTxRequest) -> CoreResult<Vec<u8>> {
         validate_refund_claim_value_nano(request.value_nano)?;
-        let seqno = fetch_wallet_seqno(self.transport.as_ref(), &self.signer.address()).await?;
-        self.signer.build_signed_v4r2_transfer_boc(
+        let seqno = self.next_effective_seqno().await?;
+        let built = self.sign_transfer_with_seqno(
             &request.pool_address,
             request.value_nano,
             request.body.clone(),
             seqno,
-            Self::valid_until_now(),
-            3,
-            seqno == 0,
-        )
+        );
+        if built.is_err() {
+            self.reset_seqno();
+        }
+        built
+    }
+
+    fn reset_seqno(&self) {
+        *self.next_seqno.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn expected_subwallet_id(&self) -> Option<u32> {
+        Some(self.signer.subwallet_id())
     }
 }
 
@@ -2755,21 +2817,35 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
             candidate.now_ts,
         )
         .await?;
-        let boc = self.signer.sign_transfer(&request).await?;
+        let boc = match self.signer.sign_transfer(&request).await {
+            Ok(boc) => boc,
+            Err(err) => {
+                self.signer.reset_seqno();
+                return Err(err);
+            }
+        };
         if boc.is_empty() || boc.len() > 4_000_000 {
+            self.signer.reset_seqno();
             return Err(CoreError::Protocol(
                 "signer returned empty or oversized BOC".to_string(),
             ));
         }
         // F-03: validate EVERY signed BOC structurally (built-in or external
-        // hook) before send_boc.
-        validate_signed_wallet_external_boc(
+        // hook) before send_boc; built-in WalletV4R2 signers also enforce
+        // their subwallet id.
+        if let Err(err) = validate_signed_wallet_external_boc_with_policy(
             &boc,
             Some(&self.wallet_address),
             &binding.jetton_wallet,
             outer_ton_amount_nano,
             &request.body.hash(),
-        )?;
+            self.signer.expected_subwallet_id(),
+            None,
+            0,
+        ) {
+            self.signer.reset_seqno();
+            return Err(err);
+        }
         // From here on any RPC error is ambiguous (BOC may have been sent):
         // the daemon must retain the write-ahead in-flight reservation.
         self.last_error_pre_broadcast.store(false, Ordering::SeqCst);
@@ -2782,12 +2858,19 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
             candidate.now_ts,
             candidate.repay_amount,
         );
-        let result = send_result?;
-        if !result.accepted {
-            return Err(CoreError::RpcTransport(
-                "liquidation BOC was not accepted by RPC".to_string(),
-            ));
-        }
+        let result = match send_result {
+            Ok(result) if result.accepted => result,
+            Ok(_) => {
+                self.signer.reset_seqno();
+                return Err(CoreError::RpcTransport(
+                    "liquidation BOC was not accepted by RPC".to_string(),
+                ));
+            }
+            Err(err) => {
+                self.signer.reset_seqno();
+                return Err(err);
+            }
+        };
         let hash = result.hash.unwrap_or_else(|| "unknown".to_string());
         log_info(
             "aegis-liquidator",
@@ -2928,6 +3011,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                 let boc = match self.signer.sign_claim_refund(&request).await {
                     Ok(b) => b,
                     Err(err) => {
+                        self.signer.reset_seqno();
                         log_warn(
                             "aegis-liquidator",
                             &format!(
@@ -2940,6 +3024,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                     }
                 };
                 if boc.is_empty() || boc.len() > 4_000_000 {
+                    self.signer.reset_seqno();
                     log_warn(
                         "aegis-liquidator",
                         "claim-refund signer returned empty or oversized BOC; skipping",
@@ -2947,13 +3032,17 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                     pool_failed = true;
                     continue;
                 }
-                if let Err(err) = validate_signed_wallet_external_boc(
+                if let Err(err) = validate_signed_wallet_external_boc_with_policy(
                     &boc,
                     Some(&self.wallet_address),
                     &pool,
                     request.value_nano,
                     &request.body.hash(),
+                    self.signer.expected_subwallet_id(),
+                    None,
+                    0,
                 ) {
+                    self.signer.reset_seqno();
                     log_warn(
                         "aegis-liquidator",
                         &format!(
@@ -2983,6 +3072,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         );
                     }
                     Ok(_) => {
+                        self.signer.reset_seqno();
                         log_warn(
                             "aegis-liquidator",
                             &format!("claim-refund BOC not accepted for pool {}", pool_key),
@@ -2990,6 +3080,7 @@ impl LiquidationBroadcaster for LiveTonBroadcaster {
                         pool_failed = true;
                     }
                     Err(err) => {
+                        self.signer.reset_seqno();
                         log_warn(
                             "aegis-liquidator",
                             &format!("claim-refund send failed for pool {}: {}", pool_key, err),
@@ -3059,42 +3150,7 @@ fn field<'a>(
 }
 
 fn read_limited_regular_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        let hint = if e.kind() == std::io::ErrorKind::NotFound {
-            " (hint: ORACLE_BUNDLE_PATH / ORACLE_CHECKPOINT_PATH must point to an existing oracle relayer checkpoint JSON, e.g. oracle-state.json, or a standalone bundle emitted via ORACLE_BUNDLE_OUT_PATH)"
-        } else {
-            ""
-        };
-        CoreError::Io(format!("failed to stat {label} {}: {e}{hint}", path.display()))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(CoreError::invalid(format!(
-            "refusing symlink {label} path {}",
-            path.display()
-        )));
-    }
-    if !meta.file_type().is_file() {
-        return Err(CoreError::invalid(format!(
-            "{label} path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(CoreError::invalid(format!(
-            "{label} exceeds max size {max_bytes} bytes"
-        )));
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|e| CoreError::Io(format!("failed to open {label}: {e}")))?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(CoreError::invalid(format!(
-            "{label} exceeds max size {max_bytes} bytes"
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| CoreError::invalid(format!("{label} is not valid UTF-8")))
+    aegis_core::oracle::bundle::read_bounded_regular_file_utf8(path, max_bytes, label)
 }
 
 /// Reads feed snapshots from a simple `{"feeds":[...]}` JSON array or from an
@@ -4813,6 +4869,7 @@ mod tests {
     use aegis_core::alerts::{AlertEvent, AlertSender};
     use aegis_core::liquidation::simulate_liquidation;
     use aegis_core::ton::stack::{GetMethodResult, SendBocResult, StackValue};
+    use aegis_core::ton::wallet::validate_signed_wallet_external_boc;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -8919,7 +8976,10 @@ mod tests {
         .unwrap();
 
         // seqno == 0 attaches StateInit (root refs: state_init + wallet body).
+        // Reset the local monotonic seqno floor first so the signer re-syncs
+        // from the RPC's fresh zero value.
         *transport.seqno.lock().unwrap() = 0;
+        signer.reset_seqno();
         let boc0 = signer.sign_transfer(&req).await.unwrap();
         validate_signed_wallet_external_boc(
             &boc0,
@@ -8940,6 +9000,238 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    fn wallet_body_seqno_from_boc(boc: &[u8]) -> u32 {
+        let roots = Cell::from_boc(boc).unwrap();
+        assert_eq!(roots.len(), 1);
+        let wallet_body = roots[0]
+            .refs()
+            .iter()
+            .find(|r| matches!(r.bit_len(), 624 | 616))
+            .expect("signed BOC must contain a wallet body ref");
+        wallet_body
+            .read_uint_bits(512 + 32 + 32, 32)
+            .unwrap()
+            .low_u64() as u32
+    }
+
+    struct SeqnoCombinedTransport {
+        inner: RoutingTransport,
+        seqno: Mutex<u32>,
+        seqno_calls: AtomicUsize,
+        attempts: Mutex<Vec<Vec<u8>>>,
+        fail_next_sends: AtomicUsize,
+        refund_l: u128,
+        refund_c: u128,
+    }
+
+    impl SeqnoCombinedTransport {
+        fn new(now: u64, seqno: u32, refund_l: u128, refund_c: u128) -> Self {
+            let feeds = liquidator_feeds(now);
+            let mut inner = RoutingTransport::new(feed_bundle_root(&feeds), now as u32);
+            inner.address_balance = 10_000_000_000;
+            Self {
+                inner,
+                seqno: Mutex::new(seqno),
+                seqno_calls: AtomicUsize::new(0),
+                attempts: Mutex::new(Vec::new()),
+                fail_next_sends: AtomicUsize::new(0),
+                refund_l,
+                refund_c,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TonRpcTransport for SeqnoCombinedTransport {
+        async fn run_get_method(
+            &self,
+            address: &TonAddress,
+            method: &str,
+            stack: Vec<StackValue>,
+        ) -> CoreResult<GetMethodResult> {
+            if method == "seqno" {
+                self.seqno_calls.fetch_add(1, Ordering::SeqCst);
+                let seqno = *self.seqno.lock().unwrap();
+                return Ok(GetMethodResult {
+                    exit_code: 0,
+                    gas_used: None,
+                    stack: vec![StackValue::int(u128::from(seqno))],
+                });
+            }
+            if method == "getRefundBalances" {
+                return Ok(GetMethodResult {
+                    exit_code: 0,
+                    gas_used: None,
+                    stack: vec![
+                        StackValue::int(self.refund_l),
+                        StackValue::int(self.refund_c),
+                    ],
+                });
+            }
+            self.inner.run_get_method(address, method, stack).await
+        }
+
+        async fn send_boc(&self, boc: &[u8]) -> CoreResult<SendBocResult> {
+            self.attempts.lock().unwrap().push(boc.to_vec());
+            let remaining = self.fail_next_sends.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.fail_next_sends.fetch_sub(1, Ordering::SeqCst);
+                return Err(CoreError::RpcTransport(
+                    "simulated send error".to_string(),
+                ));
+            }
+            Ok(SendBocResult {
+                accepted: true,
+                hash: Some("seqno-test".to_string()),
+            })
+        }
+
+        async fn get_address_balance(&self, _address: &TonAddress) -> CoreResult<Option<u128>> {
+            Ok(Some(self.inner.address_balance))
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_v4r2_monotonic_seqno_across_multi_liquidation_and_refund_cycle() {
+        let now = 1_700_000_000u64;
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let jw = TonAddress::new(0, [0x61u8; 32]);
+        let decision = PolicyDecision {
+            allow: true,
+            reasons: Vec::new(),
+            net_profit_usd_wad: 1_000_000_000_000_000_000,
+        };
+        let candidate = |owner: String| {
+            let mut c = good_candidate(now, &owner);
+            c.repay_amount = 900_000_000;
+            c.max_debt_repay = 900_000_000;
+            c.seize_amt = 1_000_000_000_000;
+            c
+        };
+
+        // (a) 2+ liquidations in one cycle produce strictly monotonic seqnos.
+        let transport_a = Arc::new(SeqnoCombinedTransport::new(now, 10, 0, 0));
+        let signer_a = Arc::new(WalletV4R2BocSigner::new(
+            test_wallet_signer(),
+            transport_a.clone(),
+        ));
+        let broadcaster_a = LiveTonBroadcaster::new(
+            transport_a.clone(),
+            signer_a,
+            test_wallet_address(),
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_kyt_gateway(disabled_kyt_gateway());
+        broadcaster_a
+            .broadcast(&candidate(owner_raw(0)), &decision)
+            .await
+            .unwrap();
+        broadcaster_a
+            .broadcast(&candidate(owner_raw(1)), &decision)
+            .await
+            .unwrap();
+        let seqnos_a: Vec<u32> = transport_a
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|boc| wallet_body_seqno_from_boc(boc))
+            .collect();
+        assert_eq!(seqnos_a, vec![10, 11]);
+        assert_eq!(transport_a.seqno_calls.load(Ordering::SeqCst), 2);
+
+        // (b) liquidation followed by a 2-sided refund sweep in one cycle
+        // produces seqno, seqno + 1, seqno + 2.
+        let transport_b = Arc::new(SeqnoCombinedTransport::new(now, 20, 2_000, 500));
+        let signer_b = Arc::new(WalletV4R2BocSigner::new(
+            test_wallet_signer(),
+            transport_b.clone(),
+        ));
+        let broadcaster_b = LiveTonBroadcaster::new(
+            transport_b.clone(),
+            signer_b,
+            test_wallet_address(),
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_kyt_gateway(disabled_kyt_gateway())
+        .with_min_refund_sweep_units(1);
+        broadcaster_b
+            .broadcast(&candidate(owner_raw(2)), &decision)
+            .await
+            .unwrap();
+        assert_eq!(broadcaster_b.sweep_refunds(now).await.unwrap(), 2);
+        let seqnos_b: Vec<u32> = transport_b
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|boc| wallet_body_seqno_from_boc(boc))
+            .collect();
+        assert_eq!(seqnos_b, vec![20, 21, 22]);
+        assert_eq!(transport_b.seqno_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn wallet_v4r2_send_error_resets_seqno_and_retry_resyncs_from_rpc() {
+        let now = 1_700_000_000u64;
+        let pool = TonAddress::new(0, [0x11u8; 32]);
+        let jw = TonAddress::new(0, [0x61u8; 32]);
+        let transport = Arc::new(SeqnoCombinedTransport::new(now, 5, 0, 0));
+        transport.fail_next_sends.store(1, Ordering::SeqCst);
+        let signer = Arc::new(WalletV4R2BocSigner::new(
+            test_wallet_signer(),
+            transport.clone(),
+        ));
+        let broadcaster = LiveTonBroadcaster::new(
+            transport.clone(),
+            signer,
+            test_wallet_address(),
+            vec![(0, pool)],
+            vec![(0, jw)],
+            Arc::new(StaticFeedProvider::new(liquidator_feeds(now))),
+            MIN_LIQUIDATOR_FORWARD_TON_NANO,
+        )
+        .unwrap()
+        .with_kyt_gateway(disabled_kyt_gateway());
+        let decision = PolicyDecision {
+            allow: true,
+            reasons: Vec::new(),
+            net_profit_usd_wad: 1_000_000_000_000_000_000,
+        };
+        let mut candidate = good_candidate(now, &owner_raw(7));
+        candidate.repay_amount = 900_000_000;
+        candidate.max_debt_repay = 900_000_000;
+        candidate.seize_amt = 1_000_000_000_000;
+        let err = broadcaster
+            .broadcast(&candidate, &decision)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated send error"), "{err}");
+        // On-chain seqno is still 5; without reset the retry would reuse the
+        // locally cached 6. Reset forces a fresh RPC sync back to 5.
+        broadcaster
+            .broadcast(&candidate, &decision)
+            .await
+            .unwrap();
+        let seqnos: Vec<u32> = transport
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|boc| wallet_body_seqno_from_boc(boc))
+            .collect();
+        assert_eq!(seqnos, vec![5, 5]);
+        assert_eq!(transport.seqno_calls.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(unix)]

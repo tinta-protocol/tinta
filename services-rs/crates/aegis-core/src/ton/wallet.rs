@@ -889,22 +889,18 @@ fn internal_message_matches(
     Ok(())
 }
 
-/// Strictly validates a signed Wallet v4r2/v3r2 external-in BOC structurally:
-/// exactly one `ext_in_msg_info` root, optional wallet init, a single-send
-/// wallet body with exactly one direct child ref, and an exact wallet body bit
-/// layout: 512-bit signature + 32-bit subwallet_id + 32-bit valid_until +
-/// 32-bit seqno + 8-bit send_mode (616 bits, Wallet v3r2) or the same plus an
-/// 8-bit extended-action `op` that must be `0` for sendMsg (624 bits, Wallet
-/// v4r2). Truncated or trailing bits are rejected. The sole direct child ref
-/// must parse as an `int_msg_info` to `expected_dest` with value
-/// >= `min_ton_nano` and body hash == `expected_body_hash`.
-pub fn validate_signed_wallet_external_boc(
+/// Only `send_mode=3` (PAY_GAS_SEPARATELY | IGNORE_ERRORS) is accepted in
+/// signed wallet external-in bodies; carry-all-balance (`128`) and
+/// self-destruct/other modes are rejected structurally.
+const SIGNED_WALLET_ALLOWED_SEND_MODE: u8 = 3;
+
+fn validate_signed_wallet_external_boc_fields(
     boc: &[u8],
     expected_wallet: Option<&TonAddress>,
     expected_dest: &TonAddress,
     min_ton_nano: u128,
     expected_body_hash: &[u8; 32],
-) -> CoreResult<()> {
+) -> CoreResult<(u32, u32)> {
     if boc.is_empty() {
         return Err(CoreError::Protocol(
             "signed wallet BOC is empty".to_string(),
@@ -962,33 +958,67 @@ pub fn validate_signed_wallet_external_boc(
         )));
     };
     let mut body_cursor = WalletCellCursor::new(&wallet_body);
-    match wallet_body.bit_len() {
+    let (subwallet_id, valid_until) = match wallet_body.bit_len() {
         // Wallet v4r2 single-send: sig(512) + subwallet_id(32) + valid_until(32)
         // + seqno(32) + op(8) + send_mode(8); only op=0 (sendMsg) is allowed.
         624 => {
             body_cursor.skip_bits(512)?;
-            body_cursor.skip_bits(32 + 32 + 32)?;
+            let subwallet_id = u32::try_from(body_cursor.read_u64(32)?).map_err(|_| {
+                CoreError::Protocol("signed wallet v4r2 subwallet_id out of range".to_string())
+            })?;
+            let valid_until = u32::try_from(body_cursor.read_u64(32)?).map_err(|_| {
+                CoreError::Protocol("signed wallet v4r2 valid_until out of range".to_string())
+            })?;
+            let _seqno = body_cursor.read_u64(32)?;
             let op = body_cursor.read_u64(8)?;
             if op != 0 {
                 return Err(CoreError::Protocol(format!(
                     "signed wallet v4r2 body has unsupported extended action op {op}; only sendMsg op=0 is allowed"
                 )));
             }
-            let _send_mode = body_cursor.read_u64(8)?;
+            let send_mode = body_cursor.read_u64(8)? as u8;
+            if send_mode != SIGNED_WALLET_ALLOWED_SEND_MODE {
+                return Err(CoreError::Protocol(format!(
+                    "signed wallet v4r2 body has unsupported send_mode {send_mode}; only send_mode={SIGNED_WALLET_ALLOWED_SEND_MODE} (PAY_GAS_SEPARATELY|IGNORE_ERRORS) is allowed"
+                )));
+            }
+            if valid_until == 0 {
+                return Err(CoreError::Protocol(
+                    "signed wallet v4r2 body has valid_until=0".to_string(),
+                ));
+            }
+            (subwallet_id, valid_until)
         }
         // Wallet v3r2 single-send: sig(512) + subwallet_id(32) + valid_until(32)
         // + seqno(32) + send_mode(8).
         616 => {
             body_cursor.skip_bits(512)?;
-            body_cursor.skip_bits(32 + 32 + 32)?;
-            let _send_mode = body_cursor.read_u64(8)?;
+            let subwallet_id = u32::try_from(body_cursor.read_u64(32)?).map_err(|_| {
+                CoreError::Protocol("signed wallet v3r2 subwallet_id out of range".to_string())
+            })?;
+            let valid_until = u32::try_from(body_cursor.read_u64(32)?).map_err(|_| {
+                CoreError::Protocol("signed wallet v3r2 valid_until out of range".to_string())
+            })?;
+            let _seqno = body_cursor.read_u64(32)?;
+            let send_mode = body_cursor.read_u64(8)? as u8;
+            if send_mode != SIGNED_WALLET_ALLOWED_SEND_MODE {
+                return Err(CoreError::Protocol(format!(
+                    "signed wallet v3r2 body has unsupported send_mode {send_mode}; only send_mode={SIGNED_WALLET_ALLOWED_SEND_MODE} (PAY_GAS_SEPARATELY|IGNORE_ERRORS) is allowed"
+                )));
+            }
+            if valid_until == 0 {
+                return Err(CoreError::Protocol(
+                    "signed wallet v3r2 body has valid_until=0".to_string(),
+                ));
+            }
+            (subwallet_id, valid_until)
         }
         bit_len => {
             return Err(CoreError::Protocol(format!(
                 "signed wallet body has unsupported bit length {bit_len}; expected 624 (v4r2) or 616 (v3r2)"
             )));
         }
-    }
+    };
     if body_cursor.remaining_bits() != 0 {
         return Err(CoreError::Protocol(
             "unexpected trailing bits in signed wallet body".to_string(),
@@ -1004,7 +1034,77 @@ pub fn validate_signed_wallet_external_boc(
         CoreError::Protocol(format!(
             "signed wallet body direct internal message failed validation: {err}"
         ))
-    })
+    })?;
+    Ok((subwallet_id, valid_until))
+}
+
+/// Strictly validates a signed Wallet v4r2/v3r2 external-in BOC structurally:
+/// exactly one `ext_in_msg_info` root, optional wallet init, a single-send
+/// wallet body with exactly one direct child ref, and an exact wallet body bit
+/// layout: 512-bit signature + 32-bit subwallet_id + 32-bit valid_until +
+/// 32-bit seqno + 8-bit send_mode (616 bits, Wallet v3r2) or the same plus an
+/// 8-bit extended-action `op` that must be `0` for sendMsg (624 bits, Wallet
+/// v4r2). `send_mode` must be exactly `3` and `valid_until` must be non-zero.
+/// Truncated or trailing bits are rejected. The sole direct child ref must
+/// parse as an `int_msg_info` to `expected_dest` with value
+/// >= `min_ton_nano` and body hash == `expected_body_hash`.
+pub fn validate_signed_wallet_external_boc(
+    boc: &[u8],
+    expected_wallet: Option<&TonAddress>,
+    expected_dest: &TonAddress,
+    min_ton_nano: u128,
+    expected_body_hash: &[u8; 32],
+) -> CoreResult<()> {
+    validate_signed_wallet_external_boc_fields(
+        boc,
+        expected_wallet,
+        expected_dest,
+        min_ton_nano,
+        expected_body_hash,
+    )
+    .map(|_| ())
+}
+
+/// Structural validation plus optional policy checks: when
+/// `expected_subwallet_id` is provided the wallet body subwallet id must
+/// match, and when `now_ts` is provided `valid_until` must satisfy
+/// `now < valid_until <= now + max_valid_until_skew_sec`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_signed_wallet_external_boc_with_policy(
+
+    boc: &[u8],
+    expected_wallet: Option<&TonAddress>,
+    expected_dest: &TonAddress,
+    min_ton_nano: u128,
+    expected_body_hash: &[u8; 32],
+    expected_subwallet_id: Option<u32>,
+    now_ts: Option<u64>,
+    max_valid_until_skew_sec: u64,
+) -> CoreResult<()> {
+    let (subwallet_id, valid_until) = validate_signed_wallet_external_boc_fields(
+        boc,
+        expected_wallet,
+        expected_dest,
+        min_ton_nano,
+        expected_body_hash,
+    )?;
+    if let Some(expected) = expected_subwallet_id {
+        if subwallet_id != expected {
+            return Err(CoreError::Protocol(format!(
+                "signed wallet body subwallet_id {subwallet_id} does not match expected {expected}"
+            )));
+        }
+    }
+    if let Some(now) = now_ts {
+        let valid_until_u64 = u64::from(valid_until);
+        let max_valid_until = now.saturating_add(max_valid_until_skew_sec);
+        if valid_until_u64 <= now || valid_until_u64 > max_valid_until {
+            return Err(CoreError::Protocol(format!(
+                "signed wallet body valid_until {valid_until} outside allowed window ({now} < valid_until <= {max_valid_until})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1218,6 +1318,45 @@ mod tests {
         wb.build().unwrap()
     }
 
+    fn manual_v4r2_wallet_body_custom(
+        refs: Vec<Cell>,
+        subwallet_id: u32,
+        valid_until: u32,
+        seqno: u32,
+        op: u8,
+        send_mode: u8,
+    ) -> Cell {
+        let mut wb = CellBuilder::new();
+        wb.store_bytes(&[0u8; 64]).unwrap(); // 512-bit signature placeholder
+        wb.store_uint_u64(u64::from(subwallet_id), 32).unwrap();
+        wb.store_uint_u64(u64::from(valid_until), 32).unwrap();
+        wb.store_uint_u64(u64::from(seqno), 32).unwrap();
+        wb.store_uint_u64(u64::from(op), 8).unwrap();
+        wb.store_uint_u64(u64::from(send_mode), 8).unwrap();
+        for r in refs {
+            wb.store_ref(r).unwrap();
+        }
+        wb.build().unwrap()
+    }
+
+    fn manual_v3r2_wallet_body_custom(
+        refs: Vec<Cell>,
+        subwallet_id: u32,
+        valid_until: u32,
+        send_mode: u8,
+    ) -> Cell {
+        let mut wb = CellBuilder::new();
+        wb.store_bytes(&[0u8; 64]).unwrap(); // 512-bit signature placeholder
+        wb.store_uint_u64(u64::from(subwallet_id), 32).unwrap();
+        wb.store_uint_u64(u64::from(valid_until), 32).unwrap();
+        wb.store_uint_u64(1, 32).unwrap();
+        wb.store_uint_u64(u64::from(send_mode), 8).unwrap();
+        for r in refs {
+            wb.store_ref(r).unwrap();
+        }
+        wb.build().unwrap()
+    }
+
     fn manual_truncated_wallet_body_with_direct_refs(refs: Vec<Cell>) -> Cell {
         let mut wb = CellBuilder::new();
         wb.store_bytes(&[0u8; 64]).unwrap(); // truncated at 512-bit signature
@@ -1309,6 +1448,149 @@ mod tests {
             &body_hash,
         )
         .is_err());
+    }
+
+    #[test]
+    fn validator_enforces_send_mode_3_and_nonzero_valid_until_and_policy_bounds() {
+        let dest = test_dest();
+        let body = test_body();
+        let body_hash = body.hash();
+        let internal = build_internal_transfer_cell(&dest, 1_000_000_000, body).unwrap();
+        let wallet = TonAddress::new(0, [0x44; 32]);
+        let mk_v4 = |subwallet_id: u32, valid_until: u32, send_mode: u8| {
+            let wb = manual_v4r2_wallet_body_custom(
+                vec![internal.clone()],
+                subwallet_id,
+                valid_until,
+                1,
+                0,
+                send_mode,
+            );
+            wrap_external_with_wallet_body(&wallet, wb, None)
+        };
+        // send_mode=3 with a valid non-zero valid_until passes.
+        let good = mk_v4(WALLET_V4R2_DEFAULT_SUBWALLET_ID, 1_700_000_060, 3);
+        validate_signed_wallet_external_boc(
+            &good,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap();
+        // Carry-all-balance (128), ignore-errors-only (64), destroy (32), and
+        // plain (0) send modes are all rejected structurally.
+        for bad_mode in [128u8, 64, 32, 0] {
+            let boc = mk_v4(
+                WALLET_V4R2_DEFAULT_SUBWALLET_ID,
+                1_700_000_060,
+                bad_mode,
+            );
+            let err = validate_signed_wallet_external_boc(
+                &boc,
+                Some(&wallet),
+                &dest,
+                1,
+                &body_hash,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("send_mode"), "{bad_mode}: {err}");
+        }
+        // valid_until == 0 is rejected even with send_mode=3.
+        let zero_valid = mk_v4(WALLET_V4R2_DEFAULT_SUBWALLET_ID, 0, 3);
+        let err = validate_signed_wallet_external_boc(
+            &zero_valid,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("valid_until"), "{err}");
+        // v3r2 branch enforces the same send_mode and valid_until rules.
+        let v3_bad_mode = manual_v3r2_wallet_body_custom(
+            vec![internal.clone()],
+            WALLET_V4R2_DEFAULT_SUBWALLET_ID,
+            1_700_000_060,
+            128,
+        );
+        let v3_bad_mode_boc = wrap_external_with_wallet_body(&wallet, v3_bad_mode, None);
+        let err = validate_signed_wallet_external_boc(
+            &v3_bad_mode_boc,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("send_mode"), "{err}");
+        let v3_zero_valid = manual_v3r2_wallet_body_custom(
+            vec![internal],
+            WALLET_V4R2_DEFAULT_SUBWALLET_ID,
+            0,
+            3,
+        );
+        let v3_zero_valid_boc = wrap_external_with_wallet_body(&wallet, v3_zero_valid, None);
+        let err = validate_signed_wallet_external_boc(
+            &v3_zero_valid_boc,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("valid_until"), "{err}");
+
+        // Policy helper: exact subwallet id and time-window checks.
+        validate_signed_wallet_external_boc_with_policy(
+            &good,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+            Some(WALLET_V4R2_DEFAULT_SUBWALLET_ID),
+            Some(1_700_000_000),
+            60,
+        )
+        .unwrap();
+        let err = validate_signed_wallet_external_boc_with_policy(
+            &good,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+            Some(42),
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("subwallet_id"), "{err}");
+        // valid_until == now is rejected (requires > now).
+        let err = validate_signed_wallet_external_boc_with_policy(
+            &good,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+            None,
+            Some(1_700_000_060),
+            60,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("valid_until"), "{err}");
+        // valid_until > now + max skew is rejected.
+        let err = validate_signed_wallet_external_boc_with_policy(
+            &good,
+            Some(&wallet),
+            &dest,
+            1,
+            &body_hash,
+            None,
+            Some(1_700_000_000),
+            59,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("valid_until"), "{err}");
     }
 
     #[test]

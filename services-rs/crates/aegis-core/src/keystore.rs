@@ -1230,10 +1230,14 @@ pub fn reserve_leaf(
                     "leaf reuse refused: leaf {leaf_idx} (slot {slot_idx} offset {requested_offset}) was already consumed"
                 )));
             }
+            // Parity with wotsc256.tolk consumeSlotLeaf: an explicit offset
+            // inside the 64-leaf sliding window whose bitmap bit is still
+            // clear remains allocatable even after next_leaf reached capacity.
+        } else {
+            return Err(CoreError::invalid(format!(
+                "slot {slot_idx} is exhausted: {next_leaf}/{capacity} leaves consumed"
+            )));
         }
-        return Err(CoreError::invalid(format!(
-            "slot {slot_idx} is exhausted: {next_leaf}/{capacity} leaves consumed"
-        )));
     }
     if let Err(e) = tracker.accept_leaf(leaf_idx) {
         return match e {
@@ -1633,6 +1637,42 @@ mod tests {
         fn updated_public_root_for_test(&self) -> Hash32 {
             parse_hash32(self.signature.root_hex.as_ref().unwrap(), "root").unwrap()
         }
+    }
+
+    #[test]
+    fn explicit_backfill_leaf_allowed_at_slot_capacity_boundary() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ks.json");
+        let ks = create_keystore_from_seeds(&[0x35u8; 32], &[0x45u8; 32], 4, b"boundary-pass")
+            .unwrap();
+        write_keystore_atomic(&path, &ks).unwrap();
+        // height 4 => slot capacity 4 (offsets 0..=3). Consume offset 0 then
+        // jump to offset 3 so next_leaf == capacity with offsets 1/2 skipped.
+        let _ = reserve_leaf(&path, Some(0), None, b"boundary-pass").unwrap();
+        let res = reserve_leaf(&path, Some(0), Some(3), b"boundary-pass").unwrap();
+        assert_eq!(res.leaf_idx, 3);
+        let after = load_keystore(&path).unwrap();
+        assert_eq!(after.public.slots[0].next_leaf, 4);
+        assert_eq!(after.public.slots[0].bitmap, "0x0000000000000009");
+        // Automatic sequential allocation at next_leaf == capacity is exhausted.
+        let err = reserve_leaf(&path, Some(0), None, b"boundary-pass").unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        // Explicit backfill inside the 64-leaf window with bitmap bit clear is
+        // allowed even at capacity (matches wotsc256.tolk consumeSlotLeaf).
+        let res = reserve_leaf(&path, None, Some(1), b"boundary-pass").unwrap();
+        assert_eq!(res.leaf_idx, 1);
+        let after = load_keystore(&path).unwrap();
+        assert_eq!(after.public.slots[0].next_leaf, 4);
+        assert_eq!(after.public.slots[0].bitmap, "0x000000000000000d");
+        // Reusing any already-set bit is still refused.
+        for reused in [0u32, 1, 3] {
+            let err = reserve_leaf(&path, None, Some(reused), b"boundary-pass").unwrap_err();
+            assert!(err.to_string().contains("leaf reuse refused"), "{err}");
+        }
+        // Out-of-window backfill (back >= 64) cannot be checked at height 4,
+        // but other slots remain independent and still start fresh.
+        let res = reserve_leaf(&path, Some(1), None, b"boundary-pass").unwrap();
+        assert_eq!(res.leaf_idx, 1u32 << 2);
     }
 
     #[test]

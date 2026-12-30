@@ -1,7 +1,7 @@
 //! Oracle Merkle epoch bundle helpers shared by the liquidator and indexer.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -128,43 +128,299 @@ fn first_array<'a>(
         .find_map(|n| obj.get(*n).and_then(|v| v.as_array()))
 }
 
-fn read_limited_regular_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        let hint = if e.kind() == std::io::ErrorKind::NotFound {
-            " (hint: ORACLE_BUNDLE_PATH / ORACLE_CHECKPOINT_PATH must point to an existing oracle relayer checkpoint JSON, e.g. oracle-state.json written by aegis-oracle-relayer, or a standalone bundle emitted via ORACLE_BUNDLE_OUT_PATH)"
-        } else {
-            ""
-        };
-        CoreError::Io(format!("failed to stat {label} {}: {e}{hint}", path.display()))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(CoreError::invalid(format!(
-            "refusing symlink {label} path {}",
+fn bundle_path_hint() -> &'static str {
+    " (hint: ORACLE_BUNDLE_PATH / ORACLE_CHECKPOINT_PATH must point to an existing oracle relayer checkpoint JSON, e.g. oracle-state.json written by aegis-oracle-relayer, or a standalone bundle emitted via ORACLE_BUNDLE_OUT_PATH)"
+}
+
+/// Hardened bounded UTF-8 reader for local JSON inputs: opens the path with
+/// `O_NOFOLLOW | O_NONBLOCK` on Unix, validates the opened descriptor via
+/// `fstat` (regular file, not a hardlink, size cap) and reads at most
+/// `max_bytes + 1` bytes. Symlinks, FIFOs, directories and oversized inputs
+/// fail closed.
+pub fn read_bounded_regular_file_utf8(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> CoreResult<String> {
+    let bytes = read_bounded_regular_file(path, max_bytes, label)?;
+    String::from_utf8(bytes)
+        .map_err(|_| CoreError::invalid(format!("{label} is not valid UTF-8")))
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CoreError::invalid(format!(
+                    "refusing symlink {label} path {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                let hint = if e.kind() == std::io::ErrorKind::NotFound {
+                    bundle_path_hint()
+                } else {
+                    ""
+                };
+                return Err(CoreError::Io(format!(
+                    "failed to open {label} {}: {e}{hint}",
+                    path.display()
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let path_meta = std::fs::symlink_metadata(path).map_err(|e| {
+            let hint = if e.kind() == std::io::ErrorKind::NotFound {
+                bundle_path_hint()
+            } else {
+                ""
+            };
+            CoreError::Io(format!(
+                "failed to stat {label} {}: {e}{hint}",
+                path.display()
+            ))
+        })?;
+        if path_meta.file_type().is_symlink() {
+            return Err(CoreError::invalid(format!(
+                "refusing symlink {label} path {}",
+                path.display()
+            )));
+        }
+        if !path_meta.file_type().is_file() {
+            return Err(CoreError::invalid(format!(
+                "{label} path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        std::fs::File::open(path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to open {label} {}: {e}",
+                path.display()
+            ))
+        })?
+    };
+    let meta = file.metadata().map_err(|e| {
+        CoreError::Io(format!(
+            "failed to stat {label} {}: {e}",
             path.display()
-        )));
-    }
+        ))
+    })?;
     if !meta.file_type().is_file() {
         return Err(CoreError::invalid(format!(
             "{label} path is not a regular file: {}",
             path.display()
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(CoreError::invalid(format!(
+                "refusing hardlink {label} path {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            )));
+        }
+        let path_meta = std::fs::symlink_metadata(path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to stat {label} {}: {e}",
+                path.display()
+            ))
+        })?;
+        if path_meta.file_type().is_symlink() {
+            return Err(CoreError::invalid(format!(
+                "refusing symlink {label} path {}",
+                path.display()
+            )));
+        }
+        if path_meta.dev() != meta.dev() || path_meta.ino() != meta.ino() {
+            return Err(CoreError::invalid(format!(
+                "{label} path changed while opening (symlink/TOCTOU refused): {}",
+                path.display()
+            )));
+        }
+    }
     if meta.len() > max_bytes as u64 {
         return Err(CoreError::invalid(format!(
             "{label} exceeds max size {max_bytes} bytes"
         )));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|e| CoreError::Io(format!("failed to open {label}: {e}")))?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    let mut limited = file.take(max_bytes as u64 + 1);
+    limited.read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
         return Err(CoreError::invalid(format!(
             "{label} exceeds max size {max_bytes} bytes"
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| CoreError::invalid(format!("{label} is not valid UTF-8")))
+    Ok(bytes)
+}
+
+fn read_limited_regular_file(path: &Path, max_bytes: usize, label: &str) -> CoreResult<String> {
+    read_bounded_regular_file_utf8(path, max_bytes, label)
+}
+
+/// Lists regular `.json` files in `dir` (sorted, capped at `max_entries`)
+/// without following symlinks. On Unix the directory is opened with
+/// `O_NOFOLLOW | O_NONBLOCK | O_DIRECTORY`, verified via fd metadata and
+/// inode equality before and after listing; symlink/non-directory paths fail
+/// closed. Returns `Ok(None)` when the directory does not exist.
+pub fn list_json_regular_files_no_follow(
+    dir: &Path,
+    label: &str,
+    max_entries: usize,
+) -> CoreResult<Option<Vec<PathBuf>>> {
+    #[cfg(unix)]
+    let dir_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY)
+            .open(dir)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(CoreError::invalid(format!(
+                        "refusing symlink {label} path {}",
+                        dir.display()
+                    )));
+                }
+                let path_is_symlink = std::fs::symlink_metadata(dir)
+                    .map(|path_meta| path_meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if path_is_symlink {
+                    return Err(CoreError::invalid(format!(
+                        "refusing symlink {label} path {}",
+                        dir.display()
+                    )));
+                }
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if e.raw_os_error() == Some(libc::ENOTDIR) {
+                    return Err(CoreError::invalid(format!(
+                        "{label} path is not a directory: {}",
+                        dir.display()
+                    )));
+                }
+                return Err(CoreError::Io(format!(
+                    "failed to open {label} {}: {e}",
+                    dir.display()
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let dir_file = {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(CoreError::Io(format!(
+                    "failed to stat {label} {}: {e}",
+                    dir.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::invalid(format!(
+                "refusing symlink {label} path {}",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(CoreError::invalid(format!(
+                "{label} path is not a directory: {}",
+                dir.display()
+            )));
+        }
+        std::fs::File::open(dir).map_err(|e| {
+            CoreError::Io(format!("failed to open {label} {}: {e}", dir.display()))
+        })?
+    };
+    let dir_meta = dir_file.metadata().map_err(|e| {
+        CoreError::Io(format!(
+            "failed to stat {label} {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(CoreError::invalid(format!(
+            "{label} path is not a directory: {}",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to stat {label} {}: {e}",
+                dir.display()
+            ))
+        })?;
+        if path_meta.file_type().is_symlink() {
+            return Err(CoreError::invalid(format!(
+                "refusing symlink {label} path {}",
+                dir.display()
+            )));
+        }
+        if path_meta.dev() != dir_meta.dev() || path_meta.ino() != dir_meta.ino() {
+            return Err(CoreError::invalid(format!(
+                "{label} path changed while opening (symlink/TOCTOU refused): {}",
+                dir.display()
+            )));
+        }
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| {
+        CoreError::Io(format!(
+            "failed to read {label} {}: {e}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_file() => paths.push(path),
+                _ => {}
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            CoreError::Io(format!(
+                "failed to stat {label} {}: {e}",
+                dir.display()
+            ))
+        })?;
+        if after_meta.file_type().is_symlink()
+            || after_meta.dev() != dir_meta.dev()
+            || after_meta.ino() != dir_meta.ino()
+        {
+            return Err(CoreError::invalid(format!(
+                "{label} path changed while listing (symlink/TOCTOU refused): {}",
+                dir.display()
+            )));
+        }
+    }
+    drop(dir_file);
+    paths.sort();
+    paths.truncate(max_entries);
+    Ok(Some(paths))
 }
 
 /// Reads the optional epoch metadata + feed snapshots from a relayer checkpoint
@@ -377,5 +633,47 @@ mod tests {
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].price_wad, 3_000_000_000_000_000_000);
         assert_eq!(feeds, load_feed_snapshots_from_file(&standalone).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardened_bundle_reader_rejects_symlinks_and_symlinked_directories() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("feeds.json");
+        std::fs::write(
+            &real,
+            r#"{"feeds":[{"feedId":1,"priceWad":"123","sigmaWad":"4","sampleTs":5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_feed_snapshots_from_file(&real).unwrap().len(), 1);
+
+        // O_NOFOLLOW + fd metadata rejects a symlink even though it points at
+        // a valid regular file.
+        let link = dir.path().join("feeds-link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = load_feed_snapshots_from_file(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Directory listing helper rejects a symlinked directory and filters
+        // symlinked entries rather than following them.
+        let real_dir = dir.path().join("entries");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::write(real_dir.join("good.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(&real, real_dir.join("evil.json")).unwrap();
+        let listed = list_json_regular_files_no_follow(&real_dir, "test dir", 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed, vec![real_dir.join("good.json")]);
+        let dir_link = dir.path().join("entries-link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        let err = list_json_regular_files_no_follow(&dir_link, "test dir", 16).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(list_json_regular_files_no_follow(
+            &dir.path().join("missing"),
+            "test dir",
+            16
+        )
+        .unwrap()
+        .is_none());
     }
 }
