@@ -39,6 +39,7 @@ import {
   importAegisPqKeystoreJson,
   importAegisPqPassphraseKey,
   KEYSTORE_STORAGE_KEY,
+  KeystoreLockUnavailableError,
   loadSelectedPqSlot,
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
@@ -63,7 +64,9 @@ import {
 import { createKeystoreAutoLock, type KeystoreAutoLockController } from './app/keystoreAutoLock';
 import {
   checkAmountAgainstAvailableBalance,
+  evaluatePosInitRequirement,
   evaluateUnsafeActionGuard,
+  posInitRequiredMessage,
   resolveGuardMarketPricesUsd,
   validateOracleProofFreshness,
   type TradeViewContext,
@@ -174,8 +177,11 @@ import {
   WAD,
 } from './txBuilder';
 import {
+  clearSessionWalletAddress,
+  loadSessionWalletAddress,
   resolvePendingWdColAssetsTokens,
   resolvePendingWdColAssetsUnits,
+  saveSessionWalletAddress,
 } from './app/localLedger';
 
 // ---------------------------------------------------------------------------
@@ -711,6 +717,19 @@ function canUseDevMode(): boolean {
   );
 }
 
+function isRawIndexerErrorMessage(message: string): boolean {
+  return /HTTP\s+\d{3}|from\s+\/api\/v1\/|Request timed out|timed out|Malformed JSON|Failed to fetch|NetworkError|ECONNREFUSED|Load failed|Unexpected token/i.test(
+    message
+  );
+}
+
+function indexerErrorForDisplay(message: string): string {
+  if (canUseDevMode()) return message;
+  return isRawIndexerErrorMessage(message)
+    ? ui('Индексер временно недоступен', 'Live indexer temporarily unavailable')
+    : message;
+}
+
 const CANONICAL_GITHUB_URL = 'https://github.com/tinta-protocol/tinta';
 const FORMAL_SPEC_URL = 'https://github.com/tinta-protocol/tinta/tree/main/formal';
 const SPEC_DOCS_URL = 'https://github.com/tinta-protocol/tinta/tree/main/spec';
@@ -1044,8 +1063,22 @@ async function unlockKeystore(password: string): Promise<void> {
     let ks: AegisPqKeystoreV1 | null = null;
     try {
       ks = await withAegisKeystoreLock(async () => keystoreVault.loadKeystore());
-    } catch {
-      ks = null;
+    } catch (loadErr) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = null;
+      if (loadErr instanceof KeystoreLockUnavailableError) {
+        state.ksStatus =
+          'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+      } else {
+        state.ksStatus = `Stored encrypted keystore could not be read: ${errorMessage(
+          loadErr,
+          'storage or corruption error'
+        )}`;
+      }
+      state.ksStatusKind = 'error';
+      showToast(t('toast_error'));
+      return;
     }
     if (!ks) {
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
@@ -1056,11 +1089,21 @@ async function unlockKeystore(password: string): Promise<void> {
         passphraseKey = await importAegisPqPassphraseKey(password);
         const decrypted = await decryptAegisPqKeystore(ks, passphraseKey);
         decrypted.masterSeed.fill(0);
-      } catch {
+      } catch (decryptErr) {
         state.unlockedKeystore = null;
         state.unlockedPassphrase = '';
         state.unlockedPassphraseKey = null;
-        state.ksStatus = 'Invalid password or corrupted keystore.';
+        const decryptMessage = errorMessage(decryptErr, '');
+        if (/invalid password or corrupted keystore/i.test(decryptMessage)) {
+          state.ksStatus = 'Invalid password or corrupted keystore.';
+        } else if (decryptErr instanceof KeystoreLockUnavailableError) {
+          state.ksStatus =
+            'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+        } else {
+          state.ksStatus = `Could not unlock keystore: ${
+            decryptMessage || 'unexpected decryption error'
+          }`;
+        }
         state.ksStatusKind = 'error';
         showToast(t('toast_error'));
         return;
@@ -1084,10 +1127,15 @@ async function unlockKeystore(password: string): Promise<void> {
           state.unlockedKeystore = null;
           state.unlockedPassphrase = '';
           state.unlockedPassphraseKey = null;
-          state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
-            reconcileErr,
-            'unable to reconcile consumed leaf state'
-          )}`;
+          if (reconcileErr instanceof KeystoreLockUnavailableError) {
+            state.ksStatus =
+              'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+          } else {
+            state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
+              reconcileErr,
+              'unable to reconcile consumed leaf state'
+            )}`;
+          }
           state.ksStatusKind = 'error';
           showToast(t('toast_error'));
           return;
@@ -1101,11 +1149,19 @@ async function unlockKeystore(password: string): Promise<void> {
       state.ksStatusKind = 'ok';
       showToast(t('toast_keystore_unlocked'));
     }
-  } catch {
+  } catch (err) {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
     state.unlockedPassphraseKey = null;
-    state.ksStatus = 'Invalid password or corrupted keystore.';
+    if (err instanceof KeystoreLockUnavailableError) {
+      state.ksStatus =
+        'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+    } else {
+      const message = errorMessage(err, '');
+      state.ksStatus = /invalid password or corrupted keystore/i.test(message)
+        ? 'Invalid password or corrupted keystore.'
+        : `Could not unlock keystore: ${message || 'unexpected error'}`;
+    }
     state.ksStatusKind = 'error';
     showToast(t('toast_error'));
   } finally {
@@ -1892,6 +1948,7 @@ async function handleWatchAddress(): Promise<void> {
   let canonical;
   try {
     canonical = walletAdapter.connectWatch(raw);
+    saveSessionWalletAddress(canonical.raw);
   } catch (err) {
     state.walletError =
       err instanceof WalletAdapterError
@@ -1932,13 +1989,41 @@ async function handleWatchAddress(): Promise<void> {
   }
 }
 
+async function refreshWalletAfterConnect(): Promise<void> {
+  try {
+    await refreshKytScreening();
+    await fetchAccount();
+    await refreshLandingWalletBalances(true);
+  } catch {
+    // Individual fetchers surface their own errors; keep the wallet connected.
+  }
+  render();
+}
+
 async function handleTonConnect(): Promise<void> {
   if (state.busy) return;
   state.busy = ui('Ожидание кошелька TON Connect…', 'Waiting for TON Connect wallet…');
   state.walletError = null;
   render();
   try {
+    if (!walletAdapter.tonConnectAvailable) {
+      // No injected provider: use the official TON Connect modal so mobile /
+      // Telegram WebView users can still connect via QR or deep links.
+      await walletAdapter.openOfficialTonConnectModal('en');
+      const current = walletAdapter.address;
+      if (current) {
+        saveSessionWalletAddress(current.raw);
+        state.walletInput = current.friendly;
+        state.walletNotice = ui(
+          `TON Connect подключён: ${current.raw}`,
+          `TON Connect connected: ${current.raw}`
+        );
+        await refreshWalletAfterConnect();
+      }
+      return;
+    }
     const canonical = await walletAdapter.connectTonConnect();
+    saveSessionWalletAddress(canonical.raw);
     state.walletInput = canonical.friendly;
     state.walletNotice = ui(
       `TON Connect подключён: ${canonical.raw}`,
@@ -1971,6 +2056,7 @@ async function handleTonConnect(): Promise<void> {
 
 function handleDisconnectWallet(): void {
   walletAdapter.disconnect();
+  clearSessionWalletAddress();
   state.account = null;
   state.accountError = null;
   state.built = null;
@@ -2009,6 +2095,10 @@ function subscribeWalletChanges(): void {
     lastRaw = nextRaw;
     lastMode = nextMode;
     walletGeneration += 1;
+    if (nextRaw) saveSessionWalletAddress(nextRaw);
+    else clearSessionWalletAddress();
+    const connectedAddress = walletAdapter.address;
+    if (nextRaw && connectedAddress) state.walletInput = connectedAddress.friendly;
     state.account = null;
     state.accountError = null;
     state.kytScreening = null;
@@ -2026,7 +2116,60 @@ function subscribeWalletChanges(): void {
     state.migrationStep2Sent = false;
     state.migrationError = null;
     render();
+    if (nextRaw && nextMode === 'tonconnect' && state.busy === null) {
+      void refreshWalletAfterConnect();
+    }
   });
+}
+
+async function restoreWalletSessionOnStartup(): Promise<void> {
+  if (state.busy) return;
+  state.busy = ui('Восстановление кошелька…', 'Restoring wallet…');
+  try {
+    let tonConnectError: unknown = null;
+    try {
+      const restored = await walletAdapter.restoreTonConnectSession();
+      if (restored) {
+        saveSessionWalletAddress(restored.raw);
+        state.walletInput = restored.friendly;
+        state.walletError = null;
+        state.walletNotice = ui(
+          `Кошелёк восстановлен: ${restored.raw}`,
+          `Wallet restored: ${restored.raw}`
+        );
+        await refreshWalletAfterConnect();
+        return;
+      }
+    } catch (err) {
+      tonConnectError = err;
+    }
+    const savedWatch = loadSessionWalletAddress();
+    if (savedWatch && (state.mode === 'demo' || savedWatch !== DEMO_ADDRESS.raw)) {
+      try {
+        const canonical = walletAdapter.connectWatch(savedWatch);
+        saveSessionWalletAddress(canonical.raw);
+        state.walletInput = canonical.friendly;
+        state.walletError = null;
+        state.walletNotice = ui(
+          `Кошелёк восстановлен: ${canonical.raw}`,
+          `Wallet restored: ${canonical.raw}`
+        );
+        await refreshWalletAfterConnect();
+        return;
+      } catch {
+        clearSessionWalletAddress();
+      }
+    }
+    if (tonConnectError !== null) {
+      state.walletError = errorMessage(
+        tonConnectError,
+        ui('Ошибка восстановления TON Connect', 'TON Connect restore failed')
+      );
+    }
+  } finally {
+    state.busy = null;
+    render();
+  }
 }
 
 async function handleKytWidgetCheck(): Promise<void> {
@@ -4427,6 +4570,17 @@ async function handleSignAndBuild(): Promise<void> {
               state.userPositionAddressInput.trim(),
             indexerBaseUrl: state.client?.baseUrl ?? null,
           });
+          if (!reconciled.onchain.initialized) {
+            // The live UserPosition is not PQ-initialized: signing would burn
+            // the first WOTS+C leaf. Fail closed with the activation prompt
+            // before assigning the keystore, reserving a slot or burning a leaf.
+            const posInitGate = evaluatePosInitRequirement(landingGuardContext(), market);
+            const posInitMsg = posInitRequiredMessage(landingGuardContext(), posInitGate);
+            state.built = null;
+            state.buildError = posInitMsg;
+            state.signError = posInitMsg;
+            return;
+          }
           workingKeystore = reconciled.keystore;
           if (reconciled.updated) {
             state.unlockedKeystore = reconciled.keystore;
@@ -6572,7 +6726,7 @@ function navStatusInfo(): { label: string; kind: string; detail: string } {
     label = 'OFFLINE';
     kind = 'danger';
   }
-  if (state.dataError) detail = state.dataError;
+  if (state.dataError) detail = indexerErrorForDisplay(state.dataError);
   else if (state.healthError) detail = state.healthError;
   return { label, kind, detail };
 }
@@ -6712,15 +6866,13 @@ function buildWalletMenuPopover(): HTMLElement {
   pop.append(watchSection);
 
   const actions = el('div', 'popover-actions');
-  if (walletAdapter.tonConnectAvailable) {
-    const connectBtn = button('TON Connect', 'btn-ceramic sm', 'nav-wallet-tonconnect-btn');
-    connectBtn.disabled = state.busy !== null;
-    connectBtn.addEventListener('click', () => {
-      state.walletMenuOpen = false;
-      void handleTonConnect();
-    });
-    actions.append(connectBtn);
-  }
+  const connectBtn = button('TON Connect', 'btn-ceramic sm', 'nav-wallet-tonconnect-btn');
+  connectBtn.disabled = state.busy !== null;
+  connectBtn.addEventListener('click', () => {
+    state.walletMenuOpen = false;
+    void handleTonConnect();
+  });
+  actions.append(connectBtn);
   if (watched) {
     const disconnectBtn = button(t('modal_disconnect'), 'btn-glass sm', 'nav-wallet-disconnect-btn');
     disconnectBtn.addEventListener('click', () => {
@@ -8058,14 +8210,12 @@ function buildWalletStrip(): HTMLElement {
   ident.append(icon, identText);
 
   const right = el('div', 'wallet-actions');
-  if (walletAdapter.tonConnectAvailable) {
-    const tcBtn = button('TON Connect v2', 'btn ghost sm', 'btn-tonconnect');
-    tcBtn.disabled = state.busy !== null;
-    tcBtn.addEventListener('click', () => {
-      void handleTonConnect();
-    });
-    right.append(tcBtn);
-  }
+  const tcBtn = button('TON Connect v2', 'btn ghost sm', 'btn-tonconnect');
+  tcBtn.disabled = state.busy !== null;
+  tcBtn.addEventListener('click', () => {
+    void handleTonConnect();
+  });
+  right.append(tcBtn);
   if (watched) {
     const disconnectBtn = button(t('modal_disconnect'), 'btn ghost sm', 'btn-wallet-disconnect');
     disconnectBtn.addEventListener('click', () => handleDisconnectWallet());
@@ -9785,7 +9935,12 @@ function buildNetworkKytCard(): HTMLElement {
   endpointLine.title = endpointText;
   card.append(endpointLine);
   if (state.dataError) {
-    card.append(statusLine(`${ui('Индексер', 'Indexer')}: ${state.dataError}`, 'error'));
+    card.append(
+      statusLine(
+        `${ui('Индексер', 'Indexer')}: ${indexerErrorForDisplay(state.dataError)}`,
+        'error'
+      )
+    );
   } else if (state.healthError) {
     card.append(statusLine(`${ui('Состояние', 'Health')}: ${state.healthError}`, 'error'));
   }
@@ -10158,7 +10313,9 @@ function render(): void {
   const main = el('main', 'page-main');
   main.id = 'top';
   if (state.dataError && state.route !== 'home') {
-    main.append(el('div', 'banner error', `Indexer error: ${state.dataError}`));
+    main.append(
+      el('div', 'banner error', `Indexer error: ${indexerErrorForDisplay(state.dataError)}`)
+    );
   }
   if (state.loading) {
     main.append(el('div', 'meta-line loading-line', t('loading_indexer')));
@@ -10325,6 +10482,7 @@ subscribeWalletChanges();
 render();
 void reloadData();
 void refreshLivePrices();
+void restoreWalletSessionOnStartup();
 dataRefreshTimer = window.setInterval(() => {
   void refreshData();
 }, LIVE_POLL_INTERVAL_MS);

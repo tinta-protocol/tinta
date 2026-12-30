@@ -85,7 +85,7 @@ import {
   modalMaxAmount, normalizeActionForCurrentMarket, normalizeMarketHistoryPoints, presetAmountFor,
   realPoolHistoryKey,
   redrawExchangeChart, redrawInlineIrmChart, refreshOrderTicketLiveState, refreshOutputPanel,
-  resetTradePriceHistoryCaches,
+  resetTradePriceHistoryCaches, resetTradeSessionTracking,
   resolveLiveHf, resolveLiveHfForContext, resolveTonConnectDestinationFor, stopPoolChartPulse,
   type LineChartTimeframe, type TradeActionsController, type TradeChartMode,
   type TradeSessionTx, type TradeViewContext,
@@ -571,8 +571,12 @@ function applyLegacyHashRoute(hash: string): boolean {
     .replace(/\/+$/, '');
   if (raw === '#/keys' || raw === '#keys' || raw === '#/app/keys' || raw === '#/vault') {
     state.route = 'markets';
-    state.settingsOpen = canUseDevMode();
-    if (canUseDevMode()) state.settingsTab = 'pq';
+    state.settingsOpen = false;
+    state.pqModalOpen = true;
+    state.pqModalError = null;
+    state.pqModalNotice = null;
+    state.walletMenuOpen = false;
+    state.terminalMoreOpen = false;
     state.inlinePqPrompt = false;
     return true;
   }
@@ -604,9 +608,15 @@ function applyLegacyHashRoute(hash: string): boolean {
     raw === '#/migration-v2'
   ) {
     state.route = 'markets';
-    state.settingsOpen = canUseDevMode();
-    if (canUseDevMode()) state.settingsTab = 'migration';
     state.inlinePqPrompt = false;
+    state.pqModalOpen = false;
+    state.settingsOpen =
+      canUseDevMode() ||
+      hasUpgradeAvailable(
+        state.registry,
+        state.mode === 'demo' && state.demoSimulateUpgrade
+      );
+    if (state.settingsOpen) state.settingsTab = 'migration';
     return true;
   }
   return false;
@@ -1059,6 +1069,7 @@ function openMandatoryRecoveryBackup(keystoreJson: string, opts?: { preserveProg
 
 function closeRecoveryModal(): void {
   if (!state.recoveryModalOpen) return;
+  if (state.busy !== null) return;
   const wasMandatory = state.recoveryModalMode === 'mandatory-backup';
   if (!wasMandatory) {
     state.recoveryModalOpen = false;
@@ -1175,6 +1186,11 @@ function closeRecoveryModal(): void {
 function downloadRecoveryKeystoreFile(): void {
   const json = state.recoveryKeystoreJson ?? readStoredKeystoreJson();
   if (!json) {
+    state.recoveryBackupError = tr(
+      'Не удалось получить резервную строку для скачивания. Закройте окно и создайте ключ заново.',
+      'Could not read the backup data to download. Close this dialog and try again.'
+    );
+    render();
     showToast(t('toast_error'));
     return;
   }
@@ -1194,9 +1210,17 @@ function downloadRecoveryKeystoreFile(): void {
       try { URL.revokeObjectURL(url); } catch { /* ignore */ }
     }, 1000);
   } catch {
+    state.recoveryBackupError = tr(
+      'Браузер не смог запустить скачивание. Скопируйте резервную строку вручную.',
+      'This browser could not start the download. Copy the backup string instead.'
+    );
+    render();
     showToast(t('toast_error'));
     return;
   }
+  // A synthetic <a download> click is not proof of a completed save on
+  // iOS/Telegram WebView. Mark the method as download-started, surface honest
+  // copy, and keep Continue gated behind the explicit confirmation checkbox.
   state.recoverySavedMethod = 'file';
   state.recoveryBackupError = null;
   render();
@@ -1205,6 +1229,11 @@ function downloadRecoveryKeystoreFile(): void {
 async function copyRecoveryKeystoreCode(): Promise<void> {
   const json = state.recoveryKeystoreJson ?? readStoredKeystoreJson();
   if (!json) {
+    state.recoveryBackupError = tr(
+      'Не удалось получить резервную строку. Закройте окно и попробуйте ещё раз.',
+      'Could not read the backup data. Close this dialog and try again.'
+    );
+    render();
     showToast(t('toast_error'));
     return;
   }
@@ -1220,6 +1249,12 @@ async function copyRecoveryKeystoreCode(): Promise<void> {
     ok = false;
   }
   if (!ok) {
+    state.recoveryBackupError = tr(
+      'Не удалось скопировать строку восстановления. Откройте её ниже и скопируйте вручную или скачайте .json.',
+      'Could not copy the backup string. Reveal it below and copy it manually or download the .json file.'
+    );
+    state.recoveryCodeRevealed = true;
+    render();
     showToast(t('toast_copy_failed'));
     return;
   }
@@ -1279,7 +1314,6 @@ async function submitRecoveryRestore(): Promise<void> {
     render();
     return;
   }
-  state.confirmOverwriteRestore = false;
   let restoredCandidate: AegisPqKeystoreV1;
   try {
     restoredCandidate = importKeystoreJson(decoded);
@@ -1291,73 +1325,108 @@ async function submitRecoveryRestore(): Promise<void> {
     render();
     return;
   }
-  // C2: fail closed when a deployed position's on-chain getPqState cannot be
-  // fetched or shows incompatible/risky slot state; a trailing backup is
-  // fast-forwarded later on unlock/pre-sign under the keystore lock.
-  let trailsOnchain = false;
-  let verificationPending = false;
-  try {
-    const precheck = await precheckRestoredKeystoreAgainstOnchain({
-      keystore: restoredCandidate,
-      mode: state.mode,
-      network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
-      positions: state.account?.positions ?? [],
-      indexerBaseUrl: state.client?.baseUrl ?? null,
-    });
-    trailsOnchain = precheck.trailsOnchain;
-    verificationPending = precheck.verificationPending === true;
-  } catch (err) {
-    state.recoveryRestoreError = tr(
-      `Не удалось сверить восстановленный ключ с ончейн-состоянием слотов: ${errorMessage(err, 'ошибка проверки')}`,
-      `Could not reconcile the restored key with on-chain slot state: ${errorMessage(err, 'verification failed')}`
-    );
-    render();
-    return;
-  }
-  try {
-    const restored = await saveAegisPqKeystoreToVaultLocked({
-      vault: keystoreVault,
-      keystore: restoredCandidate,
-      expectedKeystore: existing,
-      allowReplace: true,
-      backupConfirmed: true,
-    });
-    syncLeafTrackerFromKeystore(restored);
-  } catch (err) {
-    state.recoveryRestoreError = tr(
-      `Не удалось восстановить ключ: ${errorMessage(err, 'некорректный keystore')}`,
-      `Could not restore key: ${errorMessage(err, 'invalid keystore')}`
-    );
-    render();
-    return;
-  }
-  state.hasStoredKeystore = true;
-  state.unlockedKeystore = null;
-  state.unlockedPassphrase = '';
-  state.unlockedPassphraseKey = null;
-  state.lastSign = null;
-  state.signError = null;
-  state.keystoreImportText = '';
-  state.ksStatus = trailsOnchain
-    ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slots are ahead; unlock will fast-forward counters under lock). Enter password to unlock.'
-    : verificationPending
-      ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slot verification pending: no deployed positions were available to check; unlock and pre-sign will verify). Enter password to unlock.'
-      : 'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
-  state.ksStatusKind = 'info';
-  state.recoveryModalOpen = false;
-  state.recoveryRestoreInput = '';
+  state.busy = tr('Восстановление ключа…', 'Restoring key…');
   state.recoveryRestoreError = null;
-  state.recoveryBackupError = null;
-  state.confirmOverwriteRestore = false;
-  state.recoveryKeystoreJson = decoded;
   render();
-  flushDeferredModalRefresh();
-  showToast(
-    tr(
-      'Ключ восстановлен ✓ Введите пароль для разблокировки',
-      'Signing key restored ✓ Enter your password to unlock'
-    )
-  );
+  try {
+    // Re-check overwrite confirmation and stored state inside the busy-guarded
+    // section before any await/write so concurrent actions cannot silently
+    // replace a keystore without explicit confirmation.
+    let storedNow = false;
+    try {
+      existing = keystoreVault.loadKeystore();
+      storedNow = existing !== null;
+    } catch {
+      existing = null;
+      storedNow = true;
+    }
+    if (!storedNow) {
+      try {
+        const raw = keystoreVault.backingStorage().getItem(AEGIS_KEYSTORE_STORAGE_KEY);
+        storedNow = typeof raw === 'string' && raw.trim().length > 0;
+      } catch {
+        storedNow = false;
+      }
+    }
+    const overwriteConfirmed = state.confirmOverwriteRestore === true;
+    if (storedNow && !overwriteConfirmed) {
+      state.confirmOverwriteRestore = true;
+      state.recoveryRestoreError = tr(
+        'В локальном хранилище уже есть PQ-keystore. Нажмите «Восстановить ключ» ещё раз, чтобы подтвердить его перезапись.',
+        'A stored PQ keystore already exists. Press “Restore key” again to confirm overwriting it.'
+      );
+      return;
+    }
+    state.confirmOverwriteRestore = false;
+    // C2: fail closed when a deployed position's on-chain getPqState cannot be
+    // fetched or shows incompatible/risky slot state; a trailing backup is
+    // fast-forwarded later on unlock/pre-sign under the keystore lock.
+    let trailsOnchain = false;
+    let verificationPending = false;
+    try {
+      const precheck = await precheckRestoredKeystoreAgainstOnchain({
+        keystore: restoredCandidate,
+        mode: state.mode,
+        network: currentNetworkId() === -3 ? 'testnet' : 'mainnet',
+        positions: state.account?.positions ?? [],
+        indexerBaseUrl: state.client?.baseUrl ?? null,
+      });
+      trailsOnchain = precheck.trailsOnchain;
+      verificationPending = precheck.verificationPending === true;
+    } catch (err) {
+      state.recoveryRestoreError = tr(
+        `Не удалось сверить восстановленный ключ с ончейн-состоянием слотов: ${errorMessage(err, 'ошибка проверки')}`,
+        `Could not reconcile the restored key with on-chain slot state: ${errorMessage(err, 'verification failed')}`
+      );
+      return;
+    }
+    try {
+      const restored = await saveAegisPqKeystoreToVaultLocked({
+        vault: keystoreVault,
+        keystore: restoredCandidate,
+        expectedKeystore: existing,
+        allowReplace: overwriteConfirmed,
+        backupConfirmed: true,
+      });
+      syncLeafTrackerFromKeystore(restored);
+    } catch (err) {
+      state.recoveryRestoreError = tr(
+        `Не удалось восстановить ключ: ${errorMessage(err, 'некорректный keystore')}`,
+        `Could not restore key: ${errorMessage(err, 'invalid keystore')}`
+      );
+      return;
+    }
+    state.hasStoredKeystore = true;
+    state.unlockedKeystore = null;
+    state.unlockedPassphrase = '';
+    state.unlockedPassphraseKey = null;
+    state.lastSign = null;
+    state.signError = null;
+    state.keystoreImportText = '';
+    state.ksStatus = trailsOnchain
+      ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slots are ahead; unlock will fast-forward counters under lock). Enter password to unlock.'
+      : verificationPending
+        ? 'Restored encrypted Tinta PQ Keystore v1 from recovery kit (on-chain slot verification pending: no deployed positions were available to check; unlock and pre-sign will verify). Enter password to unlock.'
+        : 'Restored encrypted Tinta PQ Keystore v1 from recovery kit. Enter password to unlock.';
+    state.ksStatusKind = 'info';
+    state.recoveryModalOpen = false;
+    state.recoveryRestoreInput = '';
+    state.recoveryRestoreError = null;
+    state.recoveryBackupError = null;
+    state.confirmOverwriteRestore = false;
+    state.recoveryKeystoreJson = decoded;
+    render();
+    flushDeferredModalRefresh();
+    showToast(
+      tr(
+        'Ключ восстановлен ✓ Введите пароль для разблокировки',
+        'Signing key restored ✓ Enter your password to unlock'
+      )
+    );
+  } finally {
+    state.busy = null;
+    render();
+  }
 }
 
 function buildRecoveryModalNode(): HTMLElement {
@@ -1445,8 +1514,14 @@ const POS_INIT_PROBE_COOLDOWN_MS = 8_000;
 const POS_INIT_POLL_INTERVAL_MS = 3_000;
 const POS_INIT_POLL_MAX_ATTEMPTS = 15;
 const pendingPosInitConfirm = new Set<string>();
+interface PendingPosInitPoll {
+  address: string;
+  attempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  cancelled: boolean;
+}
+const pendingPosInitPolls = new Map<string, PendingPosInitPoll>();
 const posInitProbeLastAt = new Map<string, number>();
-let posInitPollTimer: ReturnType<typeof setTimeout> | null = null;
 let posInitPollGeneration = 0;
 let posInitReconcileInFlight: Promise<void> | null = null;
 let posInitReconcileInFlightGeneration = -1;
@@ -1477,12 +1552,22 @@ function isPosInitConfirming(positionAddress: string | null | undefined): boolea
   return key.length > 0 && pendingPosInitConfirm.has(key);
 }
 
-function stopPosInitConfirmationPoll(): void {
-  posInitPollGeneration += 1;
-  if (posInitPollTimer !== null) {
-    clearTimeout(posInitPollTimer);
-    posInitPollTimer = null;
+function stopPosInitConfirmationPoll(key?: string): void {
+  if (key !== undefined) {
+    const poll = pendingPosInitPolls.get(key);
+    if (poll) {
+      poll.cancelled = true;
+      if (poll.timer !== null) clearTimeout(poll.timer);
+      pendingPosInitPolls.delete(key);
+    }
+    return;
   }
+  posInitPollGeneration += 1;
+  for (const poll of pendingPosInitPolls.values()) {
+    poll.cancelled = true;
+    if (poll.timer !== null) clearTimeout(poll.timer);
+  }
+  pendingPosInitPolls.clear();
 }
 
 function clearPendingPosInitConfirmation(): void {
@@ -1570,6 +1655,7 @@ function applyConfirmedPqStateToAccount(key: string, result: OnchainPqStateResul
   });
   hydrateAccountWithConfirmedPqCache(state.account);
   pendingPosInitConfirm.delete(key);
+  stopPosInitConfirmationPoll(key);
   return patched;
 }
 
@@ -1674,68 +1760,80 @@ function startPosInitConfirmationPoll(positionAddress: string): void {
   pendingPosInitConfirm.add(key);
   render();
   if (state.mode === 'demo') return;
-  stopPosInitConfirmationPoll();
-  const gen = posInitPollGeneration;
+  stopPosInitConfirmationPoll(key);
+  const generation = posInitPollGeneration;
   const network = state.mode === 'testnet' ? 'testnet' : 'mainnet';
-  let attempts = 0;
+  const poll: PendingPosInitPoll = {
+    address: trimmedAddress,
+    attempts: 0,
+    timer: null,
+    cancelled: false,
+  };
+  pendingPosInitPolls.set(key, poll);
+  const isActive = (): boolean =>
+    !poll.cancelled &&
+    generation === posInitPollGeneration &&
+    pendingPosInitPolls.get(key) === poll;
 
   const finishConfirmed = (result: OnchainPqStateResult, wasPending: boolean): void => {
     applyConfirmedPqStateToAccount(key, result);
     pendingPosInitConfirm.delete(key);
-    if (gen === posInitPollGeneration) stopPosInitConfirmationPoll();
+    stopPosInitConfirmationPoll(key);
     if (wasPending) notifyPosInitConfirmed();
     render();
   };
 
   const finishFromAccount = (wasPending: boolean): void => {
     pendingPosInitConfirm.delete(key);
-    if (gen === posInitPollGeneration) stopPosInitConfirmationPoll();
+    stopPosInitConfirmationPoll(key);
     if (wasPending) notifyPosInitConfirmed();
     render();
   };
 
   const schedule = (): void => {
-    if (gen !== posInitPollGeneration) return;
-    if (attempts >= POS_INIT_POLL_MAX_ATTEMPTS) {
-      posInitPollTimer = null;
+    if (!isActive()) return;
+    if (poll.attempts >= POS_INIT_POLL_MAX_ATTEMPTS) {
+      poll.timer = null;
       pendingPosInitConfirm.delete(key);
+      stopPosInitConfirmationPoll(key);
       render();
       return;
     }
-    posInitPollTimer = setTimeout(() => {
-      void tick(gen);
+    poll.timer = setTimeout(() => {
+      poll.timer = null;
+      void tick();
     }, POS_INIT_POLL_INTERVAL_MS);
   };
 
-  const tick = async (tickGen: number): Promise<void> => {
-    if (tickGen !== posInitPollGeneration) return;
-    attempts += 1;
+  const tick = async (): Promise<void> => {
+    if (!isActive()) return;
+    poll.attempts += 1;
     try {
       const result = await fetchOnchainPqState({
         network,
-        positionAddress: trimmedAddress,
+        positionAddress: poll.address,
         indexerBaseUrl: state.client?.baseUrl ?? null,
       });
-      if (tickGen !== posInitPollGeneration || isDemoMode()) return;
+      if (!isActive() || isDemoMode()) return;
       const wasPending = pendingPosInitConfirm.has(key);
       if (result?.initialized) {
         finishConfirmed(result, wasPending);
         return;
       }
-      if (attempts % 3 === 0) {
+      if (poll.attempts % 3 === 0) {
         try {
           await actionFetchAccount(settingsCtx());
           hydrateAccountWithConfirmedPqCache(state.account);
         } catch {
           // Account refresh is best-effort; the L1 probe above remains authoritative.
         }
-        if (tickGen !== posInitPollGeneration || isDemoMode()) return;
+        if (!isActive() || isDemoMode()) return;
         if (accountPositionPqInitialized(key)) {
           finishFromAccount(wasPending);
           return;
         }
         if (!pendingPosInitConfirm.has(key)) {
-          if (tickGen === posInitPollGeneration) stopPosInitConfirmationPoll();
+          stopPosInitConfirmationPoll(key);
           render();
           return;
         }
@@ -1744,7 +1842,7 @@ function startPosInitConfirmationPoll(positionAddress: string): void {
     } catch {
       // Ignore probe transport errors; the next tick retries until the cap.
     }
-    if (tickGen !== posInitPollGeneration) return;
+    if (!isActive()) return;
     schedule();
   };
 
@@ -1962,9 +2060,15 @@ async function handlePqUnlock(password: string): Promise<void> {
   state.pqModalNotice = null;
   await actionUnlockKeystore(settingsCtx(), password);
   if (!state.unlockedKeystore) {
-    state.pqModalError = /reconciliation/i.test(state.ksStatus)
-      ? state.ksStatus
-      : tr('Неверный пароль. Попробуйте ещё раз.', 'Wrong password. Try again.');
+    const status = state.ksStatus.trim();
+    const isWrongPassword = /^Invalid password or corrupted keystore\.?$/i.test(status);
+    state.pqModalError = isWrongPassword
+      ? tr('Неверный пароль. Попробуйте ещё раз.', 'Wrong password. Try again.')
+      : status ||
+        tr(
+          'Не удалось разблокировать Quantum Key. Попробуйте ещё раз.',
+          'Could not unlock Quantum Key. Please try again.'
+        );
     state.pqModalNotice = null;
     render();
     return;
@@ -2855,6 +2959,15 @@ function clearWalletAsyncState(): void {
   state.built = null;
   state.buildError = null;
   state.signError = null;
+  state.lastSign = null;
+  state.sessionTxHistory = [];
+  state.sessionFlowsUsd = {};
+  state.migrationStep1 = null;
+  state.migrationStep2 = null;
+  state.migrationStep1Sent = false;
+  state.migrationStep2Sent = false;
+  state.migrationError = null;
+  resetTradeSessionTracking();
   state.localTestApplied = false;
   state.lastTxSent = false;
   state.pendingTradeTx = null;
@@ -4913,7 +5026,9 @@ window.addEventListener('keydown', (event) => {
   if (state.recoveryModalOpen) {
     if (event.key === 'Escape') {
       event.preventDefault();
-      // Mandatory first-key backup gate cannot be dismissed with Escape.
+      // Keep Escape blocked while a restore/precheck is in flight; the
+      // mandatory first-key backup gate cannot be dismissed with Escape.
+      if (state.busy !== null || state.recoveryClosing) return;
       if (state.recoveryModalMode !== 'mandatory-backup') closeRecoveryModal();
       return;
     }
@@ -5038,6 +5153,7 @@ window.addEventListener('pagehide', () => {
   clearInterval(dataRefreshTimer);
   clearInterval(livePricesTimer);
   clearPostSendRefreshTimers();
+  clearPendingPosInitConfirmation();
   if (toastTimer !== null) {
     clearTimeout(toastTimer);
     toastTimer = null;

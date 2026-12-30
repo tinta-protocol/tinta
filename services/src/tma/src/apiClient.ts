@@ -1614,8 +1614,12 @@ export function parseUserPositionRecord(raw: unknown, context = 'position'): Use
     const poolRaw = requireStringField(raw, 'poolAddress', context, 0, 128);
     if (poolRaw.trim().length > 0) {
       try {
-        canonicalizeTonAddress(poolRaw.trim());
-      } catch {
+        const canonical = canonicalizeTonAddress(poolRaw.trim());
+        if (canonical.workchain !== 0) {
+          schemaFail(context, 'poolAddress must be a Basechain (wc=0) address');
+        }
+      } catch (err) {
+        if (err instanceof IndexerApiError) throw err;
         schemaFail(context, 'poolAddress must be a Basechain (wc=0) address');
       }
     }

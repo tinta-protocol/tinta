@@ -211,7 +211,7 @@ function buildBackupPanel(
   const actionsRow = el('div', 'recovery-actions-row');
   const downloadBtn = button(
     savedFile
-      ? tr('Файл .json сохранён ✓', '.json saved ✓')
+      ? tr('Скачивание начато ✓', 'Download started ✓')
       : tr('Скачать .json', 'Download .json'),
     `btn pq-btn-primary recovery-method-btn${savedFile ? ' saved' : ''}`,
     'recoveryDownloadBtn'
@@ -236,6 +236,19 @@ function buildBackupPanel(
     errorLine.id = 'recoveryBackupError';
     errorLine.setAttribute('role', 'alert');
     panel.append(errorLine);
+  }
+
+  if (savedFile && !savedCode) {
+    panel.append(
+      el(
+        'p',
+        'recovery-storage-note',
+        tr(
+          'Проверьте папку загрузок. Если файл не появился (iOS / Telegram WebView), откройте и скопируйте резервную строку ниже.',
+          'Check your Downloads folder. If no file appeared (iOS / Telegram WebView), reveal and copy the backup string below.'
+        )
+      )
+    );
   }
 
   // Subtle inline reveal toggle; the full encrypted string renders only while revealed.
@@ -346,6 +359,7 @@ function buildRestorePanel(props: RecoveryModalProps, tr: Translate): HTMLElemen
   fileInput.accept = '.json,application/json';
   fileInput.id = 'recoveryRestoreFile';
   fileInput.tabIndex = -1;
+  fileInput.disabled = props.busy;
   fileInput.setAttribute('aria-hidden', 'true');
   fileInput.addEventListener('change', () => {
     const file =
@@ -451,6 +465,7 @@ export function buildRecoveryModal(props: RecoveryModalProps): HTMLElement {
   if (!mandatory) {
     const closeBtn = button('', 'recovery-modal-close', 'recoveryCloseBtn');
     closeBtn.append(buildCloseSvg());
+    closeBtn.disabled = props.busy;
     closeBtn.setAttribute('aria-label', tr('Закрыть', 'Close'));
     closeBtn.title = tr('Закрыть', 'Close');
     closeBtn.addEventListener('click', () => props.onCompleteOrClose());

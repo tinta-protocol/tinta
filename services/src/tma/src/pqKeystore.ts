@@ -1135,7 +1135,9 @@ export type PqRenewalPlanResult =
 
 function normalizePqRenewalRootHex(value: string | null | undefined): string {
   if (typeof value !== 'string') return '';
-  return value.trim().replace(/^0x/i, '').toLowerCase();
+  const cleaned = value.trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleaned) || /^0+$/.test(cleaned)) return '';
+  return cleaned;
 }
 
 function normalizePqRenewalCandidateKey(pos: PqRenewalPositionCandidate, address: string): string {
@@ -1162,6 +1164,12 @@ export function planPqKeyRenewal(input: PqRenewalPlanInput): PqRenewalPlanResult
   if (input.chainMismatch) return { ok: false, reason: 'chain-mismatch' };
   if (!input.walletAddressMatches) return { ok: false, reason: 'wallet-mismatch' };
   if (!input.backupConfirmed) return { ok: false, reason: 'backup-required' };
+  // An initialized live account with an empty position list means positions
+  // failed to load or were omitted; never allow local-only overwrite without
+  // rotating any on-chain positions that may still reference the old root.
+  if (input.accountInitialized === true && input.positions.length === 0) {
+    return { ok: false, reason: 'unresolved-position' };
+  }
 
   const localRoot = normalizePqRenewalRootHex(input.localRootHex);
   const targets: PqRenewalPositionCandidate[] = [];
@@ -1174,10 +1182,10 @@ export function planPqKeyRenewal(input: PqRenewalPlanInput): PqRenewalPlanResult
     if (!canonical) continue;
     const rawOnchainRoot =
       typeof pos.onchainRootHex === 'string' ? pos.onchainRootHex.trim() : '';
-    const positivelyUninitialized =
-      pos.pqInitialized === false ||
-      (pos.pqInitialized === undefined && !input.accountInitialized && !rawOnchainRoot);
-    if (positivelyUninitialized) continue;
+    // Only skip a position when the indexer explicitly says it was never
+    // PQ-initialized. Missing/undefined metadata must fail closed below so an
+    // active position can never be silently stranded without rotation.
+    if (pos.pqInitialized === false) continue;
     const onchainRoot = normalizePqRenewalRootHex(rawOnchainRoot);
     if (!onchainRoot) return { ok: false, reason: 'unresolved-position' };
     if (!localRoot || onchainRoot !== localRoot) {
@@ -2681,6 +2689,9 @@ export async function signWithAegisPqKeystore(
   const masterSeed = decrypted.masterSeed;
   let committedKeystore: AegisPqKeystoreV1 | null = null;
   try {
+    // Loading/validating WASM MUST happen before the durable slot commit so a
+    // missing/failed WASM fetch can never burn a one-time WOTS+C leaf.
+    const wasm = await resolveAegisWasm(params);
     const height = ks.public.height;
     const capacity = 1 << (height - 2);
     let slot: number;
@@ -2740,8 +2751,7 @@ export async function signWithAegisPqKeystore(
     await params.commit(updatedKeystore);
     committedKeystore = updatedKeystore;
 
-    // 2) Only after commit: load WASM, build msg_hash if requested, sign, self-verify.
-    const wasm = await resolveAegisWasm(params);
+    // 2) Only after commit: build msg_hash if requested, sign, self-verify.
     const leafIdx = slot * capacity + offset;
     let msgHash: Uint8Array;
     let validUntil: number;

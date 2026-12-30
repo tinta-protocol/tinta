@@ -791,12 +791,38 @@ describe('planPqKeyRenewal preflight planner', () => {
         makePqPlanInput({
           accountInitialized: false,
           positions: [
-            makePqPositionCandidate(1, { pqInitialized: undefined, onchainRootHex: null }),
+            makePqPositionCandidate(1, { pqInitialized: false, onchainRootHex: null }),
             makePqPositionCandidate(2, { isSunset: true }),
           ],
         })
       )
     ).toEqual({ ok: true, kind: 'local-only' });
+  });
+
+  it('fails closed when pqInitialized is missing and the on-chain root is missing or zero', () => {
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          accountInitialized: false,
+          positions: [
+            makePqPositionCandidate(1, { pqInitialized: undefined, onchainRootHex: null }),
+          ],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'unresolved-position' });
+    expect(
+      planPqKeyRenewal(
+        makePqPlanInput({
+          accountInitialized: false,
+          positions: [
+            makePqPositionCandidate(1, {
+              pqInitialized: undefined,
+              onchainRootHex: '0x' + '0'.repeat(64),
+            }),
+          ],
+        })
+      )
+    ).toEqual({ ok: false, reason: 'unresolved-position' });
   });
 
   it('returns local-only in demo mode without live preflight checks', () => {

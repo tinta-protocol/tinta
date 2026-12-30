@@ -74,6 +74,7 @@ import {
   hexToBytesStrict,
   importAegisPqKeystoreJson,
   importAegisPqPassphraseKey,
+  KeystoreLockUnavailableError,
   makeFourSlotLeafState,
   reencryptAegisPqKeystore,
   reserveNextAegisPqKeystoreLeaf,
@@ -1790,8 +1791,22 @@ export async function actionUnlockKeystore(
     let ks: AegisPqKeystoreV1 | null = null;
     try {
       ks = await withAegisKeystoreLock(async () => ctx.keystoreVault!.loadKeystore());
-    } catch {
-      ks = null;
+    } catch (loadErr) {
+      state.unlockedKeystore = null;
+      state.unlockedPassphrase = '';
+      state.unlockedPassphraseKey = null;
+      if (loadErr instanceof KeystoreLockUnavailableError) {
+        state.ksStatus =
+          'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+      } else {
+        state.ksStatus = `Stored encrypted keystore could not be read: ${errorMessage(
+          loadErr,
+          'storage or corruption error'
+        )}`;
+      }
+      state.ksStatusKind = 'error';
+      if (!state.pqModalOpen) ctx.showToast(ctx.t('toast_error'));
+      return;
     }
     if (!ks) {
       state.ksStatus = 'No encrypted Tinta PQ Keystore v1 stored yet.';
@@ -1802,11 +1817,21 @@ export async function actionUnlockKeystore(
         passphraseKey = await importAegisPqPassphraseKey(password);
         const decrypted = await decryptAegisPqKeystore(ks, passphraseKey);
         decrypted.masterSeed.fill(0);
-      } catch {
+      } catch (decryptErr) {
         state.unlockedKeystore = null;
         state.unlockedPassphrase = '';
         state.unlockedPassphraseKey = null;
-        state.ksStatus = 'Invalid password or corrupted keystore.';
+        const decryptMessage = errorMessage(decryptErr, '');
+        if (/invalid password or corrupted keystore/i.test(decryptMessage)) {
+          state.ksStatus = 'Invalid password or corrupted keystore.';
+        } else if (decryptErr instanceof KeystoreLockUnavailableError) {
+          state.ksStatus =
+            'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+        } else {
+          state.ksStatus = `Could not unlock keystore: ${
+            decryptMessage || 'unexpected decryption error'
+          }`;
+        }
         state.ksStatusKind = 'error';
         if (!state.pqModalOpen) ctx.showToast(ctx.t('toast_error'));
         return;
@@ -1830,10 +1855,15 @@ export async function actionUnlockKeystore(
           state.unlockedKeystore = null;
           state.unlockedPassphrase = '';
           state.unlockedPassphraseKey = null;
-          state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
-            reconcileErr,
-            'unable to reconcile consumed leaf state'
-          )}`;
+          if (reconcileErr instanceof KeystoreLockUnavailableError) {
+            state.ksStatus =
+              'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+          } else {
+            state.ksStatus = `On-chain PQ slot reconciliation failed: ${errorMessage(
+              reconcileErr,
+              'unable to reconcile consumed leaf state'
+            )}`;
+          }
           state.ksStatusKind = 'error';
           ctx.showToast(ctx.t('toast_error'));
           return;
@@ -1848,11 +1878,19 @@ export async function actionUnlockKeystore(
       state.ksStatusKind = 'ok';
       ctx.showToast(ctx.t('toast_keystore_unlocked'));
     }
-  } catch {
+  } catch (err) {
     state.unlockedKeystore = null;
     state.unlockedPassphrase = '';
     state.unlockedPassphraseKey = null;
-    state.ksStatus = 'Invalid password or corrupted keystore.';
+    if (err instanceof KeystoreLockUnavailableError) {
+      state.ksStatus =
+        'Cross-tab keystore lock is unavailable in this browser; refusing to unlock (fail-closed).';
+    } else {
+      const message = errorMessage(err, '');
+      state.ksStatus = /invalid password or corrupted keystore/i.test(message)
+        ? 'Invalid password or corrupted keystore.'
+        : `Could not unlock keystore: ${message || 'unexpected error'}`;
+    }
     state.ksStatusKind = 'error';
     if (!state.pqModalOpen) ctx.showToast(ctx.t('toast_error'));
   } finally {

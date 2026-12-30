@@ -1059,13 +1059,135 @@ export interface TradeViewContext {
 }
 
 /**
+ * Friendly / localized pre-sign copy that must survive render-time
+ * humanization untouched (including every output produced by
+ * `humanizePreSignError` itself, so the function is strictly idempotent).
+ */
+function isFriendlyPreSignMessage(message: string): boolean {
+  const text = message.trim();
+  if (!text) return false;
+  return (
+    // Already-humanized outputs of humanizePreSignError (idempotency).
+    /^This market is locked to (?:a different |another )?Quantum Key\b/i.test(text) ||
+    /^Этот рынок привязан к (?:другому )?Quantum Key\b/i.test(text) ||
+    /^Your position for this market is not ready yet\. Refresh and try again\.$/i.test(text) ||
+    /^Позиция для этого рынка ещё не готова\. Обновите данные и повторите\.$/i.test(text) ||
+    /^Could not resolve the jetton wallet for this market\./i.test(text) ||
+    /^Не удалось определить jetton-кошелёк для этого рынка\./i.test(text) ||
+    /^Oracle price is updating\. Wait a few seconds and try again\.$/i.test(text) ||
+    /^Цена оракула обновляется\. Подождите несколько секунд и повторите\.$/i.test(text) ||
+    /^This action cannot be signed yet\. Please try again\.$/i.test(text) ||
+    /^Действие пока нельзя подписать\. Повторите попытку\.$/i.test(text) ||
+    /^This action is temporarily unavailable for this market\./i.test(text) ||
+    /^Операция сейчас недоступна для этого рынка\./i.test(text) ||
+    /^Invalid amount for this market\. Check the amount and try again\.$/i.test(text) ||
+    /^Некорректная сумма для этого рынка\. Проверьте сумму и повторите\.$/i.test(text) ||
+    /^Amount exceeds this market's per-transaction limit\.$/i.test(text) ||
+    /^Сумма превышает лимит одной транзакции для этого рынка\.$/i.test(text) ||
+    /^Signing session expired\. Please try again\.$/i.test(text) ||
+    /^Сессия подписи истекла\. Повторите действие\.$/i.test(text) ||
+    /^Could not prepare this action for signing\. Check the details and try again\.$/i.test(text) ||
+    /^Не удалось подготовить действие к подписанию\. Проверьте параметры и повторите попытку\.$/i.test(text) ||
+    // POS_INIT activation and deposit-first guidance.
+    /^Activate your Quantum Key once before signing on this market\.?$/i.test(text) ||
+    /^Активируйте Quantum Key один раз перед подписанием на этом рынке\.?$/i.test(text) ||
+    /^Deposit supply or collateral on this market first to deploy your position contract/i.test(text) ||
+    /^Сначала внесите поставку или залог на этот рынок, чтобы развернуть контракт позиции/i.test(text) ||
+    // Root-mismatch guidance carrying the specific key ids.
+    /^This market is locked to Quantum Key\b/i.test(text) ||
+    /^Этот рынок привязан к Quantum Key/i.test(text) ||
+    // KYT refusals are already localized by kytRefusalMessage.
+    /^(?:KYT\b|KYT-скрининг|KYT-проверка)/i.test(text) ||
+    // Wallet / draft / balance / expiry / amount-limit copy.
+    /^(?:Connect (?:a |your )?wallet|Connect or watch|Connected wallet does not match|Wallet is connected to a different TON network|Transaction was not sent|Transaction could not be sent)\b/i.test(text) ||
+    /^(?:Подключите (?:кошелёк|или укажите)|Подключённый кошелёк не совпадает|Кошелёк подключён к другой сети TON|Транзакция не была отправлена|Не удалось отправить транзакцию)/i.test(text) ||
+    /^(?:This transaction draft was built for a different wallet|Transaction draft changed during|Migration draft changed during)\b/i.test(text) ||
+    /^(?:Черновик транзакции собран для другого кошелька|Черновик транзакции изменился во время|Черновик миграции изменился во время)/i.test(text) ||
+    /^(?:Insufficient\b|Недостаточно|Enter a positive\b|Введите положительную сумму|Amount is too small\b|Сумма слишком мала|Max debt shares guard\b|Ограничение max debt shares|Slippage guard\b|Ограничение проскальзывания|Prices are unavailable or stale\b|Цены недоступны или устарели|Amount exceeds this market's per-transaction limit\b|Сумма превышает лимит одной транзакции|Invalid amount for this market\b|Некорректная сумма для этого рынка|Signing session expired\b|Сессия подписи истекла|Back up your Quantum Key recovery kit\b|Сначала сохраните резервную копию Quantum Key|Quantum Key renewal did not complete\b|Обновление Quantum Key не завершено|Only 8 reserved signatures left\b|Осталось 8 резервных подписей|All 4,096 signatures on this Quantum Key are used\b|Все 4 096 подписей этого Quantum Key использованы|All device slots are exhausted\b|Все слоты устройства исчерпаны|Device slot \d+ is exhausted\b|Слот устройства \d+ исчерпан)/i.test(text) ||
+    // Localized tr() proof/builder diagnostics that intentionally carry
+    // protocol terms (Oracle/proof/WOTS+C/UserPosition/wTON) and must not be
+    // mistaken for raw developer errors.
+    /^(?:Oracle proof\b|No oracle proof bounds configured\b|FeedID\b|FeedIds inside dualProofCell\b|Invalid oracle dualProofCell\b|Invalid oracle proof prices\b|Invalid sampleTs\b|Oracle dualProofCell contents\b)/i.test(text) ||
+    /^(?:Доказательство оракула|Корень эпохи оракула|Для рынка #\d+ не настроены границы доказательства оракула|FeedID доказательства оракула|FeedID внутри dualProofCell|Некорректная структура dualProofCell|Некорректные цены в доказательстве оракула|Содержимое dualProofCell|Некорректная метка времени sampleTs|Относительный спред доказательства оракула)/i.test(text) ||
+    /^(?:No indexed UserPosition address\b|Нет индексированного адреса UserPosition|wTON master address\b|Адрес мастера wTON|Sign this PQ action with the WOTS\+C keystore\b|Подпишите это PQ-действие ключом WOTS\+C|Persistent keystore vault is unavailable — |Хранилище ключей недоступно — |Contract address not configured in registry\b|Адрес контракта не настроен|This action is authorized directly\b|Это действие авторизуется напрямую|PQ action did not produce a PQ message\.?$|PQ-действие не сформировало PQ-сообщение\.?$|Failed to reconcile PQ slots with on-chain state$|Не удалось сверить PQ-слоты с ончейн-состоянием$|Failed to build transaction payload$|Не удалось собрать payload транзакции$|Failed to build TON Connect payload$|Не удалось собрать payload TON Connect$|Invalid build parameters$|Некорректные параметры сборки$|Invalid send parameters$|Некорректные параметры отправки$|Invalid TON Connect Send destination\.?$|Некорректный адрес TON Connect\.?$|Connected wallet does not match the position owner\b|Подключённый кошелёк не совпадает с владельцем позиции)/i.test(text)
+  );
+}
+
+/** Raw technical/developer diagnostics that must never reach production users. */
+function isRawTechnicalPreSignError(message: string): boolean {
+  if (
+    /\b(?:TypeError|RangeError|SyntaxError|ReferenceError|EvalError|URIError|AggregateError|DOMException|WalletAdapterError|IndexerApiError|KytClientError|PqOnchainReconciliationError|StaleKeystoreError|KeystoreLockUnavailableError|AbortError)\b/.test(
+      message
+    ) ||
+    /\bError\s*:/.test(message)
+  ) {
+    return true;
+  }
+  if (/\bERR_[A-Z0-9_]+\b/.test(message)) return true;
+  if (/\b(?:ECONNABORTED|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/.test(message)) {
+    return true;
+  }
+  if (
+    /\b(?:failed to fetch|fetch failed|networkerror|network error|load failed|request failed|timed out)\b/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:http|status(?:\s+code)?)\b[^\n]{0,24}\b(?:5xx|[45]\d\d)\b/i.test(message) ||
+    /\b(?:bad gateway|service unavailable|gateway timeout|internal server error)\b/i.test(message)
+  ) {
+    return true;
+  }
+  if (/\bTonConnect(?:UI|Error|SDK|Wallet)?\b/.test(message) || /TON_CONNECT_SDK_ERROR/i.test(message)) {
+    return true;
+  }
+  if (
+    /\bundefined\b|\bNaN\b|\[object Object\]|Cannot read propert(?:y|ies)|\bis not a function\b|\bis not defined\b|Unexpected token|Unexpected end of JSON|JSON parse/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:Invalid pre-sign context|Persistent keystore vault is unavailable|WASM signature|self-verification failed|Market is (?:paused|halted insolvent|in sunset mode)|PQ signing failed|Failed to reconcile PQ slots with on-chain state\s*:)\b/i.test(
+      message
+    ) ||
+    /Ошибка подписи PQ/.test(message)
+  ) {
+    return true;
+  }
+  if (
+    /\n\s*at\s+/.test(message) ||
+    /\(\s*[^\s()]+:\d+:\d+\s*\)/.test(message) ||
+    /(?:^|\s)[^\s()]+\.(?:ts|tsx|js|mjs|cjs):\d+(?::\d+)?/.test(message)
+  ) {
+    return true;
+  }
+  // Raw developer identifiers (camelCase / snake_case / UPPER_SNAKE).
+  if (/\b[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*\b/.test(message)) return true;
+  if (/\b[a-z][a-z0-9]*_[a-z0-9_]+\b/.test(message)) return true;
+  if (/\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/.test(message)) return true;
+  return false;
+}
+
+/**
  * Humanize raw pre-sign / validation errors for production users. Developer
  * mode keeps the full diagnostic strings so debugging is not obscured.
+ * Already-friendly/localized errors are preserved, and applying the function
+ * twice always returns the same string (strictly idempotent).
  */
 export function humanizePreSignError(ctx: TradeViewContext, message: string): string {
   if (!message) return message;
   const devMode = tradeDevModeAvailable(ctx) || Boolean(ctx.state?.devModeUnlocked);
   if (devMode) return message;
+
+  // Preserve user-facing / already-humanized messages before keyword matching
+  // so specific guidance (root mismatch ids, POS_INIT, proof errors, KYT,
+  // wallet/draft/balance copy) is never replaced by the generic fallback.
+  if (isFriendlyPreSignMessage(message)) return message;
+
   const lower = message.toLowerCase();
   if (
     lower.includes('on-chain pq root does not match') ||
@@ -1080,6 +1202,17 @@ export function humanizePreSignError(ctx: TradeViewContext, message: string): st
     return ctx.tr(
       'Позиция для этого рынка ещё не готова. Обновите данные и повторите.',
       'Your position for this market is not ready yet. Refresh and try again.'
+    );
+  }
+  if (
+    lower.includes('userjettonwalletaddress') ||
+    lower.includes('jetton metadata') ||
+    lower.includes('jetton wallet') ||
+    lower.includes('jetton-кошел')
+  ) {
+    return ctx.tr(
+      'Не удалось определить jetton-кошелёк для этого рынка. Проверьте метаданные jetton рынка или укажите адрес jetton-кошелька.',
+      'Could not resolve the jetton wallet for this market. Check the market jetton metadata or provide an explicit jetton wallet address.'
     );
   }
   if (
@@ -1124,6 +1257,16 @@ export function humanizePreSignError(ctx: TradeViewContext, message: string): st
       'Signing session expired. Please try again.'
     );
   }
+  if (lower.includes('kyt screening') || lower.includes('kyt-скрининг')) {
+    return message;
+  }
+  if (isRawTechnicalPreSignError(message)) {
+    return ctx.tr(
+      'Не удалось подготовить действие к подписанию. Проверьте параметры и повторите попытку.',
+      'Could not prepare this action for signing. Check the details and try again.'
+    );
+  }
+  // Remaining messages are already human-readable/localized copy.
   return message;
 }
 
@@ -2656,7 +2799,7 @@ function posInitDepositFirstMessage(ctx: TradeViewContext): string {
   );
 }
 
-function posInitRequiredMessage(ctx: TradeViewContext, gate?: PosInitRequirement): string {
+export function posInitRequiredMessage(ctx: TradeViewContext, gate?: PosInitRequirement): string {
   if (gate?.needsDepositFirst) return posInitDepositFirstMessage(ctx);
   return ctx.tr(
     'Активируйте Quantum Key один раз перед подписанием на этом рынке.',
@@ -8142,6 +8285,19 @@ export interface TradeActionsController {
   previewLeafIdx(): number;
 }
 
+// ---------------------------------------------------------------------------
+// Session transaction tracking (cleared on wallet disconnect/switch)
+// ---------------------------------------------------------------------------
+
+const recordedSessionOps = new Map<string, TradeSessionTx>();
+const recordedFlowOps = new Set<string>();
+
+/** Clears module-level dedup state when the wallet session ends or switches. */
+export function resetTradeSessionTracking(): void {
+  recordedSessionOps.clear();
+  recordedFlowOps.clear();
+}
+
 export function createTradeActions(ctx: TradeViewContext): TradeActionsController {
   const state = ctx.state;
   const tr = ctx.tr;
@@ -8664,6 +8820,7 @@ async function handleSignAndBuild(): Promise<void> {
         }
         const keyVault = keystoreVault;
         let workingKeystore = keystore;
+        let liveVerifiedRootHex: string | null = null;
         if (state.mode !== 'demo') {
           if (!keyVault) {
             const vaultErr = tr(
@@ -8685,6 +8842,33 @@ async function handleSignAndBuild(): Promise<void> {
               positionAddress: resolveEffectiveUserPositionAddress(tradeCtx(), market),
               indexerBaseUrl: tradeCtx().state.client?.baseUrl ?? null,
             });
+            if (!reconciled.onchain.initialized) {
+              // The live UserPosition is not PQ-initialized: signing would burn
+              // the first WOTS+C leaf. Fail closed with the activation prompt
+              // (including deposit-first copy when the gate requires it).
+              const posInitGate = evaluatePosInitRequirement(tradeCtx(), market);
+              const posInitMsg = posInitRequiredMessage(tradeCtx(), posInitGate);
+              state.built = null;
+              state.buildError = posInitMsg;
+              state.signError = posInitMsg;
+              state.inlinePqPrompt = false;
+              return;
+            }
+            const liveRootHex = normalizeRootHex64(reconciled.onchain.xmssRootHex);
+            const activeRootHex = normalizeRootHex64(reconciled.keystore.public.root_hex);
+            if (!liveRootHex || !activeRootHex || liveRootHex !== activeRootHex) {
+              const expShort = shortRootKeyId(liveRootHex ?? '');
+              const locShort = shortRootKeyId(activeRootHex ?? '');
+              const mismatchErr = tr(
+                `Этот рынок привязан к Quantum Key ${expShort}, но в браузере открыт ${locShort}. Восстановите копию ключа ${expShort} перед подписью.`,
+                `This market is locked to Quantum Key ${expShort}, but this browser has ${locShort}. Restore your backup for ${expShort} before signing.`
+              );
+              state.built = null;
+              state.buildError = mismatchErr;
+              state.signError = mismatchErr;
+              return;
+            }
+            liveVerifiedRootHex = liveRootHex;
             workingKeystore = reconciled.keystore;
             if (reconciled.updated) {
               state.unlockedKeystore = reconciled.keystore;
@@ -8707,7 +8891,9 @@ async function handleSignAndBuild(): Promise<void> {
             return;
           }
         }
-        const rootMismatch = resolveActiveMarketPqRootMismatch(tradeCtx(), market);
+        const rootMismatch = liveVerifiedRootHex
+          ? null
+          : resolveActiveMarketPqRootMismatch(tradeCtx(), market);
         if (rootMismatch) {
           const expShort = shortRootKeyId(rootMismatch.expectedRootHex);
           const locShort = shortRootKeyId(rootMismatch.localRootHex);
@@ -9517,14 +9703,16 @@ async function handleTonConnectSend(): Promise<void> {
           return;
         }
         if (isJettonAction(built.action) && !built.userJettonWalletAddress) {
-          state.signError =
+          state.signError = humanizePreSignError(
+            tradeCtx(),
             (state.mode !== 'demo'
               ? tr('Live Mode TON Connect Send отклонён: ', 'Live Mode TON Connect Send refused: ')
               : '') +
-            tr(
-              'адрес userJettonWalletAddress отсутствует — настройте метаданные jetton рынка (master/walletCode/layout) или укажите userJettonWalletAddress; переводы jetton никогда не отправляются на контракт пула.',
-              'userJettonWalletAddress is missing — configure market jetton metadata (master/walletCode/layout) or provide an explicit userJettonWalletAddress; jetton transfers must never be sent to the Pool contract.'
-            );
+              tr(
+                'адрес userJettonWalletAddress отсутствует — настройте метаданные jetton рынка (master/walletCode/layout) или укажите userJettonWalletAddress; переводы jetton никогда не отправляются на контракт пула.',
+                'userJettonWalletAddress is missing — configure market jetton metadata (master/walletCode/layout) or provide an explicit userJettonWalletAddress; jetton transfers must never be sent to the Pool contract.'
+              )
+          );
           return;
         }
         if (state.mode !== 'demo') {
@@ -9677,9 +9865,6 @@ async function handleTonConnectSend(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Session transaction tracking
 // ---------------------------------------------------------------------------
-
-const recordedSessionOps = new Map<string, TradeSessionTx>();
-const recordedFlowOps = new Set<string>();
 
 function sessionFlowDeltaUsd(built: BuiltTransaction, market: MarketTelemetry): number {
   const effectiveAction = effectiveSessionAction(built);

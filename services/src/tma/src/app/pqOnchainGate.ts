@@ -155,6 +155,17 @@ export async function reconcileKeystoreForOnchainPosition(
     onchainState: onchain,
     expectedNetworkId: expectedTonNetworkId(network),
   });
+  if (onchain.initialized) {
+    // Always compare the fresh live getPqState root with the active keystore
+    // root instead of trusting stale indexer metadata for the pre-sign guard.
+    const liveRoot = normalizeRootHex(onchain.xmssRootHex);
+    const activeRoot = normalizeRootHex(reconciled.keystore.public.root_hex);
+    if (!liveRoot || !activeRoot || liveRoot !== activeRoot) {
+      throw new PqOnchainReconciliationError(
+        'On-chain PQ root does not match the active local keystore root; refusing to sign'
+      );
+    }
+  }
   return {
     keystore: reconciled.keystore,
     updated: reconciled.updated,
