@@ -4655,6 +4655,7 @@ function swapCtx(): SwapViewContext {
     walletConnectedChain: () => walletAdapter.connectedChain,
     walletSendTransaction: () =>
       walletAdapter.sendTransaction ? walletAdapter.sendTransaction.bind(walletAdapter) : null,
+    runKytScreenedAction,
     walletBalances: () => {
       if (state.mode === 'demo' && walletAdapter.address) {
         return (

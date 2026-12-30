@@ -11,6 +11,7 @@
 
 import {
   buildStonFiSwapTx,
+  clampStonFiSlippagePct,
   MAX_STONFI_QUOTE_AGE_SEC,
   resolveStonFiReferralConfig,
   simulateStonFiSwap,
@@ -56,6 +57,11 @@ import {
 
 /** Native GRAM kept in the wallet for network gas when selling GRAM. */
 const SWAP_GRAM_GAS_RESERVE = 0.5;
+const SWAP_GRAM_GAS_RESERVE_NANO = 500_000_000n;
+
+/** High price-impact warning and hard submission-block thresholds (percent). */
+export const SWAP_PRICE_IMPACT_WARN_PCT = 5;
+export const SWAP_PRICE_IMPACT_BLOCK_PCT = 15;
 
 const SWAP_QUOTE_DEBOUNCE_MS = 300;
 const SWAP_SLIPPAGE_OPTIONS = [0.5, 1, 2] as const;
@@ -120,6 +126,15 @@ export interface SwapViewContext {
   openWalletModal(): void;
   refreshWalletBalances(): Promise<void>;
   applyDemoSwap(params: SwapDemoApplyParams): { ok: boolean; error?: string };
+  /**
+   * Fail-closed KYT screening callback matching `actionRunKytScreenedAction`.
+   * When absent (or when it denies/throws), swaps are blocked before build/send.
+   */
+  runKytScreenedAction?<T>(
+    actorAddresses: Array<string | null | undefined>,
+    actionLabel: string,
+    action: () => Promise<T> | T
+  ): Promise<{ allowed: boolean; result?: T; error?: string }>;
   currentNetworkId(): number;
   switchNetworkMode?(mode: 'mainnet' | 'testnet' | 'demo'): void;
   showToast(message: string): void;
@@ -285,17 +300,119 @@ function balanceForToken(ctx: SwapViewContext, token: StonFiTokenId): number | n
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function spendableBalance(ctx: SwapViewContext, token: StonFiTokenId): number | null {
+function numberToPlainDecimalString(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '';
+  const text = String(value);
+  const match = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return '';
+  const integerPart = match[1];
+  const fractionPart = match[2] ?? '';
+  const exponent = match[3] ? Number.parseInt(match[3], 10) : 0;
+  const digits = integerPart + fractionPart;
+  const pointIndex = integerPart.length + exponent;
+  if (pointIndex <= 0) return `0.${'0'.repeat(-pointIndex)}${digits}`;
+  if (pointIndex >= digits.length) {
+    return `${digits}${'0'.repeat(pointIndex - digits.length)}`;
+  }
+  return `${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+}
+
+function tonToNanoBigInt(value: number): bigint | null {
+  if (!Number.isFinite(value) || value < 0) return null;
+  const plain = numberToPlainDecimalString(value);
+  if (!plain) return null;
+  const [wholeRaw, fractionRaw = ''] = plain.split('.');
+  const whole = wholeRaw.replace(/^0+(?=\d)/, '') || '0';
+  const nanoFraction = `${fractionRaw}${'0'.repeat(9)}`.slice(0, 9);
+  try {
+    return BigInt(whole) * 1_000_000_000n + BigInt(nanoFraction || '0');
+  } catch {
+    return null;
+  }
+}
+
+function simulationForwardGasNanoBigInt(
+  simulation: StonFiSwapSimulation | null | undefined
+): bigint {
+  if (!simulation) return 0n;
+  const raw = simulation.forwardGasNano;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return 0n;
+  try {
+    const nano = BigInt(raw);
+    return nano > 0n ? nano : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+function simulationForwardGasTon(
+  simulation: StonFiSwapSimulation | null | undefined
+): number {
+  return Number(simulationForwardGasNanoBigInt(simulation)) / 1_000_000_000;
+}
+
+function decimalStringToUnits(text: string, decimals: number): bigint {
+  const [wholeRaw, fractionRaw = ''] = text.split('.');
+  const whole = wholeRaw.replace(/^0+(?=\d)/, '') || '0';
+  const places = Math.max(0, Math.floor(decimals));
+  const fraction = `${fractionRaw}${'0'.repeat(places)}`.slice(0, places);
+  return BigInt(whole) * 10n ** BigInt(places) + BigInt(fraction || '0');
+}
+
+function unitsToPlainAmount(units: bigint, decimals: number): string {
+  if (units <= 0n) return '0';
+  const places = Math.max(0, Math.floor(decimals));
+  const factor = 10n ** BigInt(places);
+  const whole = units / factor;
+  const fraction = (units % factor)
+    .toString()
+    .padStart(places, '0')
+    .replace(/0+$/, '');
+  return fraction.length > 0 ? `${whole.toString()}.${fraction}` : whole.toString();
+}
+
+function spendableTokenUnits(
+  ctx: SwapViewContext,
+  token: StonFiTokenId,
+  simulation?: StonFiSwapSimulation | null
+): bigint | null {
   const balance = balanceForToken(ctx, token);
   if (balance === null) return null;
-  const reserve = token === 'GRAM' ? SWAP_GRAM_GAS_RESERVE : 0;
+  const decimals = STONFI_TOKENS[token].decimals;
+  const plain = numberToPlainDecimalString(balance);
+  if (!plain) return null;
+  let units = decimalStringToUnits(plain, decimals);
+  if (token === 'GRAM') {
+    units -= SWAP_GRAM_GAS_RESERVE_NANO + simulationForwardGasNanoBigInt(simulation);
+  }
+  return units > 0n ? units : 0n;
+}
+
+function spendableBalance(
+  ctx: SwapViewContext,
+  token: StonFiTokenId,
+  simulation?: StonFiSwapSimulation | null
+): number | null {
+  const balance = balanceForToken(ctx, token);
+  if (balance === null) return null;
+  const reserve =
+    token === 'GRAM'
+      ? SWAP_GRAM_GAS_RESERVE + simulationForwardGasTon(simulation)
+      : 0;
   return Math.max(0, balance - reserve);
 }
 
+/** Format a positive token amount truncated (floored) to `decimals` places. */
 function formatPlainAmount(value: number, decimals = 6): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
-  const fixed = value.toFixed(decimals);
-  return fixed.replace(/0+$/, '').replace(/\.$/, '');
+  const plain = numberToPlainDecimalString(value);
+  if (!plain) return '0';
+  const [wholeRaw, fractionRaw = ''] = plain.split('.');
+  const whole = wholeRaw.replace(/^0+(?=\d)/, '') || '0';
+  const places = Math.max(0, Math.floor(decimals));
+  if (places === 0) return whole;
+  const fraction = fractionRaw.slice(0, places).replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole;
 }
 
 function parseOfferAmount(raw: string): number | null {
@@ -742,7 +859,20 @@ function sanitizeSwapError(ctx: SwapViewContext, err: unknown, fallback?: string
   return cleaned;
 }
 
-function quoteErrorText(ctx: SwapViewContext, _err: unknown): string {
+function quoteErrorText(ctx: SwapViewContext, err: unknown): string {
+  const message = errorMessage(err, '');
+  if (/slippage/i.test(message)) {
+    return ctx.tr(
+      'Котировка отклонена: слиппедж не совпадает с выбранным',
+      'Quote rejected: slippage does not match the selected setting'
+    );
+  }
+  if (/price[_\s-]?impact/i.test(message)) {
+    return ctx.tr(
+      'Котировка отклонена: влияние на цену вне допустимых границ',
+      'Quote rejected: price impact is out of bounds'
+    );
+  }
   return ctx.tr('Котировка недоступна — попробуйте ещё раз', 'Quote unavailable — try again');
 }
 
@@ -788,7 +918,7 @@ function buildDemoSwapSimulation(
   const askDecimals = STONFI_TOKENS[askToken].decimals;
   const smallestAskUnit = 1 / 10 ** askDecimals;
   const askAmount = Math.max(smallestAskUnit, askAmountRaw);
-  const clampedSlippage = Math.min(15, Math.max(0.1, slippagePct));
+  const clampedSlippage = clampStonFiSlippagePct(slippagePct);
   const minAskAmount = Math.max(
     smallestAskUnit,
     askAmount * (1 - clampedSlippage / 100)
@@ -822,19 +952,69 @@ function buildDemoSwapSimulation(
   };
 }
 
+function swapPriceImpactNotice(
+  ctx: SwapViewContext,
+  simulation: StonFiSwapSimulation
+): string | null {
+  const impact = simulation.priceImpactPct;
+  if (typeof impact !== 'number' || !Number.isFinite(impact)) return null;
+  const absImpact = Math.abs(impact);
+  if (absImpact > SWAP_PRICE_IMPACT_BLOCK_PCT) {
+    return ctx.tr(
+      `Влияние на цену ${fmtPct(impact, 2)} выше ${SWAP_PRICE_IMPACT_BLOCK_PCT}% — обмен заблокирован`,
+      `Price impact ${fmtPct(impact, 2)} is above ${SWAP_PRICE_IMPACT_BLOCK_PCT}% — swap blocked`
+    );
+  }
+  if (absImpact > SWAP_PRICE_IMPACT_WARN_PCT) {
+    return ctx.tr(
+      `Высокое влияние на цену ${fmtPct(impact, 2)} — проверьте котировку перед обменом`,
+      `High price impact ${fmtPct(impact, 2)} — review the quote before swapping`
+    );
+  }
+  return null;
+}
+
+function swapPriceImpactBlockMessage(
+  ctx: SwapViewContext,
+  simulation: StonFiSwapSimulation
+): string | null {
+  const impact = simulation.priceImpactPct;
+  if (
+    typeof impact !== 'number' ||
+    !Number.isFinite(impact) ||
+    impact <= -99 ||
+    impact >= 100
+  ) {
+    return ctx.tr(
+      'Некорректная котировка: влияние на цену вне допустимых границ',
+      'Invalid quote: price impact is out of bounds'
+    );
+  }
+  if (Math.abs(impact) > SWAP_PRICE_IMPACT_BLOCK_PCT) {
+    return ctx.tr(
+      `Влияние на цену ${fmtPct(impact, 2)} превышает допустимый предел ${SWAP_PRICE_IMPACT_BLOCK_PCT}% — обмен заблокирован`,
+      `Price impact ${fmtPct(impact, 2)} exceeds the ${SWAP_PRICE_IMPACT_BLOCK_PCT}% limit — swap blocked`
+    );
+  }
+  return null;
+}
+
 function markSimulationSuccess(ctx: SwapViewContext, simulation: StonFiSwapSimulation): void {
   const state = ctx.state;
   state.simulation = simulation;
   state.simulationError = null;
   state.simulationLoading = false;
+  const impactNotice = swapPriceImpactNotice(ctx, simulation);
   if (state.quoteRefreshPending) {
     state.quoteRefreshPending = false;
-    state.quoteStatusNotice = ctx.tr(
-      'Котировка обновлена — нажмите «Обменять» ещё раз',
-      'Quote refreshed — click Swap again'
-    );
+    state.quoteStatusNotice =
+      impactNotice ??
+      ctx.tr(
+        'Котировка обновлена — нажмите «Обменять» ещё раз',
+        'Quote refreshed — click Swap again'
+      );
   } else {
-    state.quoteStatusNotice = null;
+    state.quoteStatusNotice = impactNotice;
   }
 }
 
@@ -934,6 +1114,16 @@ async function runSwapSimulation(
     if (state.offerToken !== offerToken || state.askToken !== askToken) return;
     if (state.slippagePct !== slippagePct) return;
     if (parseOfferAmount(state.offerInput) !== amount) return;
+    const requestedSlippagePct = clampStonFiSlippagePct(slippagePct);
+    if (
+      typeof simulation.slippagePct !== 'number' ||
+      !Number.isFinite(simulation.slippagePct) ||
+      Math.abs(simulation.slippagePct - requestedSlippagePct) > 1e-9
+    ) {
+      throw new Error(
+        `Invalid STON.fi quote: simulation slippage ${simulation.slippagePct}% does not match requested slippage ${requestedSlippagePct}%`
+      );
+    }
     markSimulationSuccess(ctx, simulation);
   } catch (err) {
     if (ctx.mode() === 'testnet') {
@@ -1031,11 +1221,16 @@ function quoteDisplay(simulation: StonFiSwapSimulation | null): QuoteDisplay {
   const gasValue = Number.isFinite(simulation.estimatedGasTon)
     ? Math.max(0, simulation.estimatedGasTon)
     : 0;
+  const impactText = fmtPct(simulation.priceImpactPct, 2);
+  const highImpact =
+    typeof simulation.priceImpactPct === 'number' &&
+    Number.isFinite(simulation.priceImpactPct) &&
+    Math.abs(simulation.priceImpactPct) > SWAP_PRICE_IMPACT_WARN_PCT;
   return {
     rate: `1 ${offerSymbol} = ${formatPlainAmount(simulation.swapRate, 6)} ${askSymbol}`,
     minAsk: `${formatPlainAmount(simulation.minAskAmount, 6)} ${askSymbol}`,
     fee: fmtPct(simulation.feePct, 2),
-    impact: fmtPct(simulation.priceImpactPct, 2),
+    impact: highImpact ? `${impactText} ⚠` : impactText,
     gas: `~${gasValue.toFixed(2)} GRAM`,
     route: `Router v${simulation.routerMajorVersion}.${simulation.routerMinorVersion}`,
   };
@@ -1069,7 +1264,12 @@ function isPrimaryCtaEnabled(ctx: SwapViewContext): boolean {
   if (ctx.mode() === 'testnet') return false;
   if (!ctx.walletConnected()) return true;
   if (isWalletChainMismatch(ctx.mode(), ctx.walletConnectedChain())) return false;
-  return Boolean(ctx.state.simulation) && !ctx.state.simulationLoading;
+  const simulation = ctx.state.simulation;
+  if (!simulation || ctx.state.simulationLoading) return false;
+  const impact = simulation.priceImpactPct;
+  if (typeof impact !== 'number' || !Number.isFinite(impact)) return false;
+  if (impact <= -99 || impact >= 100) return false;
+  return Math.abs(impact) <= SWAP_PRICE_IMPACT_BLOCK_PCT;
 }
 
 function buildReceiptNode(ctx: SwapViewContext, receipt: SwapReceipt): HTMLElement {
@@ -1134,7 +1334,11 @@ function updateQuoteDom(ctx: SwapViewContext): void {
   if (status instanceof HTMLElement) {
     const errorText = ctx.mode() === 'testnet' ? null : state.simulationError;
     const loading = ctx.mode() === 'testnet' ? false : state.simulationLoading;
-    const notice = ctx.mode() === 'testnet' ? null : state.quoteStatusNotice ?? null;
+    const notice =
+      ctx.mode() === 'testnet'
+        ? null
+        : state.quoteStatusNotice ??
+          (simulation ? swapPriceImpactNotice(ctx, simulation) : null);
     if (errorText) {
       status.textContent = errorText;
       status.className = 'status-line error swap-status';
@@ -1265,14 +1469,22 @@ function flipSwapTokens(ctx: SwapViewContext): void {
 
 function handleSwapPreset(ctx: SwapViewContext, preset: number | 'max'): void {
   const state = ctx.state;
-  const spendable = spendableBalance(ctx, state.offerToken);
-  if (spendable === null || !(spendable > 0)) {
+  const simulation = activeSimulation(ctx);
+  const spendableUnits = spendableTokenUnits(ctx, state.offerToken, simulation);
+  if (spendableUnits === null || spendableUnits <= 0n) {
     ctx.showToast(ctx.tr('Недостаточно средств на балансе', 'Insufficient balance'));
     return;
   }
-  const amount = preset === 'max' ? spendable : spendable * (preset / 100);
-  if (!(amount > 0)) return;
-  state.offerInput = sanitizeAmountInput(formatPlainAmount(amount, 6));
+  const presetPct =
+    typeof preset === 'number' && Number.isFinite(preset) ? Math.floor(preset) : 0;
+  if (preset !== 'max' && presetPct <= 0) return;
+  const presetUnits =
+    preset === 'max' ? spendableUnits : (spendableUnits * BigInt(presetPct)) / 100n;
+  if (presetUnits <= 0n) return;
+  const decimals = STONFI_TOKENS[state.offerToken].decimals;
+  const formatted = unitsToPlainAmount(presetUnits, decimals);
+  if (!(Number.parseFloat(formatted) > 0)) return;
+  state.offerInput = sanitizeAmountInput(formatted);
   state.receipt = null;
   const input = document.getElementById('swapOfferInput');
   if (input instanceof HTMLInputElement) input.value = state.offerInput;
@@ -1292,7 +1504,7 @@ function handleSlippageSelect(ctx: SwapViewContext, pct: number): void {
 export interface ExecuteSwapResult {
   ok: boolean;
   error?: string;
-  blocked?: 'busy' | 'testnet' | 'wallet' | 'chain' | 'simulation' | 'balance' | 'draft';
+  blocked?: 'busy' | 'testnet' | 'wallet' | 'chain' | 'simulation' | 'balance' | 'draft' | 'kyt';
 }
 
 function swapChainMismatchMessage(ctx: SwapViewContext): string {
@@ -1302,9 +1514,99 @@ function swapChainMismatchMessage(ctx: SwapViewContext): string {
   );
 }
 
+async function runSwapKytGate(
+  ctx: SwapViewContext,
+  actorAddress: string | null | undefined
+): Promise<{ allowed: true } | { allowed: false; error: string }> {
+  const gate = ctx.runKytScreenedAction;
+  const unavailableMessage = ctx.tr(
+    'KYT-проверка недоступна (fail-closed) — обмен заблокирован',
+    'KYT screening is unavailable (fail-closed) — swap blocked'
+  );
+  if (typeof gate !== 'function') {
+    return { allowed: false, error: unavailableMessage };
+  }
+  let outcome: { allowed: boolean; error?: string } | null | undefined;
+  try {
+    outcome = await gate(
+      [actorAddress],
+      ctx.tr('обмен токенов', 'token swap'),
+      () => true
+    );
+  } catch {
+    return { allowed: false, error: unavailableMessage };
+  }
+  if (!outcome || outcome.allowed !== true) {
+    const reason =
+      typeof outcome?.error === 'string' && outcome.error.trim().length > 0
+        ? outcome.error.trim()
+        : ctx.tr(
+            'KYT-проверка отклонила обмен токенов',
+            'KYT screening refused the token swap'
+          );
+    return { allowed: false, error: reason };
+  }
+  return { allowed: true };
+}
+
+function validateNativeGramSwapReserve(
+  ctx: SwapViewContext,
+  simulation: StonFiSwapSimulation,
+  tx: { amount?: unknown }
+): string | null {
+  if (simulation.offerToken !== 'GRAM') return null;
+  const balance = balanceForToken(ctx, 'GRAM');
+  if (balance === null) return null;
+  const balanceNano = tonToNanoBigInt(balance);
+  if (balanceNano === null) {
+    return ctx.tr(
+      'Не удалось проверить баланс GRAM — обмен отменён',
+      'Could not verify GRAM balance — swap cancelled'
+    );
+  }
+  if (typeof tx.amount !== 'string' || !/^\d+$/.test(tx.amount)) {
+    return ctx.tr(
+      'Некорректная сумма транзакции обмена',
+      'Invalid swap transaction amount'
+    );
+  }
+  let txAmountNano: bigint;
+  try {
+    txAmountNano = BigInt(tx.amount);
+  } catch {
+    return ctx.tr(
+      'Некорректная сумма транзакции обмена',
+      'Invalid swap transaction amount'
+    );
+  }
+  if (txAmountNano <= 0n || txAmountNano + SWAP_GRAM_GAS_RESERVE_NANO > balanceNano) {
+    return ctx.tr(
+      `Недостаточно GRAM для обмена с учётом резерва газа ${SWAP_GRAM_GAS_RESERVE} GRAM`,
+      `Insufficient GRAM for swap while keeping the ${SWAP_GRAM_GAS_RESERVE} GRAM network gas reserve`
+    );
+  }
+  return null;
+}
+
 export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResult> {
   const state = ctx.state;
   if (state.busy) return { ok: false, error: 'busy', blocked: 'busy' };
+  const failSwap = (
+    title: string,
+    message: string,
+    blocked: ExecuteSwapResult['blocked'],
+    toastMessage: string = message
+  ): ExecuteSwapResult => {
+    state.receipt = {
+      kind: 'error',
+      title,
+      detail: message,
+      timeSec: Math.floor(Date.now() / 1000),
+    };
+    ctx.showToast(toastMessage);
+    refreshSwapDom(ctx);
+    return { ok: false, error: message, blocked };
+  };
   const mode = ctx.mode();
   // STON.fi Router transactions are Mainnet-only: never sign or send on Testnet.
   if (mode === 'testnet') {
@@ -1312,15 +1614,11 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
       'Обмен STON.fi работает только в Mainnet',
       'STON.fi swaps operate on Mainnet only'
     );
-    state.receipt = {
-      kind: 'error',
-      title: ctx.tr('Обмен недоступен в Testnet', 'Swap unavailable on Testnet'),
-      detail: message,
-      timeSec: Math.floor(Date.now() / 1000),
-    };
-    ctx.showToast(message);
-    refreshSwapDom(ctx);
-    return { ok: false, error: message, blocked: 'testnet' };
+    return failSwap(
+      ctx.tr('Обмен недоступен в Testnet', 'Swap unavailable on Testnet'),
+      message,
+      'testnet'
+    );
   }
   if (!ctx.walletConnected()) {
     ctx.openWalletModal();
@@ -1332,58 +1630,100 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     (mode !== 'demo' && isWalletChainMismatch(mode, connectedChain))
   ) {
     const message = swapChainMismatchMessage(ctx);
-    state.receipt = {
-      kind: 'error',
-      title: ctx.tr('Неверная сеть кошелька', 'Wrong wallet network'),
-      detail: message,
-      timeSec: Math.floor(Date.now() / 1000),
-    };
-    ctx.showToast(ctx.tr('Ошибка сети', 'Network mismatch'));
-    refreshSwapDom(ctx);
-    return { ok: false, error: message, blocked: 'chain' };
+    return failSwap(
+      ctx.tr('Неверная сеть кошелька', 'Wrong wallet network'),
+      message,
+      'chain',
+      ctx.tr('Ошибка сети', 'Network mismatch')
+    );
   }
   const simulation = state.simulation;
   if (!simulation || state.simulationLoading) {
     return { ok: false, error: 'simulation', blocked: 'simulation' };
   }
 
+  const requestedSlippagePct = clampStonFiSlippagePct(state.slippagePct);
+  if (
+    typeof simulation.slippagePct !== 'number' ||
+    !Number.isFinite(simulation.slippagePct) ||
+    Math.abs(simulation.slippagePct - requestedSlippagePct) > 1e-9
+  ) {
+    state.simulation = null;
+    state.simulationError = ctx.tr(
+      'Котировка отклонена: слиппедж не совпадает с выбранным',
+      'Quote rejected: slippage does not match the selected setting'
+    );
+    return failSwap(
+      ctx.tr('Котировка отклонена', 'Quote rejected'),
+      state.simulationError,
+      'simulation'
+    );
+  }
+  const priceImpactError = swapPriceImpactBlockMessage(ctx, simulation);
+  if (priceImpactError) {
+    return failSwap(
+      ctx.tr('Высокое влияние на цену', 'High price impact'),
+      priceImpactError,
+      'simulation'
+    );
+  }
+
   if (mode === 'demo') {
-    const result = ctx.applyDemoSwap({
-      offerToken: simulation.offerToken,
-      offerAmount: simulation.offerAmount,
-      askToken: simulation.askToken,
-      askAmount: simulation.askAmount,
-    });
-    if (!result.ok) {
-      const message = result.error ?? ctx.tr('Недостаточно средств', 'Insufficient balance');
+    state.busy = true;
+    state.receipt = null;
+    refreshSwapDom(ctx);
+    try {
+      const kyt = await runSwapKytGate(ctx, ctx.walletAddressRaw());
+      if (!kyt.allowed) {
+        state.receipt = {
+          kind: 'error',
+          title: ctx.tr('Обмен заблокирован KYT', 'Swap blocked by KYT'),
+          detail: kyt.error,
+          timeSec: Math.floor(Date.now() / 1000),
+        };
+        ctx.showToast(kyt.error);
+        refreshSwapDom(ctx);
+        return { ok: false, error: kyt.error, blocked: 'kyt' };
+      }
+      const result = ctx.applyDemoSwap({
+        offerToken: simulation.offerToken,
+        offerAmount: simulation.offerAmount,
+        askToken: simulation.askToken,
+        askAmount: simulation.askAmount,
+      });
+      if (!result.ok) {
+        const message = result.error ?? ctx.tr('Недостаточно средств', 'Insufficient balance');
+        state.receipt = {
+          kind: 'error',
+          title: ctx.tr('Обмен не выполнен', 'Swap failed'),
+          detail: message,
+          timeSec: Math.floor(Date.now() / 1000),
+        };
+        ctx.showToast(message);
+        refreshSwapDom(ctx);
+        return { ok: false, error: message };
+      }
+      const title = ctx.tr('Обмен применён локально (демо)', 'Swap applied locally (demo)');
       state.receipt = {
-        kind: 'error',
-        title: ctx.tr('Обмен не выполнен', 'Swap failed'),
-        detail: message,
+        kind: 'ok',
+        title,
+        detail: receiptDetail(simulation),
         timeSec: Math.floor(Date.now() / 1000),
       };
-      ctx.showToast(message);
-      refreshSwapDom(ctx);
-      return { ok: false, error: message };
+      state.offerInput = '';
+      state.simulation = null;
+      state.simulationError = null;
+      state.simulationLoading = false;
+      state.quoteStatusNotice = null;
+      state.quoteRefreshPending = false;
+      state.quoteGeneration += 1;
+      ctx.showToast(title);
+      await ctx.refreshWalletBalances();
+      return { ok: true };
+    } finally {
+      state.busy = false;
+      ctx.rerender();
     }
-    const title = ctx.tr('Обмен применён локально (демо)', 'Swap applied locally (demo)');
-    state.receipt = {
-      kind: 'ok',
-      title,
-      detail: receiptDetail(simulation),
-      timeSec: Math.floor(Date.now() / 1000),
-    };
-    state.offerInput = '';
-    state.simulation = null;
-    state.simulationError = null;
-    state.simulationLoading = false;
-    state.quoteStatusNotice = null;
-    state.quoteRefreshPending = false;
-    state.quoteGeneration += 1;
-    ctx.showToast(title);
-    await ctx.refreshWalletBalances();
-    ctx.rerender();
-    return { ok: true };
   }
 
   if (isSwapQuoteStale(simulation, Math.floor(Date.now() / 1000))) {
@@ -1427,8 +1767,8 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
     return { ok: false, error: 'wallet', blocked: 'wallet' };
   }
   // M2: validate the live offer amount against the spendable wallet balance
-  // (native GRAM keeps the gas reserve) whenever the balance is known.
-  const spendable = spendableBalance(ctx, simulation.offerToken);
+  // (native GRAM keeps the gas reserve + quote forward gas) whenever known.
+  const spendable = spendableBalance(ctx, simulation.offerToken, simulation);
   if (spendable !== null && simulation.offerAmount > spendable + 1e-9) {
     const offerSymbol = displayTokenSymbol(simulation.offerToken);
     const message = ctx.tr(
@@ -1466,10 +1806,23 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
   state.receipt = null;
   refreshSwapDom(ctx);
   try {
+    const kyt = await runSwapKytGate(ctx, userWalletAddress);
+    if (!kyt.allowed) {
+      state.receipt = {
+        kind: 'error',
+        title: ctx.tr('Обмен заблокирован KYT', 'Swap blocked by KYT'),
+        detail: kyt.error,
+        timeSec: Math.floor(Date.now() / 1000),
+      };
+      ctx.showToast(kyt.error);
+      refreshSwapDom(ctx);
+      return { ok: false, error: kyt.error, blocked: 'kyt' };
+    }
     const referral = resolveStonFiReferralConfig();
     const tx = await buildStonFiSwapTx({
       simulation,
       userWalletAddress,
+      maxSlippagePct: requestedSlippagePct,
       ...(referral
         ? { referralAddress: referral.address, referralBps: referral.bps }
         : {}),
@@ -1487,6 +1840,18 @@ export async function executeSwap(ctx: SwapViewContext): Promise<ExecuteSwapResu
       };
       ctx.showToast(message);
       return { ok: false, error: message, blocked: 'draft' };
+    }
+    const reserveError = validateNativeGramSwapReserve(ctx, simulation, tx);
+    if (reserveError) {
+      state.receipt = {
+        kind: 'error',
+        title: ctx.tr('Недостаточно средств', 'Insufficient balance'),
+        detail: reserveError,
+        timeSec: Math.floor(Date.now() / 1000),
+      };
+      ctx.showToast(reserveError);
+      refreshSwapDom(ctx);
+      return { ok: false, error: reserveError, blocked: 'balance' };
     }
     const request: TonConnectRequest = {
       validUntil: Math.floor(Date.now() / 1000) + 600,
@@ -2194,9 +2559,13 @@ function buildSwapTicket(ctx: SwapViewContext): HTMLElement {
   ticket.append(buildQuoteDetails(ctx));
 
   const suppressedStatus = ctx.mode() === 'testnet';
+  const statusSimulation = suppressedStatus ? null : activeSimulation(ctx);
   const statusError = suppressedStatus ? null : state.simulationError;
   const statusLoading = suppressedStatus ? false : state.simulationLoading;
-  const statusNotice = suppressedStatus ? null : state.quoteStatusNotice ?? null;
+  const statusNotice = suppressedStatus
+    ? null
+    : state.quoteStatusNotice ??
+      (statusSimulation ? swapPriceImpactNotice(ctx, statusSimulation) : null);
   const status = el(
     'div',
     'status-line swap-status',

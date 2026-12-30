@@ -1098,6 +1098,11 @@ function makeSwapExecCtx(options: {
     walletConnectedChain: () => '-239',
     walletSendTransaction: () => sendTransaction,
     walletBalances: () => options.balances,
+    runKytScreenedAction: async (
+      _actors: Array<string | null | undefined>,
+      _label: string,
+      action: () => Promise<unknown> | unknown
+    ) => ({ allowed: true, result: await action() }),
     openWalletModal: jest.fn(),
     refreshWalletBalances: async () => undefined,
     applyDemoSwap: () => ({ ok: true }),
@@ -1169,7 +1174,7 @@ describe('Audit 86r — M2 swap spendable balance + async draft race', () => {
         },
       });
       const task = executeSwap(ctx);
-      await Promise.resolve();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
       expect(buildSpy).toHaveBeenCalledTimes(1);
       state.offerInput = '2';
       resolveBuild({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
@@ -1197,7 +1202,7 @@ describe('Audit 86r — M2 swap spendable balance + async draft race', () => {
         },
       });
       const task = executeSwap(ctx);
-      await Promise.resolve();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
       setWalletAddress(`0:${'66'.repeat(32)}`);
       resolveBuild2({ address: 'EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c', amount: '1', payload: 'te6cc' });
       const res = await task;

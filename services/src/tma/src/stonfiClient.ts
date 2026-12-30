@@ -297,7 +297,16 @@ const ROUTER_TYPE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_SLIPPAGE_PCT = 1.0;
 const MIN_SLIPPAGE_PCT = 0.1;
 const MAX_SLIPPAGE_PCT = 15;
+const MIN_PRICE_IMPACT_FRACTION = -0.99;
+const MAX_PRICE_IMPACT_FRACTION = 1.0;
+const SWAP_RATE_RELATIVE_TOLERANCE = 0.01;
+const SLIPPAGE_ROUNDING_EPSILON_PCT = 1e-9;
 const SDK_CLIENT_ENDPOINT = 'https://toncenter.com/api/v2/jsonRPC';
+
+/** Clamp a requested slippage percentage into the supported STON.fi range. */
+export function clampStonFiSlippagePct(slippagePct: number): number {
+  return Math.min(MAX_SLIPPAGE_PCT, Math.max(MIN_SLIPPAGE_PCT, slippagePct));
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -718,11 +727,11 @@ export async function simulateStonFiSwap(params: {
     throw new Error('offerAmount must be a finite positive number');
   }
 
-  let slippagePct = params.slippagePct ?? DEFAULT_SLIPPAGE_PCT;
-  if (typeof slippagePct !== 'number' || !Number.isFinite(slippagePct)) {
+  let requestedSlippagePct = params.slippagePct ?? DEFAULT_SLIPPAGE_PCT;
+  if (typeof requestedSlippagePct !== 'number' || !Number.isFinite(requestedSlippagePct)) {
     throw new Error('slippagePct must be a finite number');
   }
-  slippagePct = Math.min(MAX_SLIPPAGE_PCT, Math.max(MIN_SLIPPAGE_PCT, slippagePct));
+  requestedSlippagePct = clampStonFiSlippagePct(requestedSlippagePct);
 
   const timeoutMs = params.timeoutMs ?? DEFAULT_SIMULATE_TIMEOUT_MS;
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -739,7 +748,7 @@ export async function simulateStonFiSwap(params: {
     throw new Error('offerAmount is too small for the offer token decimals');
   }
   const offerUnits = offerUnitsBig.toString();
-  const slippageTolerance = shiftDecimalLeft(numberToPlainDecimalString(slippagePct), 2);
+  const slippageTolerance = shiftDecimalLeft(numberToPlainDecimalString(requestedSlippagePct), 2);
 
   const hasExplicitReferral =
     params.referralAddress !== undefined ||
@@ -895,12 +904,35 @@ export async function simulateStonFiSwap(params: {
   if (!Number.isFinite(minAskAmount) || minAskAmount <= 0) {
     throw new Error('Invalid min_ask_units: amount is not a finite positive number');
   }
+  if (!Number.isFinite(offerAmount) || offerAmount <= 0) {
+    throw new Error('Invalid offer_units: amount is not a finite positive number');
+  }
 
   const swapRate = parseDecimalString(body.swap_rate, 'swap_rate');
   if (swapRate <= 0) throw new Error('Invalid swap_rate: expected a positive number');
+  const expectedSwapRate = askAmount / offerAmount;
+  if (
+    !Number.isFinite(expectedSwapRate) ||
+    expectedSwapRate <= 0 ||
+    Math.abs(swapRate - expectedSwapRate) >
+      Math.max(1e-9, expectedSwapRate * SWAP_RATE_RELATIVE_TOLERANCE)
+  ) {
+    throw new Error(
+      `Invalid swap_rate: ${swapRate} does not match ask_units/offer_units ratio ${expectedSwapRate}`
+    );
+  }
 
   const priceImpactRaw = requireString(body.price_impact, 'price_impact');
-  parseDecimalString(priceImpactRaw, 'price_impact', true);
+  const priceImpactFraction = parseDecimalString(priceImpactRaw, 'price_impact', true);
+  if (
+    !Number.isFinite(priceImpactFraction) ||
+    priceImpactFraction <= MIN_PRICE_IMPACT_FRACTION ||
+    priceImpactFraction >= MAX_PRICE_IMPACT_FRACTION
+  ) {
+    throw new Error(
+      `Invalid price_impact: expected a fraction strictly between ${MIN_PRICE_IMPACT_FRACTION} and ${MAX_PRICE_IMPACT_FRACTION} (got ${priceImpactRaw})`
+    );
+  }
   const priceImpactPct = fractionStringToPct(priceImpactRaw, 'price_impact', true);
 
   const feePercentRaw = requireString(body.fee_percent, 'fee_percent');
@@ -921,28 +953,27 @@ export async function simulateStonFiSwap(params: {
     throw new Error('Invalid gas_params.estimated_gas_consumption');
   }
 
-  let resolvedSlippagePct = slippagePct;
   if (body.slippage_tolerance !== undefined) {
     const toleranceRaw = requireString(body.slippage_tolerance, 'slippage_tolerance');
     const toleranceFraction = parseDecimalString(toleranceRaw, 'slippage_tolerance');
     if (toleranceFraction <= 0) {
       throw new Error('Invalid slippage_tolerance: expected a positive number');
     }
-    resolvedSlippagePct = fractionStringToPct(toleranceRaw, 'slippage_tolerance');
-    if (!Number.isFinite(resolvedSlippagePct) || resolvedSlippagePct <= 0) {
+    const responseSlippagePct = fractionStringToPct(toleranceRaw, 'slippage_tolerance');
+    if (!Number.isFinite(responseSlippagePct) || responseSlippagePct <= 0) {
       throw new Error('Invalid slippage_tolerance');
     }
-  }
-  if (resolvedSlippagePct > MAX_SLIPPAGE_PCT) {
-    throw new Error(
-      `Invalid slippage_tolerance: exceeds maximum allowed ${MAX_SLIPPAGE_PCT}%`
-    );
+    if (responseSlippagePct > requestedSlippagePct + SLIPPAGE_ROUNDING_EPSILON_PCT) {
+      throw new Error(
+        `Invalid slippage_tolerance: response ${responseSlippagePct}% exceeds requested slippage ${requestedSlippagePct}%`
+      );
+    }
   }
   assertSafeMinAskUnits({
     field: 'min_ask_units',
     minAskUnits: minAskUnitsBig,
     askUnits: askUnitsBig,
-    maxSlippagePct: resolvedSlippagePct,
+    maxSlippagePct: requestedSlippagePct,
   });
   assertOfferUnitsMatchAmount(offerUnitsBig, offerAmount, offer, 'offer');
 
@@ -973,7 +1004,7 @@ export async function simulateStonFiSwap(params: {
       bounceable: true,
       urlSafe: true,
     }),
-    slippagePct: resolvedSlippagePct,
+    slippagePct: requestedSlippagePct,
     simulatedAtSec: Math.floor(Date.now() / 1000),
   };
 }
@@ -990,6 +1021,12 @@ export async function buildStonFiSwapTx(params: {
   /** SDK v2 naming alias for `referralBps` (0..100 BPS). */
   referralValue?: number;
   referral?: StonFiReferralConfig | null;
+  /** Caller-requested maximum slippage percentage; simulation must not exceed it. */
+  maxSlippagePct?: number;
+  /** Alias for `maxSlippagePct`. */
+  requestedSlippagePct?: number;
+  /** Alias for `maxSlippagePct`. */
+  slippagePct?: number;
   network?: 'mainnet' | 'testnet';
 }): Promise<StonFiTonConnectMessage> {
   if (!isRecord(params)) throw new Error('buildStonFiSwapTx params are required');
@@ -1042,11 +1079,32 @@ export async function buildStonFiSwapTx(params: {
       `Invalid simulation.slippagePct: expected 0 < slippagePct <= ${MAX_SLIPPAGE_PCT}`
     );
   }
+  const requestedMaxSlippageRaw =
+    params.maxSlippagePct ?? params.requestedSlippagePct ?? params.slippagePct;
+  let effectiveMaxSlippagePct = simulation.slippagePct;
+  if (requestedMaxSlippageRaw !== undefined) {
+    if (
+      typeof requestedMaxSlippageRaw !== 'number' ||
+      !Number.isFinite(requestedMaxSlippageRaw) ||
+      requestedMaxSlippageRaw <= 0 ||
+      requestedMaxSlippageRaw > MAX_SLIPPAGE_PCT
+    ) {
+      throw new Error(
+        `Invalid requested max slippage: expected 0 < maxSlippagePct <= ${MAX_SLIPPAGE_PCT}`
+      );
+    }
+    if (simulation.slippagePct > requestedMaxSlippageRaw + SLIPPAGE_ROUNDING_EPSILON_PCT) {
+      throw new Error(
+        `Invalid simulation.slippagePct: ${simulation.slippagePct}% exceeds requested max slippage ${requestedMaxSlippageRaw}%`
+      );
+    }
+    effectiveMaxSlippagePct = simulation.slippagePct;
+  }
   assertSafeMinAskUnits({
     field: 'simulation.minAskUnits',
     minAskUnits,
     askUnits,
-    maxSlippagePct: simulation.slippagePct,
+    maxSlippagePct: effectiveMaxSlippagePct,
   });
   const forwardGas = parsePositiveIntegerString(
     simulation.forwardGasNano,
