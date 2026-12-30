@@ -3056,7 +3056,21 @@ describe('TMA TON Connect Manifest & Static Security Invariants', () => {
           url: 'https://aegis-tma.ton',
           name: 'Aegis TON-PQ',
           iconUrl: 'https://aegis-tma.ton/icon.png',
+          termsOfUseUrl: 'https://aegis-tma.ton/terms-of-use.html',
+          privacyPolicyUrl: 'https://aegis-tma.ton/privacy-policy.html',
         })
+      );
+      fs.writeFileSync(
+        path.join(dir, 'icon.png'),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47])
+      );
+      fs.writeFileSync(
+        path.join(dir, 'terms-of-use.html'),
+        '<!doctype html><html lang="en"><head><title>Terms of Use</title></head><body>Terms of Use</body></html>'
+      );
+      fs.writeFileSync(
+        path.join(dir, 'privacy-policy.html'),
+        '<!doctype html><html lang="en"><head><title>Privacy Policy</title></head><body>Privacy Policy</body></html>'
       );
       fs.writeFileSync(jsPath, 'console.log("release-ok");');
       const vendoredLibPath = path.join(assetsDir, 'lib-vendor.js');
@@ -7425,6 +7439,7 @@ describe('Deployment proxy, env and CI parity (AUD2-H2/M2/I1/L10)', () => {
       'ORACLE_MIN_QUORUM_SIGNATURES',
       'ORACLE_CHECKPOINT_PATH',
       'ORACLE_INLINE_POOLS',
+      'ORACLE_REGISTERED_POOL_SCAN_LIMIT',
       'PYTH_HERMES_URL',
       'BINANCE_BASE_URL',
       'BINANCE_TON_SYMBOL',

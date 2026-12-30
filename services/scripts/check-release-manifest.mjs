@@ -6,8 +6,10 @@
  * `--release`) is set, fail if any built text artifact under `dist/tma`
  * contains placeholder markers (`[PLACEHOLDER`, `example.com`,
  * `REPLACE_WITH_`), a loopback/wildcard URL, or if `tonconnect-manifest.json`
- * is missing, malformed, or declares a non-HTTPS, loopback/wildcard, or
- * example.com URL. The vendored `assets/lib-*.js` chunk gets one narrow
+ * is missing, malformed, omits any required field (`url`, `name`, `iconUrl`,
+ * `termsOfUseUrl`, `privacyPolicyUrl`), declares a non-HTTPS, loopback/wildcard,
+ * or example.com URL, or references a missing same-origin public file from
+ * `iconUrl` / `termsOfUseUrl` / `privacyPolicyUrl`. The vendored `assets/lib-*.js` chunk gets one narrow
  * `new URL("https://example.com")` allowance, and three chunk-scoped,
  * context-exact, single-occurrence JS allowances cover pre-existing local-only
  * fallback literals; every other file type (HTML, CSS, JSON, XML, TXT, SVG,
@@ -105,8 +107,8 @@ const TEXT_FILE_EXTENSIONS = new Set([
 ]);
 
 const MANIFEST_FILE = 'tonconnect-manifest.json';
-const MANIFEST_URL_FIELDS = ['url', 'iconUrl', 'termsOfUseUrl', 'privacyPolicyUrl'];
-const REQUIRED_MANIFEST_URL_FIELDS = new Set(['url']);
+const MANIFEST_REQUIRED_FIELDS = ['url', 'name', 'iconUrl', 'termsOfUseUrl', 'privacyPolicyUrl'];
+const MANIFEST_SAME_ORIGIN_FILE_FIELDS = ['iconUrl', 'termsOfUseUrl', 'privacyPolicyUrl'];
 const URL_WITH_AUTHORITY_PATTERN =
   /\b([a-z][a-z0-9+.-]*):\\?\/\\?\/(\[[^\]]+\]|[^\s/?#"'`<>()\[\]{},;\\]+)/gi;
 
@@ -309,7 +311,60 @@ function validateManifestUrl(field, value) {
   return problems;
 }
 
-function validateManifest(raw, manifestPath, violations) {
+function validateManifestName(value, violations) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    violations.push('tonconnect-manifest.json "name" must be a non-empty string');
+    return;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    violations.push('tonconnect-manifest.json "name" contains control characters');
+  }
+}
+
+function validateManifestReferencedFile(
+  field,
+  parsedUrl,
+  manifestOrigin,
+  distDir,
+  violations
+) {
+  if (!manifestOrigin || parsedUrl.origin !== manifestOrigin) return;
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(parsedUrl.pathname);
+  } catch {
+    violations.push(
+      `tonconnect-manifest.json "${field}" has an invalid URL-encoded path: ${parsedUrl.pathname}`
+    );
+    return;
+  }
+  const relativePath = decodedPath.replace(/^\/+/, '');
+  const effectiveRelative =
+    relativePath === '' || relativePath.endsWith('/')
+      ? `${relativePath}index.html`
+      : relativePath;
+  const candidate = path.resolve(distDir, effectiveRelative);
+  const rel = path.relative(distDir, candidate);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    violations.push(
+      `tonconnect-manifest.json "${field}" references a path outside dist: ${parsedUrl.pathname}`
+    );
+    return;
+  }
+  let isFile = false;
+  try {
+    isFile = existsSync(candidate) && statSync(candidate).isFile();
+  } catch {
+    isFile = false;
+  }
+  if (!isFile) {
+    violations.push(
+      `tonconnect-manifest.json "${field}" references missing same-origin public file "${parsedUrl.pathname}" (expected ${effectiveRelative} in dist)`
+    );
+  }
+}
+
+function validateManifest(raw, manifestPath, violations, distDir) {
   let manifest;
   try {
     manifest = JSON.parse(raw);
@@ -321,18 +376,46 @@ function validateManifest(raw, manifestPath, violations) {
     violations.push(`tonconnect-manifest.json must be a JSON object: ${manifestPath}`);
     return;
   }
-  for (const field of MANIFEST_URL_FIELDS) {
+  for (const field of MANIFEST_REQUIRED_FIELDS) {
     const present =
       Object.prototype.hasOwnProperty.call(manifest, field) &&
       manifest[field] !== undefined &&
       manifest[field] !== null;
     if (!present) {
-      if (REQUIRED_MANIFEST_URL_FIELDS.has(field)) {
+      if (field === 'name') {
+        violations.push('tonconnect-manifest.json is missing required "name"');
+      } else {
         violations.push(`tonconnect-manifest.json is missing required "${field}" URL`);
       }
       continue;
     }
+    if (field === 'name') {
+      validateManifestName(manifest[field], violations);
+      continue;
+    }
     violations.push(...validateManifestUrl(field, manifest[field]));
+  }
+
+  let manifestOrigin = null;
+  if (typeof manifest.url === 'string' && manifest.url.trim() !== '') {
+    try {
+      const parsedUrl = new URL(manifest.url.trim());
+      if (parsedUrl.protocol === 'https:') manifestOrigin = parsedUrl.origin;
+    } catch {
+      // validateManifestUrl already reported the malformed URL.
+    }
+  }
+  for (const field of MANIFEST_SAME_ORIGIN_FILE_FIELDS) {
+    const value = manifest[field];
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(value.trim());
+    } catch {
+      continue; // validateManifestUrl already reported the malformed URL.
+    }
+    if (parsedUrl.protocol !== 'https:') continue;
+    validateManifestReferencedFile(field, parsedUrl, manifestOrigin, distDir, violations);
   }
 }
 
@@ -353,7 +436,7 @@ if (!existsSync(distDir) || !statSync(distDir).isDirectory()) {
     violations.push(`missing tonconnect-manifest.json in ${distDir}`);
   } else {
     const raw = readFileSync(manifestPath, 'utf8');
-    validateManifest(raw, manifestPath, violations);
+    validateManifest(raw, manifestPath, violations, distDir);
     const manifestScan = findViolations(raw, MANIFEST_FILE);
     for (const label of manifestScan.placeholders) {
       violations.push(`tonconnect-manifest.json contains placeholder marker ${label}`);

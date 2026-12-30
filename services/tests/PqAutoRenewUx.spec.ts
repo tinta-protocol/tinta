@@ -2579,18 +2579,21 @@ describe('Legal pages: PQ key slots, rotation reserve, and first-party indexer',
     expect(privacy).toContain('non-extractable WebCrypto key');
 
     const firstPartyApis = [
-      '/api/v1/markets',
-      '/api/v1/account',
       '/api/v1/registry',
-      '/api/v1/oracle',
-      '/api/v1/ton',
-      '/api/v1/kyt',
-      '/api/v1/ohlcv',
+      '/api/v1/markets/*',
+      '/api/v1/positions/:owner',
+      '/api/v1/oracle/proof/:marketId',
+      '/api/v1/kyt/screen/:address',
+      '/api/v1/ohlcv/:market_id',
+      '/api/v1/ton/pq-state/:address',
+      '/api/v1/wallet/:address/balances',
     ];
     for (const apiPath of firstPartyApis) {
       expect(terms).toContain(apiPath);
       expect(privacy).toContain(apiPath);
     }
+    expect(terms).not.toContain('/api/v1/account');
+    expect(privacy).not.toContain('/api/v1/account');
 
     const lists = terms.match(/<ul>[\s\S]*?<\/ul>/g) ?? [];
     expect(lists.length).toBeGreaterThan(0);

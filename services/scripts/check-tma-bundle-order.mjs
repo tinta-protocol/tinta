@@ -45,76 +45,335 @@ function extractEntryScripts(html) {
   return entries;
 }
 
-function stripCommentsAndDynamicImports(code) {
-  // Remove block/line comments only where safe enough for import-specifier scanning.
-  // Keep string literals intact by scanning sequentially.
-  let out = '';
-  let i = 0;
+function isWhitespace(ch) {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\n' ||
+    ch === '\r' ||
+    ch === '\f' ||
+    ch === '\v'
+  );
+}
+
+function skipTrivia(code, index) {
+  let i = index;
   while (i < code.length) {
     const ch = code[i];
-    const next = code[i + 1];
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      let j = i + 1;
-      while (j < code.length) {
-        if (code[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (code[j] === quote) {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += code.slice(i, j);
-      i = j;
+    if (isWhitespace(ch)) {
+      i += 1;
       continue;
     }
-    if (ch === '`') {
-      let j = i + 1;
-      while (j < code.length) {
-        if (code[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (code[j] === '`') {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += '``';
-      i = j;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
       while (i < code.length && code[i] !== '\n') i += 1;
       continue;
     }
-    if (ch === '/' && next === '*') {
+    if (ch === '/' && code[i + 1] === '*') {
       const end = code.indexOf('*/', i + 2);
       i = end === -1 ? code.length : end + 2;
       continue;
     }
-    out += ch;
-    i += 1;
+    break;
   }
-  return out;
+  return i;
 }
 
-function parseStaticImports(code) {
-  const cleaned = stripCommentsAndDynamicImports(code);
-  const specifiers = [];
-  const staticImportRe =
-    /(?:^|[;\n\r}])\s*import\s*(?:[\s\S]*?\sfrom\s*)?(["'])([^"']+)\1/g;
-  for (const match of cleaned.matchAll(staticImportRe)) {
-    const spec = match[2];
-    if (spec.startsWith('./') || spec.startsWith('../')) {
-      specifiers.push(spec);
+function isIdentifierStart(ch) {
+  return ch !== undefined && /[A-Za-z_$]/.test(ch);
+}
+
+function isIdentifierPart(ch) {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function readIdentifier(code, start) {
+  let end = start + 1;
+  while (end < code.length && isIdentifierPart(code[end])) end += 1;
+  return { name: code.slice(start, end), end };
+}
+
+function readStringLiteral(code, start) {
+  const quote = code[start];
+  if (quote !== '"' && quote !== "'") return null;
+  let value = '';
+  let i = start + 1;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '\\') {
+      if (i + 1 >= code.length) return null;
+      const esc = code[i + 1];
+      if (esc === 'n') value += '\n';
+      else if (esc === 'r') value += '\r';
+      else if (esc === 't') value += '\t';
+      else if (esc === 'u' && /^[0-9a-fA-F]{4}$/.test(code.slice(i + 2, i + 6))) {
+        value += String.fromCharCode(parseInt(code.slice(i + 2, i + 6), 16));
+        i += 6;
+        continue;
+      } else if (esc === 'x' && /^[0-9a-fA-F]{2}$/.test(code.slice(i + 2, i + 4))) {
+        value += String.fromCharCode(parseInt(code.slice(i + 2, i + 4), 16));
+        i += 4;
+        continue;
+      } else {
+        value += esc;
+      }
+      i += 2;
+      continue;
     }
+    if (ch === quote) return { value, end: i + 1 };
+    if (ch === '\n' || ch === '\r') return null;
+    value += ch;
+    i += 1;
   }
-  return specifiers;
+  return null;
+}
+
+function skipStringLiteral(code, start) {
+  const quote = code[start];
+  let i = start + 1;
+  while (i < code.length) {
+    if (code[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (code[i] === quote) return i + 1;
+    i += 1;
+  }
+  return code.length;
+}
+
+function skipTemplateLiteral(code, start) {
+  let i = start + 1;
+  while (i < code.length) {
+    if (code[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (code[i] === '`') return i + 1;
+    i += 1;
+  }
+  return code.length;
+}
+
+function skipBalancedBraces(code, start) {
+  let depth = 0;
+  let i = start;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'") {
+      i = skipStringLiteral(code, i);
+      continue;
+    }
+    if (ch === '`') {
+      i = skipTemplateLiteral(code, i);
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < code.length && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return code.length;
+}
+
+function parseImportAt(code, afterImport) {
+  const j = skipTrivia(code, afterImport);
+  const first = code[j];
+  if (first === undefined || first === '.') return null; // import.meta
+  if (first === '(') {
+    const argStart = skipTrivia(code, j + 1);
+    const quote = code[argStart];
+    if (quote === '"' || quote === "'") {
+      const lit = readStringLiteral(code, argStart);
+      if (lit) return { kind: 'dynamic', spec: lit.value, end: lit.end };
+    }
+    return null;
+  }
+  if (first === '"' || first === "'") {
+    const lit = readStringLiteral(code, j);
+    if (lit) return { kind: 'static', spec: lit.value, end: lit.end };
+    return null;
+  }
+  // Static import with a default, namespace, or named binding clause. Support
+  // minified forms such as `import{d as x}from"./chunk.js"` where whitespace
+  // around braces and `from` is omitted.
+  let k = j;
+  let depth = 0;
+  while (k < code.length) {
+    const ch = code[k];
+    if (isWhitespace(ch)) {
+      k += 1;
+      continue;
+    }
+    if (ch === '/' && code[k + 1] === '/') {
+      k += 2;
+      while (k < code.length && code[k] !== '\n') k += 1;
+      continue;
+    }
+    if (ch === '/' && code[k + 1] === '*') {
+      const end = code.indexOf('*/', k + 2);
+      k = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      k += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (depth === 0) return null;
+      depth -= 1;
+      k += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (depth === 0) return null;
+      k = skipStringLiteral(code, k);
+      continue;
+    }
+    if (depth === 0 && ch === '*') {
+      k += 1;
+      continue;
+    }
+    if (isIdentifierStart(ch)) {
+      const id = readIdentifier(code, k);
+      if (depth === 0 && id.name === 'from') {
+        const litStart = skipTrivia(code, id.end);
+        const quote = code[litStart];
+        if (quote === '"' || quote === "'") {
+          const lit = readStringLiteral(code, litStart);
+          if (lit) return { kind: 'static', spec: lit.value, end: lit.end };
+        }
+      }
+      k = id.end;
+      continue;
+    }
+    if (ch === ',' || (depth > 0 && ch === ':')) {
+      k += 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function parseExportAt(code, afterExport) {
+  const j = skipTrivia(code, afterExport);
+  const first = code[j];
+  if (first === '*') {
+    let k = skipTrivia(code, j + 1);
+    if (isIdentifierStart(code[k])) {
+      const id = readIdentifier(code, k);
+      if (id.name === 'as') {
+        k = skipTrivia(code, id.end);
+        if (isIdentifierStart(code[k])) {
+          k = readIdentifier(code, k).end;
+        } else if (code[k] === '"' || code[k] === "'") {
+          const lit = readStringLiteral(code, k);
+          if (!lit) return null;
+          k = lit.end;
+        } else {
+          return null;
+        }
+        k = skipTrivia(code, k);
+      }
+    }
+    if (!isIdentifierStart(code[k])) return null;
+    const fromId = readIdentifier(code, k);
+    if (fromId.name !== 'from') return null;
+    const litStart = skipTrivia(code, fromId.end);
+    const lit = readStringLiteral(code, litStart);
+    if (!lit) return null;
+    return { kind: 'static', spec: lit.value, end: lit.end };
+  }
+  if (first === '{') {
+    const afterBraces = skipBalancedBraces(code, j);
+    const fromStart = skipTrivia(code, afterBraces);
+    if (!isIdentifierStart(code[fromStart])) return null;
+    const fromId = readIdentifier(code, fromStart);
+    if (fromId.name !== 'from') return null;
+    const litStart = skipTrivia(code, fromId.end);
+    const lit = readStringLiteral(code, litStart);
+    if (!lit) return null;
+    return { kind: 'static', spec: lit.value, end: lit.end };
+  }
+  return null;
+}
+
+function parseModuleEdges(code) {
+  const edges = { static: [], dynamic: [] };
+  let i = 0;
+  let previousSignificant = '';
+  while (i < code.length) {
+    const ch = code[i];
+    if (isWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < code.length && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipStringLiteral(code, i);
+      previousSignificant = 'string';
+      continue;
+    }
+    if (ch === '`') {
+      i = skipTemplateLiteral(code, i);
+      previousSignificant = 'template';
+      continue;
+    }
+    if (isIdentifierStart(ch)) {
+      const id = readIdentifier(code, i);
+      if (id.name === 'import' && previousSignificant !== '.') {
+        const parsed = parseImportAt(code, id.end);
+        if (parsed) {
+          if (parsed.spec.startsWith('./') || parsed.spec.startsWith('../')) {
+            if (parsed.kind === 'dynamic') edges.dynamic.push(parsed.spec);
+            else edges.static.push(parsed.spec);
+          }
+          i = Math.max(parsed.end, id.end);
+          previousSignificant = 'import';
+          continue;
+        }
+      } else if (id.name === 'export' && previousSignificant !== '.') {
+        const parsed = parseExportAt(code, id.end);
+        if (parsed) {
+          if (parsed.spec.startsWith('./') || parsed.spec.startsWith('../')) {
+            edges.static.push(parsed.spec);
+          }
+          i = Math.max(parsed.end, id.end);
+          previousSignificant = 'export';
+          continue;
+        }
+      }
+      i = id.end;
+      previousSignificant = 'identifier';
+      continue;
+    }
+    previousSignificant = ch;
+    i += 1;
+  }
+  return edges;
 }
 
 function resolveLocalModule(fromFile, spec, distDir) {
@@ -145,19 +404,27 @@ function evalOrderFromEntry(entryFile, distDir, codeCache, importCache) {
   function visit(file) {
     if (visited.has(file)) return;
     visited.add(file);
-    let imports = importCache.get(file);
-    if (!imports) {
+    let edges = importCache.get(file);
+    if (!edges) {
       const code = readFileSync(file, 'utf8');
       codeCache.set(file, code);
-      imports = parseStaticImports(code).map((spec) =>
-        resolveLocalModule(file, spec, distDir)
-      );
-      importCache.set(file, imports);
+      const parsed = parseModuleEdges(code);
+      edges = {
+        static: parsed.static.map((spec) => resolveLocalModule(file, spec, distDir)),
+        dynamic: parsed.dynamic.map((spec) => resolveLocalModule(file, spec, distDir)),
+      };
+      importCache.set(file, edges);
     }
-    for (const dep of imports) {
+    // Static imports evaluate before the importing module; dynamic imports run
+    // after it. Both are traversed so dependency-order checks cannot miss
+    // chunks reached through any import/re-export edge.
+    for (const dep of edges.static) {
       visit(dep);
     }
     order.push(file);
+    for (const dep of edges.dynamic) {
+      visit(dep);
+    }
   }
   visit(entryFile);
   return order;
@@ -211,7 +478,8 @@ for (const page of htmlPages) {
     }
     const shimFile = order[shimIdx];
     shimFileFound = shimFile;
-    const shimImports = importCache.get(shimFile) ?? [];
+    const shimEdges = importCache.get(shimFile) ?? { static: [], dynamic: [] };
+    const shimImports = shimEdges.static;
     if (shimImports.length > 0) {
       const relImports = shimImports.map((f) =>
         path.relative(distDir, f).split(path.sep).join('/')

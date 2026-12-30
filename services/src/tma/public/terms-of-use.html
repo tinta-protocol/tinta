@@ -13,6 +13,22 @@
     />
     <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://tinta.inf-dev.org/terms-of-use.html" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tinta Protocol" />
+    <meta property="og:title" content="Terms of Use — Tinta Protocol" />
+    <meta
+      property="og:description"
+      content="Tinta Protocol Terms of Use — non-custodial MIT open-source software, testnet and pre-audit disclosure, no warranties."
+    />
+    <meta property="og:url" content="https://tinta.inf-dev.org/terms-of-use.html" />
+    <meta property="og:image" content="https://tinta.inf-dev.org/brand-logo.png" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Terms of Use — Tinta Protocol" />
+    <meta
+      name="twitter:description"
+      content="Tinta Protocol Terms of Use — non-custodial MIT open-source software, testnet and pre-audit disclosure, no warranties."
+    />
+    <meta name="twitter:image" content="https://tinta.inf-dev.org/brand-logo.png" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
@@ -53,8 +69,8 @@
         showcase. Pool liquidity figures, yields, rates, and health-factor
         projections may be simulated or derived from testnet or preview data.
         Smart contracts referenced in the Interface are deployed on TON Testnet
-        and are pending an independent external security audit before Mainnet
-        launch. Do not deposit
+        and are pending an independent external security audit; Mainnet mode is
+        gated and unavailable until that audit is completed. Do not deposit
         funds you cannot afford to lose. Features, markets, parameters, and
         availability may change, be paused, or be discontinued at any time
         without notice.
@@ -92,21 +108,34 @@
       <p>
         Each browser-based post-quantum key is a 4,096-signature key tree.
         Sharing an encrypted backup across multiple devices uses separate
-        device signing slots (D1–D4). The Interface may automatically rotate or
-        let you manually rotate the key on-chain using an 8-signature safety reserve;
-        once remaining signatures are depleted to 0, the key can no longer
+        device signing slots (D1–D4). Near a threshold of ≤8 remaining
+        signatures, the Interface offers an interactive threshold-triggered
+        renewal using the 8-signature safety reserve. Renewal requires
+        keystore unlock, backup confirmation, and wallet approval; it processes
+        up to 4 positions per atomic batch, requires on-chain confirmation
+        before the key swap, and requires a mandatory fresh backup afterward.
+        Once remaining signatures are depleted to 0, the key can no longer
         rotate on-chain and must be replaced or restored from a newer backup.
+      </p>
+      <p>
+        The Interface refuses to build or sign actions when oracle prices are
+        stale or unavailable, or when a market is paused or sunset.
+        Safety-critical repay, liquidation, or emergency paths may remain
+        available in those states.
       </p>
 
       <h2>5. Third-party protocols and services</h2>
       <p>
         <strong>Tinta Indexer (self-hosted, first-party)</strong> — a
         first-party service operated for the Interface that serves market,
-        account, registry, oracle, TON, KYT, and chart data through
-        <code>/api/v1/markets</code>, <code>/api/v1/account/*</code>,
-        <code>/api/v1/registry</code>, <code>/api/v1/oracle/*</code>,
-        <code>/api/v1/ton/*</code>, <code>/api/v1/kyt/*</code>, and
-        <code>/api/v1/ohlcv/*</code>.
+        position, registry, oracle proof, TON, KYT screening, wallet balance,
+        and chart data through <code>/api/v1/registry</code>,
+        <code>/api/v1/markets/*</code>, <code>/api/v1/positions/:owner</code>,
+        <code>/api/v1/oracle/proof/:marketId</code>,
+        <code>/api/v1/kyt/screen/:address</code>,
+        <code>/api/v1/ohlcv/:market_id</code>,
+        <code>/api/v1/ton/pq-state/:address</code>, and
+        <code>/api/v1/wallet/:address/balances</code>.
       </p>
       <p>
         Certain features of the Interface route or read data through independent

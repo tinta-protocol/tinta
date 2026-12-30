@@ -13,6 +13,22 @@
     />
     <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://tinta.inf-dev.org/privacy-policy.html" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tinta Protocol" />
+    <meta property="og:title" content="Privacy Policy — Tinta Protocol" />
+    <meta
+      property="og:description"
+      content="Tinta Protocol Privacy Policy — zero analytics, local browser-encrypted PQ keystore, public API calls, and contact details."
+    />
+    <meta property="og:url" content="https://tinta.inf-dev.org/privacy-policy.html" />
+    <meta property="og:image" content="https://tinta.inf-dev.org/brand-logo.png" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Privacy Policy — Tinta Protocol" />
+    <meta
+      name="twitter:description"
+      content="Tinta Protocol Privacy Policy — zero analytics, local browser-encrypted PQ keystore, public API calls, and contact details."
+    />
+    <meta name="twitter:image" content="https://tinta.inf-dev.org/brand-logo.png" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
@@ -46,9 +62,11 @@
 
       <h2>2. Local browser-encrypted PQ keystore</h2>
       <p>
-        Your post-quantum WOTS+C signing key is created and stored locally in
-        your browser using WebAssembly. The encrypted keystore and leaf-tracker
-        metadata are kept in browser local and session storage on your device.
+        Your post-quantum WOTS+C signing key (Quantum Key) is created and
+        stored locally in your browser using WebAssembly. The encrypted Quantum
+        Key keystore and leaf-tracker state live in browser <code>localStorage</code>
+        on your device; browser session storage (<code>sessionStorage</code>) is
+        used only for the local demo/test-ledger and session hints.
         Your passphrase is used only in memory to derive decryption material;
         the decryption key is held in memory only as a non-extractable WebCrypto key,
         is never sent to our servers, and is never stored by the Interface.
@@ -66,10 +84,16 @@
         perform fail-closed KYT address screening, and process user-initiated
         actions, your browser may make direct requests to the first-party
         self-hosted Tinta Indexer API, including
-        <code>/api/v1/markets</code>, <code>/api/v1/account/*</code>,
-        <code>/api/v1/registry</code>, <code>/api/v1/oracle/*</code>,
-        <code>/api/v1/ton/*</code>, <code>/api/v1/kyt/*</code>, and
-        <code>/api/v1/ohlcv/*</code>, and independent third-party services
+        <code>/api/v1/registry</code>, <code>/api/v1/markets/*</code>,
+        <code>/api/v1/positions/:owner</code>,
+        <code>/api/v1/oracle/proof/:marketId</code>,
+        <code>/api/v1/kyt/screen/:address</code>,
+        <code>/api/v1/ohlcv/:market_id</code>,
+        <code>/api/v1/ton/pq-state/:address</code>, and
+        <code>/api/v1/wallet/:address/balances</code>.
+        If the operator configures a remote KYT provider, screened wallet
+        addresses may be sent to that provider for risk assessment. Your
+        browser may also contact independent third-party services
         including <strong>TonAPI</strong>, <strong>Toncenter</strong>,
         <strong>STON.fi</strong>, and <strong>DeFiLlama</strong>. When you
         connect a wallet, your wallet provider and <strong>TON Connect</strong>
