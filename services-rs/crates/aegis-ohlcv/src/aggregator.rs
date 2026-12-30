@@ -3,6 +3,7 @@
 //! retention, idempotent `(lt, tx_hash)` deduplication, persisted sync cursors,
 //! and bounded 64 MiB atomic JSON checkpoints.
 
+use std::collections::btree_map::{Entry as BTreeEntry, OccupiedEntry, VacantEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -880,11 +881,53 @@ fn rollup_buckets(
     out
 }
 
-fn rollup_states(states: &[RollupState], timeframe: Timeframe) -> Vec<RollupState> {
-    let mut out: Vec<RollupState> = Vec::new();
+fn estimate_rollup_capacity(bucket_count: usize, timeframe: Timeframe) -> usize {
+    let minutes = (timeframe.seconds() / Timeframe::M1.seconds()).max(1) as usize;
+    bucket_count.div_ceil(minutes)
+}
+
+fn rollup_bucket_iter_to_candles<'a>(
+    buckets: impl Iterator<Item = &'a BucketState>,
+    timeframe: Timeframe,
+    market: &OhlcvPoolConfig,
+    capacity: usize,
+) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::with_capacity(capacity);
+    let mut current: Option<RollupState> = None;
+    for bucket in buckets {
+        let group_start = timeframe.bucket_start(bucket.open_time);
+        if let Some(acc) = current.as_mut() {
+            if acc.open_time == group_start {
+                if acc.merge_bucket(bucket).is_err() {
+                    acc.high = acc.high.max(bucket.high);
+                    acc.low = acc.low.min(bucket.low);
+                    acc.close = bucket.close;
+                }
+                continue;
+            }
+        }
+        if let Some(done) = current.take() {
+            out.push(done.into_candle(market));
+        }
+        current = Some(RollupState::from_bucket(bucket, group_start));
+    }
+    if let Some(done) = current {
+        out.push(done.into_candle(market));
+    }
+    out
+}
+
+fn rollup_states_to_candles(
+    states: &[RollupState],
+    timeframe: Timeframe,
+    market: &OhlcvPoolConfig,
+    capacity: usize,
+) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::with_capacity(capacity);
+    let mut current: Option<RollupState> = None;
     for state in states {
         let group_start = timeframe.bucket_start(state.open_time);
-        if let Some(acc) = out.last_mut() {
+        if let Some(acc) = current.as_mut() {
             if acc.open_time == group_start {
                 if acc.merge_rollup(state).is_err() {
                     acc.high = acc.high.max(state.high);
@@ -894,68 +937,85 @@ fn rollup_states(states: &[RollupState], timeframe: Timeframe) -> Vec<RollupStat
                 continue;
             }
         }
+        if let Some(done) = current.take() {
+            out.push(done.into_candle(market));
+        }
         let mut next = state.clone();
         next.open_time = group_start;
-        out.push(next);
+        current = Some(next);
+    }
+    if let Some(done) = current {
+        out.push(done.into_candle(market));
     }
     out
 }
 
-enum SwapPlan {
+enum TierSlot<'a> {
     Skip,
-    Insert,
-    ReplaceSeeded,
-    Update(BucketUpdate),
+    Vacant(VacantEntry<'a, u64, BucketState>),
+    Replace(OccupiedEntry<'a, u64, BucketState>),
+    Update(OccupiedEntry<'a, u64, BucketState>, BucketUpdate),
 }
 
-/// Non-mutating validation pass for one tier. All overflow checks run before
-/// any bucket/tier is mutated so multi-tier ingestion stays atomic.
-fn prepare_swap_plan(
-    map: &BTreeMap<u64, BucketState>,
+fn occupied_swap_slot<'a>(
+    occupied: OccupiedEntry<'a, u64, BucketState>,
+    swap: &DecodedSwap,
+    tx_hash: &SharedTxHash,
+    replace_seeded: bool,
+) -> CoreResult<TierSlot<'a>> {
+    if replace_seeded && occupied.get().seeded {
+        Ok(TierSlot::Replace(occupied))
+    } else {
+        let update = occupied.get().prepare_apply(swap, tx_hash)?;
+        Ok(TierSlot::Update(occupied, update))
+    }
+}
+
+/// Validate one tier and hold its BTreeMap entry so commit reuses the same
+/// lookup. All overflow checks run before any tier is mutated, preserving
+/// atomic multi-tier ingestion.
+fn locate_swap_slot<'a>(
+    map: &'a mut BTreeMap<u64, BucketState>,
     max_len: usize,
+    oldest: Option<u64>,
     open_time: u64,
     swap: &DecodedSwap,
     tx_hash: &SharedTxHash,
     replace_seeded: bool,
-) -> CoreResult<SwapPlan> {
-    if let Some(bucket) = map.get(&open_time) {
-        if replace_seeded && bucket.seeded {
-            return Ok(SwapPlan::ReplaceSeeded);
+) -> CoreResult<TierSlot<'a>> {
+    if map.len() >= max_len && oldest.is_some_and(|oldest| open_time < oldest) {
+        return Ok(TierSlot::Skip);
+    }
+    match map.entry(open_time) {
+        BTreeEntry::Occupied(occupied) => {
+            occupied_swap_slot(occupied, swap, tx_hash, replace_seeded)
         }
-        return Ok(SwapPlan::Update(bucket.prepare_apply(swap, tx_hash)?));
+        BTreeEntry::Vacant(vacant) => Ok(TierSlot::Vacant(vacant)),
     }
-    if map.len() >= max_len
-        && map
-            .keys()
-            .next()
-            .copied()
-            .is_some_and(|oldest| open_time < oldest)
-    {
-        return Ok(SwapPlan::Skip);
-    }
-    Ok(SwapPlan::Insert)
 }
 
-fn commit_swap_plan(
-    map: &mut BTreeMap<u64, BucketState>,
+/// Returns `(touched, inserted_new_key)`; `touched` preserves the original
+/// dedup-recording semantics for updates, replacements and inserts.
+fn commit_swap_slot(
+    slot: TierSlot<'_>,
     open_time: u64,
     swap: &DecodedSwap,
     tx_hash: &SharedTxHash,
-    plan: SwapPlan,
-) -> bool {
-    match plan {
-        SwapPlan::Skip => false,
-        SwapPlan::Insert | SwapPlan::ReplaceSeeded => {
-            map.insert(open_time, BucketState::new(swap, open_time, tx_hash));
-            true
+) -> (bool, bool) {
+    match slot {
+        TierSlot::Skip => (false, false),
+        TierSlot::Vacant(vacant) => {
+            vacant.insert(BucketState::new(swap, open_time, tx_hash));
+            (true, true)
         }
-        SwapPlan::Update(update) => match map.get_mut(&open_time) {
-            Some(bucket) => {
-                bucket.apply_update(update);
-                true
-            }
-            None => false,
-        },
+        TierSlot::Replace(mut occupied) => {
+            *occupied.get_mut() = BucketState::new(swap, open_time, tx_hash);
+            (true, false)
+        }
+        TierSlot::Update(mut occupied, update) => {
+            occupied.get_mut().apply_update(update);
+            (true, false)
+        }
     }
 }
 
@@ -1100,10 +1160,16 @@ pub struct OhlcvAggregator {
     max_hourly_candles: usize,
     max_daily_candles: usize,
     buckets: BTreeMap<u64, BucketState>,
+    /// Cached minimum 1m bucket key (kept in sync with `buckets`).
+    oldest_bucket: Option<u64>,
     /// Compact rolled-up long-horizon `1h` retention tier (default 30 days).
     hourly_horizon: BTreeMap<u64, BucketState>,
+    /// Cached minimum 1h horizon bucket key.
+    oldest_hourly_bucket: Option<u64>,
     /// Compact rolled-up long-horizon `1d` retention tier (default 1 year).
     daily_horizon: BTreeMap<u64, BucketState>,
+    /// Cached minimum 1d horizon bucket key.
+    oldest_daily_bucket: Option<u64>,
     /// `(lt, tx_hash) -> utime` for idempotent ingestion of overlapping sync
     /// windows. Retained while the swap can still affect any retained tier
     /// (`1m`, `1h` or `1d`) up to [`MAX_SEEN_SWAPS`] entries so re-fetch/
@@ -1167,8 +1233,11 @@ impl OhlcvAggregator {
             max_hourly_candles: max_hourly_candles.clamp(1, MAX_RETENTION_HOURLY_CANDLES),
             max_daily_candles: max_daily_candles.clamp(1, MAX_RETENTION_DAILY_CANDLES),
             buckets: BTreeMap::new(),
+            oldest_bucket: None,
             hourly_horizon: BTreeMap::new(),
+            oldest_hourly_bucket: None,
             daily_horizon: BTreeMap::new(),
+            oldest_daily_bucket: None,
             seen: HashMap::new(),
             seen_order: BTreeSet::new(),
             last_seen_lt: None,
@@ -1212,7 +1281,7 @@ impl OhlcvAggregator {
     }
 
     pub fn earliest_open_time(&self) -> Option<u64> {
-        self.buckets.keys().next().copied()
+        self.oldest_bucket
     }
 
     pub fn latest_open_time(&self) -> Option<u64> {
@@ -1401,51 +1470,56 @@ impl OhlcvAggregator {
 
         // A12: validate every tier before mutating any of them or recording
         // `seen`; overflow must leave zero partial mutation.
-        let m1_plan = prepare_swap_plan(
-            &self.buckets,
-            self.max_candles,
+        let max_candles = self.max_candles;
+        let max_hourly_candles = self.max_hourly_candles;
+        let max_daily_candles = self.max_daily_candles;
+        let oldest_bucket = self.oldest_bucket;
+        let oldest_hourly_bucket = self.oldest_hourly_bucket;
+        let oldest_daily_bucket = self.oldest_daily_bucket;
+        let buckets = &mut self.buckets;
+        let hourly = &mut self.hourly_horizon;
+        let daily = &mut self.daily_horizon;
+        let m1_slot = locate_swap_slot(
+            buckets,
+            max_candles,
+            oldest_bucket,
             m1_open,
             swap,
             &tx_hash,
             false,
         )?;
-        let h1_plan = prepare_swap_plan(
-            &self.hourly_horizon,
-            self.max_hourly_candles,
+        let h1_slot = locate_swap_slot(
+            hourly,
+            max_hourly_candles,
+            oldest_hourly_bucket,
             h1_open,
             swap,
             &tx_hash,
             true,
         )?;
-        let d1_plan = prepare_swap_plan(
-            &self.daily_horizon,
-            self.max_daily_candles,
+        let d1_slot = locate_swap_slot(
+            daily,
+            max_daily_candles,
+            oldest_daily_bucket,
             d1_open,
             swap,
             &tx_hash,
             true,
         )?;
-        let inserted_m1 = commit_swap_plan(
-            &mut self.buckets,
-            m1_open,
-            swap,
-            &tx_hash,
-            m1_plan,
-        );
-        let inserted_h1 = commit_swap_plan(
-            &mut self.hourly_horizon,
-            h1_open,
-            swap,
-            &tx_hash,
-            h1_plan,
-        );
-        let inserted_d1 = commit_swap_plan(
-            &mut self.daily_horizon,
-            d1_open,
-            swap,
-            &tx_hash,
-            d1_plan,
-        );
+        let (inserted_m1, new_m1) = commit_swap_slot(m1_slot, m1_open, swap, &tx_hash);
+        let (inserted_h1, new_h1) = commit_swap_slot(h1_slot, h1_open, swap, &tx_hash);
+        let (inserted_d1, new_d1) = commit_swap_slot(d1_slot, d1_open, swap, &tx_hash);
+        if new_m1 {
+            self.oldest_bucket = Some(self.oldest_bucket.map_or(m1_open, |o| o.min(m1_open)));
+        }
+        if new_h1 {
+            self.oldest_hourly_bucket =
+                Some(self.oldest_hourly_bucket.map_or(h1_open, |o| o.min(h1_open)));
+        }
+        if new_d1 {
+            self.oldest_daily_bucket =
+                Some(self.oldest_daily_bucket.map_or(d1_open, |o| o.min(d1_open)));
+        }
         // L2: record every accepted horizon swap in dedup tracking, not only
         // swaps that inserted into the (possibly overflowing) 1m ring.
         if inserted_m1 || inserted_h1 || inserted_d1 {
@@ -1453,7 +1527,7 @@ impl OhlcvAggregator {
             self.seen_order
                 .insert((swap.utime, swap.lt, Arc::clone(&tx_hash)));
         }
-        self.enforce_retention();
+        self.enforce_retention(false);
         Ok(IngestOutcome::Inserted)
     }
 
@@ -1554,27 +1628,77 @@ impl OhlcvAggregator {
             _ => false,
         };
         if inserted {
-            self.enforce_retention();
+            match tf {
+                Timeframe::H1 => {
+                    self.oldest_hourly_bucket = Some(
+                        self.oldest_hourly_bucket
+                            .map_or(bucket_start, |oldest| oldest.min(bucket_start)),
+                    );
+                }
+                Timeframe::D1 => {
+                    self.oldest_daily_bucket = Some(
+                        self.oldest_daily_bucket
+                            .map_or(bucket_start, |oldest| oldest.min(bucket_start)),
+                    );
+                }
+                _ => {}
+            }
+            self.enforce_retention(false);
         }
         inserted
     }
 
-    fn enforce_retention(&mut self) {
+    fn enforce_retention(&mut self, force_prune_seen: bool) {
+        let mut popped = false;
+        let mut popped_m1 = false;
+        let mut popped_h1 = false;
+        let mut popped_d1 = false;
         while self.buckets.len() > self.max_candles {
             self.buckets.pop_first();
+            popped = true;
+            popped_m1 = true;
+        }
+        if popped_m1 {
+            self.oldest_bucket = self.buckets.keys().next().copied();
         }
         while self.hourly_horizon.len() > self.max_hourly_candles {
             self.hourly_horizon.pop_first();
+            popped = true;
+            popped_h1 = true;
+        }
+        if popped_h1 {
+            self.oldest_hourly_bucket = self.hourly_horizon.keys().next().copied();
         }
         while self.daily_horizon.len() > self.max_daily_candles {
             self.daily_horizon.pop_first();
+            popped = true;
+            popped_d1 = true;
         }
+        if popped_d1 {
+            self.oldest_daily_bucket = self.daily_horizon.keys().next().copied();
+        }
+        if popped || force_prune_seen {
+            self.prune_seen_for_retention();
+        }
+        // Hard per-market cap so a full year of high-volume swaps cannot grow
+        // memory/checkpoint state without bound. Evict oldest first while
+        // keeping recent swaps (and backfill dedup) intact.
+        while self.seen.len() > MAX_SEEN_SWAPS {
+            let Some((_, lt, tx_hash)) = self.seen_order.pop_first() else {
+                break;
+            };
+            self.seen.remove(&(lt, tx_hash));
+        }
+        debug_assert_eq!(self.seen.len(), self.seen_order.len());
+    }
+
+    fn prune_seen_for_retention(&mut self) {
         // Keep dedup entries while their swap can still influence any retained
         // tier; prune only once its bucket has aged out of 1m, 1h and 1d.
         let oldest_retained = [
-            self.buckets.keys().next().copied(),
-            self.hourly_horizon.keys().next().copied(),
-            self.daily_horizon.keys().next().copied(),
+            self.oldest_bucket,
+            self.oldest_hourly_bucket,
+            self.oldest_daily_bucket,
         ]
         .into_iter()
         .flatten()
@@ -1594,47 +1718,36 @@ impl OhlcvAggregator {
             self.seen.clear();
             self.seen_order.clear();
         }
-        // Hard per-market cap so a full year of high-volume swaps cannot grow
-        // memory/checkpoint state without bound. Evict oldest first while
-        // keeping recent swaps (and backfill dedup) intact.
-        while self.seen.len() > MAX_SEEN_SWAPS {
-            let Some((_, lt, tx_hash)) = self.seen_order.pop_first() else {
-                break;
-            };
-            self.seen.remove(&(lt, tx_hash));
-        }
-        debug_assert_eq!(self.seen.len(), self.seen_order.len());
     }
 
-    fn merged_horizon(&self, timeframe: Timeframe) -> Vec<RollupState> {
+    fn visit_merged_horizon(&self, timeframe: Timeframe, mut emit: impl FnMut(RollupState)) {
         let horizon = match timeframe {
             Timeframe::H1 => &self.hourly_horizon,
             Timeframe::D1 => &self.daily_horizon,
-            _ => return rollup_buckets(&self.buckets, timeframe),
+            _ => {
+                for state in rollup_buckets(&self.buckets, timeframe) {
+                    emit(state);
+                }
+                return;
+            }
         };
-        let horizon_rollups: Vec<RollupState> = horizon
-            .iter()
-            .map(|(&open_time, b)| RollupState::from_bucket(b, open_time))
-            .collect();
         let m1_rollups = rollup_buckets(&self.buckets, timeframe);
-        let earliest_1m = self.buckets.keys().next().copied().unwrap_or(0);
-        let mut merged: Vec<RollupState> =
-            Vec::with_capacity(horizon_rollups.len() + m1_rollups.len());
-        let mut horizon_iter = horizon_rollups.into_iter().peekable();
+        let earliest_1m = self.oldest_bucket.unwrap_or(0);
+        let mut horizon_iter = horizon.iter().peekable();
         let mut m1_iter = m1_rollups.into_iter().peekable();
         loop {
-            let horizon_time = horizon_iter.peek().map(|state| state.open_time);
+            let horizon_time = horizon_iter.peek().map(|entry| *entry.0);
             let m1_time = m1_iter.peek().map(|state| state.open_time);
             match (horizon_time, m1_time) {
                 (None, None) => break,
                 (Some(ht), Some(mt)) if ht < mt => {
-                    if let Some(state) = horizon_iter.next() {
-                        merged.push(state);
+                    if let Some((&open_time, bucket)) = horizon_iter.next() {
+                        emit(RollupState::from_bucket(bucket, open_time));
                     }
                 }
                 (Some(ht), Some(mt)) if mt < ht => {
                     if let Some(state) = m1_iter.next() {
-                        merged.push(state);
+                        emit(state);
                     }
                 }
                 (Some(group_start), Some(_)) => {
@@ -1643,7 +1756,9 @@ impl OhlcvAggregator {
                     // `earliest_1m` (early minutes already aged out of 1m),
                     // keep the complete long-horizon rollup so evicted minutes
                     // are never lost.
-                    let horizon_state = horizon_iter.next();
+                    let horizon_state = horizon_iter
+                        .next()
+                        .map(|(&open_time, bucket)| RollupState::from_bucket(bucket, open_time));
                     let m1_state = m1_iter.next();
                     let chosen = if group_start >= earliest_1m {
                         m1_state.or(horizon_state)
@@ -1651,22 +1766,35 @@ impl OhlcvAggregator {
                         horizon_state.or(m1_state)
                     };
                     if let Some(state) = chosen {
-                        merged.push(state);
+                        emit(state);
                     }
                 }
                 (Some(_), None) => {
-                    if let Some(state) = horizon_iter.next() {
-                        merged.push(state);
+                    if let Some((&open_time, bucket)) = horizon_iter.next() {
+                        emit(RollupState::from_bucket(bucket, open_time));
                     }
                 }
                 (None, Some(_)) => {
                     if let Some(state) = m1_iter.next() {
-                        merged.push(state);
+                        emit(state);
                     }
                 }
             }
         }
-        merged
+    }
+
+    fn merged_horizon(&self, timeframe: Timeframe) -> Vec<RollupState> {
+        let mut out = Vec::new();
+        self.visit_merged_horizon(timeframe, |state| out.push(state));
+        out
+    }
+
+    fn merged_horizon_to_candles(&self, timeframe: Timeframe) -> Vec<Candle> {
+        let mut out = Vec::new();
+        self.visit_merged_horizon(timeframe, |state| {
+            out.push(state.into_candle(&self.market));
+        });
+        out
     }
 
     /// Exact sparse rollup into `timeframe`, sorted by `open_time` ascending,
@@ -1680,24 +1808,96 @@ impl OhlcvAggregator {
     /// Exact sparse rollup into `timeframe` filtered to `open_time >= since`,
     /// preserving carry-forward `prev_close` from earlier non-empty buckets.
     pub fn candles_since(&self, timeframe: Timeframe, since: u64) -> Vec<Candle> {
-        let merged = match timeframe {
+        let mut out = match timeframe {
             Timeframe::M1 | Timeframe::M5 | Timeframe::M15 | Timeframe::M30 => {
-                rollup_buckets(&self.buckets, timeframe)
+                rollup_bucket_iter_to_candles(
+                    self.buckets.values(),
+                    timeframe,
+                    &self.market,
+                    estimate_rollup_capacity(self.buckets.len(), timeframe),
+                )
             }
-            Timeframe::H1 => self.merged_horizon(Timeframe::H1),
+            Timeframe::H1 | Timeframe::D1 => self.merged_horizon_to_candles(timeframe),
             Timeframe::H4 => {
                 let effective_h1 = self.merged_horizon(Timeframe::H1);
-                rollup_states(&effective_h1, Timeframe::H4)
+                rollup_states_to_candles(
+                    &effective_h1,
+                    Timeframe::H4,
+                    &self.market,
+                    estimate_rollup_capacity(effective_h1.len(), Timeframe::H4),
+                )
             }
-            Timeframe::D1 => self.merged_horizon(Timeframe::D1),
         };
-        let mut out: Vec<Candle> = merged
-            .into_iter()
-            .map(|state| state.into_candle(&self.market))
-            .collect();
         apply_carry_forward(&mut out);
         if since > 0 {
             out.retain(|c| c.open_time >= since);
+        }
+        out
+    }
+
+    /// Exact last `limit` candles for `timeframe` with carry-forward
+    /// `prev_close` preserved from the candle immediately before the tail.
+    pub fn candles_tail(&self, timeframe: Timeframe, limit: usize) -> Vec<Candle> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = match timeframe {
+            Timeframe::M1 => {
+                let mut recent: Vec<&BucketState> = self
+                    .buckets
+                    .values()
+                    .rev()
+                    .take(limit.saturating_add(1))
+                    .collect();
+                recent.reverse();
+                let capacity = recent.len();
+                rollup_bucket_iter_to_candles(
+                    recent.into_iter(),
+                    Timeframe::M1,
+                    &self.market,
+                    capacity,
+                )
+            }
+            Timeframe::M5 | Timeframe::M15 | Timeframe::M30 => {
+                let max_groups = limit.saturating_add(1);
+                let mut selected: Vec<&BucketState> = Vec::new();
+                let mut groups = 0usize;
+                let mut current_group: Option<u64> = None;
+                for bucket in self.buckets.values().rev() {
+                    let group = timeframe.bucket_start(bucket.open_time);
+                    if current_group != Some(group) {
+                        if groups >= max_groups {
+                            break;
+                        }
+                        groups += 1;
+                        current_group = Some(group);
+                    }
+                    selected.push(bucket);
+                }
+                selected.reverse();
+                let capacity = selected.len();
+                rollup_bucket_iter_to_candles(
+                    selected.into_iter(),
+                    timeframe,
+                    &self.market,
+                    capacity,
+                )
+            }
+            Timeframe::H1 | Timeframe::D1 => self.merged_horizon_to_candles(timeframe),
+            Timeframe::H4 => {
+                let effective_h1 = self.merged_horizon(Timeframe::H1);
+                rollup_states_to_candles(
+                    &effective_h1,
+                    Timeframe::H4,
+                    &self.market,
+                    estimate_rollup_capacity(effective_h1.len(), Timeframe::H4),
+                )
+            }
+        };
+        apply_carry_forward(&mut out);
+        if out.len() > limit {
+            let excess = out.len() - limit;
+            out.drain(..excess);
         }
         out
     }
@@ -1918,14 +2118,20 @@ impl OhlcvAggregator {
                 })
             })
             .transpose()?;
+        let oldest_bucket = buckets.keys().next().copied();
+        let oldest_hourly_bucket = hourly_horizon.keys().next().copied();
+        let oldest_daily_bucket = daily_horizon.keys().next().copied();
         let mut agg = Self {
             market,
             max_candles: saved.max_candles,
             max_hourly_candles: saved.max_hourly_candles,
             max_daily_candles: saved.max_daily_candles,
             buckets,
+            oldest_bucket,
             hourly_horizon,
+            oldest_hourly_bucket,
             daily_horizon,
+            oldest_daily_bucket,
             seen,
             seen_order,
             last_seen_lt: saved.last_seen_lt,
@@ -1934,7 +2140,7 @@ impl OhlcvAggregator {
             backfill_legacy_skip_lt: saved.backfill_legacy_skip_lt,
             backfill_complete: saved.backfill_complete,
         };
-        agg.enforce_retention();
+        agg.enforce_retention(true);
         Ok(agg)
     }
 }

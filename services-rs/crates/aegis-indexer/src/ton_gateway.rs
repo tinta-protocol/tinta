@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -268,20 +269,20 @@ struct CacheEntry<V> {
 
 type InflightOutcome<V> = Result<Arc<V>, GatewayError>;
 
-struct CacheInner<V> {
-    entries: HashMap<String, CacheEntry<V>>,
-    inflight: HashMap<String, watch::Receiver<Option<InflightOutcome<V>>>>,
+struct CacheInner<V, K> {
+    entries: HashMap<K, CacheEntry<V>>,
+    inflight: HashMap<(K, bool), watch::Receiver<Option<InflightOutcome<V>>>>,
     next_flight_generation: u64,
-    eviction_order: VecDeque<(String, u64)>,
+    eviction_order: VecDeque<(K, u64)>,
 }
 
-struct InflightGuard<V: Clone + Send + Sync + 'static> {
-    inner: Arc<StdMutex<CacheInner<V>>>,
-    key: String,
+struct InflightGuard<V: Clone + Send + Sync + 'static, K: Eq + Hash> {
+    inner: Arc<StdMutex<CacheInner<V, K>>>,
+    key: (K, bool),
     armed: bool,
 }
 
-impl<V: Clone + Send + Sync + 'static> Drop for InflightGuard<V> {
+impl<V: Clone + Send + Sync + 'static, K: Eq + Hash> Drop for InflightGuard<V, K> {
     fn drop(&mut self) {
         if self.armed {
             let mut locked = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,8 +291,8 @@ impl<V: Clone + Send + Sync + 'static> Drop for InflightGuard<V> {
     }
 }
 
-struct CoalescedCache<V: Clone + Send + Sync + 'static> {
-    inner: Arc<StdMutex<CacheInner<V>>>,
+struct CoalescedCache<V: Clone + Send + Sync + 'static, K = String> {
+    inner: Arc<StdMutex<CacheInner<V, K>>>,
     max_entries: usize,
     max_inflight: usize,
     ttl: Duration,
@@ -299,7 +300,11 @@ struct CoalescedCache<V: Clone + Send + Sync + 'static> {
     metrics: Arc<CacheMetrics>,
 }
 
-impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
+impl<V, K> CoalescedCache<V, K>
+where
+    V: Clone + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+{
     fn new(
         max_entries: usize,
         max_inflight: usize,
@@ -351,7 +356,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
 
     async fn get_or_fetch<F, Fut>(
         &self,
-        key: String,
+        key: K,
         bypass_if_older_than: Option<Duration>,
         timeout: Duration,
         fetcher: F,
@@ -384,11 +389,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
             // flight (so a fresh bypass still never joins an older normal
             // fetch), while monotonic `flight_generation` keeps stale-write
             // rejection intact.
-            let flight_key = if bypassing {
-                format!("fresh\u{0}{key}")
-            } else {
-                key.clone()
-            };
+            let flight_key = (key.clone(), bypassing);
             if let Some(existing_rx) = locked.inflight.get(&flight_key).cloned() {
                 drop(locked);
                 self.metrics.coalesced_waits.fetch_add(1, Ordering::Relaxed);
@@ -420,7 +421,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
 
                 let inner = Arc::clone(&self.inner);
                 let metrics = Arc::clone(&self.metrics);
-                let leader_key = key.clone();
+                let leader_key = key;
                 let inflight_key = flight_key;
                 let max_entries = self.max_entries;
                 let ttl = self.ttl;
@@ -444,13 +445,7 @@ impl<V: Clone + Send + Sync + 'static> CoalescedCache<V> {
                     let outcome = match tokio::time::timeout(timeout, fetcher()).await {
                         Ok(res) => res,
                         Err(_) => {
-                            log_warn(
-                                "aegis-indexer",
-                                &format!(
-                                    "ton_gateway upstream timeout key_len={}",
-                                    leader_key.len()
-                                ),
-                            );
+                            log_warn("aegis-indexer", "ton_gateway upstream timeout");
                             Err(GatewayError::upstream("ton_upstream_error"))
                         }
                     };
@@ -558,6 +553,15 @@ pub struct WalletMasterQuery {
     pub tston_master: Option<String>,
     pub ston_master: Option<String>,
     pub fresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WalletBalancesKey {
+    owner: TonAddress,
+    usdt: Option<TonAddress>,
+    tston: Option<TonAddress>,
+    ston: Option<TonAddress>,
+    ston_explicit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,6 +729,7 @@ struct CachedMarketActivity {
     pool_address: String,
     entries: Vec<ActivityEntry>,
     raw_event_count: usize,
+    rendered: Arc<StdMutex<HashMap<usize, Arc<Value>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -754,10 +759,10 @@ pub struct TonReadGateway {
     wallet_balances_min_fresh_age: Duration,
     upstream_semaphore: Arc<Semaphore>,
     metrics: Arc<GatewayMetrics>,
-    pq_state_cache: CoalescedCache<Value>,
-    wallet_balances_cache: CoalescedCache<Value>,
-    jetton_wallet_addr_cache: Arc<CoalescedCache<TonAddress>>,
-    market_activity_cache: CoalescedCache<CachedMarketActivity>,
+    pq_state_cache: CoalescedCache<Value, TonAddress>,
+    wallet_balances_cache: CoalescedCache<Value, WalletBalancesKey>,
+    jetton_wallet_addr_cache: Arc<CoalescedCache<TonAddress, (TonAddress, TonAddress)>>,
+    market_activity_cache: CoalescedCache<CachedMarketActivity, u16>,
 }
 
 impl TonReadGateway {
@@ -904,7 +909,6 @@ impl TonReadGateway {
         }
         let addr = TonAddress::parse_basechain(trimmed)
             .map_err(|_| GatewayError::bad_request("invalid_address"))?;
-        let key = addr.to_raw_string();
         let bypass = if fresh {
             Some(self.pq_state_min_fresh_age)
         } else {
@@ -913,7 +917,7 @@ impl TonReadGateway {
         let transport = Arc::clone(&self.transport);
         let network = self.network;
         self.pq_state_cache
-            .get_or_fetch(key, bypass, self.upstream_timeout, move || async move {
+            .get_or_fetch(addr, bypass, self.upstream_timeout, move || async move {
                 let res = match transport
                     .run_get_method(&addr, "getPqState", Vec::new())
                     .await
@@ -1096,22 +1100,13 @@ impl TonReadGateway {
         let ston_sel =
             JettonAllowlist::resolve_slot(&allowlist.ston, query_masters.ston_master.as_deref())?;
 
-        let fmt_master = |sel: &Option<(AllowedJetton, bool)>| -> String {
-            sel.map(|(j, _)| j.master.to_raw_string()).unwrap_or_default()
+        let cache_key = WalletBalancesKey {
+            owner: addr,
+            usdt: usdt_sel.map(|(j, _)| j.master),
+            tston: tston_sel.map(|(j, _)| j.master),
+            ston: ston_sel.map(|(j, _)| j.master),
+            ston_explicit: ston_sel.is_some_and(|(_, explicit)| explicit),
         };
-        let owner_raw = addr.to_raw_string();
-        let usdt_master_key = fmt_master(&usdt_sel);
-        let tston_master_key = fmt_master(&tston_sel);
-        let ston_master_key = fmt_master(&ston_sel);
-        let explicit_ston = ston_sel.is_some_and(|(_, explicit)| explicit);
-        let cache_key = format!(
-            "{}|usdt={}|tston={}|ston={}|ston_explicit={}",
-            owner_raw,
-            usdt_master_key,
-            tston_master_key,
-            ston_master_key,
-            explicit_ston as u8
-        );
         let bypass = if query_masters.fresh {
             Some(self.wallet_balances_min_fresh_age)
         } else {
@@ -1125,6 +1120,7 @@ impl TonReadGateway {
 
         self.wallet_balances_cache
             .get_or_fetch(cache_key, bypass, upstream_timeout, move || async move {
+                let owner_raw = addr.to_raw_string();
                 let ton_fut = async {
                     match transport.get_address_balance(&addr).await {
                         Ok(Some(nano)) => Ok(nano as f64 / 1e9),
@@ -1217,67 +1213,14 @@ impl TonReadGateway {
             .await
     }
 
-    fn resolve_market_activity_meta(&self, market_id: u16) -> Result<MarketActivityMeta, GatewayError> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let market = state
-            .markets
-            .iter()
-            .find(|m| m.market_id == market_id)
-            .ok_or_else(|| GatewayError::not_found("market_not_found"))?;
-        let pool_raw = state
-            .registry
-            .as_ref()
-            .and_then(|reg| reg.markets.iter().find(|m| m.market_id == market_id))
-            .map(|m| m.active_pool_addr.trim())
-            .filter(|s| !s.is_empty());
-        let pool_address = if let Some(raw) = pool_raw {
-            TonAddress::parse_basechain(raw)
-                .map_err(|_| GatewayError::not_found("market_pool_unavailable"))?
-        } else if let Some(addr) = self.pool_addresses.get(&market_id).copied() {
-            addr
-        } else {
-            return Err(GatewayError::not_found("market_pool_unavailable"));
-        };
-        let cfg = market_config_for_offchain(market_id);
-        let col_decimals = cfg
-            .as_ref()
-            .map(|c| c.col_decimals)
-            .unwrap_or_else(|| default_decimals_for_symbol(&market.col_symbol));
-        let loan_decimals = cfg
-            .as_ref()
-            .map(|c| c.loan_decimals)
-            .unwrap_or_else(|| default_decimals_for_symbol(&market.loan_symbol));
-        let col_jetton_master = market
-            .col_jetton_master
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|raw| TonAddress::parse_basechain(raw).ok());
-        let loan_jetton_master = market
-            .loan_jetton_master
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|raw| TonAddress::parse_basechain(raw).ok());
-        Ok(MarketActivityMeta {
-            pool_address,
-            col_symbol: market.col_symbol.clone(),
-            loan_symbol: market.loan_symbol.clone(),
-            col_decimals,
-            loan_decimals,
-            col_jetton_master,
-            loan_jetton_master,
-        })
-    }
-
     pub async fn get_market_activity(
         &self,
         market_id: u16,
         limit: usize,
     ) -> Result<Arc<Value>, GatewayError> {
         let effective_limit = limit.clamp(1, MARKET_ACTIVITY_FETCH_LIMIT);
-        let meta = self.resolve_market_activity_meta(market_id)?;
-        let pool_raw = meta.pool_address.to_raw_string();
+        let pool_fallback = self.pool_addresses.get(&market_id).copied();
+        let state = Arc::clone(&self.state);
         let transport = Arc::clone(&self.transport);
         let jw_cache = Arc::clone(&self.jetton_wallet_addr_cache);
         let upstream_timeout = self.upstream_timeout;
@@ -1285,7 +1228,8 @@ impl TonReadGateway {
 
         let cached = self
             .market_activity_cache
-            .get_or_fetch(pool_raw.clone(), None, upstream_timeout, move || async move {
+            .get_or_fetch(market_id, None, upstream_timeout, move || async move {
+                let meta = resolve_market_activity_meta(&state, pool_fallback, market_id)?;
                 // Resolve and verify the pool's own collateral/loan jetton
                 // wallets before trusting any TEP-74 transfer notification,
                 // concurrently with fetching the pool's latest transactions.
@@ -1369,22 +1313,96 @@ impl TonReadGateway {
                     pool_address: meta.pool_address.to_raw_string(),
                     entries,
                     raw_event_count,
+                    rendered: Arc::new(StdMutex::new(HashMap::new())),
                 })
             })
             .await?;
 
+        {
+            let rendered = cached
+                .rendered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(value) = rendered.get(&effective_limit) {
+                return Ok(Arc::clone(value));
+            }
+        }
         let entries_len = cached.entries.len().min(effective_limit);
-        let entries = &cached.entries[..entries_len];
-        Ok(Arc::new(json!({
+        let value = Arc::new(json!({
             "marketId": market_id,
-            "poolAddress": cached.pool_address,
+            "poolAddress": &cached.pool_address,
             "network": self.network.as_str(),
             "source": "indexer",
-            "entries": entries,
+            "entries": &cached.entries[..entries_len],
             "rawEventCount": cached.raw_event_count,
             "pagesFetched": 1,
-        })))
+        }));
+        let mut rendered = cached
+            .rendered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = rendered
+            .entry(effective_limit)
+            .or_insert_with(|| Arc::clone(&value));
+        Ok(Arc::clone(entry))
     }
+}
+
+fn resolve_market_activity_meta(
+    state: &Arc<RwLock<IndexerState>>,
+    pool_fallback: Option<TonAddress>,
+    market_id: u16,
+) -> Result<MarketActivityMeta, GatewayError> {
+    let state = state.read().unwrap_or_else(|e| e.into_inner());
+    let market = state
+        .markets
+        .iter()
+        .find(|m| m.market_id == market_id)
+        .ok_or_else(|| GatewayError::not_found("market_not_found"))?;
+    let pool_raw = state
+        .registry
+        .as_ref()
+        .and_then(|reg| reg.markets.iter().find(|m| m.market_id == market_id))
+        .map(|m| m.active_pool_addr.trim())
+        .filter(|s| !s.is_empty());
+    let pool_address = if let Some(raw) = pool_raw {
+        TonAddress::parse_basechain(raw)
+            .map_err(|_| GatewayError::not_found("market_pool_unavailable"))?
+    } else if let Some(addr) = pool_fallback {
+        addr
+    } else {
+        return Err(GatewayError::not_found("market_pool_unavailable"));
+    };
+    let cfg = market_config_for_offchain(market_id);
+    let col_decimals = cfg
+        .as_ref()
+        .map(|c| c.col_decimals)
+        .unwrap_or_else(|| default_decimals_for_symbol(&market.col_symbol));
+    let loan_decimals = cfg
+        .as_ref()
+        .map(|c| c.loan_decimals)
+        .unwrap_or_else(|| default_decimals_for_symbol(&market.loan_symbol));
+    let col_jetton_master = market
+        .col_jetton_master
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| TonAddress::parse_basechain(raw).ok());
+    let loan_jetton_master = market
+        .loan_jetton_master
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| TonAddress::parse_basechain(raw).ok());
+    Ok(MarketActivityMeta {
+        pool_address,
+        col_symbol: market.col_symbol.clone(),
+        loan_symbol: market.loan_symbol.clone(),
+        col_decimals,
+        loan_decimals,
+        col_jetton_master,
+        loan_jetton_master,
+    })
 }
 
 // ============================================================================
@@ -1445,7 +1463,7 @@ fn units_to_f64(amount: u128, decimals: u32) -> f64 {
 
 async fn resolve_expected_jetton_wallet(
     transport: Arc<dyn TonRpcTransport>,
-    jw_cache: &CoalescedCache<TonAddress>,
+    jw_cache: &CoalescedCache<TonAddress, (TonAddress, TonAddress)>,
     owner: TonAddress,
     master: Option<TonAddress>,
     timeout: Duration,
@@ -1458,14 +1476,13 @@ async fn resolve_expected_jetton_wallet(
 
 async fn resolve_jetton_wallet_address(
     transport: Arc<dyn TonRpcTransport>,
-    jw_cache: &CoalescedCache<TonAddress>,
+    jw_cache: &CoalescedCache<TonAddress, (TonAddress, TonAddress)>,
     owner: TonAddress,
     master: TonAddress,
     timeout: Duration,
 ) -> Result<TonAddress, GatewayError> {
-    let jw_key = format!("{}|{}", master.to_raw_string(), owner.to_raw_string());
     jw_cache
-        .get_or_fetch(jw_key, None, timeout, move || async move {
+        .get_or_fetch((master, owner), None, timeout, move || async move {
             let owner_boc = CellBuilder::new()
                 .store_address(&owner)
                 .map_err(|_| GatewayError::upstream("ton_upstream_error"))?
@@ -1508,7 +1525,7 @@ async fn resolve_jetton_wallet_address(
 
 async fn fetch_jetton_balance_leg(
     transport: Arc<dyn TonRpcTransport>,
-    jw_cache: &CoalescedCache<TonAddress>,
+    jw_cache: &CoalescedCache<TonAddress, (TonAddress, TonAddress)>,
     timeout: Duration,
     owner: TonAddress,
     jetton: Option<AllowedJetton>,

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aegis_core::address::TonAddress;
@@ -301,6 +301,30 @@ impl OhlcvResponse {
         }
         serde_json::to_vec(&self)
             .map_err(|e| CoreError::Json(format!("failed to serialize ohlcv response: {e}")))
+    }
+}
+
+const OHLCV_RESPONSE_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OhlcvResponseCacheKey {
+    revision: u64,
+    market_id: u16,
+    timeframe: Timeframe,
+    limit: usize,
+}
+
+struct OhlcvResponseCache {
+    entries: HashMap<OhlcvResponseCacheKey, Arc<OhlcvResponse>>,
+    order: std::collections::VecDeque<OhlcvResponseCacheKey>,
+}
+
+impl OhlcvResponseCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
     }
 }
 
@@ -916,10 +940,12 @@ struct OhlcvSeedContext {
     config: OhlcvRuntimeConfig,
     markets: Arc<RwLock<Vec<OhlcvAggregator>>>,
     dirty: Arc<AtomicU64>,
+    revision: Arc<AtomicU64>,
 }
 
 impl OhlcvSeedContext {
     fn mark_dirty(&self, market_id: u16) {
+        self.revision.fetch_add(1, Ordering::Release);
         if (market_id as usize) < 64 {
             self.dirty.fetch_or(1u64 << market_id, Ordering::SeqCst);
         }
@@ -1427,8 +1453,13 @@ impl LiteClientTrait for SharedLitePool {
 pub struct OhlcvRuntime {
     config: OhlcvRuntimeConfig,
     markets: Arc<RwLock<Vec<OhlcvAggregator>>>,
+    /// Monotonic revision bumped on every OHLCV mutation/seed/load so cached
+    /// responses and ETags are invalidated without scanning the markets.
+    revision: Arc<AtomicU64>,
     /// Bitmask of markets with in-memory mutations not yet checkpointed.
     dirty: Arc<AtomicU64>,
+    /// Bounded response/ETag cache keyed by revision, market, timeframe, limit.
+    response_cache: StdMutex<OhlcvResponseCache>,
     /// Optional caller-owned mainnet liteserver pool reused instead of dialing
     /// a second duplicate pool.
     shared_mainnet_pool: Option<Arc<LiteClientPool>>,
@@ -1454,6 +1485,7 @@ impl OhlcvRuntime {
     /// market empty without ever crashing the indexer.
     pub fn new(config: OhlcvRuntimeConfig) -> Self {
         let mut markets = Vec::with_capacity(CANONICAL_MARKET_COUNT);
+        let revision = Arc::new(AtomicU64::new(0));
         // ARCH-13: canonical STON.fi pools 0..=4 are Mainnet-only contracts and
         // intentionally remain pinned to TON Mainnet regardless of the daemon's
         // TON_NETWORK/testnet protocol pools (never mix testnet state here).
@@ -1475,7 +1507,10 @@ impl OhlcvRuntime {
                     OhlcvAggregator::new(pool)
                 }
                 Ok(_) => match OhlcvAggregator::load_checkpoint(&path, pool.clone()) {
-                    Ok(aggregator) => aggregator,
+                    Ok(aggregator) => {
+                        revision.fetch_add(1, Ordering::Release);
+                        aggregator
+                    }
                     Err(err) => {
                         log_warn(
                             "aegis-indexer",
@@ -1493,7 +1528,9 @@ impl OhlcvRuntime {
         Self {
             config,
             markets: Arc::new(RwLock::new(markets)),
+            revision,
             dirty: Arc::new(AtomicU64::new(0)),
+            response_cache: StdMutex::new(OhlcvResponseCache::new()),
             shared_mainnet_pool: None,
             #[cfg(test)]
             checkpoint_test_delay_ms: Arc::new(AtomicU64::new(0)),
@@ -1536,6 +1573,7 @@ impl OhlcvRuntime {
     }
 
     fn mark_dirty(&self, market_id: u16) {
+        self.revision.fetch_add(1, Ordering::Release);
         if (market_id as usize) < 64 {
             self.dirty.fetch_or(1u64 << market_id, Ordering::SeqCst);
         }
@@ -1546,6 +1584,7 @@ impl OhlcvRuntime {
             config: self.config.clone(),
             markets: Arc::clone(&self.markets),
             dirty: Arc::clone(&self.dirty),
+            revision: Arc::clone(&self.revision),
         }
     }
 
@@ -1579,14 +1618,38 @@ impl OhlcvRuntime {
         tf: Timeframe,
         limit: usize,
     ) -> Option<OhlcvResponse> {
+        self.query_candles_shared(market_id, tf, limit)
+            .map(|response| (*response).clone())
+    }
+
+    pub(crate) fn query_candles_shared(
+        &self,
+        market_id: u16,
+        tf: Timeframe,
+        limit: usize,
+    ) -> Option<Arc<OhlcvResponse>> {
+        let key = OhlcvResponseCacheKey {
+            revision: self.revision.load(Ordering::Acquire),
+            market_id,
+            timeframe: tf,
+            limit,
+        };
+        {
+            let cache = self
+                .response_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.entries.get(&key) {
+                return Some(Arc::clone(cached));
+            }
+        }
         let points: Vec<OhlcvPoint> = {
             let markets = self.markets.read().unwrap_or_else(|e| e.into_inner());
             let aggregator = markets
                 .iter()
                 .find(|agg| u16::from(agg.market().market_id) == market_id)?;
-            let candles = aggregator.candles(tf);
-            let start = candles.len().saturating_sub(limit);
-            candles[start..]
+            let candles = aggregator.candles_tail(tf, limit);
+            candles
                 .iter()
                 .map(|candle| OhlcvPoint {
                     timestamp_sec: candle.open_time,
@@ -1621,6 +1684,22 @@ impl OhlcvRuntime {
         };
         response.etag = compute_etag_from_bytes(&body);
         response.body = body;
+        let response = Arc::new(response);
+        let mut cache = self
+            .response_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.entries.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        while cache.entries.len() >= OHLCV_RESPONSE_CACHE_MAX_ENTRIES {
+            let Some(old_key) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&old_key);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, Arc::clone(&response));
         Some(response)
     }
 

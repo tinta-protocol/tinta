@@ -7,7 +7,7 @@
 //!   `/api/v1/positions/:owner`, `/api/v1/kyt/screen/:address`
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1488,8 +1488,6 @@ async fn market_positions_handler(
             .map(|m| m.name.clone())
             .unwrap_or_else(|| format!("Market {market_id}"));
         let mut entries: Vec<PositionSortEntry<'_>> = Vec::new();
-        let mut account_pos_index: HashSet<(&str, &str)> = HashSet::new();
-        let mut account_pool_index: HashSet<(&str, &str)> = HashSet::new();
         for (owner_key, account) in &state.accounts {
             for p in &account.positions {
                 if p.market_id != market_id {
@@ -1497,14 +1495,6 @@ async fn market_positions_handler(
                 }
                 if liquidatable_only && !p.is_liquidatable {
                     continue;
-                }
-                if !liquidatable_only {
-                    account_pos_index
-                        .insert((owner_key.as_str(), p.position_address.as_str()));
-                    if !p.pool_address.is_empty() {
-                        account_pool_index
-                            .insert((owner_key.as_str(), p.pool_address.as_str()));
-                    }
                 }
                 let is_sunset = registry_pool_sunset_flag(
                     state.registry.as_ref(),
@@ -1526,11 +1516,15 @@ async fn market_positions_handler(
                 let Some(owner_raw) = d.owner.as_deref() else {
                     continue;
                 };
-                if account_pos_index.contains(&(owner_raw, d.position_address.as_str()))
-                    || (!d.pool_address.is_empty()
-                        && account_pool_index
-                            .contains(&(owner_raw, d.pool_address.as_str())))
-                {
+                let already_indexed = state.accounts.get(owner_raw).is_some_and(|account| {
+                    account.positions.iter().any(|p| {
+                        p.market_id == market_id
+                            && (p.position_address == d.position_address
+                                || (!d.pool_address.is_empty()
+                                    && p.pool_address == d.pool_address))
+                    })
+                });
+                if already_indexed {
                     continue;
                 }
                 let is_sunset = registry_pool_sunset_flag(
@@ -2174,7 +2168,7 @@ async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request)
     };
     // All five canonical pools (0..=4) are served from the OHLCV runtime even
     // though the lending IndexerState only tracks markets 0..=2.
-    let Some(data) = runtime.query_candles(market_id, query.timeframe, query.limit) else {
+    let Some(data) = runtime.query_candles_shared(market_id, query.timeframe, query.limit) else {
         return error_json(StatusCode::NOT_FOUND, "ohlcv_unavailable");
     };
     let etag_header = match HeaderValue::from_str(data.etag()) {
@@ -2191,7 +2185,7 @@ async fn ohlcv_handler(State(app): State<Arc<IndexerServerState>>, req: Request)
         );
         return resp;
     }
-    let body = match data.into_json_bytes() {
+    let body = match data.to_json_bytes() {
         Ok(body) => body,
         Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "ohlcv_unavailable"),
     };
