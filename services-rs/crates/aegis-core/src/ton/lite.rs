@@ -1915,20 +1915,17 @@ impl LiteClientPool {
                     }
                 }
                 Ok(LiteResponse::ServerError(server_err)) => {
-                    self.invalidate_masterchain_info_cache_if_matches(block);
                     if is_block_unavailable_error(&server_err) {
+                        // Block-unavailable errors are transient propagation lag,
+                        // even when the block is quorum-trusted: never Byzantine-ban
+                        // an honest liteserver that simply has not applied it yet.
                         if block_is_trusted {
-                            self.record_byzantine_failure(
-                                idx,
-                                &format!(
-                                    "account state unavailable for trusted block: {}",
-                                    server_err.code
-                                ),
-                            );
+                            self.record_transient_failure(idx, false, generation);
                         }
                         last_error = Some(server_error_to_core(server_err));
                         continue;
                     }
+                    self.invalidate_masterchain_info_cache_if_matches(block);
                     self.record_transient_failure(idx, false, generation);
                     last_error = Some(server_error_to_core(server_err));
                 }
@@ -2329,20 +2326,17 @@ impl LiteClientPool {
                         });
                     }
                     Ok(LiteResponse::ServerError(server_err)) => {
-                        self.invalidate_masterchain_info_cache_if_matches(block);
                         if is_block_unavailable_error(&server_err) {
+                            // Block-unavailable errors are transient propagation lag,
+                            // even when the block is quorum-trusted: never Byzantine-ban
+                            // an honest liteserver that simply has not applied it yet.
                             if block_is_trusted {
-                                self.record_byzantine_failure(
-                                    idx,
-                                    &format!(
-                                        "runSmcMethod block unavailable for trusted block: {}",
-                                        server_err.code
-                                    ),
-                                );
+                                self.record_transient_failure(idx, false, generation);
                             }
                             last_error = Some(server_error_to_core(server_err));
                             continue;
                         }
+                        self.invalidate_masterchain_info_cache_if_matches(block);
                         self.record_transient_failure(idx, false, generation);
                         last_error = Some(server_error_to_core(server_err));
                     }
@@ -6155,6 +6149,177 @@ mod tests {
         pool.close_all();
         err_task.abort();
         state_task.abort();
+    }
+
+    #[tokio::test]
+    async fn trusted_block_unavailable_errors_fail_over_without_byzantine_ban() {
+        use crate::ton::stack::{encode_vm_stack, StackValue};
+
+        let (mc_info, raw_account, account) = build_mc_absent_account_scenario();
+        let byte_account = TonAddress::new(0, [0x4A; 32]);
+        let base = MockBase {
+            mc_info: mc_info.clone(),
+            account_state: Some(raw_account),
+        };
+        let shardblk = smc_test_shardblk();
+        let result_boc = encode_vm_stack(&[StackValue::int(7)]).unwrap();
+        let params_boc = encode_vm_stack(&[]).unwrap();
+
+        for (case_idx, code, message) in [
+            (0u8, 651, "cannot find block"),
+            (1u8, 652, "block is not applied"),
+        ] {
+            let seed_a = [0x41 + case_idx * 4; 32];
+            let seed_b = [0x42 + case_idx * 4; 32];
+            let seed_c = [0x43 + case_idx * 4; 32];
+            let seed_d = [0x44 + case_idx * 4; 32];
+
+            // get_account_state: quorum-trusted block, peer 0 reports a
+            // block-unavailable liteServer.error while peer 1 succeeds. Peer 0
+            // must get only a short transient quarantine (15s, weight -180),
+            // never the 900s Byzantine ban (weight -500) that also closes its
+            // TCP connection. The cached masterchain info must stay valid.
+            let (err_ep, err_st, err_task) = spawn_lite_mock(
+                seed_a,
+                MockBehavior::AccountStateError {
+                    code,
+                    message: message.to_string(),
+                },
+                base.clone(),
+            )
+            .await;
+            let (state_ep, state_st, state_task) =
+                spawn_lite_mock(seed_b, MockBehavior::Honest, base.clone()).await;
+            let pool = LiteClientPool::new(
+                GlobalConfig::from_endpoints(vec![err_ep, state_ep]),
+                LiteClientPoolConfig::default(),
+            )
+            .unwrap();
+            {
+                let mut pool_state = pool.lock_state();
+                pool_state
+                    .trusted_mc_blocks
+                    .push_back(mc_info.last.clone());
+                pool_state.mc_info_cache = Some(McInfoCacheEntry {
+                    info: mc_info.clone(),
+                    fetched_at: Instant::now(),
+                });
+            }
+            let state = pool
+                .get_account_state(&mc_info.last, &account)
+                .await
+                .unwrap();
+            assert_eq!(state, VerifiedAccountState::Absent);
+            assert_eq!(err_st.account_state_requests.load(Ordering::SeqCst), 1);
+            assert_eq!(state_st.account_state_requests.load(Ordering::SeqCst), 1);
+            assert!(
+                pool.cached_masterchain_info(Instant::now()).is_some(),
+                "transient block-unavailable error must not invalidate the masterchain cache"
+            );
+            let health = pool.health_snapshot();
+            assert_eq!(health.total_nodes, 2);
+            assert_eq!(health.healthy_nodes, 1);
+            assert_eq!(health.connected_nodes, 2);
+            assert_eq!(health.cooldown_nodes, 1);
+            {
+                let pool_state = pool.lock_state();
+                let failed = &pool_state.nodes[0];
+                assert_eq!(
+                    failed.weight, 520,
+                    "expected transient weight penalty, not Byzantine penalty"
+                );
+                let cooldown_until = failed.cooldown_until.unwrap();
+                assert!(
+                    cooldown_until <= Instant::now() + Duration::from_secs(30),
+                    "expected short transient cooldown, not a 900s Byzantine ban"
+                );
+                assert!(
+                    failed.conn.as_ref().is_some_and(|conn| !conn.is_closed()),
+                    "transient block-unavailable error must not close the TCP connection"
+                );
+            }
+            pool.close_all();
+            err_task.abort();
+            state_task.abort();
+
+            // run_smc_method: same trusted-block 651/652 scenario with quorum 1.
+            let (smc_err_ep, smc_err_st, smc_err_task) = spawn_lite_mock(
+                seed_c,
+                MockBehavior::RunMethodError {
+                    code,
+                    message: message.to_string(),
+                },
+                base.clone(),
+            )
+            .await;
+            let (smc_good_ep, smc_good_st, smc_good_task) = spawn_lite_mock(
+                seed_d,
+                MockBehavior::RunMethod(Box::new(smc_run_method_result(
+                    mc_info.last.clone(),
+                    shardblk.clone(),
+                    0,
+                    Some(result_boc.clone()),
+                ))),
+                base.clone(),
+            )
+            .await;
+            let cfg = LiteClientPoolConfig {
+                mc_info_quorum: 1,
+                ..Default::default()
+            };
+            let pool = LiteClientPool::new(
+                GlobalConfig::from_endpoints(vec![smc_err_ep, smc_good_ep]),
+                cfg,
+            )
+            .unwrap();
+            {
+                let mut pool_state = pool.lock_state();
+                pool_state
+                    .trusted_mc_blocks
+                    .push_back(mc_info.last.clone());
+                pool_state.mc_info_cache = Some(McInfoCacheEntry {
+                    info: mc_info.clone(),
+                    fetched_at: Instant::now(),
+                });
+            }
+            let res = pool
+                .run_smc_method(&mc_info.last, &byte_account, 85_143, &params_boc)
+                .await
+                .unwrap();
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stack, vec![StackValue::int(7)]);
+            assert_eq!(smc_err_st.run_smc_requests.load(Ordering::SeqCst), 1);
+            assert_eq!(smc_good_st.run_smc_requests.load(Ordering::SeqCst), 1);
+            assert!(
+                pool.cached_masterchain_info(Instant::now()).is_some(),
+                "transient block-unavailable error must not invalidate the masterchain cache"
+            );
+            let health = pool.health_snapshot();
+            assert_eq!(health.total_nodes, 2);
+            assert_eq!(health.healthy_nodes, 1);
+            assert_eq!(health.connected_nodes, 2);
+            assert_eq!(health.cooldown_nodes, 1);
+            {
+                let pool_state = pool.lock_state();
+                let failed = &pool_state.nodes[0];
+                assert_eq!(
+                    failed.weight, 520,
+                    "expected transient weight penalty, not Byzantine penalty"
+                );
+                let cooldown_until = failed.cooldown_until.unwrap();
+                assert!(
+                    cooldown_until <= Instant::now() + Duration::from_secs(30),
+                    "expected short transient cooldown, not a 900s Byzantine ban"
+                );
+                assert!(
+                    failed.conn.as_ref().is_some_and(|conn| !conn.is_closed()),
+                    "transient block-unavailable error must not close the TCP connection"
+                );
+            }
+            pool.close_all();
+            smc_err_task.abort();
+            smc_good_task.abort();
+        }
     }
 
     #[tokio::test]

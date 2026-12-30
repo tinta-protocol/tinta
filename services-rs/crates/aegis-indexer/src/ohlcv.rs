@@ -1479,6 +1479,26 @@ impl fmt::Debug for OhlcvRuntime {
     }
 }
 
+/// Builds the OHLCV-owned ADNL pool config. Failover attempts scale with the
+/// configured mainnet liteserver count (clamped to 5..=64) so the pool can
+/// rotate through unhealthy peers within a single sync cycle, while the ADNL
+/// connect/handshake timeouts are clamped to the query timeout budget.
+fn ohlcv_lite_pool_config(
+    global_config: &GlobalConfig,
+    adnl_max_connections: usize,
+    adnl_timeout_ms: u64,
+) -> LiteClientPoolConfig {
+    let mut pool_config = LiteClientPoolConfig {
+        max_active_connections: adnl_max_connections,
+        query_timeout_ms: adnl_timeout_ms,
+        max_failover_attempts: global_config.liteservers.len().clamp(5, 64),
+        ..Default::default()
+    };
+    pool_config.connect_timeout_ms = pool_config.connect_timeout_ms.min(adnl_timeout_ms);
+    pool_config.handshake_timeout_ms = pool_config.handshake_timeout_ms.min(adnl_timeout_ms);
+    pool_config
+}
+
 impl OhlcvRuntime {
     /// Loads each canonical market checkpoint if present. A malformed or
     /// unreadable checkpoint for one market logs a warning and starts that
@@ -1814,11 +1834,11 @@ impl OhlcvRuntime {
             }
             None => GlobalConfig::default_mainnet(),
         };
-        let pool_config = LiteClientPoolConfig {
-            max_active_connections: self.config.adnl_max_connections,
-            query_timeout_ms: self.config.adnl_timeout_ms,
-            ..Default::default()
-        };
+        let pool_config = ohlcv_lite_pool_config(
+            &global_config,
+            self.config.adnl_max_connections,
+            self.config.adnl_timeout_ms,
+        );
         LiteClientPool::new(global_config, pool_config)
     }
 
@@ -5771,6 +5791,51 @@ mod tests {
             adnl_init_backoff_delay(Duration::from_secs(600), 1),
             Duration::from_secs(300)
         );
+    }
+
+    fn global_config_with_liteservers(count: usize) -> GlobalConfig {
+        let endpoints = (0..count)
+            .map(|i| aegis_core::ton::lite::LiteServerEndpoint {
+                ip: std::net::Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8),
+                port: 1,
+                pubkey: {
+                    let mut key = [0u8; 32];
+                    key[0] = i as u8;
+                    key[1] = (i >> 8) as u8;
+                    key
+                },
+            })
+            .collect();
+        GlobalConfig::from_endpoints(endpoints)
+    }
+
+    #[test]
+    fn ohlcv_lite_pool_config_scales_failover_attempts_and_clamps_timeouts() {
+        for (count, expected) in [(2usize, 5usize), (18, 18), (80, 64)] {
+            let config = ohlcv_lite_pool_config(
+                &global_config_with_liteservers(count),
+                DEFAULT_ADNL_MAX_CONNECTIONS,
+                DEFAULT_ADNL_TIMEOUT_MS,
+            );
+            assert_eq!(
+                config.max_failover_attempts, expected,
+                "liteserver count {count} should yield {expected} failover attempts"
+            );
+            assert_eq!(config.max_active_connections, DEFAULT_ADNL_MAX_CONNECTIONS);
+            assert_eq!(config.query_timeout_ms, DEFAULT_ADNL_TIMEOUT_MS);
+            assert_eq!(config.connect_timeout_ms, 5_000);
+            assert_eq!(config.handshake_timeout_ms, 5_000);
+        }
+        assert_eq!(LiteClientPoolConfig::default().max_failover_attempts, 5);
+
+        let clamped = ohlcv_lite_pool_config(
+            &global_config_with_liteservers(18),
+            DEFAULT_ADNL_MAX_CONNECTIONS,
+            2_000,
+        );
+        assert_eq!(clamped.query_timeout_ms, 2_000);
+        assert_eq!(clamped.connect_timeout_ms, 2_000);
+        assert_eq!(clamped.handshake_timeout_ms, 2_000);
     }
 
     #[test]
