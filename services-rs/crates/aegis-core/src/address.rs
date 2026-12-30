@@ -183,7 +183,20 @@ impl TonAddress {
 
     /// Canonical raw string `<wc>:<lowercase 64-hex>`.
     pub fn to_raw_string(&self) -> String {
-        format!("{}:{}", self.workchain, hex::encode(self.hash))
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(66);
+        if self.workchain == 0 {
+            out.push('0');
+        } else {
+            let _ = write!(out, "{}", self.workchain);
+        }
+        out.push(':');
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &byte in &self.hash {
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        out
     }
 
     /// Canonical Basechain raw string; errors for non-Basechain addresses.
@@ -253,6 +266,16 @@ pub fn canonicalize_owner(owner: &str) -> CoreResult<String> {
 /// Strict Basechain (`wc = 0`) canonicalization used for dedup keys, payload
 /// owners and indexer lookups (`T-08`).
 pub fn canonicalize_basechain(owner: &str) -> CoreResult<String> {
+    let bytes = owner.as_bytes();
+    if bytes.len() == 66
+        && bytes[0] == b'0'
+        && bytes[1] == b':'
+        && bytes[2..]
+            .iter()
+            .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Ok(owner.to_string());
+    }
     Ok(TonAddress::parse_basechain(owner)?.to_raw_string())
 }
 

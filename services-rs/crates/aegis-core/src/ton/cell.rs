@@ -252,8 +252,8 @@ impl Cell {
         let size_bytes = std::cmp::max(bits_for(cells_num).div_ceil(8), 1);
         let mut cell_sizes = Vec::with_capacity(cells_num);
         let mut total_cell_size = 0usize;
-        for (cell, _) in &sorted {
-            let sz = 2 + cell.data.len() + cell.refs.len() * size_bytes;
+        for entry in &sorted {
+            let sz = 2 + entry.cell.data.len() + entry.ref_len * size_bytes;
             total_cell_size += sz;
             cell_sizes.push(total_cell_size);
         }
@@ -276,13 +276,14 @@ impl Cell {
                 write_be_var(&mut out, *sz, offset_bytes);
             }
         }
-        for (cell, ref_idxs) in &sorted {
-            let d1 = cell.refs.len() as u8; // ordinary, level 0
+        for entry in &sorted {
+            let cell = entry.cell;
+            let d1 = entry.ref_len as u8; // ordinary, level 0
             let d2 = (cell.data.len() + cell.bit_len / 8) as u8;
             out.push(d1);
             out.push(d2);
             out.extend_from_slice(&cell.data);
-            for r in ref_idxs {
+            for r in &entry.refs[..entry.ref_len] {
                 write_be_var(&mut out, *r, size_bytes);
             }
         }
@@ -629,87 +630,88 @@ fn write_be_var(out: &mut Vec<u8>, value: usize, n: usize) {
     }
 }
 
-fn topological_sort(root: &Cell) -> Vec<(Cell, Vec<usize>)> {
+struct TopoCell<'a> {
+    cell: &'a Cell,
+    refs: [usize; MAX_CELL_REFS],
+    ref_len: usize,
+}
+
+fn topological_sort(root: &Cell) -> Vec<TopoCell<'_>> {
     use std::collections::HashMap;
-    struct Node {
-        cell: Cell,
-        refs: Vec<Hash32>,
-    }
-    let mut all_cells: Vec<Node> = Vec::new();
+    let mut cells: Vec<&Cell> = Vec::new();
     let mut index_by_hash: HashMap<Hash32, usize> = HashMap::new();
-    let mut not_perm: Vec<usize> = Vec::new();
-    let mut pending: Vec<Cell> = vec![root.clone()];
-    while !pending.is_empty() {
-        let cells = std::mem::take(&mut pending);
-        for cell in cells {
-            let h = cell.hash();
-            if index_by_hash.contains_key(&h) {
-                continue;
-            }
-            let idx = all_cells.len();
-            index_by_hash.insert(h, idx);
-            let ref_hashes: Vec<Hash32> = cell.refs.iter().map(|r| r.hash()).collect();
-            for r in &cell.refs {
-                pending.push(r.clone());
-            }
-            all_cells.push(Node {
-                cell,
-                refs: ref_hashes,
-            });
-            not_perm.push(idx);
+    let mut queue: Vec<&Cell> = Vec::with_capacity(64);
+    queue.push(root);
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cell = queue[head];
+        head += 1;
+        let h = cell.hash();
+        if index_by_hash.contains_key(&h) {
+            continue;
+        }
+        let idx = cells.len();
+        index_by_hash.insert(h, idx);
+        cells.push(cell);
+        for r in &cell.refs {
+            queue.push(r);
         }
     }
-    let mut sorted: Vec<usize> = Vec::new();
-    let mut temp_mark: Vec<usize> = Vec::new();
-    fn visit(
-        idx: usize,
-        all_cells: &[Node],
-        index_by_hash: &HashMap<Hash32, usize>,
-        not_perm: &mut Vec<usize>,
-        temp_mark: &mut Vec<usize>,
-        sorted: &mut Vec<usize>,
-    ) {
-        if !not_perm.contains(&idx) {
-            return;
-        }
-        if temp_mark.contains(&idx) {
-            return; // DAG guaranteed by hash-addressed immutable cells
-        }
-        temp_mark.push(idx);
-        let refs = &all_cells[idx].refs;
-        for r in refs.iter().rev() {
-            if let Some(&child) = index_by_hash.get(r) {
-                visit(child, all_cells, index_by_hash, not_perm, temp_mark, sorted);
+
+    let n = cells.len();
+    let mut ref_indices = vec![[0usize; MAX_CELL_REFS]; n];
+    for (i, &cell) in cells.iter().enumerate() {
+        for (slot, r) in cell.refs.iter().enumerate() {
+            if let Some(&child) = index_by_hash.get(&r.hash()) {
+                ref_indices[i][slot] = child;
             }
         }
-        sorted.push(idx);
-        temp_mark.retain(|&x| x != idx);
-        not_perm.retain(|&x| x != idx);
     }
-    while let Some(&first) = not_perm.first() {
-        visit(
-            first,
-            &all_cells,
-            &index_by_hash,
-            &mut not_perm,
-            &mut temp_mark,
-            &mut sorted,
-        );
+
+    let mut sorted: Vec<usize> = Vec::with_capacity(n);
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = active, 2 = done
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if state[start] == 2 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((idx, child_pos)) = stack.last_mut() {
+            let idx = *idx;
+            let ref_len = cells[idx].refs.len();
+            if *child_pos < ref_len {
+                let child = ref_indices[idx][ref_len - 1 - *child_pos];
+                *child_pos += 1;
+                if state[child] == 0 {
+                    state[child] = 1;
+                    stack.push((child, 0));
+                }
+            } else {
+                state[idx] = 2;
+                sorted.push(idx);
+                stack.pop();
+            }
+        }
     }
-    let mut indexes: HashMap<usize, usize> = HashMap::new();
-    for (i, &idx) in sorted.iter().rev().enumerate() {
-        indexes.insert(idx, i);
+
+    let mut final_pos = vec![0usize; n];
+    for (pos, &idx) in sorted.iter().rev().enumerate() {
+        final_pos[idx] = pos;
     }
-    let mut result = Vec::with_capacity(sorted.len());
+    let mut result = Vec::with_capacity(n);
     for &idx in sorted.iter().rev() {
-        let node = &all_cells[idx];
-        let refs = node
-            .refs
-            .iter()
-            .map(|h| *index_by_hash.get(h).expect("ref exists"))
-            .map(|child| *indexes.get(&child).expect("ref indexed"))
-            .collect();
-        result.push((node.cell.clone(), refs));
+        let cell = cells[idx];
+        let ref_len = cell.refs.len();
+        let mut refs = [0usize; MAX_CELL_REFS];
+        for k in 0..ref_len {
+            refs[k] = final_pos[ref_indices[idx][k]];
+        }
+        result.push(TopoCell {
+            cell,
+            refs,
+            ref_len,
+        });
     }
     result
 }

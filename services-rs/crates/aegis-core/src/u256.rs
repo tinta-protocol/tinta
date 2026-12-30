@@ -491,6 +491,149 @@ impl fmt::Display for U256 {
     }
 }
 
+/// Exact `a * b` for `u128` inputs as four little-endian 64-bit limbs.
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> [u64; 4] {
+    let a0 = a as u64;
+    let a1 = (a >> 64) as u64;
+    let b0 = b as u64;
+    let b1 = (b >> 64) as u64;
+
+    let p00 = (a0 as u128) * (b0 as u128);
+    let r0 = p00 as u64;
+    let carry0 = p00 >> 64;
+
+    let p01 = (a0 as u128) * (b1 as u128) + carry0;
+    let r1 = p01 as u64;
+    let r2 = (p01 >> 64) as u64;
+
+    let p10 = (a1 as u128) * (b0 as u128) + (r1 as u128);
+    let r1 = p10 as u64;
+    let carry1 = p10 >> 64;
+
+    let p11 = (a1 as u128) * (b1 as u128) + (r2 as u128) + carry1;
+    let r2 = p11 as u64;
+    let r3 = (p11 >> 64) as u64;
+    [r0, r1, r2, r3]
+}
+
+/// Exact division of a 256-bit little-endian product by a non-zero `u128`
+/// divisor where the quotient is known to fit in `u128`
+/// (`product_high_u128 < divisor`).
+///
+/// Uses Knuth Algorithm D on two 64-bit divisor limbs after normalization,
+/// with a simple 64-bit divisor fast path.
+#[inline]
+fn div_rem_u256_by_u128_in_range(prod: [u64; 4], divisor: u128) -> (u128, u128) {
+    if divisor <= u64::MAX as u128 {
+        let d = divisor as u64;
+        let d128 = u128::from(d);
+        let mut rem = 0u128;
+        let mut q = [0u64; 4];
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | u128::from(prod[i]);
+            q[i] = (cur / d128) as u64;
+            rem = cur % d128;
+        }
+        return (
+            (q[0] as u128) | ((q[1] as u128) << 64),
+            rem,
+        );
+    }
+
+    let d0 = divisor as u64;
+    let d1 = (divisor >> 64) as u64;
+    const B: u128 = 1u128 << 64;
+    let s = d1.leading_zeros();
+    let (v0, v1) = if s == 0 {
+        (d0, d1)
+    } else {
+        (d0 << s, (d1 << s) | (d0 >> (64 - s)))
+    };
+    let mut u = if s == 0 {
+        [prod[0], prod[1], prod[2], prod[3]]
+    } else {
+        [
+            prod[0] << s,
+            (prod[1] << s) | (prod[0] >> (64 - s)),
+            (prod[2] << s) | (prod[1] >> (64 - s)),
+            (prod[3] << s) | (prod[2] >> (64 - s)),
+        ]
+    };
+    let mut q = [0u64; 2];
+    for j in (0..2).rev() {
+        let numerator = (u128::from(u[j + 2]) << 64) | u128::from(u[j + 1]);
+        let mut qhat = numerator / u128::from(v1);
+        let mut rhat = numerator % u128::from(v1);
+        loop {
+            if qhat >= B
+                || qhat * u128::from(v0) > (rhat << 64) + u128::from(u[j])
+            {
+                qhat -= 1;
+                rhat += u128::from(v1);
+                if rhat >= B {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let qd = qhat as u64;
+        let p0 = u128::from(qd) * u128::from(v0);
+        let p1 = u128::from(qd) * u128::from(v1);
+        let m0 = p0 as u64;
+        let mid = (p0 >> 64) + (p1 & 0xFFFF_FFFF_FFFF_FFFFu128);
+        let m1 = mid as u64;
+        let m2 = ((p1 >> 64) + (mid >> 64)) as u64;
+
+        let (a0, b0) = u[j].overflowing_sub(m0);
+        let (a1, b1) = u[j + 1].overflowing_sub(m1);
+        let (a1, b2) = a1.overflowing_sub(b0 as u64);
+        let borrow1 = b1 || b2;
+        let (a2, b3) = u[j + 2].overflowing_sub(m2);
+        let (a2, b4) = a2.overflowing_sub(borrow1 as u64);
+        u[j] = a0;
+        u[j + 1] = a1;
+        u[j + 2] = a2;
+        if b3 || b4 {
+            qhat -= 1;
+            let (s0, c0) = u[j].overflowing_add(v0);
+            let (s1, c1) = u[j + 1].overflowing_add(v1);
+            let (s1, c2) = s1.overflowing_add(c0 as u64);
+            let (s2, _) = u[j + 2].overflowing_add((c1 || c2) as u64);
+            u[j] = s0;
+            u[j + 1] = s1;
+            u[j + 2] = s2;
+        }
+        q[j] = qhat as u64;
+    }
+
+    let normalized_rem = u128::from(u[0]) | (u128::from(u[1]) << 64);
+    let rem = if s == 0 {
+        normalized_rem
+    } else {
+        normalized_rem >> s
+    };
+    let quot = u128::from(q[0]) | (u128::from(q[1]) << 64);
+    (quot, rem)
+}
+
+fn mul_div_floor_u128_slow(a: u128, b: u128, c: u128) -> CoreResult<u128> {
+    let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
+    let (q, _) = prod.div_rem(U256::from_u128(c))?;
+    q.to_u128()
+}
+
+fn mul_div_ceil_u128_slow(a: u128, b: u128, c: u128) -> CoreResult<u128> {
+    let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
+    let (mut q, r) = prod.div_rem(U256::from_u128(c))?;
+    if !r.is_zero() {
+        q = q.checked_add(U256::ONE)?;
+    }
+    q.to_u128()
+}
+
 /// `floor(a * b / c)` for `u128` inputs with exact 256-bit intermediate.
 pub fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> CoreResult<u128> {
     if c == 0 {
@@ -502,9 +645,13 @@ pub fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> CoreResult<u128> {
     if let Some(prod) = a.checked_mul(b) {
         return Ok(prod / c);
     }
-    let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
-    let (q, _) = prod.div_rem(U256::from_u128(c))?;
-    q.to_u128()
+    let prod = mul_u128_wide(a, b);
+    let high = (u128::from(prod[3]) << 64) | u128::from(prod[2]);
+    if high >= c {
+        return mul_div_floor_u128_slow(a, b, c);
+    }
+    let (q, _) = div_rem_u256_by_u128_in_range(prod, c);
+    Ok(q)
 }
 
 /// `ceil(a * b / c)` for `u128` inputs with exact 256-bit intermediate.
@@ -524,12 +671,19 @@ pub fn mul_div_ceil_u128(a: u128, b: u128, c: u128) -> CoreResult<u128> {
             return Ok(q1);
         }
     }
-    let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
-    let (mut q, r) = prod.div_rem(U256::from_u128(c))?;
-    if !r.is_zero() {
-        q = q.checked_add(U256::ONE)?;
+    let prod = mul_u128_wide(a, b);
+    let high = (u128::from(prod[3]) << 64) | u128::from(prod[2]);
+    if high >= c {
+        return mul_div_ceil_u128_slow(a, b, c);
     }
-    q.to_u128()
+    let (q, r) = div_rem_u256_by_u128_in_range(prod, c);
+    if r == 0 {
+        return Ok(q);
+    }
+    match q.checked_add(1) {
+        Some(q1) => Ok(q1),
+        None => mul_div_ceil_u128_slow(a, b, c),
+    }
 }
 
 /// `floor(a * b * c / d)` with exact 256-bit intermediate (saturating result
@@ -689,6 +843,102 @@ mod tests {
             mul3_div_floor_u128(1_000_000_000_000_000_000, 1_000_000_000, 60, 31_557_600).unwrap(),
             ((1_000_000_000_000_000_000u128 * 1_000_000_000u128 * 60u128) / 31_557_600u128)
         );
+    }
+
+    #[test]
+    fn u128_mul_div_fast_paths_match_wide_reference() {
+        fn floor_ref(a: u128, b: u128, c: u128) -> CoreResult<u128> {
+            if c == 0 {
+                return Err(CoreError::math("mul_div_floor division by zero"));
+            }
+            if a == 0 || b == 0 {
+                return Ok(0);
+            }
+            if let Some(prod) = a.checked_mul(b) {
+                return Ok(prod / c);
+            }
+            let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
+            let (q, _) = prod.div_rem(U256::from_u128(c))?;
+            q.to_u128()
+        }
+        fn ceil_ref(a: u128, b: u128, c: u128) -> CoreResult<u128> {
+            if c == 0 {
+                return Err(CoreError::math("mul_div_ceil division by zero"));
+            }
+            if a == 0 || b == 0 {
+                return Ok(0);
+            }
+            if let Some(prod) = a.checked_mul(b) {
+                let q = prod / c;
+                if prod % c == 0 {
+                    return Ok(q);
+                }
+                if let Some(q1) = q.checked_add(1) {
+                    return Ok(q1);
+                }
+            }
+            let prod = U256::from_u128(a).checked_mul(U256::from_u128(b))?;
+            let (mut q, r) = prod.div_rem(U256::from_u128(c))?;
+            if !r.is_zero() {
+                q = q.checked_add(U256::ONE)?;
+            }
+            q.to_u128()
+        }
+        fn check(a: u128, b: u128, c: u128) {
+            match (mul_div_floor_u128(a, b, c), floor_ref(a, b, c)) {
+                (Ok(x), Ok(y)) => assert_eq!(x, y, "floor {a} * {b} / {c}"),
+                (Err(x), Err(y)) => assert_eq!(x, y, "floor err {a} * {b} / {c}"),
+                (x, y) => assert_eq!(format!("{x:?}"), format!("{y:?}"), "floor {a} * {b} / {c}"),
+            }
+            match (mul_div_ceil_u128(a, b, c), ceil_ref(a, b, c)) {
+                (Ok(x), Ok(y)) => assert_eq!(x, y, "ceil {a} * {b} / {c}"),
+                (Err(x), Err(y)) => assert_eq!(x, y, "ceil err {a} * {b} / {c}"),
+                (x, y) => assert_eq!(format!("{x:?}"), format!("{y:?}"), "ceil {a} * {b} / {c}"),
+            }
+        }
+
+        let edges = [
+            0u128,
+            1,
+            2,
+            3,
+            u64::MAX as u128,
+            u64::MAX as u128 + 1,
+            1u128 << 64,
+            1u128 << 127,
+            1u128 << 127 | 1,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                for &c in &edges {
+                    check(a, b, c);
+                }
+            }
+        }
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let hi = (state as u128) << 64;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            hi | state as u128
+        };
+        for _ in 0..4000 {
+            let a = next();
+            let b = next();
+            let c = next();
+            check(a, b, c);
+            // Exercise short divisors and exact-normalization boundaries.
+            check(a, b, 1 + (c % u128::from(u64::MAX)));
+            let shift = (c % 127) as u32;
+            check(a >> shift, b >> (shift % 64), 1 + (c >> (shift % 125)));
+        }
     }
 
     #[test]
