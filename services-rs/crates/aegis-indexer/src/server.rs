@@ -8,10 +8,10 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
@@ -22,6 +22,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use url::Url;
 
 use aegis_core::address::canonicalize_basechain;
@@ -45,6 +46,20 @@ pub const CSP_HEADER: &str =
 pub const MAX_URL_LENGTH: usize = 2048;
 /// Strict cap on inbound HTTP request bodies (API is GET/HEAD/OPTIONS only).
 pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024;
+/// Hard cap on concurrent in-flight HTTP requests before 503 shedding (F1).
+pub const MAX_INFLIGHT_HTTP_REQUESTS: usize = 256;
+/// Maximum time allowed to read an inbound request body before 408 (F1).
+const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time allowed for downstream request handling before 504 (F1).
+const REQUEST_HANDLING_TIMEOUT: Duration = Duration::from_secs(15);
+/// Static JSON error body for concurrency-shed 503 responses.
+const ERROR_BODY_SERVER_OVERLOADED: &str = "{\"error\":\"server_overloaded\"}";
+/// Static JSON error body for slow-body 408 responses.
+const ERROR_BODY_REQUEST_TIMEOUT: &str = "{\"error\":\"request_timeout\"}";
+/// Static JSON error body for downstream 504 responses.
+const ERROR_BODY_GATEWAY_TIMEOUT: &str = "{\"error\":\"gateway_timeout\"}";
+/// IPv6 /64 prefix mask used to aggregate v6 rate-limit keys (F2).
+const IPV6_PREFIX_64_MASK: u128 = 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
 /// Accurate `Allow` header advertised on every 405 response (API-M-01).
 pub const ALLOW_METHODS_HEADER: &str = "GET, HEAD, OPTIONS";
 /// Public cache policy for `/api/v1/ohlcv/:market_id` success/304 responses.
@@ -151,6 +166,21 @@ pub struct RateLimitDecision {
     pub allowed: bool,
     pub retry_after_sec: u64,
     pub remaining: u32,
+}
+
+/// Aggregates IPv6 rate-limit keys by /64 prefix (F2) so an attacker rotating
+/// addresses inside one delegated prefix cannot bypass the per-IP bucket.
+/// IPv4 stays untouched, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is unmapped
+/// to its distinct IPv4 bucket rather than collapsing all mapped addresses
+/// into a single shared /64 bucket.
+pub fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & IPV6_PREFIX_64_MASK)),
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -351,6 +381,8 @@ pub struct IndexerServerState {
     pub cors: Arc<CorsConfig>,
     pub rate_limiter: Arc<RateLimiter>,
     pub metrics: Arc<Metrics>,
+    /// Global in-flight HTTP concurrency semaphore (F1 slowloris/DoS cap).
+    pub http_inflight: Arc<Semaphore>,
     pub trust_proxy: bool,
     pub trust_cloudflare_header: bool,
     pub trusted_proxy_hops: usize,
@@ -380,6 +412,7 @@ impl IndexerServerState {
             cors,
             rate_limiter,
             metrics: Arc::new(Metrics::new()),
+            http_inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_HTTP_REQUESTS)),
             trust_proxy,
             trust_cloudflare_header: false,
             trusted_proxy_hops: trusted_proxy_hops.max(1),
@@ -488,6 +521,16 @@ fn json_response_ref(status: StatusCode, body: &serde_json::Value) -> Response {
 
 fn error_json(status: StatusCode, code: &str) -> Response {
     json_response(status, json!({ "error": code }))
+}
+
+fn static_json_error_response(status: StatusCode, body: &'static str) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp
 }
 
 fn attach_security_headers(resp: &mut Response) {
@@ -703,6 +746,18 @@ async fn hardening_middleware(
         OriginHeaderState::Allowed(origin) => Some(origin.as_str()),
         _ => None,
     };
+    // F1: bounded global in-flight request cap; permit drops on return or
+    // cancellation, and saturation sheds immediately with 503 + Retry-After.
+    let Ok(_inflight_permit) = app.http_inflight.clone().try_acquire_owned() else {
+        app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let mut resp = static_json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ERROR_BODY_SERVER_OVERLOADED,
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return finalize_response(resp, &app.cors, early_cors_origin);
+    };
     // A1: compute the exact URI length without allocating. Oversized URIs
     // still consume per-IP rate-limit tokens (including oversized ops paths)
     // so a 414 flood cannot bypass the public bucket.
@@ -718,12 +773,12 @@ async fn hardening_middleware(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let ip = client_ip(
+        let ip = normalize_rate_limit_ip(client_ip(
             &req,
             app.trust_proxy,
             app.trust_cloudflare_header,
             app.trusted_proxy_hops,
-        );
+        ));
         let decision = app.rate_limiter.allow(ip, now_secs);
         if !decision.allowed {
             app.metrics
@@ -755,25 +810,42 @@ async fn hardening_middleware(
     };
     let cors_origin = allowed_origin.as_deref();
 
-    // Reject declared oversized Content-Length cheaply; actual streamed body
-    // bytes are enforced via Limited/to_bytes below (API-L-02) so small or
-    // empty chunked GET/OPTIONS requests are allowed.
-    let body_too_large = match req.headers().get(header::CONTENT_LENGTH) {
+    // Reject declared oversized/malformed Content-Length cheaply; actual
+    // streamed body bytes are enforced via Limited/to_bytes below (API-L-02).
+    let (content_length, body_too_large) = match req.headers().get(header::CONTENT_LENGTH) {
         Some(v) => match v.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()) {
-            Some(n) => n > MAX_REQUEST_BODY_BYTES as u64,
-            None => true,
+            Some(n) => (Some(n), n > MAX_REQUEST_BODY_BYTES as u64),
+            None => (None, true),
         },
-        None => false,
+        None => (None, false),
     };
     if body_too_large {
         app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
         let resp = error_json(StatusCode::PAYLOAD_TOO_LARGE, "request_body_too_large");
         return finalize_response(resp, &app.cors, cors_origin);
     }
+    // F1: GET/HEAD/OPTIONS carry no body on this API. Reject Transfer-Encoding
+    // or positive Content-Length from the headers alone, before awaiting any
+    // body drain, so slow/chunked bodies cannot pin a request slot.
+    let has_transfer_encoding = req.headers().contains_key(header::TRANSFER_ENCODING);
+    let has_positive_content_length = content_length.is_some_and(|n| n > 0);
+    let method = req.method().clone();
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && (has_transfer_encoding || has_positive_content_length)
+    {
+        app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let resp = error_json(StatusCode::PAYLOAD_TOO_LARGE, "request_body_too_large");
+        return finalize_response(resp, &app.cors, cors_origin);
+    }
     let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let body_bytes = match tokio::time::timeout(
+        REQUEST_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
             let is_too_large = err
                 .into_inner()
                 .downcast_ref::<http_body_util::LengthLimitError>()
@@ -786,10 +858,17 @@ async fn hardening_middleware(
             };
             return finalize_response(resp, &app.cors, cors_origin);
         }
+        Err(_) => {
+            app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let resp = static_json_error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                ERROR_BODY_REQUEST_TIMEOUT,
+            );
+            return finalize_response(resp, &app.cors, cors_origin);
+        }
     };
     let req = Request::from_parts(parts, Body::from(body_bytes));
 
-    let method = req.method().clone();
     if method == Method::OPTIONS {
         if cors_origin.is_none() {
             app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -818,7 +897,17 @@ async fn hardening_middleware(
         insert_allow_header(&mut resp);
         return finalize_response(resp, &app.cors, cors_origin);
     }
-    let resp = next.run(req).await;
+    let resp = match tokio::time::timeout(REQUEST_HANDLING_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let resp = static_json_error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                ERROR_BODY_GATEWAY_TIMEOUT,
+            );
+            return finalize_response(resp, &app.cors, cors_origin);
+        }
+    };
     if resp.status().is_client_error() || resp.status().is_server_error() {
         app.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -2481,6 +2570,38 @@ mod tests {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
+    async fn write_tcp_all(stream: &mut tokio::net::TcpStream, bytes: &[u8]) {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            stream.writable().await.unwrap();
+            match stream.try_write(&bytes[written..]) {
+                Ok(n) => written += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("tcp write failed: {err}"),
+            }
+        }
+    }
+
+    async fn read_tcp_headers(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        loop {
+            stream.readable().await.unwrap();
+            let mut chunk = [0u8; 2048];
+            match stream.try_read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("tcp read failed: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     #[tokio::test]
     async fn serves_health_metrics_markets_and_positions_with_security_headers() {
         let (app, _state) = test_app(vec!["https://app.example.com"], 100.0, 100);
@@ -2864,6 +2985,195 @@ mod tests {
         assert_eq!(limiter.bucket_count(), 1);
     }
 
+    #[test]
+    fn normalize_rate_limit_ip_aggregates_ipv6_to_64_and_unmaps_ipv4() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(v4), v4);
+        let first: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:abcd:1234:ffff:ffff:ffff:ffff"
+            .parse()
+            .unwrap();
+        let expected: IpAddr = "2001:db8:abcd:1234::".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(first), expected);
+        assert_eq!(normalize_rate_limit_ip(second), expected);
+        let other_prefix: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert_ne!(normalize_rate_limit_ip(other_prefix), expected);
+        let mapped_same: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(mapped_same), v4);
+        let mapped_other: IpAddr = "::ffff:203.0.113.8".parse().unwrap();
+        assert_ne!(normalize_rate_limit_ip(mapped_other), v4);
+    }
+
+    #[tokio::test]
+    async fn ipv6_rate_limiter_aggregates_same_64_prefix_and_separates_prefixes() {
+        let (app, state) = test_app(vec!["https://app.example.com"], 2.0, 10);
+        for xff in [
+            "2001:db8:1:2::1",
+            "2001:db8:1:2:ffff:ffff:ffff:ffff",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/api/v1/markets")
+                        .header("X-Forwarded-For", xff)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "xff {xff}");
+        }
+        let limited = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/markets")
+                    .header("X-Forwarded-For", "2001:db8:1:2:aaaa::3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(state.rate_limiter.bucket_count(), 1);
+
+        let other_prefix = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/markets")
+                    .header("X-Forwarded-For", "2001:db8:1:3::1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_prefix.status(), StatusCode::OK);
+        assert_eq!(state.rate_limiter.bucket_count(), 2);
+
+        // IPv4-mapped IPv6 addresses normalize to distinct IPv4 buckets.
+        let (app, state) = test_app(vec!["https://app.example.com"], 1.0, 10);
+        let mk_req = |xff: &'static str| {
+            HttpRequest::builder()
+                .uri("/api/v1/markets")
+                .header("X-Forwarded-For", xff)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let plain = app.clone().oneshot(mk_req("203.0.113.9")).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        let mapped_same = app
+            .clone()
+            .oneshot(mk_req("::ffff:203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(mapped_same.status(), StatusCode::TOO_MANY_REQUESTS);
+        let mapped_other = app
+            .clone()
+            .oneshot(mk_req("::ffff:203.0.113.10"))
+            .await
+            .unwrap();
+        assert_eq!(mapped_other.status(), StatusCode::OK);
+        assert_eq!(state.rate_limiter.bucket_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stalled_request_body_times_out_with_408_and_partial_get_headers_reject_fast() {
+        let (app, _state) = test_app(vec!["https://app.example.com"], 1_000.0, 100);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // A chunked or Content-Length GET with no body bytes sent must be
+        // rejected immediately from the headers rather than hanging.
+        for raw in [
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 1\r\n\r\n",
+        ] {
+            let started = Instant::now();
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            write_tcp_all(&mut stream, raw.as_bytes()).await;
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_tcp_headers(&mut stream),
+            )
+            .await
+            .expect("partial GET body must be rejected immediately");
+            assert!(started.elapsed() < Duration::from_millis(1500));
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+            assert!(response
+                .to_ascii_lowercase()
+                .contains("content-security-policy"));
+        }
+
+        // A stalled POST body stream is cut off by the 2s body-read timeout.
+        let started = Instant::now();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        write_tcp_all(
+            &mut stream,
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 5\r\n\r\n",
+        )
+        .await;
+        let response = tokio::time::timeout(Duration::from_secs(5), read_tcp_headers(&mut stream))
+            .await
+            .expect("stalled body must time out cleanly");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.lines().next(),
+            Some("HTTP/1.1 408 Request Timeout"),
+            "{response}"
+        );
+        assert!(response
+            .to_ascii_lowercase()
+            .contains("content-security-policy"));
+        assert!(elapsed >= Duration::from_millis(1500), "too early: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "too late: {elapsed:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn global_inflight_concurrency_cap_returns_503_and_recovers() {
+        let (app, state) = test_app(vec!["https://app.example.com"], 1_000.0, 100);
+        let permits = state
+            .http_inflight
+            .clone()
+            .try_acquire_many_owned(u32::try_from(MAX_INFLIGHT_HTTP_REQUESTS).unwrap())
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "server_overloaded");
+        drop(permits);
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn oversized_uri_flood_is_rate_limited_after_burst() {
         let (app, _state) = test_app(vec!["https://app.example.com"], 1.0, 10);
@@ -2919,6 +3229,7 @@ mod tests {
             cors: state.cors.clone(),
             rate_limiter: Arc::new(RateLimiter::new(1.0, burst, max_ips).unwrap()),
             metrics: state.metrics.clone(),
+            http_inflight: state.http_inflight.clone(),
             trust_proxy,
             trust_cloudflare_header: false,
             trusted_proxy_hops: state.trusted_proxy_hops.max(trusted_proxy_hops),
@@ -4190,49 +4501,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_l02_small_chunked_bodies_pass_and_oversized_chunked_rejected() {
+    async fn api_l02_body_bearing_get_head_options_rejected_and_chunked_post_reaches_method_logic() {
         let (app, _state) = test_app(vec!["https://app.example.com"], 1_000.0, 100);
-        // Small chunked GET passes.
+        // F1: GET/HEAD/OPTIONS reject any Transfer-Encoding or positive
+        // Content-Length immediately from headers (413 request_body_too_large).
+        for (method, body, header) in [
+            ("GET", Some("hello"), ("Transfer-Encoding", "chunked")),
+            ("GET", None, ("Transfer-Encoding", "chunked")),
+            ("HEAD", Some("x"), ("Transfer-Encoding", "chunked")),
+            ("OPTIONS", Some("x"), ("Transfer-Encoding", "chunked")),
+            ("GET", Some("x"), ("Content-Length", "1")),
+            ("HEAD", Some("x"), ("Content-Length", "1")),
+            ("OPTIONS", Some("x"), ("Content-Length", "1")),
+        ] {
+            let mut builder = HttpRequest::builder()
+                .method(method)
+                .uri("/health")
+                .header(header.0, header.1);
+            if method == "OPTIONS" {
+                builder = builder.header("Origin", "https://app.example.com");
+            }
+            let resp = app
+                .clone()
+                .oneshot(
+                    builder
+                        .body(body.map(Body::from).unwrap_or_else(Body::empty))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{method} {}",
+                header.0
+            );
+            assert!(resp.headers().contains_key("content-security-policy"));
+            if method != "HEAD" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&body_string(resp).await).unwrap();
+                assert_eq!(body["error"], "request_body_too_large");
+            }
+        }
+        // Zero-length Content-Length is body-free and passes.
         let resp = app
             .clone()
             .oneshot(
                 HttpRequest::builder()
                     .uri("/health")
-                    .header("Transfer-Encoding", "chunked")
-                    .body(Body::from("hello"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        // Empty chunked GET passes.
-        let resp = app
-            .clone()
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/health")
-                    .header("Transfer-Encoding", "chunked")
+                    .header("Content-Length", "0")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        // Small chunked OPTIONS preflight passes.
-        let resp = app
-            .clone()
-            .oneshot(
-                HttpRequest::builder()
-                    .method("OPTIONS")
-                    .uri("/api/v1/markets")
-                    .header("Origin", "https://app.example.com")
-                    .header("Transfer-Encoding", "chunked")
-                    .body(Body::from("x"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         // Small chunked POST reaches method logic (405, not 413).
         let resp = app
             .clone()
